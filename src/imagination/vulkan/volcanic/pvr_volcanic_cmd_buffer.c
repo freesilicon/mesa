@@ -1462,6 +1462,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
          caches->fs_push.valid_gen = 0U;
          caches->last_fs_desc_tmpl = NULL;
          caches->last_vs_desc_tmpl = NULL;
+         caches->last_cs_sh_tmpl = NULL;
          memset(caches->bgnd_load_pds_cache, 0,
                 sizeof(caches->bgnd_load_pds_cache));
          memset(caches->tex_state_cache, 0, sizeof(caches->tex_state_cache));
@@ -1500,6 +1501,14 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
                caches->vs_desc_tmpl[i].dyn_patches_cap = 0U;
             }
          }
+         for (uint32_t i = 0U; i < PVR_VOLCANIC_CS_SH_TMPL_CACHE_SIZE; i++) {
+            caches->cs_sh_tmpl[i].valid_gen = 0U;
+            if (release_resources) {
+               vk_free(&cmd_buffer->vk.pool->alloc, caches->cs_sh_tmpl[i].extra);
+               caches->cs_sh_tmpl[i].extra = NULL;
+               caches->cs_sh_tmpl[i].extra_cap = 0U;
+            }
+         }
          for (uint32_t i = 0U; i < PVR_VOLCANIC_VBO_PDS_CACHE_SIZE; i++)
             caches->vbo_pds_cache[i].valid_gen = 0U;
          for (uint32_t i = 0U; i < PVR_VOLCANIC_RECORDED_BO_CACHE_SIZE; i++)
@@ -1521,6 +1530,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       cmd_buffer->caches->fs_desc_tmpl_next = 0U;
       cmd_buffer->caches->vs_desc_tmpl_next = 0U;
       cmd_buffer->caches->vbo_pds_cache_next = 0U;
+      cmd_buffer->caches->cs_sh_tmpl_next = 0U;
       cmd_buffer->caches->tex_state_cache_next = 0U;
       cmd_buffer->caches->combined_cache.next = 0U;
       cmd_buffer->caches->bgnd_load_pds_cache_next = 0U;
@@ -5223,6 +5233,215 @@ pvr_volcanic_dynamic_buffer(const struct pvr_descriptor_set *set,
    return desc;
 }
 
+static bool pvr_volcanic_ensure_cache_words(const VkAllocationCallbacks *alloc,
+                                            uint32_t **words_io,
+                                            uint32_t *cap_io,
+                                            uint32_t needed_dw);
+
+struct pvr_volcanic_cs_sh_tmpl_key {
+   const struct pvr_volcanic_pipeline *pipe;
+   const struct pvr_descriptor_set *sets[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t set_gens[PVR_MAX_DESCRIPTOR_SETS];
+   const uint8_t *push_consts;
+   const uint32_t *dyn_offsets;
+   uint64_t gs_params_va;
+   uint64_t indirect_addr;
+   uint64_t wgid_spill_va;
+   uint64_t scratch_addr;
+   uint64_t spill_addr;
+   uint32_t sh_dwords;
+   uint32_t doutd_chunk_limit;
+   uint32_t wgid_spill_stride;
+   uint32_t scratch_stride;
+   uint32_t spill_stride;
+   uint32_t num_wgs[3];
+   uint16_t push_consts_dw;
+   uint16_t dyn_offsets_count;
+   uint8_t used_mask;
+   uint8_t dyn_offset_set_mask;
+   bool use_gfx_sets;
+};
+
+struct pvr_volcanic_cs_wi_rec {
+   uint64_t addrs[8];
+   uint64_t ends[8];
+   uint8_t count;
+   bool has_write;
+   bool overflow;
+};
+
+static inline void
+pvr_volcanic_cs_wi_note(struct pvr_volcanic_cs_wi_rec *wi,
+                        uint64_t start,
+                        uint64_t end)
+{
+   wi->has_write = true;
+   if (wi->overflow || !start) {
+      wi->overflow = true;
+      return;
+   }
+   if (end <= start)
+      end = start + 1U;
+   for (uint8_t i = 0U; i < wi->count; i++) {
+      if (wi->addrs[i] == start) {
+         if (end > wi->ends[i])
+            wi->ends[i] = end;
+         return;
+      }
+   }
+   if (wi->count < ARRAY_SIZE(wi->addrs)) {
+      const uint8_t idx = wi->count++;
+      wi->addrs[idx] = start;
+      wi->ends[idx] = end;
+   } else {
+      wi->overflow = true;
+   }
+}
+
+static inline bool
+pvr_volcanic_cs_scratch_key_get(const struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                bool scratch_active,
+                                uint32_t scratch_size,
+                                bool spill_active,
+                                uint32_t spill_size,
+                                struct pvr_volcanic_cs_sh_tmpl_key *key)
+{
+   key->scratch_addr = 0ULL;
+   key->scratch_stride = 0U;
+   key->spill_addr = 0ULL;
+   key->spill_stride = 0U;
+   bool ready = true;
+   if (scratch_active) {
+      if (cmd_buffer->scratch.bo && cmd_buffer->scratch.stride >= scratch_size) {
+         key->scratch_addr = cmd_buffer->scratch.bo->vma->dev_addr.addr;
+         key->scratch_stride = cmd_buffer->scratch.stride;
+      } else {
+         ready = false;
+      }
+   }
+   if (spill_active) {
+      if (cmd_buffer->spill.bo && cmd_buffer->spill.stride >= spill_size) {
+         key->spill_addr = cmd_buffer->spill.bo->vma->dev_addr.addr;
+         key->spill_stride = cmd_buffer->spill.stride;
+      } else {
+         ready = false;
+      }
+   }
+   return ready;
+}
+
+static inline bool
+pvr_volcanic_cs_sh_tmpl_matches(const struct pvr_volcanic_cs_sh_tmpl *cand,
+                                const struct pvr_volcanic_cs_sh_tmpl_key *key,
+                                uint32_t cache_gen)
+{
+   const uint8_t gfx_flag =
+      key->use_gfx_sets ? PVR_VOLCANIC_CS_SH_TMPL_USE_GFX_SETS : 0U;
+   if (cand->valid_gen != cache_gen ||
+       cand->pipe != key->pipe ||
+       cand->used_mask != key->used_mask ||
+       cand->dyn_offset_set_mask != key->dyn_offset_set_mask ||
+       cand->sh_dwords != key->sh_dwords ||
+       cand->doutd_chunk_limit != key->doutd_chunk_limit ||
+       cand->wgid_spill_va != key->wgid_spill_va ||
+       cand->wgid_spill_stride != key->wgid_spill_stride ||
+       cand->gs_params_va != key->gs_params_va ||
+       cand->indirect_addr != key->indirect_addr ||
+       cand->scratch_addr != key->scratch_addr ||
+       cand->scratch_stride != key->scratch_stride ||
+       cand->spill_addr != key->spill_addr ||
+       cand->spill_stride != key->spill_stride ||
+       cand->num_wgs[0] != key->num_wgs[0] ||
+       cand->num_wgs[1] != key->num_wgs[1] ||
+       cand->num_wgs[2] != key->num_wgs[2] ||
+       cand->push_consts_dw != key->push_consts_dw ||
+       cand->dyn_offsets_count != key->dyn_offsets_count ||
+       (cand->flags & PVR_VOLCANIC_CS_SH_TMPL_USE_GFX_SETS) != gfx_flag)
+      return false;
+
+   uint32_t mask = key->used_mask;
+   while (mask) {
+      const uint32_t s = u_bit_scan(&mask);
+      if (cand->sets[s] != key->sets[s] ||
+          cand->set_gens[s] != key->set_gens[s])
+         return false;
+   }
+   if (key->push_consts_dw &&
+       memcmp(cand->extra, key->push_consts,
+              (size_t)key->push_consts_dw * sizeof(uint32_t)) != 0)
+      return false;
+   if (key->dyn_offsets_count &&
+       memcmp(cand->extra + key->push_consts_dw, key->dyn_offsets,
+              (size_t)key->dyn_offsets_count * sizeof(uint32_t)) != 0)
+      return false;
+   return true;
+}
+
+static inline uint32_t
+pvr_volcanic_cs_sh_tmpl_bucket(const struct pvr_volcanic_cs_sh_tmpl_key *key)
+{
+   uint64_t h = (uint64_t)(uintptr_t)key->pipe;
+   h ^= (uint64_t)key->sh_dwords << 1;
+   h ^= (uint64_t)key->used_mask << 24;
+   h ^= (uint64_t)key->doutd_chunk_limit << 32;
+   h ^= key->use_gfx_sets ? UINT64_C(0x1000000000000) : 0ULL;
+   h *= UINT64_C(0x9e3779b97f4a7c15);
+
+   uint32_t mask = key->used_mask;
+   while (mask) {
+      const uint32_t s = u_bit_scan(&mask);
+      h ^= (uint64_t)(uintptr_t)key->sets[s] + (uint64_t)s;
+      h *= UINT64_C(0xbf58476d1ce4e5b9);
+      h ^= (uint64_t)key->set_gens[s];
+      h *= UINT64_C(0x94d049bb133111eb);
+   }
+   if (key->num_wgs[0] || key->num_wgs[1] || key->num_wgs[2]) {
+      h ^= (uint64_t)key->num_wgs[0] | ((uint64_t)key->num_wgs[1] << 32);
+      h *= UINT64_C(0x9e3779b97f4a7c15);
+      h ^= (uint64_t)key->num_wgs[2];
+      h *= UINT64_C(0xbf58476d1ce4e5b9);
+   }
+   if (key->indirect_addr) {
+      h ^= key->indirect_addr;
+      h *= UINT64_C(0x94d049bb133111eb);
+   }
+   if (key->gs_params_va) {
+      h ^= key->gs_params_va;
+      h *= UINT64_C(0x9e3779b97f4a7c15);
+   }
+   if (key->wgid_spill_va || key->wgid_spill_stride) {
+      h ^= key->wgid_spill_va;
+      h *= UINT64_C(0xbf58476d1ce4e5b9);
+      h ^= (uint64_t)key->wgid_spill_stride;
+      h *= UINT64_C(0x94d049bb133111eb);
+   }
+   if (unlikely(key->scratch_addr || key->scratch_stride ||
+                key->spill_addr || key->spill_stride)) {
+      h ^= key->scratch_addr;
+      h *= UINT64_C(0x9e3779b97f4a7c15);
+      h ^= key->spill_addr;
+      h *= UINT64_C(0xbf58476d1ce4e5b9);
+      h ^= (uint64_t)key->scratch_stride | ((uint64_t)key->spill_stride << 32);
+      h *= UINT64_C(0x94d049bb133111eb);
+   }
+   for (uint32_t i = 0U; i < key->push_consts_dw; i++) {
+      uint32_t w;
+      memcpy(&w, key->push_consts + (size_t)i * sizeof(uint32_t), sizeof(w));
+      h ^= (uint64_t)w;
+      h *= UINT64_C(0xbf58476d1ce4e5b9);
+   }
+   for (uint32_t i = 0U; i < key->dyn_offsets_count; i++) {
+      h ^= (uint64_t)key->dyn_offsets[i];
+      h *= UINT64_C(0x94d049bb133111eb);
+   }
+   h ^= h >> 30;
+   h *= UINT64_C(0xbf58476d1ce4e5b9);
+   h ^= h >> 27;
+   h *= UINT64_C(0x94d049bb133111eb);
+   return (uint32_t)(h ^ (h >> 31)) &
+          (PVR_VOLCANIC_CS_SH_TMPL_CACHE_BUCKETS - 1U);
+}
+
 static VkResult pvr_volcanic_emit_compute_shared_load(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -5319,8 +5538,189 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       return cmd_buffer->status;
    }
 
-   pvr_dev_addr_t sh_addr;
-   uint32_t *sh_img = pvr_volcanic_alloc_shared_regs(cmd_buffer, sh_dwords, &sh_addr);
+   const uint32_t sh_start = pipeline->compute.global_shmem_sh_start;
+   uint32_t cur_global_shmem_stride = 0U;
+   size_t shmem_total = 0U;
+   if (need_global_shmem) {
+      const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
+      const uint32_t num_clusters =
+         MAX2(PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 6U), 6U);
+      cur_global_shmem_stride = pco_global_shmem_stride(global_shmem_bytes);
+      const uint32_t concurrent_wgs = num_clusters * 128U;
+      shmem_total = (size_t)concurrent_wgs * cur_global_shmem_stride;
+   }
+
+   const uint32_t doutd_chunk_limit =
+      device->volcanic.single_doutd ? sh_dwords : 64U;
+   const uint32_t pc_copy_dw =
+      need_push_consts
+         ? MIN2(pipeline->compute.push_consts_range.count,
+                (uint32_t)(sizeof(cmd_buffer->draw.push_constants) /
+                           sizeof(uint32_t)))
+         : 0U;
+   const bool scratch_active =
+      pipeline->compute.scratch_info.count >= 3U &&
+      pipeline->compute.scratch_size > 0U &&
+      pipeline->compute.scratch_info.start + 3U <= sh_dwords;
+   const bool spill_active =
+      pipeline->compute.spill_info.count >= 3U &&
+      pipeline->compute.spill_size > 0U &&
+      pipeline->compute.spill_info.start + 3U <= sh_dwords;
+
+   uint32_t dyn_offsets_flat[PVR_MAX_DESCRIPTOR_SETS * PVR_MAX_DYNAMIC_BUFFERS];
+   struct pvr_volcanic_cs_sh_tmpl_key tmpl_key = { 0 };
+   struct pvr_volcanic_cmd_draw_caches *caches =
+      likely(cmd_buffer->cache_gen != 0U &&
+             !PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))
+         ? pvr_volcanic_cmd_ensure_caches(cmd_buffer)
+         : NULL;
+   bool cache_key_ok = caches != NULL;
+   uint32_t tmpl_bucket = 0U;
+
+   pvr_dev_addr_t sh_addr = PVR_DEV_ADDR(0);
+   uint32_t *sh_img = NULL;
+   uint32_t chunk_idx = 0U;
+   uint32_t data_size_dw = 0U;
+   uint32_t code_size_dw = 0U;
+   uint32_t *code_offset = NULL;
+   uint32_t data_offset = 0U;
+   const uint32_t *pds_data_ptr = NULL;
+
+   if (likely(cache_key_ok)) {
+      const struct pvr_descriptor_set *push = use_gfx_sets
+         ? cmd_buffer->push_set_gfx.set : cmd_buffer->push_set_compute.set;
+      tmpl_key.pipe = pipeline;
+      tmpl_key.used_mask = (uint8_t)bound_sets;
+      tmpl_key.use_gfx_sets = use_gfx_sets;
+      tmpl_key.sh_dwords = sh_dwords;
+      tmpl_key.doutd_chunk_limit = doutd_chunk_limit;
+      tmpl_key.gs_params_va = need_gs_params ? gs_params_va : 0ULL;
+      tmpl_key.indirect_addr = need_num_wgs ? indirect_addr.addr : 0ULL;
+      if (need_spill_sh) {
+         tmpl_key.wgid_spill_va =
+            device->compute_local_mem_spill_bo->vma->dev_addr.addr;
+         tmpl_key.wgid_spill_stride = device->volcanic.wgid_spill_stride;
+      }
+      if (need_num_wgs) {
+         tmpl_key.num_wgs[0] = groupCountX;
+         tmpl_key.num_wgs[1] = groupCountY;
+         tmpl_key.num_wgs[2] = groupCountZ;
+      }
+      if (need_push_consts &&
+          pipeline->compute.push_consts_range.start + pc_copy_dw <= sh_dwords) {
+         tmpl_key.push_consts_dw = (uint16_t)pc_copy_dw;
+         tmpl_key.push_consts = cmd_buffer->draw.push_constants;
+      }
+
+      uint32_t dyn_count = 0U;
+      u_foreach_bit(s, bound_sets) {
+         const struct pvr_descriptor_set *set = desc_sets[s];
+         tmpl_key.sets[s] = set;
+         tmpl_key.set_gens[s] = set->update_gen;
+         if (set == push && !set->dev_addr.addr)
+            cache_key_ok = false;
+
+         const pco_range dyn = pipeline->compute.dynamic_desc_set_ranges[s];
+         uint32_t need_n = (dyn.count && dyn.start + dyn.count <= sh_dwords)
+                              ? (dyn.count / 4U)
+                              : 0U;
+         if (set->layout && set->layout->dynamic_buffer_count > 0U &&
+             need_ubo_spans) {
+            for (uint32_t i = 0U; i < pipeline->compute.ubo_sh_span_count; i++) {
+               const pco_ubo_sh_span *sp = &pipeline->compute.ubo_sh_spans[i];
+               if (sp->set == s && sp->binding < set->layout->binding_count &&
+                   set->layout->bindings[sp->binding].dynamic_buffer_idx != ~0U) {
+                  const uint32_t idx =
+                     set->layout->bindings[sp->binding].dynamic_buffer_idx;
+                  need_n = MAX2(need_n, idx + 1U);
+               }
+            }
+         }
+         if (need_n > PVR_MAX_DYNAMIC_BUFFERS) {
+            cache_key_ok = false;
+            need_n = 0U;
+         }
+         if (need_n > 0U) {
+            tmpl_key.dyn_offset_set_mask |= BITFIELD_BIT(s);
+            memcpy(dyn_offsets_flat + dyn_count,
+                   dyn_offsets[s],
+                   need_n * sizeof(uint32_t));
+            dyn_count += need_n;
+         }
+      }
+      for (uint32_t i = 0U; i < pipeline->compute.ubo_sh_span_count; i++) {
+         const pco_ubo_sh_span *sp = &pipeline->compute.ubo_sh_spans[i];
+         if (sp->set < PVR_MAX_DESCRIPTOR_SETS && desc_sets[sp->set] &&
+             !(bound_sets & BITFIELD_BIT(sp->set))) {
+            cache_key_ok = false;
+            break;
+         }
+      }
+      tmpl_key.dyn_offsets_count = (uint16_t)dyn_count;
+      tmpl_key.dyn_offsets = dyn_offsets_flat;
+
+      const bool scratch_ready =
+         likely(!scratch_active && !spill_active) ||
+         pvr_volcanic_cs_scratch_key_get(cmd_buffer,
+                                         scratch_active,
+                                         pipeline->compute.scratch_size,
+                                         spill_active,
+                                         pipeline->compute.spill_size,
+                                         &tmpl_key);
+      if (cache_key_ok && scratch_ready) {
+         struct pvr_volcanic_cs_sh_tmpl *hit = NULL;
+         struct pvr_volcanic_cs_sh_tmpl *mru = caches->last_cs_sh_tmpl;
+         if (mru && pvr_volcanic_cs_sh_tmpl_matches(mru, &tmpl_key,
+                                                    cmd_buffer->cache_gen)) {
+            hit = mru;
+         } else {
+            tmpl_bucket = pvr_volcanic_cs_sh_tmpl_bucket(&tmpl_key);
+            const uint32_t base_slot =
+               tmpl_bucket * PVR_VOLCANIC_CS_SH_TMPL_CACHE_WAYS;
+            for (uint32_t w = 0U; w < PVR_VOLCANIC_CS_SH_TMPL_CACHE_WAYS; w++) {
+               struct pvr_volcanic_cs_sh_tmpl *cand =
+                  &caches->cs_sh_tmpl[base_slot + w];
+               if (cand != mru &&
+                   pvr_volcanic_cs_sh_tmpl_matches(cand, &tmpl_key,
+                                                   cmd_buffer->cache_gen)) {
+                  hit = cand;
+                  caches->last_cs_sh_tmpl = cand;
+                  break;
+               }
+            }
+         }
+         if (hit && hit->chunk_idx > 0U &&
+             hit->chunk_idx <= ARRAY_SIZE(cmd_buffer->shared_load_code_offsets) &&
+             cmd_buffer->shared_load_code_offsets[hit->chunk_idx - 1U] != 0U) {
+            if (need_global_shmem) {
+               sub_cmd->uses_global_shmem = true;
+               sub_cmd->global_shmem_size =
+                  MAX2(sub_cmd->global_shmem_size, shmem_total);
+            }
+            if (hit->flags & PVR_VOLCANIC_CS_SH_TMPL_HAS_STORAGE_IMAGE_WRITE)
+               sub_cmd->has_storage_image_write = true;
+            if (hit->flags & PVR_VOLCANIC_CS_SH_TMPL_WRITTEN_IMAGES_OVERFLOW)
+               sub_cmd->written_images_overflow = true;
+            for (uint8_t i = 0U; i < hit->written_image_count; i++) {
+               pvr_volcanic_sub_cmd_note_written_image(
+                  sub_cmd,
+                  hit->written_image_addrs[i],
+                  hit->written_image_ends[i]);
+            }
+            sh_addr = PVR_DEV_ADDR(hit->sh_addr);
+            sh_img = hit->sh_img;
+            chunk_idx = hit->chunk_idx;
+            data_size_dw = chunk_idx * 4U;
+            code_size_dw = chunk_idx + 1U;
+            code_offset = &cmd_buffer->shared_load_code_offsets[chunk_idx - 1U];
+            data_offset = hit->data_offset;
+            pds_data_ptr = hit->pds_data_ptr;
+            goto emit_cdm_kernel;
+         }
+      }
+   }
+
+   sh_img = pvr_volcanic_alloc_shared_regs(cmd_buffer, sh_dwords, &sh_addr);
    if (!sh_img)
       return cmd_buffer->status;
    uint32_t initialized = 0;
@@ -5344,24 +5744,13 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       }
    }
 
-   const uint32_t sh_start = pipeline->compute.global_shmem_sh_start;
-   uint32_t cur_global_shmem_stride = 0U;
    if (need_global_shmem) {
-      const struct pvr_device_info *dev_info = &device->pdevice->dev_info;
-      const uint32_t num_clusters =
-         MAX2(PVR_GET_FEATURE_VALUE(dev_info, num_clusters, 6U), 6U);
-      const uint32_t aligned_shared =
-         pco_global_shmem_stride(global_shmem_bytes);
-      cur_global_shmem_stride = aligned_shared;
       /* All Volcanic global_shmem shaders index resident workgroup slots
        * within SR[9] * 128 + slot (using SR[56] on CSF5+, SR[11] on CSF4
        * single-slot, and Wave 0's cs[3] slot broadcast on CSF4 multi-slot).
        * Bind a pooled per-submission backing BO at vkQueueSubmit time so
        * independent queues and concurrent submissions never alias or block.
        */
-      const uint32_t concurrent_wgs = num_clusters * 128U;
-      const size_t shmem_total = (size_t)concurrent_wgs * aligned_shared;
-
       sub_cmd->uses_global_shmem = true;
       sub_cmd->global_shmem_size = MAX2(sub_cmd->global_shmem_size, shmem_total);
 
@@ -5381,9 +5770,6 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    if (need_push_consts) {
       const pco_range pc_range = pipeline->compute.push_consts_range;
-      const uint32_t pc_copy_dw =
-         MIN2(pc_range.count,
-              (uint32_t)(sizeof(cmd_buffer->draw.push_constants) / sizeof(uint32_t)));
       if (pc_range.start + pc_copy_dw <= sh_dwords) {
          pvr_volcanic_clear_shared_gap(sh_img, &initialized, pc_range.start, pc_copy_dw);
          memcpy(&sh_img[pc_range.start],
@@ -5392,6 +5778,9 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       }
    }
 
+   struct pvr_volcanic_cs_wi_rec wi = { 0 };
+   bool direct_has_storage_image_write = false;
+   bool direct_written_images_overflow = false;
    u_foreach_bit(s, bound_sets) {
       const struct pvr_descriptor_set *set = desc_sets[s];
       const pco_range range = pipeline->compute.desc_set_ranges[s];
@@ -5420,6 +5809,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                 dtype == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
                sub_cmd->has_storage_image_write = true;
                sub_cmd->written_images_overflow = true;
+               direct_has_storage_image_write = true;
+               direct_written_images_overflow = true;
                break;
             }
          }
@@ -5442,6 +5833,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                if (dynamic_desc_set || binding->offset == ~0U) {
                   sub_cmd->has_storage_image_write = true;
                   sub_cmd->written_images_overflow = true;
+                  direct_has_storage_image_write = true;
+                  direct_written_images_overflow = true;
                }
             }
             for (unsigned e = 0; e < binding->descriptor_count; ++e) {
@@ -5475,13 +5868,18 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                      if (addr && img_size && img_size <= UINT64_MAX - addr) {
                         pvr_volcanic_sub_cmd_note_written_image(sub_cmd, addr,
                                                                 addr + img_size);
+                        pvr_volcanic_cs_wi_note(&wi, addr, addr + img_size);
                      } else {
                         sub_cmd->has_storage_image_write = true;
                         sub_cmd->written_images_overflow = true;
+                        direct_has_storage_image_write = true;
+                        direct_written_images_overflow = true;
                      }
                   } else {
                      sub_cmd->has_storage_image_write = true;
                      sub_cmd->written_images_overflow = true;
+                     direct_has_storage_image_write = true;
+                     direct_written_images_overflow = true;
                   }
                }
                if (!pvr_volcanic_upload_static_desc(cmd_buffer,
@@ -5507,6 +5905,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                 dtype == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
                sub_cmd->has_storage_image_write = true;
                sub_cmd->written_images_overflow = true;
+               direct_has_storage_image_write = true;
+               direct_written_images_overflow = true;
                break;
             }
          }
@@ -5553,10 +5953,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    /* Chunk PDS DOUTD bursts to <= 64 dwords per transfer by default, plus
     * direct UBO-to-SH DMA bursts and any constant pool tail.
     */
-   const uint32_t doutd_chunk_limit =
-      device->volcanic.single_doutd ? sh_dwords : 64U;
    struct pvr_doutd_burst bursts[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
-   uint32_t chunk_idx = 0U;
 
    STATIC_ASSERT(ARRAY_SIZE(bursts) <=
                  ARRAY_SIZE(cmd_buffer->shared_load_code_offsets));
@@ -5642,15 +6039,13 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    pvr_volcanic_pack_doutd_bursts(bursts, chunk_idx, data_buf, code_buf);
    code_buf[chunk_idx] = pvr_volcanic_pack_pds_inst_halt(false);
 
-   const uint32_t data_size_dw = chunk_idx * 4U;
-   const uint32_t code_size_dw = chunk_idx + 1U;
+   data_size_dw = chunk_idx * 4U;
+   code_size_dw = chunk_idx + 1U;
    /* The code depends only on the burst count. Addresses, lengths and
     * destination offsets are all in the per-dispatch data segment.
     */
-   uint32_t *code_offset = &cmd_buffer->shared_load_code_offsets[chunk_idx - 1U];
+   code_offset = &cmd_buffer->shared_load_code_offsets[chunk_idx - 1U];
 
-   uint32_t data_offset;
-   const uint32_t *pds_data_ptr = NULL;
    if (*code_offset) {
       pvr_dev_addr_t data_addr;
       const uint32_t size = data_size_dw * sizeof(uint32_t);
@@ -5690,6 +6085,99 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
          (const uint32_t *)((const uint8_t *)pvr_bo_suballoc_get_map_addr(pds_upload.pvr_bo) +
                             bo_off);
    }
+
+   if (likely(cache_key_ok)) {
+      bool insert_ok = true;
+      if (unlikely(scratch_active || spill_active)) {
+         insert_ok = pvr_volcanic_cs_scratch_key_get(
+            cmd_buffer,
+            scratch_active,
+            pipeline->compute.scratch_size,
+            spill_active,
+            pipeline->compute.spill_size,
+            &tmpl_key);
+         if (insert_ok)
+            tmpl_bucket = pvr_volcanic_cs_sh_tmpl_bucket(&tmpl_key);
+      }
+      if (insert_ok) {
+         const uint32_t base_slot =
+            tmpl_bucket * PVR_VOLCANIC_CS_SH_TMPL_CACHE_WAYS;
+         uint32_t slot =
+            base_slot +
+            (caches->cs_sh_tmpl_next++ &
+             (PVR_VOLCANIC_CS_SH_TMPL_CACHE_WAYS - 1U));
+         for (uint32_t w = 0U; w < PVR_VOLCANIC_CS_SH_TMPL_CACHE_WAYS; w++) {
+            if (caches->cs_sh_tmpl[base_slot + w].valid_gen !=
+                cmd_buffer->cache_gen) {
+               slot = base_slot + w;
+               break;
+            }
+         }
+         struct pvr_volcanic_cs_sh_tmpl *dst = &caches->cs_sh_tmpl[slot];
+         dst->valid_gen = 0U;
+         const uint32_t extra_dw =
+            (uint32_t)tmpl_key.push_consts_dw +
+            (uint32_t)tmpl_key.dyn_offsets_count;
+         if (!extra_dw ||
+             pvr_volcanic_ensure_cache_words(&cmd_buffer->vk.pool->alloc,
+                                             &dst->extra,
+                                             &dst->extra_cap,
+                                             extra_dw)) {
+            if (tmpl_key.push_consts_dw) {
+               memcpy(dst->extra,
+                      tmpl_key.push_consts,
+                      (size_t)tmpl_key.push_consts_dw * sizeof(uint32_t));
+            }
+            if (tmpl_key.dyn_offsets_count) {
+               memcpy(dst->extra + tmpl_key.push_consts_dw,
+                      tmpl_key.dyn_offsets,
+                      (size_t)tmpl_key.dyn_offsets_count * sizeof(uint32_t));
+            }
+            dst->sh_addr = sh_addr.addr;
+            dst->gs_params_va = tmpl_key.gs_params_va;
+            dst->indirect_addr = tmpl_key.indirect_addr;
+            dst->wgid_spill_va = tmpl_key.wgid_spill_va;
+            dst->scratch_addr = tmpl_key.scratch_addr;
+            dst->spill_addr = tmpl_key.spill_addr;
+            dst->written_image_count = wi.count;
+            if (wi.count) {
+               memcpy(dst->written_image_addrs, wi.addrs,
+                      (size_t)wi.count * sizeof(uint64_t));
+               memcpy(dst->written_image_ends, wi.ends,
+                      (size_t)wi.count * sizeof(uint64_t));
+            }
+            dst->pipe = pipeline;
+            dst->sh_img = sh_img;
+            dst->pds_data_ptr = pds_data_ptr;
+            memcpy(dst->sets, tmpl_key.sets, sizeof(dst->sets));
+            memcpy(dst->set_gens, tmpl_key.set_gens, sizeof(dst->set_gens));
+            dst->data_offset = data_offset;
+            dst->sh_dwords = sh_dwords;
+            dst->chunk_idx = chunk_idx;
+            dst->doutd_chunk_limit = doutd_chunk_limit;
+            dst->wgid_spill_stride = tmpl_key.wgid_spill_stride;
+            dst->scratch_stride = tmpl_key.scratch_stride;
+            dst->spill_stride = tmpl_key.spill_stride;
+            memcpy(dst->num_wgs, tmpl_key.num_wgs, sizeof(dst->num_wgs));
+            dst->push_consts_dw = tmpl_key.push_consts_dw;
+            dst->dyn_offsets_count = tmpl_key.dyn_offsets_count;
+            dst->used_mask = tmpl_key.used_mask;
+            dst->dyn_offset_set_mask = tmpl_key.dyn_offset_set_mask;
+            uint8_t flags = 0U;
+            if (tmpl_key.use_gfx_sets)
+               flags |= PVR_VOLCANIC_CS_SH_TMPL_USE_GFX_SETS;
+            if (direct_has_storage_image_write)
+               flags |= PVR_VOLCANIC_CS_SH_TMPL_HAS_STORAGE_IMAGE_WRITE;
+            if (direct_written_images_overflow || wi.overflow)
+               flags |= PVR_VOLCANIC_CS_SH_TMPL_WRITTEN_IMAGES_OVERFLOW;
+            dst->flags = flags;
+            dst->valid_gen = cmd_buffer->cache_gen;
+            caches->last_cs_sh_tmpl = dst;
+         }
+      }
+   }
+
+emit_cdm_kernel:;
 
    const bool prior_dispatch = sub_cmd->dispatch_count > 0U &&
                                !sub_cmd->last_was_fence;

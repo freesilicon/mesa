@@ -2034,6 +2034,48 @@ struct pvr_volcanic_vs_push_upload {
    uint32_t code_offset, data_offset;
 };
 
+#define PVR_VOLCANIC_CS_SH_TMPL_CACHE_WAYS 4U
+#define PVR_VOLCANIC_CS_SH_TMPL_CACHE_SIZE 256U
+#define PVR_VOLCANIC_CS_SH_TMPL_CACHE_BUCKETS \
+   (PVR_VOLCANIC_CS_SH_TMPL_CACHE_SIZE / PVR_VOLCANIC_CS_SH_TMPL_CACHE_WAYS)
+
+#define PVR_VOLCANIC_CS_SH_TMPL_HAS_STORAGE_IMAGE_WRITE BITFIELD_BIT(0)
+#define PVR_VOLCANIC_CS_SH_TMPL_WRITTEN_IMAGES_OVERFLOW BITFIELD_BIT(1)
+#define PVR_VOLCANIC_CS_SH_TMPL_USE_GFX_SETS            BITFIELD_BIT(2)
+
+struct pvr_volcanic_cs_sh_tmpl {
+   uint64_t sh_addr;
+   uint64_t gs_params_va;
+   uint64_t indirect_addr;
+   uint64_t wgid_spill_va;
+   uint64_t scratch_addr;
+   uint64_t spill_addr;
+   uint64_t written_image_addrs[8];
+   uint64_t written_image_ends[8];
+   const struct pvr_volcanic_pipeline *pipe;
+   uint32_t *sh_img;
+   const uint32_t *pds_data_ptr;
+   const struct pvr_descriptor_set *sets[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t set_gens[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t *extra;
+   uint32_t valid_gen;
+   uint32_t data_offset;
+   uint32_t sh_dwords;
+   uint32_t chunk_idx;
+   uint32_t doutd_chunk_limit;
+   uint32_t wgid_spill_stride;
+   uint32_t scratch_stride;
+   uint32_t spill_stride;
+   uint32_t num_wgs[3];
+   uint32_t extra_cap;
+   uint16_t push_consts_dw;
+   uint16_t dyn_offsets_count;
+   uint8_t used_mask;
+   uint8_t dyn_offset_set_mask;
+   uint8_t written_image_count;
+   uint8_t flags;
+};
+
 struct pvr_volcanic_cmd_draw_caches {
    struct pvr_volcanic_vs_push_upload vs_push;
    struct pvr_volcanic_vs_push_upload fs_push;
@@ -2072,6 +2114,10 @@ struct pvr_volcanic_cmd_draw_caches {
    struct pvr_volcanic_vbo_pds_cache
       vbo_pds_cache[PVR_VOLCANIC_VBO_PDS_CACHE_SIZE];
    uint32_t vbo_pds_cache_next;
+   uint32_t cs_sh_tmpl_next;
+   struct pvr_volcanic_cs_sh_tmpl
+      cs_sh_tmpl[PVR_VOLCANIC_CS_SH_TMPL_CACHE_SIZE];
+   struct pvr_volcanic_cs_sh_tmpl *last_cs_sh_tmpl;
 };
 
 #define PVR_VOLCANIC_MAX_DOUTD_BURSTS 32U
