@@ -15372,6 +15372,195 @@ static void test_volcanic_pbr_smp_schedule(pco_ctx *ctx)
    ralloc_free(mem_ctx);
 }
 
+static nir_shader *
+build_volcanic_vs_sample_test_nir(pco_ctx *ctx, unsigned live_vals, void *mem_ctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "volcanic_vs_smp_%u", live_vals);
+   b.shader->info.internal = false;
+
+   nir_variable *in_uv = nir_variable_create(b.shader, nir_var_shader_in,
+                                             glsl_vec4_type(), "uv");
+   in_uv->data.location = VERT_ATTRIB_GENERIC0;
+   nir_variable *in_aux = nir_variable_create(b.shader, nir_var_shader_in,
+                                              glsl_vec4_type(), "aux");
+   in_aux->data.location = VERT_ATTRIB_GENERIC1;
+   nir_variable *in_extra = nir_variable_create(b.shader, nir_var_shader_in,
+                                                glsl_vec4_type(), "extra");
+   in_extra->data.location = VERT_ATTRIB_GENERIC2;
+   nir_variable *out_pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                               glsl_vec4_type(), "pos");
+   out_pos->data.location = VARYING_SLOT_POS;
+
+   nir_def *uv = nir_load_var(&b, in_uv);
+   nir_def *aux = nir_load_var(&b, in_aux);
+   nir_def *extra = nir_load_var(&b, in_extra);
+   nir_def *coords[3] = {
+      nir_vec2(&b, nir_channel(&b, uv, 0), nir_channel(&b, uv, 1)),
+      nir_vec2(&b, nir_channel(&b, uv, 2), nir_channel(&b, uv, 3)),
+      nir_vec2(&b, nir_channel(&b, aux, 0), nir_channel(&b, aux, 1)),
+   };
+
+   nir_def *live[48];
+   assert(live_vals <= ARRAY_SIZE(live));
+   for (unsigned i = 0; i < live_vals; i++) {
+      nir_def *base = (i % 3U) == 0U ? uv : ((i % 3U) == 1U ? aux : extra);
+      base = nir_channel(&b, base, i & 3U);
+      live[i] = nir_frcp(&b, nir_fadd(&b, base, nir_imm_float(&b, 1.0f + (float)i * 0.25f)));
+   }
+
+   nir_def *sum = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   for (unsigned i = 0; i < 3U; i++) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->texture_index = pco_pack_desc(0, i);
+      tex->sampler_index = pco_pack_desc(0, i);
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coords[i]);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      /* Non-trivial immediate consumer forces a D0 drain between SMPs unless batched. */
+      nir_def *t = nir_frcp(&b, nir_fadd_imm(&b, &tex->def, 1.0f));
+      sum = nir_fadd(&b, sum, t);
+   }
+
+   nir_def *lt = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < live_vals; i++)
+      lt = nir_fadd(&b, lt, live[i]);
+   nir_store_var(&b, out_pos, nir_fadd(&b, sum, nir_vec4(&b, lt, lt, lt, lt)), 0xf);
+   return b.shader;
+}
+
+static pco_shader *
+compile_volcanic_vs_sample_test(pco_ctx *ctx, nir_shader *nir,
+                                unsigned vtxins,
+                                bool disable_sample_schedule, void *mem_ctx)
+{
+   pco_binding_data binds[3];
+   memset(binds, 0, sizeof(binds));
+   for (unsigned i = 0; i < 3U; i++) {
+      binds[i].used = true;
+      binds[i].is_img_smp = true;
+      binds[i].range = (pco_range){ .start = i * 12U, .count = 12U, .stride = 12U };
+   }
+
+   pco_data data = { 0 };
+   data.vs.attrib_formats[VERT_ATTRIB_GENERIC0] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+   data.vs.attrib_formats[VERT_ATTRIB_GENERIC1] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+   data.vs.attrib_formats[VERT_ATTRIB_GENERIC2] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+   data.common.desc_sets[0].used = true;
+   data.common.desc_sets[0].binding_count = 3U;
+   data.common.desc_sets[0].bindings = binds;
+   data.volcanic.disable_sample_schedule = disable_sample_schedule;
+
+   pco_preprocess_nir(ctx, nir, &data);
+   pco_lower_nir(ctx, nir, &data);
+   pco_postprocess_nir(ctx, nir, &data);
+   data.vs.attribs[VERT_ATTRIB_GENERIC0] = (pco_range){ .start = 0U, .count = 4U };
+   data.vs.attribs[VERT_ATTRIB_GENERIC1] = (pco_range){ .start = 4U, .count = 4U };
+   data.vs.attribs[VERT_ATTRIB_GENERIC2] = (pco_range){ .start = 8U, .count = 4U };
+   data.common.vtxins = vtxins;
+   data.vs.varyings[VARYING_SLOT_POS] = (pco_range){ .start = 0U, .count = 4U };
+   data.vs.varyings[VARYING_SLOT_PSIZ] = (pco_range){ .start = 4U, .count = 1U };
+   data.vs.vtxouts = 5U;
+   data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 36U };
+   data.common.shareds = 36U;
+
+   pco_shader *sh = pco_trans_nir(ctx, nir, &data, mem_ctx);
+   test_check(sh != NULL, "vs_smp trans_nir");
+   pco_process_ir(ctx, sh);
+   pco_encode_ir(ctx, sh);
+   test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+              "vs_smp encode ok");
+   return sh;
+}
+
+static void test_volcanic_vs_sample_schedule(pco_ctx *ctx)
+{
+   /* Pure gate truth table. */
+   pco_data u = { .common = { .temps = 70U, .vtxins = 8U } };
+   pco_data b = { .common = { .temps = 72U, .vtxins = 8U } };
+   test_check(pco_volcanic_accept_vs_sample_schedule(&u, &b),
+              "vs_smp gate accepts same-bucket increase (70T+8 -> 72T+8)");
+   u.common.temps = 64U;
+   b.common.temps = 66U;
+   test_check(!pco_volcanic_accept_vs_sample_schedule(&u, &b),
+              "vs_smp gate rejects temps occupancy cliff (64T -> 66T)");
+   u.common.temps = 60U;
+   u.common.vtxins = 4U;
+   b.common.temps = 64U;
+   b.common.vtxins = 4U;
+   test_check(!pco_volcanic_accept_vs_sample_schedule(&u, &b),
+              "vs_smp gate rejects temps+vtxins occupancy cliff (60T+4 -> 64T+4)");
+   u.common.temps = 70U;
+   b.common.temps = 70U;
+   b.common.spilled_temps = 1U;
+   test_check(!pco_volcanic_accept_vs_sample_schedule(&u, &b),
+              "vs_smp gate rejects nonzero spill even in same bucket");
+   b.common.spilled_temps = 0U;
+   b.common.scratch = 16U;
+   test_check(!pco_volcanic_accept_vs_sample_schedule(&u, &b),
+              "vs_smp gate rejects added scratch even in same bucket");
+
+   void *mem_ctx = ralloc_context(NULL);
+
+   /* Positive test: with vtxins=16, batching 3 independent explicit-LOD SMPs
+    * drops d0_drains and ctrl_nops with zero spill/scratch and unchanged
+    * temps (12->16, occ=30) and temps+vtxins (28->32, occ=15) buckets.
+    * Negative test: with vtxins=12, the exact same batching crosses the
+    * temps+vtxins occupancy cliff (24->28, occ 20->15) and is rejected.
+    */
+   for (unsigned neg = 0U; neg < 2U; neg++) {
+      const unsigned vtxins = neg ? 12U : 16U;
+      nir_shader *nu = build_volcanic_vs_sample_test_nir(ctx, 0U, mem_ctx);
+      nir_shader *nb = build_volcanic_vs_sample_test_nir(ctx, 0U, mem_ctx);
+      pco_shader *su = compile_volcanic_vs_sample_test(ctx, nu, vtxins, true, mem_ctx);
+      pco_shader *sb = compile_volcanic_vs_sample_test(ctx, nb, vtxins, false, mem_ctx);
+      unsigned u_smp = 0, u_drains = 0, u_d2 = 0;
+      unsigned b_smp = 0, b_drains = 0, b_d2 = 0;
+      count_volcanic_smp_drains(su, &u_smp, &u_drains, NULL, &u_d2);
+      count_volcanic_smp_drains(sb, &b_smp, &b_drains, NULL, &b_d2);
+      const pco_data *sdu = pco_shader_data(su);
+      const pco_data *sdb = pco_shader_data(sb);
+
+      fprintf(stderr,
+              "vs_smp %s: smp=%u->%u d0_drains=%u->%u d2=%u->%u ctrl_nops=%u->%u temps=%u+%u->%u+%u (occ=%u/%u->%u/%u) spill=%u->%u applied=%u->%u accept=%u\n",
+              neg ? "neg" : "pos", u_smp, b_smp, u_drains, b_drains, u_d2, b_d2,
+              sdu->volcanic.ctrl_nops, sdb->volcanic.ctrl_nops,
+              sdu->common.temps, sdu->common.vtxins,
+              sdb->common.temps, sdb->common.vtxins,
+              pco_volcanic_compute_occ_bucket(sdu->common.temps),
+              pco_volcanic_compute_occ_bucket(sdu->common.temps + sdu->common.vtxins),
+              pco_volcanic_compute_occ_bucket(sdb->common.temps),
+              pco_volcanic_compute_occ_bucket(sdb->common.temps + sdb->common.vtxins),
+              sdu->common.spilled_temps, sdb->common.spilled_temps,
+              sdu->volcanic.sample_schedule_applied,
+              sdb->volcanic.sample_schedule_applied,
+              pco_volcanic_accept_vs_sample_schedule(sdu, sdb));
+
+      test_check(u_smp == 3U && b_smp == 3U, "vs_smp preserves all 3 VS SMP reads");
+      test_check(!sdu->volcanic.sample_schedule_applied &&
+                    sdb->volcanic.sample_schedule_applied,
+                 "vs_smp respects disable_sample_schedule and records applied");
+      if (!neg) {
+         test_check(b_d2 == 0U && b_drains < u_drains &&
+                       sdb->volcanic.ctrl_nops <= sdu->volcanic.ctrl_nops &&
+                       sdb->common.spilled_temps == 0U && !sdb->common.scratch &&
+                       pco_volcanic_accept_vs_sample_schedule(sdu, sdb),
+                    "vs_smp positive VS batches 3 SMPs with reduced D0 drains and unchanged occ bucket");
+      } else {
+         test_check(!pco_volcanic_accept_vs_sample_schedule(sdu, sdb),
+                    "vs_smp negative VS crossing occupancy cliff is rejected by gate");
+      }
+   }
+
+   ralloc_free(mem_ctx);
+}
+
 static void test_volcanic_array_tao_elision(pco_ctx *ctx)
 {
    const uint64_t saved_debug = pco_debug;
@@ -19709,6 +19898,7 @@ int main(void)
    test_volcanic_async_uvsw_write_wait(volcanic_ctx);
    test_volcanic_fs_input_ranges(volcanic_ctx);
    test_volcanic_pbr_smp_schedule(volcanic_ctx);
+   test_volcanic_vs_sample_schedule(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
    test_volcanic_psb_wr_validator(volcanic_ctx);

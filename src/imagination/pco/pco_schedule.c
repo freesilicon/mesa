@@ -498,10 +498,12 @@ static bool schedule_volcanic_packed_folds(pco_shader *shader)
 }
 
 /* Only cross side-effect-free SSA ops, immutable input/constant reads,
- * read-only normal-cached loads, and direct or SSA-descriptor texture reads
- * within a single basic block under the default execution mask. In particular,
- * exclude writes, atomics, barriers, control flow, discards, predicates, and
- * references to mutable registers so implicit-derivative quad semantics hold.
+ * read-only normal-cached loads (including bounded loads, since no op in the
+ * window uses P0 and P0 select scheduling runs afterward), and direct or
+ * SSA-descriptor texture reads within a single basic block under the default
+ * execution mask. In particular, exclude writes, atomics, barriers, control
+ * flow, discards, predicates, and references to mutable registers so
+ * implicit-derivative quad semantics hold.
  */
 static bool in_sample_window(const pco_instr *instr)
 {
@@ -528,6 +530,7 @@ static bool in_sample_window(const pco_instr *instr)
    }
    case PCO_OP_LD:
    case PCO_OP_LD_BUFFER:
+   case PCO_OP_LD_BOUNDED:
       if (pco_instr_get_mcu_cache_mode_ld(instr) != PCO_MCU_CACHE_MODE_LD_NORMAL)
          return false;
       break;
@@ -1253,12 +1256,17 @@ static bool schedule_volcanic_selects(pco_func *func)
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
-   if (shader->stage == MESA_SHADER_FRAGMENT &&
+   if ((shader->stage == MESA_SHADER_FRAGMENT ||
+        (shader->stage == MESA_SHADER_VERTEX &&
+         !shader->data.volcanic.disable_sample_schedule)) &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      bool sample_progress = false;
       pco_foreach_func_in_shader (func, shader) {
          pco_foreach_block_in_func (block, func)
-            progress |= schedule_volcanic_samples(block);
+            sample_progress |= schedule_volcanic_samples(block);
       }
+      shader->data.volcanic.sample_schedule_applied |= sample_progress;
+      progress |= sample_progress;
    }
    if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        pco_volcanic_wf_tail_enabled()) {
