@@ -16208,9 +16208,9 @@ static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
       ralloc_free(sh->nir);
    }
 
-   /* 9. Fragment stage stays SSA-only (does not cross mutable vregs). */
+   /* 9. Fragment stage tracks disjoint mutable vregs and respects disable flag. */
    {
-      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_fs_guard");
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_fs_enable");
       pco_shader *sh = b.func->parent_shader;
       sh->stage = MESA_SHADER_FRAGMENT;
       pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
@@ -16227,10 +16227,59 @@ static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
       pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
       pco_mbyp(&b, v1, r1);
 
+      test_check(pco_schedule(sh), "smp_vreg_fs_enable schedules");
+      test_check(sh->data.volcanic.sample_schedule_applied &&
+                    instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_m0) && instr_precedes(i_m0, i_c1),
+                 "smp_vreg_fs_enable batches S0+S1 across disjoint FS vregs");
+      ralloc_free(sh->nir);
+   }
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_fs_disable");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_FRAGMENT;
+      sh->data.volcanic.disable_sample_schedule = true;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+      pco_mbyp(&b, v1, r1);
+
       pco_schedule(sh);
-      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
+      test_check(!sh->data.volcanic.sample_schedule_applied &&
+                    instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
                     instr_precedes(i_m0, i_s1) && instr_precedes(i_s1, i_c1),
-                 "smp_vreg_fs_guard keeps FS sample window SSA-only");
+                 "smp_vreg_fs_disable skips FS sample batching");
+      ralloc_free(sh->nir);
+   }
+   /* 10. Fragment stage RAW dependency still blocks crossing vreg producer. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_fs_raw");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_FRAGMENT;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v0);
+
+      pco_schedule(sh);
+      test_check(!sh->data.volcanic.sample_schedule_applied &&
+                    instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
+                    instr_precedes(i_m0, i_s1),
+                 "smp_vreg_fs_raw blocks FS S1 past vreg producer");
       ralloc_free(sh->nir);
    }
 }
