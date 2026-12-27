@@ -13182,6 +13182,29 @@ pvr_volcanic_parse_draw_bisect_flags(const char *g4a2_bisect,
       strcmp(g4a2_bisect, "so0_zero_tif1") == 0;
 }
 
+/* Map binding slot -> first matching pipe->graphics.vertex_bindings[] entry
+ * in O(bindings) and return the bitmask of instance-rate bindings. */
+static inline uint32_t
+pvr_volcanic_build_vertex_binding_map(
+   const struct pvr_volcanic_pipeline *pipe,
+   int8_t binding_map[PVR_VOLCANIC_MAX_VERTEX_BINDINGS])
+{
+   memset(binding_map, -1, PVR_VOLCANIC_MAX_VERTEX_BINDINGS);
+   const uint32_t n_bindings = MIN2(pipe->graphics.vertex_binding_count,
+                                    PVR_VOLCANIC_MAX_VERTEX_BINDINGS);
+   uint32_t inst_mask = 0U;
+   for (uint32_t p = 0U; p < n_bindings; p++) {
+      const uint32_t pb = pipe->graphics.vertex_bindings[p].binding;
+      if (pb < PVR_VOLCANIC_MAX_VERTEX_BINDINGS && binding_map[pb] < 0) {
+         binding_map[pb] = (int8_t)p;
+         if (pipe->graphics.vertex_bindings[p].input_rate ==
+             VK_VERTEX_INPUT_RATE_INSTANCE)
+            inst_mask |= 1U << pb;
+      }
+   }
+   return inst_mask;
+}
+
 static void pvr_volcanic_emit_dce_draw_common(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -14438,47 +14461,59 @@ static void pvr_volcanic_emit_dce_draw_common(
           (instance && pipe->graphics.vertex_pds_info.has_instance_id))
             ? first_instance
             : 0U;
+      int8_t binding_map[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+      bool binding_map_valid = false;
       if (!pipe->graphics.has_gs && !pipe->graphics.is_tess &&
-          pipe->graphics.vertex_attrib_count &&
-          (key_vtx_offset != vtx_offset || key_first_instance != first_instance)) {
-         for (uint32_t a = 0U; a < pipe->graphics.vertex_attrib_count; a++) {
-            if (!pipe->graphics.vertex_attribs[a].vi_dwords)
-               continue;
-            const uint32_t b = pipe->graphics.vertex_attribs[a].binding;
-            if (b >= PVR_VOLCANIC_MAX_VERTEX_BINDINGS ||
-                !(cmd_buffer->draw.vertex_bindings_mask & (1U << b)))
-               continue;
-            const struct pvr_volcanic_vertex_binding_state *binding =
-               &cmd_buffer->draw.vertex_bindings[b];
-            if (!binding->valid || !binding->dev_addr.addr)
-               continue;
-            uint32_t stride = binding->stride;
-            bool is_inst = false;
-            uint32_t divisor = 1U;
-            for (uint32_t p = 0U; p < pipe->graphics.vertex_binding_count; p++) {
-               if (pipe->graphics.vertex_bindings[p].binding == b) {
+          pipe->graphics.vertex_attrib_count) {
+         bool check_vtx = key_vtx_offset != vtx_offset && vtx_offset > 0;
+         bool check_inst = key_first_instance != first_instance;
+         if (check_vtx || check_inst) {
+            const uint32_t inst_mask =
+               pvr_volcanic_build_vertex_binding_map(pipe, binding_map);
+            binding_map_valid = true;
+            if (!inst_mask)
+               check_inst = false;
+            const uint32_t n_attribs = MIN2(pipe->graphics.vertex_attrib_count,
+                                            PVR_VOLCANIC_MAX_VERTEX_ATTRIBS);
+            for (uint32_t a = 0U; a < n_attribs && (check_vtx || check_inst); a++) {
+               if (!pipe->graphics.vertex_attribs[a].vi_dwords)
+                  continue;
+               const uint32_t b = pipe->graphics.vertex_attribs[a].binding;
+               if (b >= PVR_VOLCANIC_MAX_VERTEX_BINDINGS ||
+                   !(cmd_buffer->draw.vertex_bindings_mask & (1U << b)))
+                  continue;
+               const bool is_inst = (inst_mask & (1U << b)) != 0U;
+               if (is_inst ? !check_inst : !check_vtx)
+                  continue;
+               const struct pvr_volcanic_vertex_binding_state *binding =
+                  &cmd_buffer->draw.vertex_bindings[b];
+               if (!binding->valid || !binding->dev_addr.addr)
+                  continue;
+               uint32_t stride = binding->stride;
+               uint32_t divisor = 1U;
+               const int8_t p = binding_map[b];
+               if (p >= 0) {
                   if (!pipe->graphics.dynamic_stride)
                      stride = pipe->graphics.vertex_bindings[p].stride;
                   divisor = pipe->graphics.vertex_bindings[p].divisor;
-                  is_inst = pipe->graphics.vertex_bindings[p].input_rate ==
-                            VK_VERTEX_INPUT_RATE_INSTANCE;
-                  break;
                }
-            }
-            const uint32_t attr_off = pipe->graphics.vertex_attribs[a].offset;
-            if (is_inst) {
-               const int64_t oob_idx =
-                  (int64_t)pvr_volcanic_instance_attribute_index(first_instance,
-                                                                 instance,
-                                                                 divisor);
-               if (divisor != 1U ||
-                   pvr_volcanic_vertex_base_oob(binding->size, attr_off,
-                                                oob_idx, stride))
-                  key_first_instance = first_instance;
-            } else if (vtx_offset > 0 &&
-                       pvr_volcanic_vertex_base_oob(binding->size, attr_off,
-                                                    vtx_offset, stride)) {
-               key_vtx_offset = vtx_offset;
+               const uint32_t attr_off = pipe->graphics.vertex_attribs[a].offset;
+               if (is_inst) {
+                  const int64_t oob_idx =
+                     (int64_t)pvr_volcanic_instance_attribute_index(first_instance,
+                                                                    instance,
+                                                                    divisor);
+                  if (divisor != 1U ||
+                      pvr_volcanic_vertex_base_oob(binding->size, attr_off,
+                                                   oob_idx, stride)) {
+                     key_first_instance = first_instance;
+                     check_inst = false;
+                  }
+               } else if (pvr_volcanic_vertex_base_oob(binding->size, attr_off,
+                                                       vtx_offset, stride)) {
+                  key_vtx_offset = vtx_offset;
+                  check_vtx = false;
+               }
             }
          }
       }
@@ -14573,6 +14608,8 @@ static void pvr_volcanic_emit_dce_draw_common(
       };
       struct pvr_volcanic_vbo_attr attrs[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
       uint32_t n_attrs = 0U;
+      if (!binding_map_valid)
+         pvr_volcanic_build_vertex_binding_map(pipe, binding_map);
       for (uint32_t a = 0U; a < pipe->graphics.vertex_attrib_count; a++) {
          if (pipe->graphics.vertex_attribs[a].vi_dwords == 0U)
             continue;
@@ -14587,15 +14624,13 @@ static void pvr_volcanic_emit_dce_draw_common(
          uint32_t stride = cmd_buffer->draw.vertex_bindings[b].stride;
          bool is_inst = false;
          uint32_t divisor = 1;
-         for (uint32_t p = 0; p < pipe->graphics.vertex_binding_count; p++) {
-            if (pipe->graphics.vertex_bindings[p].binding == b) {
-               if (!pipe->graphics.dynamic_stride)
-                  stride = pipe->graphics.vertex_bindings[p].stride;
-               divisor = pipe->graphics.vertex_bindings[p].divisor;
-               is_inst = pipe->graphics.vertex_bindings[p].input_rate ==
-                         VK_VERTEX_INPUT_RATE_INSTANCE;
-               break;
-            }
+         const int8_t p = binding_map[b];
+         if (p >= 0) {
+            if (!pipe->graphics.dynamic_stride)
+               stride = pipe->graphics.vertex_bindings[p].stride;
+            divisor = pipe->graphics.vertex_bindings[p].divisor;
+            is_inst = pipe->graphics.vertex_bindings[p].input_rate ==
+                      VK_VERTEX_INPUT_RATE_INSTANCE;
          }
          attrs[n_attrs].vi_start =
             pipe->graphics.vertex_attribs[a].vi_start;
