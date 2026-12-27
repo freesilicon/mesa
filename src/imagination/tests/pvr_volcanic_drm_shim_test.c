@@ -53539,11 +53539,11 @@ run_spec_tess_pass_abort_guard_child(void)
    p_vkGetDeviceQueue(device, 0U, 0U, &queue);
    struct pvr_queue *pvr_q = pvr_queue_from_handle(queue);
 
-   VkCommandBuffer cbs[3] = { 0 };
+   VkCommandBuffer cbs[5] = { 0 };
    assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
       .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-      .commandBufferCount = 3U,
+      .commandBufferCount = 5U,
    }, cbs) == VK_SUCCESS);
 
    const VkRenderingAttachmentInfo att_col_load = {
@@ -53594,12 +53594,13 @@ run_spec_tess_pass_abort_guard_child(void)
    assert(sub0->spec_tess_hw_ind);
    assert(sub0->draw_count == 3U);
    assert(sub0->spec_tess_pass_abort_guarded);
+   assert(sub0->dce_abort_handle_addr.addr == 0ULL);
    assert(sub0->gs_pre_compute_sub_cmd && sub0->gs_pre_compute_sub_cmd->cdm_terminated);
    assert(sub0->gs_pre_compute_sub_cmd->tess_resets.size ==
           3U * sizeof(struct pvr_volcanic_tess_reset));
    assert(!pvr_csb_is_empty(&sub0->gs_pre_compute_sub_cmd->control_stream));
 
-   /* Case 2: Mixed pass (1 direct + 2 spec tess) stays fail-closed. */
+   /* Case 2: Mixed pass (1 direct + 2 spec tess) uses DCE pass-abort guard. */
    assert(p_vkBeginCommandBuffer(cbs[1], &(VkCommandBufferBeginInfo){
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
    }) == VK_SUCCESS);
@@ -53627,10 +53628,104 @@ run_spec_tess_pass_abort_guard_child(void)
    assert(sub1->gs_pre_compute_sub_cmd &&
           sub1->gs_pre_compute_sub_cmd->tess_resets.size ==
              2U * sizeof(struct pvr_volcanic_tess_reset));
-   assert(!sub1->spec_tess_pass_abort_guarded);
+   assert(sub1->spec_tess_pass_abort_guarded);
+   assert(sub1->dce_abort_handle_addr.addr != 0ULL);
+   assert(sub1->dce_abort_handle_addr.addr == sub1->dce_resident_desc_addr.addr + 64ULL);
+   {
+      const uint64_t *abort_handles =
+         (const uint64_t *)((const uint8_t *)sub1->dce_resident_desc_map + 64U);
+      const struct VOLCANIC_DCE_HANDLE_ENTRY ae =
+         pvr_csb_unpack(&abort_handles[0], DCE_HANDLE_ENTRY);
+      assert(ae.qword_count == 1U);
+      const uint64_t *norm_handles = (const uint64_t *)sub1->dce_handle_map;
+      const struct VOLCANIC_DCE_HANDLE_ENTRY last_ne =
+         pvr_csb_unpack(&norm_handles[sub1->dce_handle_count - 1U], DCE_HANDLE_ENTRY);
+      assert(ae.stream_addr.addr ==
+             last_ne.stream_addr.addr + (uint64_t)(last_ne.qword_count - 1U) * 8ULL);
+      for (uint32_t h = 1U; h < 8U; h++)
+         assert(abort_handles[h] == 0ULL);
+   }
    assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
       .commandBufferCount = 1U, .pCommandBuffers = &cbs[1],
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+
+   const struct pvr_volcanic_tess_reset *resets1 =
+      sub1->gs_pre_compute_sub_cmd->tess_resets.data;
+   assert(resets1 && resets1[1].draw_cmd_map);
+   ((struct pvr_volcanic_tess_draw_cmd *)resets1[1].draw_cmd_map)->overflow = 1U;
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U, .pCommandBuffers = &cbs[1],
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+
+   /* Case 2b: Mixed 1 direct + 1 spec tess uses DCE pass-abort guard. */
+   assert(p_vkBeginCommandBuffer(cbs[3], &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cbs[3], &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = sc, .layerCount = 1U,
+      .colorAttachmentCount = 1U, .pColorAttachments = &att_col_load,
+      .pDepthAttachment = &att_ds_load, .pStencilAttachment = &att_ds_load,
+   });
+   p_vkCmdBindVertexBuffers(cbs[3], 0U, 1U, &vb, &vb_off);
+   p_vkCmdBindPipeline(cbs[3], VK_PIPELINE_BIND_POINT_GRAPHICS, p_direct);
+   p_vkCmdDraw(cbs[3], 3U, 1U, 0U, 0U);
+   p_vkCmdBindPipeline(cbs[3], VK_PIPELINE_BIND_POINT_GRAPHICS, p_tess);
+   p_vkCmdPushConstants(cbs[3], pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
+   p_vkCmdDraw(cbs[3], vtx_count, 1U, 0U, 0U);
+   p_vkCmdEndRendering(cbs[3]);
+   assert(p_vkEndCommandBuffer(cbs[3]) == VK_SUCCESS);
+
+   struct pvr_volcanic_cmd_buffer *cb3 = pvr_volcanic_cmd_buffer_from_handle(cbs[3]);
+   struct pvr_volcanic_sub_cmd *sub3 =
+      list_last_entry(&cb3->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   assert(sub3->spec_tess_hw_ind && sub3->draw_count == 2U);
+   assert(sub3->spec_tess_pass_abort_guarded);
+   assert(sub3->dce_abort_handle_addr.addr != 0ULL);
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U, .pCommandBuffers = &cbs[3],
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+
+   /* Case 5: Mixed pass with SIMULTANEOUS_USE stays fail-closed. */
+   assert(p_vkBeginCommandBuffer(cbs[4], &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+   }) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cbs[4], &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = sc, .layerCount = 1U,
+      .colorAttachmentCount = 1U, .pColorAttachments = &att_col_load,
+      .pDepthAttachment = &att_ds_load, .pStencilAttachment = &att_ds_load,
+   });
+   p_vkCmdBindVertexBuffers(cbs[4], 0U, 1U, &vb, &vb_off);
+   p_vkCmdBindPipeline(cbs[4], VK_PIPELINE_BIND_POINT_GRAPHICS, p_direct);
+   p_vkCmdDraw(cbs[4], 3U, 1U, 0U, 0U);
+   p_vkCmdBindPipeline(cbs[4], VK_PIPELINE_BIND_POINT_GRAPHICS, p_tess);
+   p_vkCmdPushConstants(cbs[4], pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
+   p_vkCmdDraw(cbs[4], vtx_count, 1U, 0U, 0U);
+   p_vkCmdEndRendering(cbs[4]);
+   assert(p_vkEndCommandBuffer(cbs[4]) == VK_SUCCESS);
+
+   struct pvr_volcanic_cmd_buffer *cb4 = pvr_volcanic_cmd_buffer_from_handle(cbs[4]);
+   struct pvr_volcanic_sub_cmd *sub4 =
+      list_last_entry(&cb4->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   assert(!sub4->spec_tess_pass_abort_guarded);
+   assert(sub4->dce_abort_handle_addr.addr == 0ULL);
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U, .pCommandBuffers = &cbs[4],
    }, VK_NULL_HANDLE) == VK_SUCCESS);
    assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
    assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);

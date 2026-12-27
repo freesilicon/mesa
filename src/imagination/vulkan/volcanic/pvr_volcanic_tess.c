@@ -2079,8 +2079,20 @@ pvr_tess_build_pass_abort_pipeline(struct pvr_device *device,
                                    void *mem_ctx,
                                    struct pvr_volcanic_pipeline **pipeline_out)
 {
-   static_assert(sizeof(struct pvr_volcanic_tess_pass_abort_params) == 16U,
-                 "pass abort header must be 16 bytes");
+   static_assert(sizeof(struct pvr_volcanic_tess_pass_abort_params) == 32U,
+                 "pass abort header must be 32 bytes");
+   static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                          normal_handle_count) == 4U,
+                 "normal_handle_count must be at offset 4");
+   static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                          dce_rdesc_va) == 8U,
+                 "dce_rdesc_va must be at offset 8");
+   static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                          normal_rdesc0) == 16U,
+                 "normal_rdesc0 must be at offset 16");
+   static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                          abort_rdesc0) == 24U,
+                 "abort_rdesc0 must be at offset 24");
    static_assert(sizeof(struct pvr_volcanic_tess_pass_abort_entry) == 16U,
                  "pass abort entry must be 16 bytes");
    static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_entry, draw_cmd_va) == 0U,
@@ -2134,7 +2146,52 @@ pvr_tess_build_pass_abort_pipeline(struct pvr_device *device,
    }
    nir_pop_loop(&b, NULL);
 
-   nir_push_if(&b, nir_ine_imm(&b, nir_load_var(&b, any_ovf_var), 0U));
+   nir_def *any_ovf = nir_load_var(&b, any_ovf_var);
+   nir_def *is_ovf = nir_ine_imm(&b, any_ovf, 0U);
+   nir_def *normal_handle_count = pvr_gs_load_u32(
+      &b, params_va,
+      (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                         normal_handle_count));
+   nir_push_if(&b, nir_ine_imm(&b, normal_handle_count, 0U));
+   {
+      nir_def *rdesc_va = pvr_gs_load_u64(
+         &b, params_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                            dce_rdesc_va));
+      nir_def *norm_lo = pvr_gs_load_u32(
+         &b, params_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                            normal_rdesc0));
+      nir_def *norm_hi = pvr_gs_load_u32(
+         &b, params_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                            normal_rdesc0) + 4U);
+      nir_def *abrt_lo = pvr_gs_load_u32(
+         &b, params_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                            abort_rdesc0));
+      nir_def *abrt_hi = pvr_gs_load_u32(
+         &b, params_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                            abort_rdesc0) + 4U);
+      nir_def *sel_lo = nir_bcsel(&b, is_ovf, abrt_lo, norm_lo);
+      nir_def *sel_hi = nir_bcsel(&b, is_ovf, abrt_hi, norm_hi);
+      nir_def *sel_hcnt = nir_bcsel(&b, is_ovf, nir_imm_int(&b, 1U),
+                                    normal_handle_count);
+      nir_store_global_2x32(&b, sel_lo, rdesc_va,
+                            .write_mask = 0x1, .access = ACCESS_COHERENT,
+                            .align_mul = 4);
+      nir_store_global_2x32(&b, sel_hi, pvr_gs_addr_add_imm(&b, rdesc_va, 4U),
+                            .write_mask = 0x1, .access = ACCESS_COHERENT,
+                            .align_mul = 4);
+      nir_store_global_2x32(&b, sel_hcnt,
+                            pvr_gs_addr_add_imm(&b, rdesc_va, 40U),
+                            .write_mask = 0x1, .access = ACCESS_COHERENT,
+                            .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_push_if(&b, is_ovf);
    {
       nir_store_var(&b, i_var, zero, 1);
       nir_push_loop(&b);

@@ -2233,10 +2233,44 @@ static void note_graphics_pass_end(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       pvr_volcanic_record_pass_frag_writes(cmd_buffer, sub_cmd);
 }
 
+static bool
+pvr_volcanic_sub_cmd_can_emit_spec_pass_abort(
+   const struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool *mixed_out);
+
 static void
 pvr_volcanic_emit_spec_tess_pass_abort(struct pvr_volcanic_cmd_buffer *cmd,
                                        struct pvr_volcanic_sub_cmd *sub_cmd,
                                        struct pvr_volcanic_sub_cmd *gs_sub);
+
+static void
+finish_gs_pre_compute_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                              struct pvr_volcanic_sub_cmd *sub_cmd,
+                              bool emit_pass_abort)
+{
+   struct pvr_volcanic_sub_cmd *gs_sub = sub_cmd->gs_pre_compute_sub_cmd;
+   if (!gs_sub || pvr_csb_is_empty(&gs_sub->control_stream) ||
+       gs_sub->cdm_terminated)
+      return;
+
+   if (emit_pass_abort && cmd_buffer->status == VK_SUCCESS)
+      pvr_volcanic_emit_spec_tess_pass_abort(cmd_buffer, sub_cmd, gs_sub);
+   const bool legacy = cmd_buffer->device->volcanic.cdm_fence_mode ==
+                       PVR_VOLCANIC_CDM_FENCE_LEGACY;
+   if (legacy && gs_sub->barrier_pending)
+      pvr_volcanic_emit_cdm_fence(cmd_buffer, gs_sub);
+   if (cmd_buffer->status == VK_SUCCESS) {
+      const bool reuse_fence = legacy && gs_sub->last_was_fence &&
+         cmd_buffer->device->volcanic.cdm_bisect == PVR_VOLCANIC_CDM_BISECT_FULL &&
+         !cmd_buffer->device->volcanic.keep_pds_fence;
+      VkResult tres =
+         pvr_volcanic_terminate_compute(&gs_sub->control_stream, reuse_fence);
+      if (tres != VK_SUCCESS)
+         cmd_buffer->status = tres;
+      else
+         gs_sub->cdm_terminated = true;
+   }
+}
 
 static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                struct pvr_volcanic_sub_cmd *sub_cmd)
@@ -2256,29 +2290,13 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       if (gs_sub->gs_compact_ops.size > 0U && cmd_buffer->status == VK_SUCCESS)
          pvr_volcanic_flush_gs_compact_batch(cmd_buffer, gs_sub);
       util_dynarray_clear(&gs_sub->gs_compact_ops);
-      if (cmd_buffer->status == VK_SUCCESS)
-         pvr_volcanic_emit_spec_tess_pass_abort(cmd_buffer, sub_cmd, gs_sub);
-      const bool legacy = cmd_buffer->device->volcanic.cdm_fence_mode ==
-                          PVR_VOLCANIC_CDM_FENCE_LEGACY;
-      if (legacy && gs_sub->barrier_pending)
-         pvr_volcanic_emit_cdm_fence(cmd_buffer, gs_sub);
-      if (cmd_buffer->status == VK_SUCCESS) {
-         const bool reuse_fence = legacy && gs_sub->last_was_fence &&
-            cmd_buffer->device->volcanic.cdm_bisect == PVR_VOLCANIC_CDM_BISECT_FULL &&
-            !cmd_buffer->device->volcanic.keep_pds_fence;
-         VkResult tres =
-            pvr_volcanic_terminate_compute(&gs_sub->control_stream, reuse_fence);
-         if (tres != VK_SUCCESS)
-            cmd_buffer->status = tres;
-         else
-            gs_sub->cdm_terminated = true;
-      }
    }
    const bool can_spec_finalize =
       sub_cmd->spec_tess_hw_ind && sub_cmd->indirect_draws.size &&
       pvr_volcanic_sub_cmd_spec_meta_ok(sub_cmd);
    if (sub_cmd->indirect_draws.size && !can_spec_finalize) {
       /* Finalize after inserting draws at their recorded stream offsets. */
+      finish_gs_pre_compute_sub_cmd(cmd_buffer, sub_cmd, false);
       if (sub_cmd->control_stream.status != VK_SUCCESS)
          cmd_buffer->status = sub_cmd->control_stream.status;
       return cmd_buffer->status;
@@ -2459,14 +2477,28 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          pos += pvr_volcanic_dce_stream_split(&qwords[pos], qword_count - pos);
 
       /* Coalesce the DCE blocks into one upload, 128 B with up to 8 handles:
-       *   +0x00        : handle entry table, padded to 64 B
-       *   +table_bytes : resident descriptor (+0x00) and state block (+0x20)
+       *   +0x00            : handle entry table, padded to 64 B
+       *   +table_bytes     : resident descriptor (+0x00) and state block (+0x20)
+       *   +table_bytes+64  : optional 1-entry PPP_TERMINATE abort handle table
        */
       const uint32_t table_bytes =
          ALIGN_POT(handle_count * (uint32_t)sizeof(uint64_t), 64U);
+      bool mixed_pass_abort = false;
+      const bool need_dce_abort =
+         pvr_volcanic_sub_cmd_can_emit_spec_pass_abort(sub_cmd,
+                                                       &mixed_pass_abort) &&
+         mixed_pass_abort && qword_count >= 1U;
       pvr_dev_addr_t dce_meta_addr = PVR_DEV_ADDR_INVALID;
-      uint8_t *dce_meta_map = pvr_volcanic_cmd_upload(
-         cmd_buffer, table_bytes + 64U, 16U, NULL, &dce_meta_addr);
+      uint8_t *dce_meta_map = need_dce_abort
+         ? pvr_volcanic_alloc_upload_aligned(
+              cmd_buffer,
+              &cmd_buffer->general_uncached_upload,
+              &cmd_buffer->device->suballoc_general_uncached,
+              table_bytes + 128U,
+              64U,
+              &dce_meta_addr)
+         : pvr_volcanic_cmd_upload(
+              cmd_buffer, table_bytes + 64U, 16U, NULL, &dce_meta_addr);
       if (dce_meta_map) {
          const pvr_dev_addr_t handle_addr = dce_meta_addr;
          const pvr_dev_addr_t rdesc_addr =
@@ -2489,6 +2521,19 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          pvr_volcanic_pack_dce_resident_desc(handle_addr, state_va, rdesc);
          rdesc[5] = (uint64_t)handle_count;
          memcpy(dce_meta_map + table_bytes, rdesc, sizeof(rdesc));
+         if (need_dce_abort) {
+            uint64_t *abort_handles =
+               (uint64_t *)(dce_meta_map + table_bytes + 64U);
+            abort_handles[0] = pvr_volcanic_pack_dce_handle_entry(
+               PVR_DEV_ADDR(stream_off +
+                            (uint64_t)(qword_count - 1U) * sizeof(uint64_t)),
+               1U);
+            memset(&abort_handles[1], 0, 64U - sizeof(*abort_handles));
+            sub_cmd->dce_abort_handle_addr =
+               PVR_DEV_ADDR_OFFSET(rdesc_addr, 64U);
+         } else {
+            sub_cmd->dce_abort_handle_addr = PVR_DEV_ADDR_INVALID;
+         }
          sub_cmd->dce_handle_addr = handle_addr;
          sub_cmd->dce_handle_map = dce_meta_map;
          sub_cmd->dce_resident_desc_addr = rdesc_addr;
@@ -2499,6 +2544,8 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       if (sub_cmd->indirect_draws.size == 0U)
          pvr_volcanic_recycle_deferred_cs_mem(cmd_buffer, words);
    }
+
+   finish_gs_pre_compute_sub_cmd(cmd_buffer, sub_cmd, true);
 
    return result;
 }
@@ -20399,8 +20446,11 @@ pvr_volcanic_sub_cmd_spec_loaded_readonly_or_clear(
 
 static bool
 pvr_volcanic_sub_cmd_can_emit_spec_pass_abort(
-   const struct pvr_volcanic_sub_cmd *sub_cmd)
+   const struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool *mixed_out)
 {
+   if (mixed_out)
+      *mixed_out = false;
    if (!sub_cmd || sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
        !sub_cmd->spec_tess_hw_ind ||
        !pvr_volcanic_sub_cmd_spec_meta_ok(sub_cmd))
@@ -20420,8 +20470,13 @@ pvr_volcanic_sub_cmd_can_emit_spec_pass_abort(
 
    const size_t n_draws =
       sub_cmd->indirect_draws.size / sizeof(struct pvr_volcanic_indirect_draw);
-   if (n_draws < 2U || sub_cmd->draw_count != n_draws)
+   if (n_draws == 0U || sub_cmd->draw_count < n_draws)
       return false;
+   const bool mixed = sub_cmd->draw_count > n_draws;
+   if (!mixed && n_draws < 2U)
+      return false;
+   if (mixed_out)
+      *mixed_out = mixed;
 
    util_dynarray_foreach (&sub_cmd->indirect_draws,
                           const struct pvr_volcanic_indirect_draw,
@@ -20441,8 +20496,14 @@ pvr_volcanic_emit_spec_tess_pass_abort(struct pvr_volcanic_cmd_buffer *cmd,
                                        struct pvr_volcanic_sub_cmd *sub_cmd,
                                        struct pvr_volcanic_sub_cmd *gs_sub)
 {
+   bool mixed = false;
    if (cmd->status != VK_SUCCESS ||
-       !pvr_volcanic_sub_cmd_can_emit_spec_pass_abort(sub_cmd))
+       !pvr_volcanic_sub_cmd_can_emit_spec_pass_abort(sub_cmd, &mixed))
+      return;
+   if (mixed &&
+       (sub_cmd->dce_resident_desc_addr.addr == 0ULL ||
+        sub_cmd->dce_abort_handle_addr.addr == 0ULL ||
+        sub_cmd->dce_handle_count == 0U))
       return;
 
    struct pvr_volcanic_pipeline *abort_pipe = NULL;
@@ -20473,6 +20534,20 @@ pvr_volcanic_emit_spec_tess_pass_abort(struct pvr_volcanic_cmd_buffer *cmd,
    struct pvr_volcanic_tess_pass_abort_params hdr = {
       .draw_count = n_draws,
    };
+   if (mixed) {
+      const pvr_dev_addr_t state_va =
+         PVR_DEV_ADDR_OFFSET(sub_cmd->dce_resident_desc_addr, 0x20U);
+      uint64_t normal_rdesc[2] = { 0 };
+      uint64_t abort_rdesc[2] = { 0 };
+      pvr_volcanic_pack_dce_resident_desc(sub_cmd->dce_handle_addr, state_va,
+                                          normal_rdesc);
+      pvr_volcanic_pack_dce_resident_desc(sub_cmd->dce_abort_handle_addr,
+                                          state_va, abort_rdesc);
+      hdr.normal_handle_count = sub_cmd->dce_handle_count;
+      hdr.dce_rdesc_va = sub_cmd->dce_resident_desc_addr.addr;
+      hdr.normal_rdesc0 = normal_rdesc[0];
+      hdr.abort_rdesc0 = abort_rdesc[0];
+   }
    memcpy(raw, &hdr, sizeof(hdr));
    struct pvr_volcanic_tess_pass_abort_entry *entries =
       (struct pvr_volcanic_tess_pass_abort_entry *)(raw + sizeof(hdr));
@@ -20711,6 +20786,7 @@ VkResult pvr_volcanic_expand_indirect_draws(
    sub->dce_resident_desc_map = NULL;
    sub->dce_handle_addr = PVR_DEV_ADDR_INVALID;
    sub->dce_resident_desc_addr = PVR_DEV_ADDR_INVALID;
+   sub->dce_abort_handle_addr = PVR_DEV_ADDR_INVALID;
    sub->indirect_draws = UTIL_DYNARRAY_INIT;
    /* Query operations belong to the recorded pass, not the replay copy. */
    sub->query_ops = UTIL_DYNARRAY_INIT;

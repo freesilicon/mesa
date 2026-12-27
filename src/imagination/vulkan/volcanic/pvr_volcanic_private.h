@@ -1467,6 +1467,7 @@ struct pvr_volcanic_sub_cmd {
    const void *dce_handle_map;
    pvr_dev_addr_t dce_resident_desc_addr;
    const void *dce_resident_desc_map;
+   pvr_dev_addr_t dce_abort_handle_addr;
    uint32_t dce_handle_count;
    uint32_t ppp_state_count;
    uint32_t fb_width;
@@ -2746,9 +2747,11 @@ struct pvr_volcanic_tess_pass_abort_entry {
 
 struct pvr_volcanic_tess_pass_abort_params {
    uint32_t draw_count;
-   uint32_t pad0;
-   uint64_t pad1;
-   /* Followed immediately at offset 16 by draw_count entries. */
+   uint32_t normal_handle_count; /* 0: pure-tess hw_draw-zero only; >0: also switch DCE rdesc */
+   uint64_t dce_rdesc_va;        /* VA of rdesc[0..7] when normal_handle_count > 0 */
+   uint64_t normal_rdesc0;       /* DCE_RESIDENT_DESC0 for full handle table */
+   uint64_t abort_rdesc0;        /* DCE_RESIDENT_DESC0 for 1-entry PPP_TERMINATE handle table */
+   /* Followed immediately at offset 32 by draw_count entries. */
 };
 
 struct pvr_gs_vs_rewrite_ctx {
