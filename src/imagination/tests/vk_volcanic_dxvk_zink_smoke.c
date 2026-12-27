@@ -10889,12 +10889,50 @@ main(int argc, char **argv)
       c.CmdDraw(c.cmd, 3, 1, 0, 0);
       c.CmdEndRenderingKHR(c.cmd);
 
+      VkImageMemoryBarrier2 lr_to_src = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = lr_img,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+      };
+      VkDependencyInfo lr_src_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &lr_to_src,
+      };
+      c.CmdPipelineBarrier2(c.cmd, &lr_src_dep);
+
       VkBufferImageCopy lr_bic = {
          .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
          .imageExtent = { 64, 64, 1 },
       };
       c.CmdCopyImageToBuffer(c.cmd, lr_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                              rt.read_buf, 1, &lr_bic);
+      VkBufferMemoryBarrier2 lr_to_host = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+         .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = rt.read_buf,
+         .offset = 0,
+         .size = VK_WHOLE_SIZE,
+      };
+      VkDependencyInfo lr_host_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &lr_to_host,
+      };
+      c.CmdPipelineBarrier2(c.cmd, &lr_host_dep);
       submit_wait(&c);
 
       if (verify_pixels) {
