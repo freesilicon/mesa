@@ -1264,7 +1264,8 @@ bool pco_schedule(pco_shader *shader)
        pco_volcanic_wf_tail_enabled()) {
       if (!shader->data.volcanic.high_reg_pressure)
          progress |= schedule_volcanic_ssa_fop_waves(shader);
-      else if (shader->stage == MESA_SHADER_COMPUTE &&
+      else if ((shader->stage == MESA_SHADER_COMPUTE ||
+                shader->stage == MESA_SHADER_FRAGMENT) &&
                !shader->data.common.uses.barriers &&
                !shader->data.volcanic.uses_packed_mma &&
                !shader->data.volcanic.stream_shared_loads)

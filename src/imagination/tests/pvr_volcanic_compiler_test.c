@@ -7432,6 +7432,108 @@ static void test_volcanic_graphics_sh_const_pool(pco_ctx *ctx,
    ralloc_free(nir.shader);
 }
 
+static void test_volcanic_graphics_imad_swap_and_no_dead_sh(pco_ctx *ctx)
+{
+   nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                    pco_ctx_nir_options(ctx),
+                                                    "volcanic_graphics_imad_swap_and_no_dead_sh");
+   pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   const unsigned base_shareds = 12U;
+   shader->data.common.temps = 10;
+   shader->data.common.shareds = base_shareds;
+   shader->is_internal = false;
+
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *block = pco_block_create(func);
+   block->cf_node.parent = &func->cf_node;
+   list_addtail(&block->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+   pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+   pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+   pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+   pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+   pco_ref r6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+   pco_ref r7 = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+   pco_ref r8 = pco_ref_hwreg(8, PCO_REG_CLASS_TEMP);
+   pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+   pco_ref sh1 = pco_ref_hwreg(1, PCO_REG_CLASS_SHARED);
+
+   /* All of these lower to INT/BIT/IMUL/IMAD writing TEMP and must not burn
+    * dead entries in common->const_pool.
+    */
+   pco_iadd32(&b, r2, r0, pco_ref_imm32(0x13579bdfU), pco_ref_null());
+   pco_imul32(&b, r3, r0, pco_ref_imm32(0x2468ace0U), pco_ref_null());
+   pco_imadd32(&b, r4, sh0, r0, r1, pco_ref_null());
+   pco_logical(&b, r5, pco_ref_null(), sh1, pco_ref_null(),
+               pco_ref_imm32(0x3ffU), .logiop = PCO_LOGIOP_AND);
+   pco_shift(&b, r6, r0, pco_ref_imm8(9), pco_ref_null(), .shiftop = PCO_SHIFTOP_LSL);
+   pco_ubfe(&b, r7, r0, pco_ref_imm8(5), pco_ref_imm8(11));
+   pco_ibfe(&b, r8, r0, pco_ref_imm8(3), pco_ref_imm8(13));
+   /* FOP/MBYP non-SC constant (c77 = 0x3e000000) still pools directly into SH. */
+   pco_mbyp(&b, pco_ref_hwreg(9, PCO_REG_CLASS_TEMP),
+            pco_ref_hwreg(77, PCO_REG_CLASS_CONST));
+   pco_fmul(&b, r0, r0, pco_ref_hwreg(9, PCO_REG_CLASS_TEMP));
+   pco_mbyp(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), r0, .end = true);
+
+   assert(pco_encode_volcanic_shader(ctx, shader));
+   assert(shader->data.common.const_pool_count == 1U);
+   assert(shader->data.common.const_pool[0] == 0x3e000000U);
+   assert(shader->data.common.shareds == base_shareds + 1U);
+
+   /* Verify IMAD swapped INTERNAL sh0 onto src2 (no BIT move before IMAD) and
+    * LOGICAL AND staged non-pool sh1 into INTERNAL before LIMM 0x3ff.
+    */
+   const uint32_t *words = util_dynarray_begin(&shader->binary);
+   unsigned nwords = util_dynarray_num_elements(&shader->binary, uint32_t);
+   unsigned off = 0U;
+   unsigned idx = 0U;
+   bool saw_imad_int_src2 = false;
+   bool saw_sh1_stage_before_limm = false;
+   int sh1_stage_idx = -1;
+   int limm_3ff_idx = -1;
+   enum pco_volcanic_family prev_fam = PCO_VOLCANIC_FAM_INVALID;
+   while (off < nwords) {
+      enum pco_volcanic_family fam = PCO_VOLCANIC_FAM_INVALID;
+      unsigned len = 0U;
+      uint32_t tmp[4];
+      assert(pco_volcanic_unpack_words(&words[off], nwords - off, &fam, tmp, &len));
+      struct pco_volcanic_int iv;
+      struct pco_volcanic_ctrl cv;
+      if (fam == PCO_VOLCANIC_FAM_INT &&
+          pco_volcanic_decode_int(&words[off], nwords - off, &iv, &len)) {
+         if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_MAD &&
+             iv.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+             iv.src1.bank == PCO_VOLCANIC_BANK_TEMP &&
+             iv.src2.bank == PCO_VOLCANIC_BANK_INTERNAL) {
+            saw_imad_int_src2 = true;
+            assert(prev_fam != PCO_VOLCANIC_FAM_BIT_LUT16);
+         }
+         if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+             iv.dst0.bank == PCO_VOLCANIC_BANK_INTERNAL &&
+             iv.src1.bank == PCO_VOLCANIC_BANK_SH && iv.src1.index == 1U) {
+            sh1_stage_idx = (int)idx;
+         }
+      } else if (fam == PCO_VOLCANIC_FAM_CTRL &&
+                 pco_volcanic_decode_ctrl(&words[off], nwords - off, &cv, &len)) {
+         if (cv.op == PCO_VOLCANIC_CTRL_LIMM && cv.imm == 0x3ffU)
+            limm_3ff_idx = (int)idx;
+      }
+      assert(len > 0U);
+      prev_fam = fam;
+      off += len;
+      idx++;
+   }
+   if (sh1_stage_idx >= 0 && limm_3ff_idx >= 0 && sh1_stage_idx < limm_3ff_idx)
+      saw_sh1_stage_before_limm = true;
+   assert(saw_imad_int_src2);
+   assert(saw_sh1_stage_before_limm);
+   ralloc_free(nir.shader);
+}
+
 static void test_volcanic_wait_scoreboard_edges(pco_ctx *ctx)
 {
    nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -19545,6 +19647,7 @@ int main(void)
    test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_FRAGMENT, true, false, false);
    test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_FRAGMENT, false, true, false);
    test_volcanic_graphics_sh_const_pool(volcanic_ctx, MESA_SHADER_FRAGMENT, false, false, true);
+   test_volcanic_graphics_imad_swap_and_no_dead_sh(volcanic_ctx);
    test_volcanic_shader_constants(volcanic_ctx);
    test_volcanic_view_index(volcanic_ctx);
    test_volcanic_half_blend(volcanic_ctx);
@@ -23848,6 +23951,222 @@ int main(void)
                     "pco_schedule serializes (fmul x 3, fmad x 3) under high_reg_pressure");
          ralloc_free(ss);
          ralloc_free(sb.shader);
+      }
+
+      /* 4e. Volcanic FS occupancy-cliff retry:
+       *     (a) pco_postprocess_nir never runs pco_nir_remat_loop_inputs on FS,
+       *     (b) serialize_volcanic_ssa_fop_pairs runs on high-pressure FS, and
+       *     (c) a 65..72T FS drops to <=64T with 0 spills and 0 scratch.
+       */
+      {
+         nir_builder fb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                         pco_ctx_nir_options(volcanic_ctx),
+                                                         "volcanic_fs_no_loop_remat");
+         fb.shader->info.internal = false;
+         nir_variable *out =
+            nir_variable_create(fb.shader, nir_var_shader_out, glsl_vec4_type(), "out");
+         out->data.location = FRAG_RESULT_DATA0;
+         nir_def *u0 = nir_load_ubo(&fb, 1, 32, nir_imm_int(&fb, 0),
+                                    nir_imm_int(&fb, 0), .align_mul = 4);
+         nir_def *live[40];
+         for (unsigned i = 0; i < ARRAY_SIZE(live); i++)
+            live[i] = nir_load_ubo(&fb, 1, 32, nir_imm_int(&fb, 0),
+                                   nir_imm_int(&fb, (int)((i + 1U) * 4U)),
+                                   .align_mul = 4);
+         nir_def *post_sz = nir_iand_imm(&fb, nir_get_ssbo_size(&fb, 32, nir_imm_int(&fb, 0)), -16);
+         nir_if *guard = nir_push_if(&fb, nir_ine_imm(&fb, u0, 0));
+         nir_loop *loop = nir_push_loop(&fb);
+         nir_def *in_live[20];
+         for (unsigned i = 0; i < ARRAY_SIZE(in_live); i++)
+            in_live[i] = nir_load_ubo(&fb, 1, 32, nir_imm_int(&fb, 0),
+                                      nir_imm_int(&fb, (int)((i + 48U) * 4U)),
+                                      .align_mul = 4);
+         nir_def *lsum = nir_imm_int(&fb, 0);
+         for (unsigned i = 0; i < ARRAY_SIZE(live); i++)
+            lsum = nir_iadd(&fb, lsum, live[i]);
+         for (unsigned i = 0; i < ARRAY_SIZE(in_live); i++)
+            lsum = nir_iadd(&fb, lsum, in_live[i]);
+         nir_def *lbrk = nir_ine_imm(&fb, lsum, 0);
+         nir_if *brk_if = nir_push_if(&fb, lbrk);
+         nir_jump(&fb, nir_jump_break);
+         nir_pop_if(&fb, brk_if);
+         nir_pop_loop(&fb, loop);
+         nir_pop_if(&fb, guard);
+         nir_store_var(&fb, out, nir_vec4(&fb, nir_u2f32(&fb, post_sz),
+                                          nir_imm_float(&fb, 0.0f),
+                                          nir_imm_float(&fb, 0.0f),
+                                          nir_imm_float(&fb, 1.0f)), 0xf);
+         nir_progress(true, fb.impl, nir_metadata_none);
+         pco_data fdata = {
+            .volcanic = {
+               .high_reg_pressure = true,
+               .temp_limit = 64U,
+            },
+         };
+         pco_postprocess_nir(volcanic_ctx, fb.shader, &fdata);
+         bool cloned_in_merge = false;
+         nir_foreach_block (blk, fb.impl) {
+            if (blk->index <= 2)
+               continue;
+            nir_foreach_instr (ins, blk) {
+               if (ins->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(ins)->intrinsic == nir_intrinsic_get_ssbo_size)
+                  cloned_in_merge = true;
+            }
+         }
+         test_check(!cloned_in_merge,
+                    "pco_postprocess_nir keeps loop-remat disabled on high-pressure FS retry");
+         test_check(fdata.volcanic.high_reg_pressure,
+                    "pco_postprocess_nir preserves high_reg_pressure on FS retry");
+         ralloc_free(fb.shader);
+
+         nir_builder sb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                         pco_ctx_nir_options(volcanic_ctx),
+                                                         "volcanic_fs_serialize_fop_pairs");
+         pco_shader *ss = pco_shader_create(volcanic_ctx, sb.shader, sb.shader);
+         ss->data.volcanic.high_reg_pressure = true;
+         pco_func *sf = pco_func_create(ss, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+         pco_block *sblk = pco_block_create(sf);
+         sblk->cf_node.parent = &sf->cf_node;
+         list_addtail(&sblk->cf_node.link, &sf->body);
+         pco_builder pb = pco_builder_create(sf, pco_cursor_after_block(sblk));
+         pco_ref a = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+         pco_ref b = pco_ref_hwreg(1, PCO_REG_CLASS_SHARED);
+         pco_ref x[3], y[3], m[3], d[3];
+         for (unsigned i = 0; i < 3; i++) {
+            x[i] = pco_ref_hwreg(2 + i, PCO_REG_CLASS_SHARED);
+            y[i] = pco_ref_hwreg(5 + i, PCO_REG_CLASS_SHARED);
+            m[i] = pco_ref_new_ssa32(sf);
+            d[i] = pco_ref_new_ssa32(sf);
+         }
+         for (unsigned i = 0; i < 3; i++)
+            pco_fmul(&pb, m[i], a, x[i]);
+         for (unsigned i = 0; i < 3; i++)
+            pco_fmad(&pb, d[i], b, y[i], m[i]);
+         pco_schedule(ss);
+         enum pco_op ops[6];
+         unsigned cnt = 0;
+         pco_foreach_instr_in_block (ins, sblk) {
+            if (cnt < ARRAY_SIZE(ops))
+               ops[cnt++] = ins->op;
+         }
+         test_check(cnt == 6 &&
+                    ops[0] == PCO_OP_FMUL && ops[1] == PCO_OP_FMAD &&
+                    ops[2] == PCO_OP_FMUL && ops[3] == PCO_OP_FMAD &&
+                    ops[4] == PCO_OP_FMUL && ops[5] == PCO_OP_FMAD,
+                    "pco_schedule serializes FS (fmul x 3, fmad x 3) under high_reg_pressure");
+         ralloc_free(ss);
+         ralloc_free(sb.shader);
+
+         /* (c) Build a synthetic FS that lands in 65..72T normally and drops
+          *     to <=64T with 0 spills and 0 scratch under the retry settings.
+          */
+         const unsigned N = 26U;
+         unsigned base_temps = 0U, retry_temps = 0U;
+         for (unsigned attempt = 0; attempt < 2U; attempt++) {
+            nir_builder rb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                            pco_ctx_nir_options(volcanic_ctx),
+                                                            "volcanic_fs_occ_cliff");
+            rb.shader->info.internal = false;
+            nir_variable *in0 =
+               nir_variable_create(rb.shader, nir_var_shader_in, glsl_vec4_type(), "in0");
+            in0->data.location = VARYING_SLOT_VAR0;
+            nir_variable *in1 =
+               nir_variable_create(rb.shader, nir_var_shader_in, glsl_vec4_type(), "in1");
+            in1->data.location = VARYING_SLOT_VAR1;
+            nir_variable *out =
+               nir_variable_create(rb.shader, nir_var_shader_out, glsl_vec4_type(), "out");
+            out->data.location = FRAG_RESULT_DATA0;
+
+            nir_def *x0 = nir_channel(&rb, nir_load_var(&rb, in0), 0);
+            nir_def *y0 = nir_channel(&rb, nir_load_var(&rb, in0), 1);
+            nir_def *z0 = nir_channel(&rb, nir_load_var(&rb, in1), 0);
+            nir_def *w0 = nir_channel(&rb, nir_load_var(&rb, in1), 1);
+
+            /* 14 cheap live-through binary ops (operands x0, y0 stay live
+             * across the branch) whose LCA is before the branch. Normal
+             * compile keeps them live across the ~55T then-block (~69T total);
+             * retry runs pco_nir_remat_live_through(nir, 56U) and drops <=64T.
+             */
+            nir_def *lt[14];
+            for (unsigned i = 0; i < ARRAY_SIZE(lt); i++) {
+               float fi = (float)(i + 1U) * 0.25f;
+               lt[i] = nir_fadd(&rb, x0, nir_imm_float(&rb, fi));
+            }
+
+            nir_if *nif = nir_push_if(&rb, nir_flt(&rb, nir_imm_float(&rb, 0.0f), w0));
+            nir_def *a[26], *b[26];
+            for (unsigned i = 0; i < N; i++) {
+               float fi = (float)(i + 1U) * 0.125f;
+               a[i] = nir_frcp(&rb, nir_fadd(&rb, x0, nir_imm_float(&rb, 1.0f + fi)));
+               b[i] = nir_frcp(&rb, nir_fadd(&rb, z0, nir_imm_float(&rb, 2.0f + fi)));
+            }
+            nir_def *s0 = y0;
+            for (unsigned i = 0; i < N; i++)
+               s0 = nir_fadd(&rb, s0, nir_fmul(&rb, a[i], b[i]));
+            for (unsigned i = 0; i < N; i++)
+               s0 = nir_fadd(&rb, s0, nir_fsub(&rb, a[i], b[N - 1U - i]));
+            nir_push_else(&rb, nif);
+            nir_def *e0 = y0;
+            for (unsigned i = 0; i < ARRAY_SIZE(lt); i++)
+               e0 = nir_fadd(&rb, e0, lt[i]);
+            nir_pop_if(&rb, nif);
+            nir_def *acc = nir_if_phi(&rb, s0, e0);
+
+            nir_def *lt_sum = y0;
+            for (unsigned i = 0; i < ARRAY_SIZE(lt); i++)
+               lt_sum = nir_fadd(&rb, lt_sum, lt[i]);
+            nir_store_var(&rb, out, nir_vec4(&rb, acc, lt_sum,
+                                             nir_fadd(&rb, acc, lt_sum),
+                                             nir_imm_float(&rb, 1.0f)), 0xf);
+
+            pco_data rd = { 0 };
+            rd.fs.z_replicate = ~0u;
+            rd.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+            rd.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0, .count = 4 };
+            rd.fs.varyings[VARYING_SLOT_VAR0] = (pco_range){ .start = 0, .count = 12 };
+            rd.fs.varyings[VARYING_SLOT_VAR1] = (pco_range){ .start = 12, .count = 12 };
+            rd.common.coeffs = 24;
+            rd.fs.meta = (pco_range){ .start = 0, .count = 1 };
+            rd.common.shareds = 1;
+            rd.fs.rasterization_samples = 1;
+            const nir_lower_blend_channel replace = {
+               .func = PIPE_BLEND_ADD,
+               .src_factor = PIPE_BLENDFACTOR_ONE,
+               .dst_factor = PIPE_BLENDFACTOR_ZERO,
+            };
+            rd.fs.blend_opts.scalar_blend_const = true;
+            rd.fs.blend_opts.rt[0].format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+            rd.fs.blend_opts.rt[0].rgb = replace;
+            rd.fs.blend_opts.rt[0].alpha = replace;
+            rd.fs.blend_opts.rt[0].colormask = 0xf;
+            if (attempt == 1U) {
+               rd.volcanic.high_reg_pressure = true;
+               rd.volcanic.temp_limit = 64U;
+            }
+            pco_preprocess_nir(volcanic_ctx, rb.shader, &rd);
+            pco_lower_nir(volcanic_ctx, rb.shader, &rd);
+            pco_postprocess_nir(volcanic_ctx, rb.shader, &rd);
+            pco_shader *rsh = pco_trans_nir(volcanic_ctx, rb.shader, &rd, rb.shader);
+            test_check(rsh != NULL, "synthetic FS occ-cliff shader translates");
+            pco_process_ir(volcanic_ctx, rsh);
+            pco_encode_ir(volcanic_ctx, rsh);
+            test_check(pco_shader_encode_status(rsh) == PCO_ENCODE_STATUS_OK,
+                       "synthetic FS occ-cliff shader encodes cleanly");
+            const pco_data *rsd = pco_shader_data(rsh);
+            if (attempt == 0U) {
+               base_temps = rsd->common.temps;
+            } else {
+               retry_temps = rsd->common.temps;
+               test_check(rsd->common.spilled_temps == 0U && !rsd->common.scratch,
+                          "synthetic FS occ-cliff retry has 0 spills and 0 scratch");
+            }
+            ralloc_free(rb.shader);
+         }
+         fprintf(stderr, "4e synthetic FS temps: base=%u retry=%u\n",
+                 base_temps, retry_temps);
+         test_check(base_temps >= 65U && base_temps <= 72U && retry_temps <= 64U,
+                    "synthetic FS drops from 65..72T to <=64T under occupancy-cliff retry");
       }
 
       /* 5. Volcanic binary emitter dead-TEMP hole reuse for scalar scratch
