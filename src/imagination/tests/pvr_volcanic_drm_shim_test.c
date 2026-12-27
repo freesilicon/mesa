@@ -56398,12 +56398,12 @@ build_sh_cache_test_fs_spv(uint32_t *out, size_t cap,
    const uint32_t id_v4u = next_id++;
    const uint32_t id_ptr_out_v4f = next_id++;
    const uint32_t id_out = next_id++;
-   const uint32_t id_pc_arr_len = next_id++;
-   const uint32_t id_pc_arr = next_id++;
-   const uint32_t id_pc_struct = next_id++;
-   const uint32_t id_ptr_pc = next_id++;
-   const uint32_t id_ptr_pc_v4u = next_id++;
-   const uint32_t id_pc_var = next_id++;
+   const uint32_t id_pc_arr_len = n_pc_vec4 ? next_id++ : 0U;
+   const uint32_t id_pc_arr = n_pc_vec4 ? next_id++ : 0U;
+   const uint32_t id_pc_struct = n_pc_vec4 ? next_id++ : 0U;
+   const uint32_t id_ptr_pc = n_pc_vec4 ? next_id++ : 0U;
+   const uint32_t id_ptr_pc_v4u = n_pc_vec4 ? next_id++ : 0U;
+   const uint32_t id_pc_var = n_pc_vec4 ? next_id++ : 0U;
    const uint32_t id_ubo_arr_len = n_ubo_vec4 ? next_id++ : 0U;
    const uint32_t id_ubo_arr = n_ubo_vec4 ? next_id++ : 0U;
    const uint32_t id_ubo_struct = n_ubo_vec4 ? next_id++ : 0U;
@@ -56435,9 +56435,11 @@ build_sh_cache_test_fs_spv(uint32_t *out, size_t cap,
    sh_spv_op(&b, 16 /*OpExecutionMode*/, 3, (uint32_t[]){ id_main, 7 /*OriginUpperLeft*/ });
 
    sh_spv_op(&b, 71, 4, (uint32_t[]){ id_out, 30 /*Location*/, 0U });
-   sh_spv_op(&b, 71, 4, (uint32_t[]){ id_pc_arr, 6 /*ArrayStride*/, 16U });
-   sh_spv_op(&b, 71, 3, (uint32_t[]){ id_pc_struct, 2 /*Block*/ });
-   sh_spv_op(&b, 72 /*OpMemberDecorate*/, 5, (uint32_t[]){ id_pc_struct, 0U, 35 /*Offset*/, 0U });
+   if (n_pc_vec4) {
+      sh_spv_op(&b, 71, 4, (uint32_t[]){ id_pc_arr, 6 /*ArrayStride*/, 16U });
+      sh_spv_op(&b, 71, 3, (uint32_t[]){ id_pc_struct, 2 /*Block*/ });
+      sh_spv_op(&b, 72 /*OpMemberDecorate*/, 5, (uint32_t[]){ id_pc_struct, 0U, 35 /*Offset*/, 0U });
+   }
    if (n_ubo_vec4) {
       sh_spv_op(&b, 71, 4, (uint32_t[]){ id_ubo_arr, 6 /*ArrayStride*/, 16U });
       sh_spv_op(&b, 71, 3, (uint32_t[]){ id_ubo_struct, 2 /*Block*/ });
@@ -56459,11 +56461,13 @@ build_sh_cache_test_fs_spv(uint32_t *out, size_t cap,
    sh_spv_op(&b, 43, 4, (uint32_t[]){ id_f32, id_f0, 0x00000000U });
    sh_spv_op(&b, 43, 4, (uint32_t[]){ id_f32, id_f1, 0x3f800000U });
    sh_spv_op(&b, 43, 4, (uint32_t[]){ id_u32, id_shift13, 13U });
-   sh_spv_op(&b, 43, 4, (uint32_t[]){ id_u32, id_pc_arr_len, n_pc_vec4 });
-   sh_spv_op(&b, 28 /*OpTypeArray*/, 4, (uint32_t[]){ id_pc_arr, id_v4u, id_pc_arr_len });
-   sh_spv_op(&b, 30 /*OpTypeStruct*/, 3, (uint32_t[]){ id_pc_struct, id_pc_arr });
-   sh_spv_op(&b, 32, 4, (uint32_t[]){ id_ptr_pc, 9 /*PushConstant*/, id_pc_struct });
-   sh_spv_op(&b, 32, 4, (uint32_t[]){ id_ptr_pc_v4u, 9 /*PushConstant*/, id_v4u });
+   if (n_pc_vec4) {
+      sh_spv_op(&b, 43, 4, (uint32_t[]){ id_u32, id_pc_arr_len, n_pc_vec4 });
+      sh_spv_op(&b, 28 /*OpTypeArray*/, 4, (uint32_t[]){ id_pc_arr, id_v4u, id_pc_arr_len });
+      sh_spv_op(&b, 30 /*OpTypeStruct*/, 3, (uint32_t[]){ id_pc_struct, id_pc_arr });
+      sh_spv_op(&b, 32, 4, (uint32_t[]){ id_ptr_pc, 9 /*PushConstant*/, id_pc_struct });
+      sh_spv_op(&b, 32, 4, (uint32_t[]){ id_ptr_pc_v4u, 9 /*PushConstant*/, id_v4u });
+   }
    if (n_ubo_vec4) {
       sh_spv_op(&b, 43, 4, (uint32_t[]){ id_u32, id_ubo_arr_len, n_ubo_vec4 });
       sh_spv_op(&b, 28, 4, (uint32_t[]){ id_ubo_arr, id_v4u, id_ubo_arr_len });
@@ -56476,12 +56480,15 @@ build_sh_cache_test_fs_spv(uint32_t *out, size_t cap,
    for (uint32_t i = 0U; i < n_const; i++) {
       const uint32_t c0 = seed + i * 0x9e3779b1U;
       const uint32_t c1 = c0 ^ 0x85ebca6bU;
-      sh_spv_op(&b, 43, 4, (uint32_t[]){ id_u32, id_const_base + i * 2U, c0 });
-      sh_spv_op(&b, 43, 4, (uint32_t[]){ id_u32, id_const_base + i * 2U + 1U, c1 });
+      const uint32_t fc0 = 0x3f000000U | (c0 & 0x007fffffU);
+      const uint32_t fc1 = 0x3f800000U | (c1 & 0x007fffffU);
+      sh_spv_op(&b, 43, 4, (uint32_t[]){ id_f32, id_const_base + i * 2U, fc0 });
+      sh_spv_op(&b, 43, 4, (uint32_t[]){ id_f32, id_const_base + i * 2U + 1U, fc1 });
    }
 
    sh_spv_op(&b, 59, 4, (uint32_t[]){ id_ptr_out_v4f, id_out, 3 });
-   sh_spv_op(&b, 59, 4, (uint32_t[]){ id_ptr_pc, id_pc_var, 9 });
+   if (n_pc_vec4)
+      sh_spv_op(&b, 59, 4, (uint32_t[]){ id_ptr_pc, id_pc_var, 9 });
    if (n_ubo_vec4)
       sh_spv_op(&b, 59, 4, (uint32_t[]){ id_ptr_ubo, id_ubo_var, 2 });
 
@@ -56513,17 +56520,16 @@ build_sh_cache_test_fs_spv(uint32_t *out, size_t cap,
          acc = xr;
       }
    }
+   uint32_t facc = next_id++;
+   sh_spv_op(&b, 124 /*OpBitcast*/, 4, (uint32_t[]){ id_f32, facc, acc });
    for (uint32_t i = 0U; i < n_const; i++) {
-      const uint32_t xr = next_id++, mul = next_id++, sh = next_id++, x2 = next_id++;
-      sh_spv_op(&b, 198, 5, (uint32_t[]){ id_u32, xr, acc, id_const_base + i * 2U });
-      sh_spv_op(&b, 134 /*OpIMul*/, 5, (uint32_t[]){ id_u32, mul, xr, id_const_base + i * 2U + 1U });
-      sh_spv_op(&b, 194 /*OpShiftRightLogical*/, 5, (uint32_t[]){ id_u32, sh, mul, id_shift13 });
-      sh_spv_op(&b, 198, 5, (uint32_t[]){ id_u32, x2, mul, sh });
-      acc = x2;
+      const uint32_t mul = next_id++, add = next_id++;
+      sh_spv_op(&b, 132 /*OpFMul*/, 5, (uint32_t[]){ id_f32, mul, facc, id_const_base + i * 2U });
+      sh_spv_op(&b, 129 /*OpFAdd*/, 5, (uint32_t[]){ id_f32, add, mul, id_const_base + i * 2U + 1U });
+      facc = add;
    }
-   const uint32_t outf = next_id++, outv = next_id++;
-   sh_spv_op(&b, 124 /*OpBitcast*/, 4, (uint32_t[]){ id_f32, outf, acc });
-   sh_spv_op(&b, 80, 7, (uint32_t[]){ id_v4f, outv, outf, id_f0, id_f0, id_f1 });
+   const uint32_t outv = next_id++;
+   sh_spv_op(&b, 80, 7, (uint32_t[]){ id_v4f, outv, facc, id_f0, id_f0, id_f1 });
    sh_spv_op(&b, 62, 3, (uint32_t[]){ id_out, outv });
    sh_spv_op(&b, 253, 1, NULL);
    sh_spv_op(&b, 56, 1, NULL);
@@ -56768,7 +56774,7 @@ run_sh_cache_512_and_push_const_pool_child(void)
    assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
    }, NULL, &fs_b) == VK_SUCCESS);
-   sz = build_sh_cache_test_fs_spv(spv_buf, ARRAY_SIZE(spv_buf), 1U, 0U, 40U, 0x35791357U);
+   sz = build_sh_cache_test_fs_spv(spv_buf, ARRAY_SIZE(spv_buf), 1U, 0U, 80U, 0x35791357U);
    assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
    }, NULL, &fs_wide) == VK_SUCCESS);
@@ -56869,7 +56875,7 @@ run_sh_cache_512_and_push_const_pool_child(void)
    p_vkUpdateDescriptorSets(device, 2U, writes, 0U, NULL);
 
    /* Pick n_const so fs_usc_shareds lands cleanly inside [449, 480]. */
-   sz = build_sh_cache_test_fs_spv(spv_buf, ARRAY_SIZE(spv_buf), 16U, 48U, 100U, 0x51a7b301U);
+   sz = build_sh_cache_test_fs_spv(spv_buf, ARRAY_SIZE(spv_buf), 16U, 48U, 200U, 0x51a7b301U);
    VkShaderModule fs_hi = VK_NULL_HANDLE;
    assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
@@ -56995,11 +57001,11 @@ run_sh_cache_512_and_push_const_pool_child(void)
     * (PCO_VOLCANIC_MAX_CONST_POOL = 256 dw, total_sh_dw >= 256 dw) under
     * fast hash-only-push-words. */
    VkShaderModule fs_big1 = VK_NULL_HANDLE, fs_big2 = VK_NULL_HANDLE;
-   sz = build_sh_cache_test_fs_spv(spv_buf, ARRAY_SIZE(spv_buf), 16U, 0U, 140U, 0x71e2d3c1U);
+   sz = build_sh_cache_test_fs_spv(spv_buf, ARRAY_SIZE(spv_buf), 16U, 0U, 260U, 0x71e2d3c1U);
    assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
    }, NULL, &fs_big1) == VK_SUCCESS);
-   sz = build_sh_cache_test_fs_spv(spv_buf, ARRAY_SIZE(spv_buf), 16U, 0U, 140U, 0x71e2d3c2U);
+   sz = build_sh_cache_test_fs_spv(spv_buf, ARRAY_SIZE(spv_buf), 16U, 0U, 260U, 0x71e2d3c2U);
    assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
    }, NULL, &fs_big2) == VK_SUCCESS);
@@ -57147,13 +57153,235 @@ run_sh_cache_512_and_push_const_pool_child(void)
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(sh_cache_count_entries(cmd, p_bc) == 2U);
 
-   /* Cycle back to (dyn0, big_pc1): pc_only skipped, MUST hit by_content. */
+   /* Cycle back to (dyn0, big_pc1): hits sh_cache via pc_only (with dyn_patch). */
    p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_dyn, 0U, 1U, &ds_dyn, 1U, &dyn0);
    p_vkCmdPushConstants(cb, pl_dyn, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(big_pc1), big_pc1);
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(sh_cache_count_entries(cmd, p_bc) == 2U);
    assert(cmd->caches->last_fs_desc_tmpl->code_offset == bc1_code &&
           cmd->caches->last_fs_desc_tmpl->data_offset == bc1_data);
+
+   /* D. Verify pc_only with dyn_patch_count > 0 via the Vulkan draw path:
+    * hit, miss, hash collision (dyn/static/push mismatch),
+    * template eviction, and static descriptor update invalidation. */
+   {
+      struct pvr_volcanic_stage_desc_template *tmpl = cmd->caches->last_fs_desc_tmpl;
+      const pco_gfx_ubo_sh *ubo_sh = &p_bc->graphics.fs_ubo_sh;
+      const uint32_t total_dw = p_bc->graphics.fs_usc_shareds;
+      const uint32_t pc_start = p_bc->graphics.fs_push_const_start;
+      const uint32_t pc_count = p_bc->graphics.fs_push_const_count;
+      const struct pvr_volcanic_dyn_sh_patch *dp0 = &tmpl->dyn_patches[0];
+      assert(tmpl->dyn_patch_count > 0U && dp0->active);
+
+      /* D1. Miss on new dynamic offset (dyn3 = 768U) inserts a distinct entry. */
+      uint32_t dyn3 = 768U;
+      const uint32_t save_entries = sh_cache_count_entries(cmd, p_bc);
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_dyn, 0U, 1U, &ds_dyn, 1U, &dyn3);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(sh_cache_count_entries(cmd, p_bc) == save_entries + 1U);
+      const uint32_t bc3_code = cmd->caches->last_fs_desc_tmpl->code_offset;
+      const uint32_t bc3_data = cmd->caches->last_fs_desc_tmpl->data_offset;
+      assert(bc3_code != bc1_code || bc3_data != bc1_data);
+
+      /* D2. Hash collision rejection: keep sc_hit->hash intact, mark it with
+       * a sentinel code_off, and mutate dynamic, push, and static words one at
+       * a time. Each draw MUST reject the poisoned entry and allocate a fresh
+       * SH cache entry without returning the sentinel. */
+      struct pvr_volcanic_stage_sh_cache *sc_hit = NULL;
+      for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
+         struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->fs_sh_cache[i];
+         if (sc->valid_gen == cmd->cache_gen && sc->ubo_sh == ubo_sh &&
+             sc->total_dw == total_dw &&
+             sc->code_off.addr == bc3_code && sc->data_off.addr == bc3_data) {
+            sc_hit = sc;
+            break;
+         }
+      }
+      assert(sc_hit != NULL && sc_hit->words != NULL);
+      const uint32_t saved_code = sc_hit->code_off.addr;
+      const uint32_t sentinel_code = 0x7eedbeefU;
+      uint32_t static_dw = UINT32_MAX;
+      for (uint32_t d = 0U; d < total_dw; d++) {
+         const bool in_pc = (d >= pc_start && d < pc_start + pc_count);
+         const bool in_dyn = (d >= dp0->dst_dw && d < dp0->dst_dw + 4U);
+         if (!in_pc && !in_dyn) {
+            static_dw = d;
+            break;
+         }
+      }
+      assert(static_dw != UINT32_MAX);
+
+      const uint32_t bad_dws[3] = { dp0->dst_dw, pc_start, static_dw };
+      const uint32_t bad_masks[3] = { 0x100U, 0x1U, 0x55aa55aaU };
+      for (unsigned k = 0U; k < 3U; k++) {
+         /* Invalidate the previously populated entry and test a single poisoned
+          * matching-hash entry for each region. */
+         for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
+            struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->fs_sh_cache[i];
+            if (sc->valid_gen == cmd->cache_gen && sc->ubo_sh == ubo_sh &&
+                sc->total_dw == total_dw && sc->hash == sc_hit->hash &&
+                sc != sc_hit) {
+               sc->valid_gen = 0U;
+            }
+         }
+         sc_hit->code_off = PVR_DEV_ADDR(sentinel_code);
+         sc_hit->words[bad_dws[k]] ^= bad_masks[k];
+         const uint32_t pre_n = sh_cache_count_entries(cmd, p_bc);
+         cmd->draw.dyn_offset_gen++;
+         p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_dyn, 0U, 1U, &ds_dyn, 1U, &dyn3);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         assert(cmd->caches->last_fs_desc_tmpl->code_offset != sentinel_code);
+         assert(sh_cache_count_entries(cmd, p_bc) == pre_n + 1U);
+         sc_hit->words[bad_dws[k]] ^= bad_masks[k];
+      }
+
+      /* Drop the extra entries created by collision probes and verify restoring
+       * sc_hit lets a fresh dyn_offset_gen draw hit the sentinel directly. */
+      for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
+         struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->fs_sh_cache[i];
+         if (sc->valid_gen == cmd->cache_gen && sc->ubo_sh == ubo_sh &&
+             sc->total_dw == total_dw && sc->hash == sc_hit->hash &&
+             sc != sc_hit) {
+            sc->valid_gen = 0U;
+         }
+      }
+      sc_hit->code_off = PVR_DEV_ADDR(sentinel_code);
+      const uint32_t pre_hit = sh_cache_count_entries(cmd, p_bc);
+      cmd->draw.dyn_offset_gen++;
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_dyn, 0U, 1U, &ds_dyn, 1U, &dyn3);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(sh_cache_count_entries(cmd, p_bc) == pre_hit);
+      assert(cmd->caches->last_fs_desc_tmpl->code_offset == sentinel_code);
+
+      /* D3. Template eviction (same tmpl pointer reused with different static
+       * words under matching hash): MUST reject the stale sentinel entry. */
+      tmpl->words[static_dw] ^= 0x0f0f0f0fU;
+      cmd->draw.dyn_offset_gen++;
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_dyn, 0U, 1U, &ds_dyn, 1U, &dyn3);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(cmd->caches->last_fs_desc_tmpl->code_offset != sentinel_code);
+      assert(sh_cache_count_entries(cmd, p_bc) == pre_hit + 1U);
+      tmpl->words[static_dw] ^= 0x0f0f0f0fU;
+      sc_hit->code_off = PVR_DEV_ADDR(saved_code);
+
+      /* D4. Dynamic descriptor offset update invalidation: update ds_dyn to a
+       * new buffer offset and verify the old template is invalidated and a
+       * fresh SH entry is created. */
+      const VkDescriptorBufferInfo dbi_upd = { .buffer = ubo, .offset = 256U, .range = 1024U };
+      p_vkUpdateDescriptorSets(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds_dyn, .dstBinding = 0U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+         .pBufferInfo = &dbi_upd,
+      }, 0U, NULL);
+      const uint32_t pre_upd_entries = sh_cache_count_entries(cmd, p_bc);
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_dyn, 0U, 1U, &ds_dyn, 1U, &dyn0);
+      p_vkCmdPushConstants(cb, pl_dyn, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(big_pc1), big_pc1);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(sh_cache_count_entries(cmd, p_bc) == pre_upd_entries + 1U);
+      assert(cmd->caches->last_fs_desc_tmpl->code_offset != bc1_code ||
+             cmd->caches->last_fs_desc_tmpl->data_offset != bc1_data);
+
+      /* D5. Static-binding update inside a mixed (static + dynamic) descriptor
+       * set invalidates template; also verify push_const_count == 0
+       * dynamic-only pc_only hit/miss. */
+      VkDescriptorSetLayout dsl_mix = VK_NULL_HANDLE;
+      const VkDescriptorSetLayoutBinding mix_bindings[2] = {
+         { .binding = 0U, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+           .descriptorCount = 1U, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+         { .binding = 1U, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+           .descriptorCount = 1U, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+      };
+      assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 2U, .pBindings = mix_bindings,
+      }, NULL, &dsl_mix) == VK_SUCCESS);
+      VkPipelineLayout pl_mix = VK_NULL_HANDLE;
+      assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1U, .pSetLayouts = &dsl_mix,
+      }, NULL, &pl_mix) == VK_SUCCESS);
+      VkDescriptorPool dpool_mix = VK_NULL_HANDLE;
+      const VkDescriptorPoolSize mix_psizes[2] = {
+         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1U },
+         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1U },
+      };
+      assert(p_vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1U, .poolSizeCount = 2U, .pPoolSizes = mix_psizes,
+      }, NULL, &dpool_mix) == VK_SUCCESS);
+      VkDescriptorSet ds_mix = VK_NULL_HANDLE;
+      assert(p_vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dpool_mix, .descriptorSetCount = 1U, .pSetLayouts = &dsl_mix,
+      }, &ds_mix) == VK_SUCCESS);
+      const VkDescriptorBufferInfo mix_stat0 = { .buffer = ubo, .offset = 0U, .range = 256U };
+      const VkDescriptorBufferInfo mix_stat1 = { .buffer = ubo, .offset = 512U, .range = 256U };
+      const VkWriteDescriptorSet mix_writes0[2] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+           .dstSet = ds_mix, .dstBinding = 0U, .descriptorCount = 1U,
+           .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &dbi },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+           .dstSet = ds_mix, .dstBinding = 1U, .descriptorCount = 1U,
+           .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &mix_stat0 },
+      };
+      p_vkUpdateDescriptorSets(device, 2U, mix_writes0, 0U, NULL);
+      uint32_t mix_sz = build_sh_cache_test_fs_spv(spv_buf, ARRAY_SIZE(spv_buf), 0U, 2U, 4U, 0x91827364U);
+      VkShaderModule fs_mix = VK_NULL_HANDLE;
+      assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = mix_sz, .pCode = spv_buf,
+      }, NULL, &fs_mix) == VK_SUCCESS);
+      VkPipeline pipe_mix = VK_NULL_HANDLE;
+      VkPipelineShaderStageCreateInfo mix_stages[2] = {
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_mod, .pName = "main" },
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mix, .pName = "main" },
+      };
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
+         &(VkGraphicsPipelineCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .pNext = &rend_ci,
+            .stageCount = 2U, .pStages = mix_stages,
+            .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+            .pViewportState = &vps, .pRasterizationState = &rs,
+            .pMultisampleState = &ms, .pColorBlendState = &cb_st,
+            .layout = pl_mix,
+         }, NULL, &pipe_mix) == VK_SUCCESS);
+      const struct pvr_volcanic_pipeline *pmix = pvr_volcanic_pipeline_from_handle(pipe_mix);
+      assert(pmix->graphics.fs_push_const_count == 0U);
+      const uint32_t mix_base_entries = sh_cache_count_entries(cmd, pmix);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_mix);
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_mix, 0U, 1U, &ds_mix, 1U, &dyn0);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      struct pvr_volcanic_stage_desc_template *mt = cmd->caches->last_fs_desc_tmpl;
+      assert(mt != NULL && mt->dyn_patch_count > 0U && mt->dyn_patches[0].active);
+      const uint32_t m0_code = mt->code_offset, m0_data = mt->data_offset;
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_mix, 0U, 1U, &ds_mix, 1U, &dyn1);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(sh_cache_count_entries(cmd, pmix) == mix_base_entries + 2U);
+      /* Cycle back to dyn0 with push_const_count == 0: MUST hit pc_only. */
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_mix, 0U, 1U, &ds_mix, 1U, &dyn0);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(sh_cache_count_entries(cmd, pmix) == mix_base_entries + 2U);
+      assert(mt->code_offset == m0_code && mt->data_offset == m0_data);
+      /* Update static binding 1 in ds_mix: old template MUST be invalidated. */
+      const uint32_t saved_gen = mt->set_gens[0];
+      p_vkUpdateDescriptorSets(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds_mix, .dstBinding = 1U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &mix_stat1,
+      }, 0U, NULL);
+      assert(cmd->draw.gfx_desc_sets[0]->update_gen != saved_gen);
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_mix, 0U, 1U, &ds_mix, 1U, &dyn0);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(cmd->caches->last_fs_desc_tmpl->set_gens[0] != saved_gen);
+      p_vkDestroyPipeline(device, pipe_mix, NULL);
+      p_vkDestroyShaderModule(device, fs_mix, NULL);
+      p_vkDestroyDescriptorPool(device, dpool_mix, NULL);
+      p_vkDestroyPipelineLayout(device, pl_mix, NULL);
+      p_vkDestroyDescriptorSetLayout(device, dsl_mix, NULL);
+   }
 
    p_vkCmdEndRendering(cb);
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);

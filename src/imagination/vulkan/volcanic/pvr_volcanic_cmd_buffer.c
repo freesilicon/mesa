@@ -11837,6 +11837,30 @@ pvr_volcanic_stage_sh_tmpl_hash(
    return h;
 }
 
+/* Add the dynamic offset of a draw to the address, so that shaders don't have
+ * to do it for each access. If that wraps, nothing is in range.
+ */
+static void
+pvr_volcanic_write_dynamic_desc(uint32_t *sh,
+                                struct pvr_buffer_descriptor desc,
+                                uint32_t dynamic_offset)
+{
+   uint64_t addr = desc.addr;
+   if (util_add_overflow(uint64_t, addr, (uint64_t)dynamic_offset, &addr))
+      desc.size = 0U;
+   else
+      desc.addr = addr;
+   memcpy(sh, &desc, sizeof(desc));
+}
+
+#define PVR_VOLCANIC_PC_ONLY_MAX_DYN_PATCHES 32U
+
+struct pvr_volcanic_sh_patch_span {
+   size_t start_bytes;
+   size_t len_bytes;
+   const uint8_t *src;
+};
+
 static bool
 pvr_volcanic_sh_cache_lookup_pc_only(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
@@ -11863,63 +11887,133 @@ pvr_volcanic_sh_cache_lookup_pc_only(
            sizeof(cmd_buffer->draw.push_constants));
    const size_t pc_end_bytes = pc_off_bytes + pc_bytes;
 
-   const uint64_t sh_hash = pvr_volcanic_stage_sh_tmpl_hash(
+   uint64_t sh_hash = pvr_volcanic_stage_sh_tmpl_hash(
       tmpl, total_sh_dw, push_const_start, push_const_count,
       cmd_buffer->draw.push_constants, sizeof(cmd_buffer->draw.push_constants),
       NULL);
+
+   uint32_t dyn_words[PVR_VOLCANIC_PC_ONLY_MAX_DYN_PATCHES][4];
+   struct pvr_volcanic_sh_patch_span spans[1U + PVR_VOLCANIC_PC_ONLY_MAX_DYN_PATCHES];
+   uint32_t active_dyn = 0U;
+   uint32_t span_count = 0U;
+
+   if (tmpl->dyn_patch_count > 0U) {
+      if (pc_bytes > 0U) {
+         spans[span_count++] = (struct pvr_volcanic_sh_patch_span){
+            .start_bytes = pc_off_bytes,
+            .len_bytes = pc_bytes,
+            .src = cmd_buffer->draw.push_constants,
+         };
+      }
+      for (uint32_t p = 0U; p < tmpl->dyn_patch_count; p++) {
+         const struct pvr_volcanic_dyn_sh_patch *dp = &tmpl->dyn_patches[p];
+         if (!dp->active)
+            continue;
+         if (active_dyn >= PVR_VOLCANIC_PC_ONLY_MAX_DYN_PATCHES ||
+             dp->dst_dw >= total_sh_dw ||
+             total_sh_dw - dp->dst_dw < 4U)
+            return false;
+         uint32_t *w = dyn_words[active_dyn++];
+         pvr_volcanic_write_dynamic_desc(
+            w, dp->desc,
+            cmd_buffer->draw.gfx_dynamic_offsets[dp->set_idx][dp->dyn_idx]);
+         for (uint32_t i = 0U; i < 4U; i++) {
+            sh_hash = (sh_hash ^ (uint64_t)w[i]) *
+                      UINT64_C(0xbf58476d1ce4e5b9);
+         }
+         spans[span_count++] = (struct pvr_volcanic_sh_patch_span){
+            .start_bytes = (size_t)dp->dst_dw * sizeof(uint32_t),
+            .len_bytes = 4U * sizeof(uint32_t),
+            .src = (const uint8_t *)w,
+         };
+      }
+      if (active_dyn > 0U) {
+         for (uint32_t i = 1U; i < span_count; i++) {
+            const struct pvr_volcanic_sh_patch_span key = spans[i];
+            uint32_t j = i;
+            while (j > 0U && spans[j - 1U].start_bytes > key.start_bytes) {
+               spans[j] = spans[j - 1U];
+               j--;
+            }
+            spans[j] = key;
+         }
+         for (uint32_t i = 0U; i + 1U < span_count; i++) {
+            if (spans[i].start_bytes + spans[i].len_bytes >
+                spans[i + 1U].start_bytes)
+               return false;
+         }
+      }
+   }
+
    const uint32_t sh_bucket =
       ((uint32_t)(sh_hash ^ (sh_hash >> 32))) &
       (PVR_VOLCANIC_STAGE_SH_CACHE_BUCKETS - 1U);
    for (uint32_t w = 0U; w < PVR_VOLCANIC_STAGE_SH_CACHE_WAYS; w++) {
       struct pvr_volcanic_stage_sh_cache *sc =
          &sh_caches[sh_bucket * PVR_VOLCANIC_STAGE_SH_CACHE_WAYS + w];
-      if (sc->valid_gen == cmd_buffer->cache_gen &&
-          sc->ubo_sh == ubo_sh &&
-          sc->total_dw == total_sh_dw &&
-          sc->hash == sh_hash &&
-          sc->words &&
-          (pc_off_bytes == 0U ||
-           memcmp(sc->words, tmpl->words, pc_off_bytes) == 0) &&
-          (pc_bytes == 0U ||
-           memcmp((const uint8_t *)sc->words + pc_off_bytes,
-                  cmd_buffer->draw.push_constants, pc_bytes) == 0) &&
-          (pc_end_bytes == bytes ||
-           memcmp((const uint8_t *)sc->words + pc_end_bytes,
-                  (const uint8_t *)tmpl->words + pc_end_bytes,
-                  bytes - pc_end_bytes) == 0)) {
-         if (prog_out) {
-            prog_out->data_size_dw = sc->data_dw;
-            prog_out->code_size_dw = sc->data_dw / 4U;
+      if (sc->valid_gen != cmd_buffer->cache_gen ||
+          sc->ubo_sh != ubo_sh ||
+          sc->total_dw != total_sh_dw ||
+          sc->hash != sh_hash ||
+          !sc->words)
+         continue;
+
+      bool match = true;
+      if (active_dyn == 0U) {
+         match =
+            (pc_off_bytes == 0U ||
+             memcmp(sc->words, tmpl->words, pc_off_bytes) == 0) &&
+            (pc_bytes == 0U ||
+             memcmp((const uint8_t *)sc->words + pc_off_bytes,
+                    cmd_buffer->draw.push_constants, pc_bytes) == 0) &&
+            (pc_end_bytes == bytes ||
+             memcmp((const uint8_t *)sc->words + pc_end_bytes,
+                    (const uint8_t *)tmpl->words + pc_end_bytes,
+                    bytes - pc_end_bytes) == 0);
+      } else {
+         size_t pos = 0U;
+         for (uint32_t i = 0U; i < span_count; i++) {
+            const size_t s_off = spans[i].start_bytes;
+            const size_t s_len = spans[i].len_bytes;
+            if (s_off > pos &&
+                memcmp((const uint8_t *)sc->words + pos,
+                       (const uint8_t *)tmpl->words + pos,
+                       s_off - pos) != 0) {
+               match = false;
+               break;
+            }
+            if (memcmp((const uint8_t *)sc->words + s_off,
+                       spans[i].src, s_len) != 0) {
+               match = false;
+               break;
+            }
+            pos = s_off + s_len;
          }
-         tmpl->push_gen = cmd_buffer->draw.push_const_gen;
-         tmpl->dyn_gen = cmd_buffer->draw.dyn_offset_gen;
-         tmpl->code_offset = sc->code_off.addr;
-         tmpl->data_offset = sc->data_off.addr;
-         tmpl->data_dw = sc->data_dw;
-         tmpl->valid_gen = cmd_buffer->cache_gen;
-         *code_off_out = sc->code_off;
-         *data_off_out = sc->data_off;
-         *data_dw_out = sc->data_dw;
-         return true;
+         if (match && pos < bytes &&
+             memcmp((const uint8_t *)sc->words + pos,
+                    (const uint8_t *)tmpl->words + pos,
+                    bytes - pos) != 0)
+            match = false;
       }
+      if (!match)
+         continue;
+
+      if (prog_out) {
+         prog_out->data_size_dw = sc->data_dw;
+         prog_out->code_size_dw = sc->data_dw / 4U;
+      }
+      tmpl->push_gen = cmd_buffer->draw.push_const_gen;
+      tmpl->dyn_gen = cmd_buffer->draw.dyn_offset_gen;
+      tmpl->code_offset = sc->code_off.addr;
+      tmpl->data_offset = sc->data_off.addr;
+      tmpl->data_dw = sc->data_dw;
+      tmpl->valid_gen = cmd_buffer->cache_gen;
+      *code_off_out = sc->code_off;
+      *data_off_out = sc->data_off;
+      *data_dw_out = sc->data_dw;
+      return true;
    }
    return false;
-}
-
-/* Add the dynamic offset of a draw to the address, so that shaders don't have
- * to do it for each access. If that wraps, nothing is in range.
- */
-static void
-pvr_volcanic_write_dynamic_desc(uint32_t *sh,
-                                struct pvr_buffer_descriptor desc,
-                                uint32_t dynamic_offset)
-{
-   uint64_t addr = desc.addr;
-   if (util_add_overflow(uint64_t, addr, (uint64_t)dynamic_offset, &addr))
-      desc.size = 0U;
-   else
-      desc.addr = addr;
-   memcpy(sh, &desc, sizeof(desc));
 }
 
 /* Write all descriptors of a binding to where a draw has them. */
@@ -12739,7 +12833,7 @@ push_only_hit:
          *data_dw_out = tmpl->data_dw;
          return true;
       }
-      if (!tmpl->dyn_patch_count && push_const_count > 0U &&
+      if ((push_const_count > 0U || tmpl->dyn_patch_count > 0U) &&
           total_sh_dw <= PVR_VOLCANIC_MAX_STAGE_SHAREDS &&
           likely(!PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))) {
          struct pvr_volcanic_stage_sh_cache *sh_caches =
