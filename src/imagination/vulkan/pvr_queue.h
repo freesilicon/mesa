@@ -46,6 +46,21 @@ struct pvr_queue {
    struct vk_sync *volcanic_wait_sync;
    struct vk_sync *volcanic_geom_wait_sync;
    bool volcanic_wait_sync_is_frag_only;
+   bool volcanic_geom_overlap_allowed;
+   /* Only set while application dispatches and graphics may overlap: covers all
+    * graphics jobs or all application dispatches, and what these had to wait
+    * for. volcanic_wait_sync still covers everything. If NULL, the next job of
+    * that kind waits for volcanic_wait_sync.
+    */
+   struct vk_sync *volcanic_gfx_sync;
+   struct vk_sync *volcanic_compute_sync;
+   /* Opt-in draw attribution: pending lane-join reasons & last barrier masks. */
+   uint32_t da_compute_join_reasons;
+   uint32_t da_gfx_join_reasons;
+   uint64_t da_compute_src_stage;
+   uint64_t da_compute_dst_stage;
+   uint64_t da_compute_src_access;
+   uint64_t da_compute_dst_access;
    simple_mtx_t volcanic_wait_sync_mtx;
    uint64_t volcanic_submit_seq;
    uint64_t volcanic_wait_sync_seq;

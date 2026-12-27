@@ -515,6 +515,22 @@ static void test_reg_62_fbcdc_and_bgnd_clear_usc(void)
       { VK_FORMAT_R32G32_SFLOAT, true, 12U, 8U },
       { VK_FORMAT_R16G16_UNORM, true, 13U, 4U },
       { VK_FORMAT_X8_D24_UNORM_PACK32, true, 14U, 4U },
+      { VK_FORMAT_R8_SNORM, true, 16U, 1U },
+      { VK_FORMAT_R8_UINT, true, 16U, 1U },
+      { VK_FORMAT_R8G8_SINT, true, 17U, 2U },
+      { VK_FORMAT_R8G8B8A8_SNORM, true, 18U, 4U },
+      { VK_FORMAT_R8G8B8A8_UINT, true, 18U, 4U },
+      { VK_FORMAT_A8B8G8R8_SNORM_PACK32, true, 18U, 4U },
+      { VK_FORMAT_R16_SNORM, true, 19U, 2U },
+      { VK_FORMAT_R16G16_UINT, true, 20U, 4U },
+      { VK_FORMAT_R16G16B16A16_UNORM, true, 21U, 8U },
+      { VK_FORMAT_R16G16B16A16_SNORM, true, 21U, 8U },
+      { VK_FORMAT_R32_UINT, true, 22U, 4U },
+      { VK_FORMAT_R32_SINT, true, 22U, 4U },
+      { VK_FORMAT_R32G32_UINT, true, 23U, 8U },
+      { VK_FORMAT_R32G32B32A32_SINT, true, 24U, 16U },
+      { VK_FORMAT_A2B10G10R10_UINT_PACK32, true, 25U, 4U },
+      { VK_FORMAT_R5G6B5_UNORM_PACK16, false, 0U, 0U },
    };
    for (unsigned i = 0U; i < ARRAY_SIZE(fbcdc_cases); ++i) {
       uint32_t m = 0U, bpp = 0U;

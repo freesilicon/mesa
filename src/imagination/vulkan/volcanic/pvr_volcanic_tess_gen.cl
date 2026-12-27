@@ -70,22 +70,6 @@ tess_loop_start(int n)
    return 2;
 }
 
-static inline int
-tess_loop_end(int n)
-{
-   if (n <= 1)
-      return 0;
-   if (n <= 3)
-      return 17;
-   if (n <= 7)
-      return 25;
-   if (n <= 15)
-      return 29;
-   if (n <= 31)
-      return 31;
-   return 32;
-}
-
 static inline float
 tess_clamp_factor(float factor, uint spacing, bool force_gt_one)
 {
@@ -237,30 +221,15 @@ emit_point(uint2 coord_base, uint vtx_off, uint patch, uint fxp_u, uint fxp_v)
    float v = (float)fxp_v * (1.0f / (float)FXP_ONE);
    uint byte_off = vtx_off * 16u;
    uint2 a0 = nir_uadd64_32(coord_base.x, coord_base.y, byte_off);
-   uint2 a1 = nir_uadd64_32(coord_base.x, coord_base.y, byte_off + 8u);
-   nir_dma_st_pco(false, a0, as_uint(u), as_uint(v));
-   nir_dma_st_pco(false, a1, patch, 0u);
+   nir_store_global_2x32((uint4)(as_uint(u), as_uint(v), patch, 0u), a0,
+                         0xfu, ACCESS_COHERENT, 4u, 0u);
 }
 
-/* Packed index patching state in two int4 vectors:
- *   p0 = (mode, in_delta_or_inv_base, in_bad_or_corner_bad, in_repl_or_corner_repl)
- *   p1 = (out_patch_base_or_inv_end, out_delta, out_bad, out_repl)
- */
+/* One side of a strip: point k is x + y * k, but point z wraps around to w. */
 static inline int
-patch_index_value(int idx, int4 p0, int4 p1)
+side_point(int4 side, int k)
 {
-   if (p0.x == 1) {
-      if (idx >= p1.x)
-         return (idx == p1.z) ? p1.w : (idx + p1.y);
-      return (idx == p0.z) ? p0.w : (idx + p0.y);
-   }
-   if (p0.x == 2) {
-      if (idx >= p0.y)
-         return (idx == p0.z) ? p0.w : (p1.x - idx);
-      if (idx == p0.z)
-         return p0.w;
-   }
-   return idx;
+   return (k == side.z) ? side.w : (side.x + side.y * k);
 }
 
 static inline void
@@ -276,106 +245,69 @@ emit_idx(uint2 ibo_base, uint idx_off, uint vtx_base, int index)
 }
 
 static inline void
-emit_tri(uint2 ibo_base,
-         uint idx_off,
-         uint vtx_base,
-         bool swap_winding,
-         int4 p0,
-         int4 p1,
-         int i0,
-         int i1,
-         int i2)
+emit_tri(uint2 ibo_base, uint idx_off, bool swap_winding, int a, int b, int c)
 {
-   int a = patch_index_value(i0, p0, p1);
-   int b = patch_index_value(i1, p0, p1);
-   int c = patch_index_value(i2, p0, p1);
-
-   if (swap_winding) {
-      int tmp = b;
-      b = c;
-      c = tmp;
-   }
-
-   emit_idx(ibo_base, idx_off, vtx_base, a);
-   emit_idx(ibo_base, idx_off + 1u, vtx_base, b);
-   emit_idx(ibo_base, idx_off + 2u, vtx_base, c);
+   int4 tri = swap_winding ? (int4)(a, c, b, 0) : (int4)(a, b, c, 0);
+   nir_store_global_2x32(as_uint4(tri).xyz,
+                         nir_uadd64_32(ibo_base.x, ibo_base.y, idx_off * 4u),
+                         0x7u, ACCESS_COHERENT, 4u, 0u);
 }
 
 static void
 stitch_regular(uint2 ibo_base,
-               uint vtx_base,
                bool swap_winding,
-               int4 p0,
-               int4 p1,
+               int4 inside,
+               int4 outside,
                bool trapezoid,
                int diag_mode,
                uint base_idx_off,
-               int num_inside_pts,
-               int inside_pt,
-               int outside_pt)
+               int num_inside_pts)
 {
-   int num_steps = (num_inside_pts > 0 ? (num_inside_pts - 1) * 2 : 0);
-   int total_steps = num_steps + (trapezoid ? 2 : 0);
+   int num_quads = num_inside_pts - 1;
    int half_pts = num_inside_pts >> 1;
+   int first_out = trapezoid ? 1 : 0;
+   int i0 = side_point(inside, 0), o0 = side_point(outside, first_out);
+
+   if (trapezoid) {
+      emit_tri(ibo_base, base_idx_off, swap_winding, side_point(outside, 0), o0, i0);
+      base_idx_off += 3u;
+      emit_tri(ibo_base, base_idx_off + (uint)num_quads * 6u, swap_winding,
+               side_point(outside, num_quads + 1), side_point(outside, num_quads + 2),
+               side_point(inside, num_quads));
+   }
 
    #pragma clang loop unroll(disable)
-   for (int s = 0; s < total_steps; s++) {
-      int a, b, c;
-      bool inc_in = false;
-      bool inc_out = false;
-      if (trapezoid && (s == 0 || s == total_steps - 1)) {
-         a = outside_pt;
-         b = outside_pt + 1;
-         c = inside_pt;
-         inc_out = (s == 0);
-      } else {
-         int k = trapezoid ? (s - 1) : s;
-         int p = k >> 1;
-         bool second = (k & 1) != 0;
-         int i0 = inside_pt;
-         int i1 = inside_pt + 1;
-         int o0 = outside_pt;
-         int o1 = outside_pt + 1;
-         int pat;
-         if (diag_mode == 1)
-            pat = 0;
-         else if (diag_mode == 2)
-            pat = (p == half_pts - 1) ? 1 : 2;
-         else
-            pat = (p < half_pts) ? 1 : 0;
-
-         if (!second) {
-            a = (pat == 0) ? i0 : o0;
-            b = (pat == 0) ? o0 : ((pat == 1) ? i1 : o1);
-            c = (pat == 0) ? o1 : i0;
-         } else {
-            a = (pat == 1) ? o0 : i0;
-            b = o1;
-            c = i1;
-            inc_in = true;
-            inc_out = true;
-         }
-      }
-      emit_tri(ibo_base, base_idx_off, vtx_base, swap_winding, p0, p1, a, b, c);
-      base_idx_off += 3u;
-      if (inc_in)
-         inside_pt++;
-      if (inc_out)
-         outside_pt++;
+   for (int p = 0; p < num_quads; p++) {
+      int i1 = side_point(inside, p + 1);
+      int o1 = side_point(outside, first_out + p + 1);
+      int pat = (diag_mode == 2) ? ((p == half_pts - 1) ? 1 : 2)
+                                 : ((diag_mode == 0 && p < half_pts) ? 1 : 0);
+      int a = (pat == 0) ? i0 : o0;
+      int b = (pat == 0) ? o0 : ((pat == 1) ? i1 : o1);
+      int c = (pat == 0) ? o1 : i0;
+      int d = (pat == 1) ? o0 : i0;
+      uint2 addr = nir_uadd64_32(ibo_base.x, ibo_base.y, base_idx_off * 4u);
+      uint8 quad = swap_winding ? (uint8)(addr, a, c, b, d, i1, o1)
+                                : (uint8)(addr, a, b, c, d, o1, i1);
+      nir_dma_st_pco__6(quad, false);
+      base_idx_off += 6u;
+      i0 = i1;
+      o0 = o1;
    }
 }
 
+/* Walk the first half of tess_final_point_pos() and back, in steps as wide as
+ * the finer side allows. Advance each side which has a point there: the inside
+ * first, on the way back last.
+ */
 static void
 stitch_transition(uint2 ibo_base,
-                  uint vtx_base,
                   bool swap_winding,
-                  int4 p0,
-                  int4 p1,
+                  int4 inside,
+                  int4 outside,
                   uint base_idx_off,
-                  int inside_pt,
                   int inside_half_pts,
                   bool inside_odd,
-                  int outside_pt,
                   int outside_half_pts,
                   bool outside_odd)
 {
@@ -384,123 +316,33 @@ stitch_transition(uint2 ibo_base,
    if (outside_odd)
       outside_half_pts -= 1;
 
-   int i_start = min(tess_loop_start(inside_half_pts), tess_loop_start(outside_half_pts));
-   int i_end = max(tess_loop_end(inside_half_pts), tess_loop_end(outside_half_pts));
-
-   int phase = 0; /* 0=start, 1=first_half, 2=mid0, 3=mid1, 4=second_half, 5=end, 6=done */
-   int i = i_start;
-   int sub = 0;
+   int half_pts = max(inside_half_pts, outside_half_pts);
+   int step = (half_pts > 1) ? (tess_loop_start(half_pts) - 1) : 32;
+   int i0 = side_point(inside, 0), o0 = side_point(outside, 0);
 
    #pragma clang loop unroll(disable)
-   while (phase < 6) {
-      int a = 0, b = 0, c = 0;
-      bool emit = false;
-      bool inc_in = false;
-      bool inc_out = false;
-
-      if (phase == 0) {
-         if (outside_half_pts > 0) {
-            emit = true;
-            inc_out = true;
-            a = outside_pt;
-            b = outside_pt + 1;
-            c = inside_pt;
-         }
-         phase = 1;
-      } else if (phase == 1) {
-         if (i > i_end) {
-            phase = 2;
-         } else {
-            int pos = tess_final_point_pos(i);
-            if (sub == 0) {
-               if (pos < inside_half_pts) {
-                  emit = true;
-                  inc_in = true;
-                  a = inside_pt;
-                  b = outside_pt;
-                  c = inside_pt + 1;
-               }
-               sub = 1;
-            } else {
-               if (pos < outside_half_pts) {
-                  emit = true;
-                  inc_out = true;
-                  a = outside_pt;
-                  b = outside_pt + 1;
-                  c = inside_pt;
-               }
-               sub = 0;
-               i++;
-            }
-         }
-      } else if (phase == 2) {
-         if (inside_odd) {
-            emit = true;
-            inc_in = true;
-            a = inside_pt;
-            b = outside_pt;
-            c = inside_pt + 1;
-         } else if (outside_odd) {
-            emit = true;
-            inc_out = true;
-            a = inside_pt;
-            b = outside_pt;
-            c = outside_pt + 1;
-         }
-         phase = (inside_odd && outside_odd) ? 3 : 4;
-         i = i_end;
-         sub = 0;
-      } else if (phase == 3) {
-         emit = true;
-         inc_out = true;
-         a = inside_pt;
-         b = outside_pt;
-         c = outside_pt + 1;
-         phase = 4;
-      } else if (phase == 4) {
-         if (i < i_start) {
-            phase = 5;
-         } else {
-            int pos = tess_final_point_pos(i);
-            if (sub == 0) {
-               if (pos < outside_half_pts) {
-                  emit = true;
-                  inc_out = true;
-                  a = outside_pt;
-                  b = outside_pt + 1;
-                  c = inside_pt;
-               }
-               sub = 1;
-            } else {
-               if (pos < inside_half_pts) {
-                  emit = true;
-                  inc_in = true;
-                  a = inside_pt;
-                  b = outside_pt;
-                  c = inside_pt + 1;
-               }
-               sub = 0;
-               i--;
-            }
-         }
-      } else {
-         if (outside_half_pts > 0) {
-            emit = true;
-            a = outside_pt;
-            b = outside_pt + 1;
-            c = inside_pt;
-         }
-         phase = 6;
+   for (int t = 0, ki = 0, ko = 0; t <= 64; t += step) {
+      bool mid = t == 32;
+      bool back = t > 32;
+      int pos = tess_final_point_pos((back ? (64 - t) : t) + 1);
+      bool has_in = mid ? inside_odd : (pos < inside_half_pts);
+      bool has_out = mid ? outside_odd : (((t & 63) ? pos : 0) < outside_half_pts);
+      int i1 = has_in ? side_point(inside, ki + 1) : i0;
+      int o1 = has_out ? side_point(outside, ko + 1) : o0;
+      int i = back ? i0 : i1;
+      uint idx_off = base_idx_off + (uint)(ki + ko) * 3u;
+      if (has_in) {
+         emit_tri(ibo_base, idx_off + ((back && has_out) ? 3u : 0u), swap_winding,
+                  i0, back ? o1 : o0, i1);
       }
-
-      if (emit) {
-         emit_tri(ibo_base, base_idx_off, vtx_base, swap_winding, p0, p1, a, b, c);
-         base_idx_off += 3u;
-         if (inc_in)
-            inside_pt++;
-         if (inc_out)
-            outside_pt++;
+      if (has_out) {
+         emit_tri(ibo_base, idx_off + ((!back && has_in) ? 3u : 0u), swap_winding,
+                  mid ? i : o0, mid ? o0 : o1, mid ? o1 : i);
       }
+      ki += has_in;
+      ko += has_out;
+      i0 = i1;
+      o0 = o1;
    }
 }
 
@@ -632,7 +474,7 @@ tess_tri_gen(void)
       emit_point(coord_base, 1u, patch, 0u, 0u);
       emit_point(coord_base, 2u, patch, FXP_ONE, 0u);
       if (!point_mode)
-         emit_tri(ibo_base, 0u, vtx_base, swap_winding, (int4)(0), (int4)(0), 0, 1, 2);
+         emit_tri(ibo_base, 0u, swap_winding, vtx_base, vtx_base + 1u, vtx_base + 2u);
       return;
    }
 
@@ -679,8 +521,8 @@ tess_tri_gen(void)
       return;
 
    int num_rings = (n_in + 1) >> 1;
-   int inside_pt_base = inside_base_pt;
-   int outside_pt_base = 0;
+   int inside_pt_base = (int)vtx_base + inside_base_pt;
+   int outside_pt_base = (int)vtx_base;
    uint idx_off = 0u;
 
    for (int ring = 1; ring < num_rings; ring++) {
@@ -691,33 +533,18 @@ tess_tri_gen(void)
       for (int e = 0; e < 3; e++) {
          int ne = select_int4_comp(e, n_out);
          int num_tris = num_in_edge + ne - 2;
-         int4 p0 = (int4)(0);
-         int4 p1 = (int4)(0);
-         int in_base;
-         int out_base;
-
-         if (e == 2) {
-            int in_bad = num_in_edge - 1;
-            int out_patch_base = in_bad + 1;
-            p0 = (int4)(1, inside_pt_base, in_bad, edge0_in_base);
-            p1 = (int4)(out_patch_base, outside_pt_base - out_patch_base,
-                        out_patch_base + ne - 1, edge0_out_base);
-            in_base = 0;
-            out_base = out_patch_base;
-         } else {
-            in_base = inside_pt_base;
-            out_base = outside_pt_base;
-         }
+         int4 inside = (int4)(inside_pt_base, 1, e == 2 ? num_in_edge - 1 : -1, edge0_in_base);
+         int4 outside = (int4)(outside_pt_base, 1, e == 2 ? ne - 1 : -1, edge0_out_base);
 
          if (ring == 1) {
             uint4 ec = select_ctx4(e, out_c0, out_c1, out_c2, out_c2);
             bool eodd = (odd_mask >> (uint)e) & 1u;
-            stitch_transition(ibo_base, vtx_base, swap_winding, p0, p1, idx_off,
-                              in_base, ctx_num_half_points(in_ctx), in_odd,
-                              out_base, ctx_num_half_points(ec), eodd);
+            stitch_transition(ibo_base, swap_winding, inside, outside, idx_off,
+                              ctx_num_half_points(in_ctx), in_odd,
+                              ctx_num_half_points(ec), eodd);
          } else {
-            stitch_regular(ibo_base, vtx_base, swap_winding, p0, p1, true, 0,
-                           idx_off, num_in_edge, in_base, out_base);
+            stitch_regular(ibo_base, swap_winding, inside, outside, true, 0,
+                           idx_off, num_in_edge);
          }
 
          idx_off += (uint)(num_tris * 3);
@@ -728,7 +555,7 @@ tess_tri_gen(void)
    }
 
    if (in_odd) {
-      emit_tri(ibo_base, idx_off, vtx_base, swap_winding, (int4)(0), (int4)(0),
+      emit_tri(ibo_base, idx_off, swap_winding,
                outside_pt_base, outside_pt_base + 1, outside_pt_base + 2);
    }
 }
@@ -792,8 +619,8 @@ tess_quad_gen(void)
       emit_point(coord_base, 2u, patch, FXP_ONE, FXP_ONE);
       emit_point(coord_base, 3u, patch, 0u, FXP_ONE);
       if (!point_mode) {
-         emit_tri(ibo_base, 0u, vtx_base, swap_winding, (int4)(0), (int4)(0), 0, 1, 3);
-         emit_tri(ibo_base, 3u, vtx_base, swap_winding, (int4)(0), (int4)(0), 1, 2, 3);
+         emit_tri(ibo_base, 0u, swap_winding, vtx_base, vtx_base + 1u, vtx_base + 3u);
+         emit_tri(ibo_base, 3u, swap_winding, vtx_base + 1u, vtx_base + 2u, vtx_base + 3u);
       }
       return;
    }
@@ -864,8 +691,8 @@ tess_quad_gen(void)
    int deg_ring0 = (!in_odd1) ? (rows_v - 1) : -1;
    int deg_ring1 = (!in_odd0) ? (rows_u - 1) : -1;
 
-   int inside_pt_base = inside_base_pt;
-   int outside_pt_base = 0;
+   int inside_pt_base = (int)vtx_base + inside_base_pt;
+   int outside_pt_base = (int)vtx_base;
    uint idx_off = 0u;
 
    bool has_strip_u = n_in0 > n_in1 && in_odd1;
@@ -889,10 +716,8 @@ tess_quad_gen(void)
          int deg_r = parity ? deg_ring1 : deg_ring0;
          int ne = select_int4_comp(e, n_out);
          int num_tris = num_in_p + ne - 2;
-         int4 p0 = (int4)(0);
-         int4 p1 = (int4)(0);
-         int in_base;
-         int out_base;
+         int4 inside = (int4)(inside_pt_base, 1, e == 3 ? num_in_p - 1 : -1, edge0_in_base);
+         int4 outside = (int4)(outside_pt_base, 1, e == 3 ? ne - 1 : -1, edge0_out_base);
          bool sr_trap = true;
          int sr_diag = 0;
          int sr_num_in = num_in_p;
@@ -902,41 +727,14 @@ tess_quad_gen(void)
             int n_lo = has_strip_u ? n_in1 : n_in0;
             bool odd_hi = has_strip_u ? in_odd0 : in_odd1;
             int strip_quads = (((n_hi >> 1) - (n_lo >> 1)) << 1) + (!odd_hi ? 2 : 1);
-            int inv_base = outside_pt_base + strip_quads + (has_strip_u ? 2 : 1);
-            p0 = has_strip_u
-                    ? (int4)(2, inv_base, inv_base, outside_pt_base)
-                    : (int4)(2, inv_base, -1, -1);
-            p1 = (int4)(inv_base + inv_base + strip_quads, 0, 0, 0);
+            inside = (int4)(outside_pt_base + 2 * strip_quads + (has_strip_u ? 2 : 1), -1,
+                            has_strip_u ? 0 : -1, outside_pt_base);
+            outside.x += has_strip_u ? 1 : 0;
             sr_trap = false;
             sr_diag = (!has_strip_u && in_odd1) ? 2 : 1;
             sr_num_in = strip_quads + 1;
-            in_base = inv_base;
-            out_base = outside_pt_base + (has_strip_u ? 1 : 0);
-         } else if (e == 3) {
-            if (ring == deg_r) {
-               int inv_base = inside_pt_base + 1;
-               p0 = (int4)(2, inv_base, outside_pt_base + ne - 1, edge0_out_base);
-               p1 = (int4)((inv_base << 1) - 1, 0, 0, 0);
-               in_base = inv_base;
-               out_base = outside_pt_base;
-            } else {
-               int in_bad = num_in_p - 1;
-               int out_patch_base = in_bad + 1;
-               p0 = (int4)(1, inside_pt_base, in_bad, edge0_in_base);
-               p1 = (int4)(out_patch_base, outside_pt_base - out_patch_base,
-                           out_patch_base + ne - 1, edge0_out_base);
-               in_base = 0;
-               out_base = out_patch_base;
-            }
-         } else if (e == 2 && ring == deg_r) {
-            int inv_base = inside_pt_base;
-            p0 = (int4)(2, inv_base, -1, -1);
-            p1 = (int4)(inv_base << 1, 0, 0, 0);
-            in_base = inv_base;
-            out_base = outside_pt_base;
-         } else {
-            in_base = inside_pt_base;
-            out_base = outside_pt_base;
+         } else if (e >= 2 && ring == deg_r) {
+            inside.yz = (int2)(-1, -1); /* back along a single row of points */
          }
 
          if (!is_strip && ring == 1) {
@@ -944,12 +742,12 @@ tess_quad_gen(void)
             bool eodd = (odd_mask >> (uint)e) & 1u;
             uint4 ic = parity ? in_c1 : in_c0;
             bool iodd = parity ? in_odd1 : in_odd0;
-            stitch_transition(ibo_base, vtx_base, swap_winding, p0, p1, idx_off,
-                              in_base, ctx_num_half_points(ic), iodd,
-                              out_base, ctx_num_half_points(ec), eodd);
+            stitch_transition(ibo_base, swap_winding, inside, outside, idx_off,
+                              ctx_num_half_points(ic), iodd,
+                              ctx_num_half_points(ec), eodd);
          } else {
-            stitch_regular(ibo_base, vtx_base, swap_winding, p0, p1, sr_trap, sr_diag,
-                           idx_off, sr_num_in, in_base, out_base);
+            stitch_regular(ibo_base, swap_winding, inside, outside, sr_trap, sr_diag,
+                           idx_off, sr_num_in);
          }
 
          if (!is_strip) {

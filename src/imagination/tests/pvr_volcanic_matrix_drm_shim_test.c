@@ -4054,12 +4054,13 @@ test_fbcdc_cpu_transfer_staging(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    LOAD_DEV(vkQueueWaitIdle);
 
    const uint32_t w = 64U, h = 64U;
+   /* There is no GPU copy between B10G11R11 FBCDC and other formats. */
    VkImage fb_img = VK_NULL_HANDLE, lin_r32 = VK_NULL_HANDLE;
    VkDeviceMemory fb_mem = VK_NULL_HANDLE, lin_mem = VK_NULL_HANDLE;
    assert(p_vkCreateImage(device, &(VkImageCreateInfo){
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,
-      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .format = VK_FORMAT_B10G11R11_UFLOAT_PACK32,
       .extent = { w, h, 1U },
       .mipLevels = 1U,
       .arrayLayers = 1U,
@@ -4138,7 +4139,7 @@ test_fbcdc_cpu_transfer_staging(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    g_spy.forbid_map_bo = pvr_fb->vma->bo;
    g_spy.forbid_map_hits = 0U;
 
-   /* 1. fbcdc_src: RGBA8_UNORM FBCDC -> R32_UINT linear (must run i2b, no raw map). */
+   /* 1. fbcdc_src: B10G11R11 FBCDC -> R32_UINT linear (must run i2b, no raw map). */
    uint32_t cs0 = g_spy.compute_submits;
    uint32_t rs0 = g_spy.render_submits;
    assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
@@ -4158,7 +4159,7 @@ test_fbcdc_cpu_transfer_staging(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    assert(g_spy.compute_submits > cs0);
    assert(g_spy.render_submits == rs0);
 
-   /* 2. fbcdc_dst: R32_UINT linear -> RGBA8_UNORM FBCDC (must run i2b + b2i + fbsc_inval, no raw map). */
+   /* 2. fbcdc_dst: R32_UINT linear -> B10G11R11 FBCDC (must run i2b + b2i + fbsc_inval, no raw map). */
    uint32_t cs1 = g_spy.compute_submits;
    uint32_t rs1 = g_spy.render_submits;
    uint32_t inv1 = g_spy.fbsc_invalidates;
@@ -4180,7 +4181,7 @@ test_fbcdc_cpu_transfer_staging(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    assert(g_spy.render_submits > rs1);
    assert(g_spy.fbsc_invalidates > inv1);
 
-   /* 3. fbcdc self-copy: RGBA8_UNORM FBCDC -> itself (2x i2b + 1x b2i + fbsc_inval, no raw map). */
+   /* 3. fbcdc self-copy: B10G11R11 FBCDC -> itself (2x i2b + 1x b2i + fbsc_inval, no raw map). */
    uint32_t cs2 = g_spy.compute_submits;
    uint32_t rs2 = g_spy.render_submits;
    uint32_t inv2 = g_spy.fbsc_invalidates;

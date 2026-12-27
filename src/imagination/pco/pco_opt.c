@@ -50,6 +50,9 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
                                      struct pco_opt_ctx *ctx)
 {
    bool progress = false;
+   const bool volcanic =
+      shader->ctx && shader->ctx->dev_info &&
+      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
 
    util_dynarray_init(&ctx->mods, ctx->mem_ctx);
 
@@ -59,8 +62,13 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
     */
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func_safe (mod, func) {
+         /* Volcanic FOP.FADD/FMUL/FMAD have no hardware .flr input modifier,
+          * whereas FOP.FMOV natively computes src2.flr. Keep PCO_OP_FFLR
+          * intact on Volcanic so it lowers to a single FOP.FMOV instead of
+          * Rogue's fadd(flr(x), -0.0) pair or duplicated per-use floors.
+          */
          if (mod->op != PCO_OP_FNEG && mod->op != PCO_OP_FABS &&
-             mod->op != PCO_OP_FFLR)
+             (volcanic || mod->op != PCO_OP_FFLR))
             continue;
 
          pco_foreach_instr_in_func_from (instr, mod) {
@@ -324,15 +332,58 @@ static bool volcanic_alu_accepts_imm(const pco_instr *alu, unsigned src,
    case PCO_OP_FMUL:
       return src < 2;
    case PCO_OP_FMAD:
-      return src < 3;
+      return src < 3 &&
+             (!for_movi32 ||
+              ((pco_instr_get_f16_srcs(alu) >> (2U * src)) & 3U) == 0U);
    case PCO_OP_MIN:
    case PCO_OP_MAX:
    case PCO_OP_BCMP:
    case PCO_OP_SCMP:
       return for_movi32 && src < 2;
+   case PCO_OP_PSEL:
+      return for_movi32 && (src == 1 || src == 2);
+   case PCO_OP_SHIFT:
+      return for_movi32 && src == 1 &&
+             pco_instr_get_shiftop(alu) == PCO_SHIFTOP_LSL;
+   case PCO_OP_ADD64_32:
+      return for_movi32 && src == 2;
    default:
       return false;
    }
+}
+
+static bool volcanic_is_f32_alu_src(const pco_instr *alu, unsigned src)
+{
+   return (alu->op == PCO_OP_FADD || alu->op == PCO_OP_FMUL ||
+           alu->op == PCO_OP_SCMP ||
+           (alu->op == PCO_OP_BCMP &&
+            pco_instr_get_tst_type_main(alu) == PCO_TST_TYPE_MAIN_F32))
+             ? src < 2
+             : (alu->op == PCO_OP_FMAD && src < 3 &&
+                ((pco_instr_get_f16_srcs(alu) >> (2U * src)) & 3U) == 0U);
+}
+
+static bool volcanic_fold_f32_imm(pco_ref ref, uint32_t *imm)
+{
+   if (ref.flr || ref.oneminus || ref.clamp || ref.elem)
+      return false;
+   if (ref.abs)
+      *imm &= 0x7fffffffU;
+   if (ref.neg)
+      *imm ^= 0x80000000U;
+   return true;
+}
+
+static bool volcanic_fop_imm_is_free_sc(const pco_instr *alu, unsigned src,
+                                        uint32_t imm, bool sc_f16)
+{
+   if (!volcanic_is_f32_alu_src(alu, src))
+      return false;
+   const bool allow_neg =
+      !((alu->op == PCO_OP_FMUL || alu->op == PCO_OP_FMAD) && src == 1U &&
+        (alu->src[0].abs || alu->src[0].flr ||
+         (alu->op == PCO_OP_FMAD && (pco_instr_get_f16_srcs(alu) & 3U) == 3U)));
+   return pco_volcanic_sc_lookup_fop(imm, allow_neg, sc_f16, NULL, NULL, NULL);
 }
 
 struct pco_const_pool_tracker {
@@ -465,7 +516,9 @@ static bool fold_volcanic_alu_move(struct pco_use *uses,
    unsigned src = use->psrc - alu->src;
    if (!volcanic_alu_accepts_imm(alu, src, move->op == PCO_OP_MOVI32))
       return false;
-   if (!compute &&
+   if (compute && (alu->op == PCO_OP_PSEL || alu->op == PCO_OP_SHIFT))
+      return false;
+   if (!compute && move->op == PCO_OP_MBYP &&
        (alu->op == PCO_OP_FADD || alu->op == PCO_OP_FMUL ||
         alu->op == PCO_OP_FMAD || alu->op == PCO_OP_MIN ||
         alu->op == PCO_OP_MAX || alu->op == PCO_OP_BCMP ||
@@ -477,12 +530,38 @@ static bool fold_volcanic_alu_move(struct pco_use *uses,
        (pco_instr_has_rpt(alu) && pco_instr_get_rpt(alu) > 1) ||
        (pco_instr_has_olchk(alu) && pco_instr_get_olchk(alu)))
       return false;
-   if ((alu->op == PCO_OP_MIN || alu->op == PCO_OP_MAX ||
-        alu->op == PCO_OP_BCMP || alu->op == PCO_OP_SCMP) &&
-       pco_ref_has_mods_set(*use->psrc))
-      return false;
 
    pco_ref from = move->src[0];
+   bool clear_sign_mods = false;
+   if (move->op == PCO_OP_MOVI32) {
+      uint32_t imm = pco_ref_get_imm(from);
+      const bool f32_src = volcanic_is_f32_alu_src(alu, src) ||
+         ((alu->op == PCO_OP_MIN || alu->op == PCO_OP_MAX) &&
+          pco_instr_get_tst_type_main(alu) == PCO_TST_TYPE_MAIN_F32);
+      if (f32_src && (use->psrc->abs || use->psrc->neg) &&
+          volcanic_fold_f32_imm(*use->psrc, &imm)) {
+         from = pco_ref_imm32(imm);
+         clear_sign_mods = true;
+      }
+      if ((alu->op == PCO_OP_PSEL || alu->op == PCO_OP_SHIFT ||
+           alu->op == PCO_OP_ADD64_32) &&
+          pco_ref_has_mods_set(*use->psrc))
+         return false;
+      if (alu->op == PCO_OP_SHIFT && (imm >= 32U || imm == 24U))
+         return false;
+      if (!compute && alu->op != PCO_OP_IADD32 && alu->op != PCO_OP_IMUL32 &&
+          alu->op != PCO_OP_IMADD32 && alu->op != PCO_OP_LOGICAL &&
+          !(alu->op == PCO_OP_ADD64_32 && pco_volcanic_sc_lookup(imm) >= 0) &&
+          !pco_volcanic_direct_limm_enabled() &&
+          !volcanic_fop_imm_is_free_sc(alu, src, imm,
+                                       pco_volcanic_sc_f16_enabled()))
+         return false;
+   }
+   if ((alu->op == PCO_OP_MIN || alu->op == PCO_OP_MAX ||
+        alu->op == PCO_OP_BCMP || alu->op == PCO_OP_SCMP) &&
+       !clear_sign_mods && pco_ref_has_mods_set(*use->psrc))
+      return false;
+
    if (move->op == PCO_OP_MBYP) {
       const pco_data *data = &shader->data;
       pco_range push = data->common.push_consts.range;
@@ -513,6 +592,10 @@ static bool fold_volcanic_alu_move(struct pco_use *uses,
    use->psrc->type = from.type;
    use->psrc->reg_class = from.reg_class;
    use->psrc->val = from.val;
+   if (clear_sign_mods) {
+      use->psrc->abs = false;
+      use->psrc->neg = false;
+   }
    pco_instr_delete(move);
    return true;
 }
@@ -676,6 +759,10 @@ static inline bool can_fwd_prop_src(const pco_instr *to_instr,
    /* See if the modifiers can be propagated. */
    unsigned to_src_index = to - to_instr->src;
    if (pco_ref_has_mods_set(*from)) {
+      /* Integer tests would apply the float modifiers as integer ones. */
+      if (pco_instr_has_tst_type_main(to_instr) &&
+          pco_instr_get_tst_type_main(to_instr) != PCO_TST_TYPE_MAIN_F32)
+         return false;
       /* On FOP.FMAD with F16X2 sources, src0_neg negates only .lo while
        * src0_abs applies to both lanes; never fold F32 modifiers into them.
        */
@@ -732,10 +819,8 @@ static inline bool try_fwd_prop_instr(pco_instr **writes,
       if (!parent_instr)
          continue;
 
-      if (pool->active && parent_instr->op == PCO_OP_MOVI32 &&
+      if (parent_instr->op == PCO_OP_MOVI32 &&
           pco_ref_get_bits(*psrc) == 32 && pco_ref_get_chans(*psrc) == 1 &&
-          !pco_ref_has_mods_set(*psrc) &&
-          volcanic_alu_accepts_imm(instr, psrc - instr->src, true) &&
           (!pco_instr_has_rpt(parent_instr) ||
            pco_instr_get_rpt(parent_instr) == 1) &&
           (!pco_instr_has_exec_cnd(parent_instr) ||
@@ -748,8 +833,23 @@ static inline bool try_fwd_prop_instr(pco_instr **writes,
           (!pco_instr_has_exec_cnd(instr) ||
            pco_instr_get_exec_cnd(instr) == PCO_EXEC_CND_E1_ZX) &&
           (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr))) {
+         const unsigned src_idx = psrc - instr->src;
          uint32_t imm = pco_ref_get_imm(parent_instr->src[0]);
-         if (pco_const_pool_track_imm(pool, imm, true)) {
+         if (pool->active && !pco_ref_has_mods_set(*psrc) &&
+             instr->op != PCO_OP_PSEL && instr->op != PCO_OP_SHIFT &&
+             volcanic_alu_accepts_imm(instr, src_idx, true) &&
+             pco_const_pool_track_imm(pool, imm, true)) {
+            *psrc = pco_ref_imm32(imm);
+            progress = true;
+            continue;
+         }
+         const pco_ctx *ctx = instr->parent_func->parent_shader->ctx;
+         if (!pool->active && ctx && ctx->dev_info &&
+             ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+             volcanic_is_f32_alu_src(instr, src_idx) &&
+             volcanic_fold_f32_imm(*psrc, &imm) &&
+             volcanic_fop_imm_is_free_sc(instr, src_idx, imm,
+                                         pco_volcanic_sc_f16_enabled())) {
             *psrc = pco_ref_imm32(imm);
             progress = true;
             continue;
@@ -901,6 +1001,7 @@ static bool volcanic_op_allows_direct_vreg_dest(enum pco_op op)
    case PCO_OP_FADD:
    case PCO_OP_FMUL:
    case PCO_OP_FMAD:
+   case PCO_OP_FFLR:
    case PCO_OP_FADD_HALF:
    case PCO_OP_IADD32:
    case PCO_OP_IMUL32:

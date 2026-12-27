@@ -36,11 +36,111 @@
 #define PVR_VOLCANIC_MAX_VERTEX_BINDINGS 16U
 #define PVR_VOLCANIC_MAX_VERTEX_ATTRIBS 32U
 #define PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS 8U
+/* Bindings at or above this index fail closed to used+writable. */
+#define PVR_VOLCANIC_STORAGE_BINDING_BITS 64U
 /* Limit of the shared registers used by one vertex or fragment shader. */
 #define PVR_VOLCANIC_MAX_STAGE_SHAREDS 512U
 #define PVR_VOLCANIC_RESOLVE_DEPTH PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS
 #define PVR_VOLCANIC_RESOLVE_STENCIL (PVR_VOLCANIC_RESOLVE_DEPTH + 1U)
 #define PVR_VOLCANIC_MAX_GPL_VARYINGS 32U
+#define PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES 16U
+
+struct pvr_volcanic_frag_write_set {
+   bool unknown;
+   uint8_t count;
+   uint64_t addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+};
+
+static inline uint64_t
+pvr_volcanic_frag_addr_bits(uint64_t addr)
+{
+   return addr & (((UINT64_C(1) << 45) - 1U) | (UINT64_C(1) << 47));
+}
+
+static inline void
+pvr_volcanic_frag_range_add_bounds(
+   bool *unknown,
+   uint8_t *count,
+   uint64_t addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES],
+   uint64_t ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES],
+   uint64_t start,
+   uint64_t end)
+{
+   if (*unknown)
+      return;
+   if (!start || end <= start) {
+      *unknown = true;
+      return;
+   }
+   for (uint8_t i = 0U; i < *count; i++) {
+      if (addrs[i] == start) {
+         if (end > ends[i])
+            ends[i] = end;
+         return;
+      }
+   }
+   if (*count >= PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES) {
+      *unknown = true;
+      return;
+   }
+   const uint8_t idx = (*count)++;
+   addrs[idx] = start;
+   ends[idx] = end;
+}
+
+static inline void
+pvr_volcanic_frag_range_add(
+   bool *unknown,
+   uint8_t *count,
+   uint64_t addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES],
+   uint64_t ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES],
+   uint64_t start,
+   uint64_t size)
+{
+   if (*unknown)
+      return;
+   start = pvr_volcanic_frag_addr_bits(start);
+   if (!start || !size || size > UINT64_MAX - start) {
+      *unknown = true;
+      return;
+   }
+   pvr_volcanic_frag_range_add_bounds(unknown, count, addrs, ends,
+                                      start, start + size);
+}
+
+static inline void
+pvr_volcanic_frag_write_set_clear(struct pvr_volcanic_frag_write_set *set)
+{
+   set->unknown = false;
+   set->count = 0U;
+}
+
+static inline void
+pvr_volcanic_frag_write_set_add_bounds(struct pvr_volcanic_frag_write_set *set,
+                                       uint64_t start,
+                                       uint64_t end)
+{
+   pvr_volcanic_frag_range_add_bounds(&set->unknown, &set->count,
+                                      set->addrs, set->ends, start, end);
+}
+
+static inline bool
+pvr_volcanic_frag_ranges_overlap(uint8_t a_count,
+                                 const uint64_t *a_addrs,
+                                 const uint64_t *a_ends,
+                                 uint8_t b_count,
+                                 const uint64_t *b_addrs,
+                                 const uint64_t *b_ends)
+{
+   for (uint8_t i = 0U; i < a_count; i++) {
+      for (uint8_t j = 0U; j < b_count; j++) {
+         if (a_addrs[i] < b_ends[j] && b_addrs[j] < a_ends[i])
+            return true;
+      }
+   }
+   return false;
+}
 
 struct pvr_volcanic_gpl_vs_input {
    bool used;
@@ -101,6 +201,15 @@ struct pvr_volcanic_render_ctx {
    struct pvr_bo *frag_flush_eot_pds_bo;
    uint64_t frag_flush_rdesc_va;
    uint32_t frag_flush_eot_pds_data_off;
+   /* Cross-CB pending fragment write ranges for submit-time VS hazard check. */
+   struct pvr_volcanic_frag_write_set pending_frag_writes;
+   /* Sync covering all work before the current internal graphics run, used by
+    * independent app compute jobs to overlap in-flight fragment passes when
+    * volcanic_compute_sync is NULL.
+    */
+   struct vk_sync *pre_gfx_compute_sync;
+   bool pre_gfx_compute_valid;
+   uint64_t pre_gfx_compute_min_seq;
 };
 
 struct pvr_volcanic_transfer_ctx {
@@ -154,6 +263,13 @@ struct pvr_volcanic_pipeline {
 
          uint32_t desc_set_used_mask;
          uint32_t desc_set_in_memory_mask;
+         /* Per-binding STORAGE_IMAGE use. Bit b of used[s] is set when the
+          * shader accesses binding b of set s. writable is the subset that
+          * may store or use atomics. unknown means fail closed.
+          */
+         uint64_t storage_image_used[PVR_MAX_DESCRIPTOR_SETS];
+         uint64_t storage_image_writable[PVR_MAX_DESCRIPTOR_SETS];
+         bool storage_image_unknown;
          pco_range desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
          pco_range dynamic_desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
          pco_range scratch_info;
@@ -321,6 +437,8 @@ struct pvr_volcanic_pipeline {
          bool vs_reads_global_mem;
          /* The vertex shader uses descriptors other than uniform buffers. */
          bool vs_uses_non_ubo_desc;
+         /* Per-set VS non-UBO binding bits. Bit 63 also marks unknown usage. */
+         uint64_t vs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
          uint8_t fs_color_write_mask;
 
          /* Per-set FS shared-register descriptor ranges (from
@@ -341,6 +459,10 @@ struct pvr_volcanic_pipeline {
          uint32_t vs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t vs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t vs_desc_set_dyn_sh_count[PVR_MAX_DESCRIPTOR_SETS];
+         uint64_t storage_image_used[PVR_MAX_DESCRIPTOR_SETS];
+         uint64_t storage_image_writable[PVR_MAX_DESCRIPTOR_SETS];
+         bool storage_image_unknown;
+         bool storage_image_scanned;
          /* Per-stage push-constant shared-register range. */
          uint32_t fs_push_const_start;
          uint32_t fs_push_const_count;
@@ -485,9 +607,16 @@ struct pvr_volcanic_pipeline {
          uint8_t *lto_fs_nir_blob;
          size_t lto_fs_nir_size;
          bool lto_fs_robust;
+
+         /* Lazy clamped-FS variant for dynamic DEPTH_CLAMP_ENABLE pipelines. */
+         struct pvr_volcanic_clamp_state *clamp_state;
       } graphics;
    };
 };
+
+struct pvr_volcanic_pipeline *
+pvr_volcanic_get_clamp_pipeline(struct pvr_device *device,
+                                const struct pvr_volcanic_pipeline *pipe);
 
 /* The first four viewport words reconstruct FragCoord.xy. Clamped shaders
  * also consume the ordered depth bounds. DOUTI must apply any raster bias
@@ -524,12 +653,73 @@ struct pvr_volcanic_render_pass_attachment {
    bool is_depth_stencil;
 };
 
+#define PVR_VOLCANIC_DEFER_ATT_STAGES \
+   (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
+
+#define PVR_VOLCANIC_DEFER_ATT_ACCESS \
+   (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | \
+    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+
+static inline bool
+pvr_volcanic_deferred_render_scope_ok(VkPipelineStageFlags2 src_stages,
+                                      VkAccessFlags2 src_access,
+                                      VkPipelineStageFlags2 dst_stages,
+                                      VkAccessFlags2 dst_access)
+{
+   return !(src_stages & ~(PVR_VOLCANIC_DEFER_ATT_STAGES |
+                           VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)) &&
+          !(dst_stages & ~(PVR_VOLCANIC_DEFER_ATT_STAGES |
+                           VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)) &&
+          !(src_access & ~PVR_VOLCANIC_DEFER_ATT_ACCESS) &&
+          !(dst_access & ~PVR_VOLCANIC_DEFER_ATT_ACCESS);
+}
+
+static inline bool
+pvr_volcanic_color_layout_is_compatible(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_GENERAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+pvr_volcanic_ds_att_layout_is_compatible(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_GENERAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
 struct pvr_volcanic_subpass {
    uint32_t view_mask;
    uint32_t color_attachment_count;
    uint32_t color_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   VkImageLayout color_layouts[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t resolve_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t depth_stencil_attachment;
+   VkImageLayout ds_layout;
    uint32_t ds_resolve_attachment;
    VkImageAspectFlags ds_resolve_aspects;
    VkResolveModeFlagBits depth_mode, stencil_mode;
@@ -548,8 +738,33 @@ struct pvr_volcanic_render_pass {
    bool has_dependencies;
    bool has_clear_load_op;
    bool has_load_load_op;
+   bool has_unabsorbable_ext_before;
+   bool has_unabsorbable_ext_after;
+   bool can_defer_end;
    bool geom_wait_frag;
    bool external_geom_wait_frag;
+   /* Like external_geom_wait_frag, but only for draws that may access memory
+    * through descriptors or pointers before rasterization.
+    */
+   bool external_geom_hazard_check;
+   /* A dependency that doesn't name fragment work itself, but may continue one
+    * that does with accesses that aren't checked per draw.
+    */
+   bool geom_chain_dep;
+   /* PVR_VOLCANIC_LANE_* that external dependencies make wait, before and
+    * after the render pass.
+    */
+   uint8_t lanes_before;
+   uint8_t lanes_after;
+   /* Opt-in draw attribution stage/access masks for external deps. */
+   uint64_t da_before_src_stage;
+   uint64_t da_before_dst_stage;
+   uint64_t da_before_src_access;
+   uint64_t da_before_dst_access;
+   uint64_t da_after_src_stage;
+   uint64_t da_after_dst_stage;
+   uint64_t da_after_src_access;
+   uint64_t da_after_dst_access;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_render_pass,
@@ -647,11 +862,118 @@ pvr_volcanic_barrier_src_includes_frag(VkPipelineStageFlags2 src_stages)
        src_stages == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
       return false;
 
+   /* GPU image clears, blits, resolves, and 3D FBCDC copies execute as 3D
+    * fragment passes, so transfer source stages must also order subsequent
+    * geometry and pre-pass stages after fragment completion.
+    */
    const VkPipelineStageFlags2 expanded = vk_expand_src_stage_flags2(src_stages);
    return (expanded & (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)) != 0ULL;
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                       VK_PIPELINE_STAGE_2_COPY_BIT |
+                       VK_PIPELINE_STAGE_2_BLIT_BIT |
+                       VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+                       VK_PIPELINE_STAGE_2_CLEAR_BIT)) != 0ULL;
+}
+
+/* Whether draws can be checked one by one for accesses that a dependency from
+ * fragment work covers. The accesses matter here, not the stages: a dependency
+ * only makes memory visible to the accesses it names, and all shader accesses
+ * except uniform buffer reads are known per pipeline. Attachments are only
+ * accessed by fragment work. Compute and transfer work gets its own
+ * sub-command, before which a pending check turns into a wait.
+ *
+ * Fail closed on vertex, index, indirect, uniform, transform feedback and
+ * generic memory accesses, and if there are none, as the dependency may be
+ * part of a chain.
+ */
+static inline bool
+pvr_volcanic_access_allows_geom_hazard_check(VkAccessFlags2 dst_access)
+{
+   const VkAccessFlags2 allowed = PVR_VOLCANIC_ATTACHMENT_ONLY_ACCESS |
+                                  VK_ACCESS_2_TRANSFER_READ_BIT |
+                                  VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                                  VK_ACCESS_2_SHADER_READ_BIT |
+                                  VK_ACCESS_2_SHADER_WRITE_BIT |
+                                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                                  VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+   return dst_access != 0ULL && (dst_access & ~allowed) == 0ULL;
+}
+
+/* How geometry depends on earlier fragments because of a dependency:
+ * only if it continues one that is still checked per draw,
+ */
+#define PVR_VOLCANIC_GEOM_DEP_CHAIN BITFIELD_BIT(0)
+/* only for draws that may access memory in their shaders, */
+#define PVR_VOLCANIC_GEOM_DEP_CHECK BITFIELD_BIT(1)
+/* or always. */
+#define PVR_VOLCANIC_GEOM_DEP_WAIT BITFIELD_BIT(2)
+
+static inline uint8_t
+pvr_volcanic_geom_dependency(VkPipelineStageFlags2 src_stages,
+                             VkPipelineStageFlags2 dst_stages,
+                             VkAccessFlags2 dst_access)
+{
+   if (dst_stages == VK_PIPELINE_STAGE_2_NONE ||
+       pvr_volcanic_stages_are_frag_only(dst_stages))
+      return 0U;
+
+   const bool check = pvr_volcanic_access_allows_geom_hazard_check(dst_access);
+   if (pvr_volcanic_barrier_src_includes_frag(src_stages))
+      return check ? PVR_VOLCANIC_GEOM_DEP_CHECK : PVR_VOLCANIC_GEOM_DEP_WAIT;
+
+   /* E.g. fragment to compute, then compute to indirect draw. The per-draw
+    * check for the first doesn't know about the arguments.
+    */
+   if (check || src_stages == VK_PIPELINE_STAGE_2_NONE ||
+       src_stages == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)
+      return 0U;
+   return PVR_VOLCANIC_GEOM_DEP_CHAIN;
+}
+
+/* Jobs of the same lane always run in order. Application dispatches and
+ * graphics only wait for each other if a dependency asks for it.
+ */
+#define PVR_VOLCANIC_LANE_GFX BITFIELD_BIT(0)
+#define PVR_VOLCANIC_LANE_COMPUTE BITFIELD_BIT(1)
+#define PVR_VOLCANIC_LANE_ALL BITFIELD_MASK(2)
+
+/* Lanes with work in these stages, or all if that isn't certain. Indirect
+ * dispatches fail closed out of the async app-compute lane, so DRAW_INDIRECT
+ * and ALL_GRAPHICS only apply to the graphics lane.
+ */
+static inline uint8_t
+pvr_volcanic_stage_lanes(VkPipelineStageFlags2 stages)
+{
+   const VkPipelineStageFlags2 gfx =
+      PVR_VOLCANIC_ALL_GRAPHICS_STAGES &
+      ~VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+
+   if (stages == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+      return PVR_VOLCANIC_LANE_COMPUTE;
+   if (stages && !(stages & ~gfx))
+      return PVR_VOLCANIC_LANE_GFX;
+   return PVR_VOLCANIC_LANE_ALL;
+}
+
+/* Lanes that have to wait for the other one because of a dependency. */
+static inline uint8_t
+pvr_volcanic_dependency_lanes(VkPipelineStageFlags2 src_stages,
+                              VkPipelineStageFlags2 dst_stages)
+{
+   if (src_stages == VK_PIPELINE_STAGE_2_NONE ||
+       src_stages == VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT ||
+       dst_stages == VK_PIPELINE_STAGE_2_NONE ||
+       dst_stages == VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)
+      return 0U;
+
+   const uint8_t src = pvr_volcanic_stage_lanes(src_stages);
+   const uint8_t dst = pvr_volcanic_stage_lanes(dst_stages);
+
+   return src == PVR_VOLCANIC_LANE_ALL ? dst : dst & ~src;
 }
 
 static inline enum pvr_volcanic_cdm_bisect_mode
@@ -1062,7 +1384,14 @@ struct pvr_volcanic_sub_cmd {
    uint32_t dispatch_count;
    uint32_t draw_count;
    uint32_t num_shared_regs;
+   /* Set by API barriers, shaders with barriers and transfer dispatches. */
    bool uses_barrier;
+   /* Set by API barriers only, unlike barriers within a workgroup. */
+   bool has_api_barrier;
+   /* Number of dispatches before the first API barrier. */
+   uint32_t barrier_dispatch_count;
+   /* PVR_VOLCANIC_LANE_* that wait for all work before this sub-command. */
+   uint8_t wait_lanes;
    bool copy_to_copy_barrier;
    /* A barrier made shader writes visible to copies. Only a dispatch that
     * uses nothing but buffers may still join the job.
@@ -1076,8 +1405,9 @@ struct pvr_volcanic_sub_cmd {
    bool barrier_pending;
    bool has_compute_dispatch;
    bool has_transfer_dispatch;
+   bool has_internal_transfer_dispatch;
    bool uses_texels;
-   bool copied_to_storage_image;
+   bool copied_to_shader_image;
    /* Debug modes of the GPU 3D copy: wait for the queue on the CPU. */
    bool wait_idle_before;
    bool wait_idle_after;
@@ -1101,6 +1431,7 @@ struct pvr_volcanic_sub_cmd {
    bool has_mid_rp_barrier;
    bool serial_indirect;
    bool spec_tess_hw_ind;
+   bool spec_tess_pass_abort_guarded;
    uint8_t spec_load_replay_mode;
    uint8_t spec_stencil_write_mask;
    uint8_t spec_stencil_read_mask;
@@ -1111,6 +1442,16 @@ struct pvr_volcanic_sub_cmd {
    uint32_t prof_frag_hash[2];
    uint32_t prof_origins;
    bool prof_tess;
+
+   /* Opt-in host-side draw/dispatch/barrier attribution (only set when enabled). */
+   uint32_t da_sub_id;
+   uint8_t da_kick_reason;
+   bool da_has_shader_barrier;
+   uint32_t da_wait_reasons;
+   uint64_t da_wait_src_stage;
+   uint64_t da_wait_dst_stage;
+   uint64_t da_wait_src_access;
+   uint64_t da_wait_dst_access;
 
    /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
    enum pvr_event_type event_type;
@@ -1126,6 +1467,7 @@ struct pvr_volcanic_sub_cmd {
    const void *dce_handle_map;
    pvr_dev_addr_t dce_resident_desc_addr;
    const void *dce_resident_desc_map;
+   pvr_dev_addr_t dce_abort_handle_addr;
    uint32_t dce_handle_count;
    uint32_t ppp_state_count;
    uint32_t fb_width;
@@ -1142,6 +1484,8 @@ struct pvr_volcanic_sub_cmd {
    uint16_t draw_bbox_min_y;
    uint16_t draw_bbox_max_x;
    uint16_t draw_bbox_max_y;
+   uint16_t load_tile_clip_align_x;
+   uint16_t load_tile_clip_align_y;
    VkFormat color_formats[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t pout_dwords;
    uint32_t max_fs_shared_dwords;
@@ -1175,14 +1519,24 @@ struct pvr_volcanic_sub_cmd {
    uint64_t pr_zls_words[3];
    pvr_dev_addr_t zls_ds_addr;
    uint32_t zls_array_pitch;
+   pvr_dev_addr_t sls_ds_addr;
+   uint32_t sls_array_pitch;
    pvr_dev_addr_t isp_zload_store_base;
    pvr_dev_addr_t isp_stencil_load_store_base;
    uint32_t zls_stride;
    uint32_t sls_stride;
    bool disable_pixel_merging;
    bool geom_wait_frag;
+   bool geom_wait_frag_defer_to_queue;
    bool check_geom_hazard;
    bool is_gs_pre_compute;
+   bool has_indirect_dispatch;
+   bool has_app_indirect_draw;
+   bool frag_writes_recorded;
+   bool frag_writes_unknown;
+   uint8_t frag_writes_count;
+   bool vs_read_unknown;
+   uint8_t vs_read_count;
    uint32_t clear_value_count;
    VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t isp_ctl;
@@ -1258,7 +1612,17 @@ struct pvr_volcanic_sub_cmd {
    /* Pre-pass compute sub-command for compute-lowered GS draws in this pass. */
    struct pvr_volcanic_sub_cmd *gs_pre_compute_sub_cmd;
    struct util_dynarray gs_compact_ops;
+   struct util_dynarray tess_batch_ops;
+   /* Copy between this FBCDC image and its storage shadow, or 0. Skipped if, when
+    * the command buffer is submitted, the image is gone or never had a storage
+    * descriptor: then no shader can store to it.
+    */
+   uint32_t fbcdc_storage_id;
+   bool fbcdc_storage_skip;
+   bool has_fused_fbcdc_recompress;
+   uint32_t global_shmem_active_stride;
    bool gs_prev_may_alias_mem;
+   bool cdm_batch_independent;
 
    /* Cold scratch arrays kept at the end so alloc_sub_cmd() only zeroes the
     * prefix below. Every array here is guarded by its length or valid flag.
@@ -1268,6 +1632,10 @@ struct pvr_volcanic_sub_cmd {
    uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
    uint64_t last_sc_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
    uint64_t last_vp_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
+   uint64_t frag_writes_addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t frag_writes_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t vs_read_addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t vs_read_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
 };
 
 struct pvr_volcanic_vertex_binding_state {
@@ -1603,6 +1971,50 @@ struct pvr_volcanic_eot_cache {
    uint32_t pds_data_offset;
 };
 
+/* A dynamic rendering attachment, by value. It is only compared, never used. */
+struct pvr_volcanic_dyn_render_att {
+   VkImageView view;
+   const struct vk_image *image;
+   VkFormat format;
+   VkImageLayout layout;
+   VkImageAspectFlags aspects;
+   uint32_t base_mip_level;
+   uint32_t base_array_layer;
+   uint32_t layer_count;
+};
+
+struct pvr_volcanic_dyn_render_desc {
+   VkRect2D render_area;
+   uint32_t fb_width;
+   uint32_t fb_height;
+   uint32_t layer_count;
+   uint32_t color_count;
+   struct pvr_volcanic_dyn_render_att color[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   struct pvr_volcanic_dyn_render_att depth;
+   struct pvr_volcanic_dyn_render_att stencil;
+};
+
+/* CmdEndRendering() and CmdEndRenderPass2() can leave the job of a render
+ * open, so that a compatible following Begin continues it instead of storing
+ * and loading the attachments again. See pvr_volcanic_flush_deferred_render().
+ */
+struct pvr_volcanic_dyn_render_defer {
+   /* The open render can be continued by a matching Begin. */
+   bool eligible;
+   /* End left its job open. */
+   bool pending;
+   /* True for legacy VkRenderPass deferral, false for dynamic rendering. */
+   bool is_legacy_rp;
+   struct pvr_volcanic_dyn_render_desc desc;
+   /* The render state that closing the job needs. */
+   const struct pvr_volcanic_sub_cmd *sub;
+   const struct pvr_image_view *color_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   const struct pvr_image_view *ds_view;
+   uint32_t color_store_mask;
+   bool depth_store;
+   bool stencil_store;
+};
+
 struct pvr_volcanic_cmd_buffer {
    struct vk_command_buffer vk;
    struct pvr_device *device;
@@ -1626,6 +2038,10 @@ struct pvr_volcanic_cmd_buffer {
    struct list_head suballoc_bo_list;
    struct list_head free_csb_bos;
    struct util_dynarray compute_pipeline_bos;
+   struct util_dynarray submit_cached_bos;
+   struct util_dynarray submit_cached_rts;
+   bool submit_bo_cache_valid;
+   bool submit_bo_cache_has_gpu_work;
    struct util_dynarray deferred_cs_scratch;
    struct pvr_volcanic_upload_chunk shared_regs_upload;
    struct pvr_volcanic_upload_chunk shared_pds_upload;
@@ -1656,8 +2072,30 @@ struct pvr_volcanic_cmd_buffer {
    uint32_t dyn_color_store_mask;
    bool dyn_depth_store;
    bool dyn_stencil_store;
+   struct pvr_volcanic_dyn_render_defer dyn_defer;
+   /* Nonzero while CmdEndRendering() must close its job, e.g. while the
+    * commands of secondary command buffers are replayed.
+    */
+   uint8_t dyn_defer_block;
    bool geom_wait_frag_pending;
    bool geom_hazard_check_pending;
+   /* Fragment writes still in flight for geom_hazard_check_pending draws.
+    * prior_cb_frag_write_pending tracks whether earlier command buffers may
+    * still have unwaited fragment writes; local writes are tracked in
+    * pending_frag_write_* and cross-CB ranges are resolved at vkQueueSubmit.
+    */
+   bool pending_frag_write_unknown;
+   bool prior_cb_frag_write_pending;
+   uint8_t pending_frag_write_count;
+   uint64_t pending_frag_write_addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t pending_frag_write_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   /* wait_lanes for the next sub-command or dispatch. */
+   uint8_t wait_lanes_pending;
+   uint32_t da_wait_reasons_pending;
+   uint64_t da_wait_src_stage_pending;
+   uint64_t da_wait_dst_stage_pending;
+   uint64_t da_wait_src_access_pending;
+   uint64_t da_wait_dst_access_pending;
    uint32_t subpass_idx;
    VkRect2D render_area;
    struct pvr_volcanic_attachment_state *attachments;
@@ -1725,6 +2163,17 @@ struct pvr_volcanic_cmd_buffer {
    uint32_t push_const_gen_next;
    struct pvr_volcanic_cmd_draw_caches *caches;
    uint32_t reset_dirty_flags;
+
+   /* FBCDC images whose storage shadow this command buffer knows about, as
+    * struct pvr_volcanic_fbcdc_shadow_state.
+    */
+   struct util_dynarray fbcdc_shadows;
+   uint32_t dirty_fbcdc_shadows;
+   bool syncing_fbcdc_shadows;
+   bool has_fbcdc_shadow_copies;
+   /* Which images have moved to their shadow for this command buffer. */
+   uint32_t fbcdc_home_gen;
+
    struct pvr_queue *expand_queue;
    bool expand_accepted;
 };
@@ -1811,6 +2260,11 @@ void pvr_volcanic_record_update_buffer(
    VkDeviceSize dataSize,
    const void *pData);
 
+void pvr_volcanic_split_render(struct pvr_volcanic_cmd_buffer *cmd);
+void pvr_volcanic_flush_deferred_render(struct pvr_volcanic_cmd_buffer *cmd);
+void pvr_volcanic_cmd_end_rendering_now(struct pvr_volcanic_cmd_buffer *cmd);
+VkResult
+pvr_volcanic_cmd_buffer_end_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd);
 struct pvr_volcanic_sub_cmd *
 pvr_volcanic_cmd_buffer_start_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                       enum pvr_sub_cmd_type type);
@@ -1897,6 +2351,15 @@ bool pvr_volcanic_try_gpu_fbcdc_i2i(
    struct pvr_image *src_img,
    struct pvr_image *dst_img,
    const VkImageCopy2 *region);
+bool pvr_volcanic_can_gpu_fbcdc_i2i_color_in_pass(
+   struct pvr_device *device,
+   const struct pvr_image *src_img,
+   const struct pvr_image *dst_img,
+   VkFormat dst_att_fmt);
+bool pvr_volcanic_emit_fbcdc_i2i_color_in_pass(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_image *src_img,
+   struct pvr_image *dst_img);
 VkResult pvr_volcanic_emit_gpu_fill_buffer(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    uint64_t dst_va,
@@ -1994,6 +2457,9 @@ void pvr_volcanic_compute_ctx_destroy(struct pvr_volcanic_compute_ctx *ctx);
 VkResult pvr_volcanic_scratch_bo_alloc(struct pvr_device *device,
                                        uint64_t size,
                                        struct pvr_bo **bo_out);
+VkResult pvr_volcanic_scratch_bo_alloc_wait(struct pvr_device *device,
+                                            uint64_t size,
+                                            struct pvr_bo **bo_out);
 VkResult
 pvr_volcanic_shared_scratch_get(struct pvr_device *device,
                                 struct pvr_volcanic_shared_scratch *shared,
@@ -2049,7 +2515,8 @@ unsigned pvr_volcanic_border_bank(VkFormat format);
 uint32_t pvr_volcanic_border_index(const struct pvr_sampler *sampler,
                                    unsigned bank);
 VkResult pvr_volcanic_border_color_table_init(struct pvr_device *device);
-void pvr_volcanic_border_color_table_finish(struct pvr_device *device);
+void pvr_volcanic_border_color_table_finish(struct pvr_device *device,
+                                            bool unquiesced);
 VkResult pvr_volcanic_border_color_table_get_or_create_entry(
    struct pvr_device *device,
    const struct pvr_sampler *sampler,
@@ -2099,7 +2566,15 @@ VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device);
 /* Shared register slot for compute-lowered GS/Tess runtime parameter pointer. */
 #define PVR_VOLCANIC_GS_PARAMS_SH_START  8U
 #define PVR_VOLCANIC_GS_WORKGROUP_SIZE   64U
+#define PVR_VOLCANIC_GS_PREFIX_BLOCK_SLOTS PVR_VOLCANIC_GS_WORKGROUP_SIZE
+#define PVR_VOLCANIC_GS_PREFIX_SCAN_ITEMS 8U
+#define PVR_VOLCANIC_GS_PREFIX_SCAN_CHUNK \
+   (PVR_VOLCANIC_GS_WORKGROUP_SIZE * PVR_VOLCANIC_GS_PREFIX_SCAN_ITEMS)
 #define PVR_VOLCANIC_TESS_WORKGROUP_SIZE 64U
+#define PVR_VOLCANIC_TESS_PREFIX_ITEMS 8U
+#define PVR_VOLCANIC_TESS_PREFIX_BLOCK_PATCHES \
+   (PVR_VOLCANIC_TESS_WORKGROUP_SIZE * PVR_VOLCANIC_TESS_PREFIX_ITEMS)
+#define PVR_VOLCANIC_TESS_PREFIX_THRESHOLD 1024U
 #define PVR_GS_MAX_SLOTS                 48U
 
 struct pvr_gs_slot_info {
@@ -2162,7 +2637,8 @@ struct pvr_volcanic_gs_compact_params {
    uint32_t width;
    uint32_t ibo_cap_verts;
    uint32_t ibo_size_bytes;
-   uint32_t pad[3];
+   uint32_t block_count;
+   uint64_t prefix_blocks_va;
 };
 
 /* The compute job owns disjoint slots in logical invocation order. Once
@@ -2260,12 +2736,29 @@ struct pvr_volcanic_tess_params {
    uint64_t patch_buf_va;
    uint64_t tes_vbo_va;
    struct pvr_volcanic_gs_vbo_desc vbos[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   uint64_t prefix_blocks_va;
+};
+
+struct pvr_volcanic_tess_pass_abort_entry {
+   uint64_t draw_cmd_va;
+   uint32_t hw_cnt_offset;
+   uint32_t pad;
+};
+
+struct pvr_volcanic_tess_pass_abort_params {
+   uint32_t draw_count;
+   uint32_t normal_handle_count; /* 0: pure-tess hw_draw-zero only; >0: also switch DCE rdesc */
+   uint64_t dce_rdesc_va;        /* VA of rdesc[0..7] when normal_handle_count > 0 */
+   uint64_t normal_rdesc0;       /* DCE_RESIDENT_DESC0 for full handle table */
+   uint64_t abort_rdesc0;        /* DCE_RESIDENT_DESC0 for 1-entry PPP_TERMINATE handle table */
+   /* Followed immediately at offset 32 by draw_count entries. */
 };
 
 struct pvr_gs_vs_rewrite_ctx {
    const struct pvr_volcanic_pipeline *pipeline;
    const struct pvr_gs_slot_table *vs_to_gs;
    nir_variable *vs_out_var;
+   nir_def *vs_out_patch; /* Outer index of vs_out_var if it is a 2D array. */
    nir_def *vs_out_global_va;
    nir_def *params_va;
    uint32_t vbos_param_off;
@@ -2275,6 +2768,10 @@ struct pvr_gs_vs_rewrite_ctx {
    nir_def *first_inst;
    nir_def *draw_id;
    nir_def *k_idx;
+   nir_def *vbo_addr[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   nir_def *vbo_stride[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   nir_def *vbo_size[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
+   nir_def *vbo_has[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
 };
 
 struct pvr_gs_body_rewrite_ctx {
@@ -2310,7 +2807,28 @@ void pvr_gs_add_var_slots(struct pvr_gs_slot_table *tbl,
                           const nir_variable *var,
                           bool arrayed_io);
 void pvr_gs_finalize_slot_table(struct pvr_gs_slot_table *tbl);
+static inline bool
+pvr_volcanic_pre_rast_preserve_outputs(const struct pvr_volcanic_pipeline *pipeline,
+                                       const nir_shader *fs_nir)
+{
+   if (fs_nir)
+      return false;
+   if (pipeline->graphics.is_library)
+      return true;
+   const bool static_rast_discard =
+      pipeline->graphics.rasterizer_discard &&
+      !BITSET_TEST(pipeline->graphics.dynamic_states,
+                   MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE);
+   return !static_rast_discard &&
+          (pipeline->graphics.stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) != 0U;
+}
+
+void pvr_gs_prune_dead_output_slots(struct pvr_gs_slot_table *tbl,
+                                    nir_shader *fs_nir,
+                                    const nir_shader *producer_nir,
+                                    bool preserve_outputs);
 void pvr_gs_collect_intrinsics(nir_function_impl *impl, struct util_dynarray *out);
+void pvr_gs_coalesce_vs_load_inputs(nir_function_impl *vs_impl);
 void pvr_gs_collect_slots_from_shader_inputs(const nir_shader *nir,
                                              struct pvr_gs_slot_table *tbl,
                                              bool include_pos_fallback,
@@ -2387,7 +2905,9 @@ VkResult pvr_volcanic_build_gs_shaders(
 
 VkResult pvr_volcanic_get_gs_compact_pipelines(
    struct pvr_device *device,
-   struct pvr_volcanic_pipeline **prefix_out,
+   struct pvr_volcanic_pipeline **prefix_block_out,
+   struct pvr_volcanic_pipeline **prefix_scan_blocks_out,
+   struct pvr_volcanic_pipeline **prefix_add_out,
    struct pvr_volcanic_pipeline **idx_fill_out);
 
 VkResult pvr_volcanic_get_gs_compact_fused_pipeline(
@@ -2399,6 +2919,14 @@ VkResult pvr_volcanic_get_tess_gen_pipeline(
    uint32_t tess_domain,
    struct pvr_volcanic_pipeline **pipeline_out);
 VkResult pvr_volcanic_get_tess_prefix_pipeline(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline **pipeline_out);
+VkResult pvr_volcanic_get_tess_prefix_parallel_pipelines(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline **block_out,
+   struct pvr_volcanic_pipeline **scan_blocks_out,
+   struct pvr_volcanic_pipeline **add_out);
+VkResult pvr_volcanic_get_tess_pass_abort_pipeline(
    struct pvr_device *device,
    struct pvr_volcanic_pipeline **pipeline_out);
 
@@ -2594,5 +3122,8 @@ pvr_volcanic_alloc_mrt_layout(const struct pvr_device_info *dev_info,
       out->tile_buffer_regs = MAX2(out->tile_buffer_regs, off + dwords);
    }
 }
+
+void pvr_volcanic_cmd_buffer_build_submit_bo_cache(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer);
 
 #endif /* PVR_VOLCANIC_PRIVATE_H */

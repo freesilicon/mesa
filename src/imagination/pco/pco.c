@@ -613,6 +613,28 @@ enum pco_pck_format pco_pipe_to_pck_format(enum pipe_format format,
    return pck_format;
 }
 
+static uint32_t pck_info_store_bits(uint32_t pck_format, unsigned bytes)
+{
+   if (pck_format != PCO_PCK_FORMAT_U8888 &&
+       pck_format != PCO_PCK_FORMAT_F16F16 &&
+       pck_format != PCO_PCK_FORMAT_F111110 &&
+       pck_format != PVR_PCK_FORMAT_INVALID)
+      return 0U;
+
+   switch (bytes) {
+   case 1U:
+      return PVR_PCK_INFO_STORE_BYTE_BIT;
+   case 2U:
+      return PVR_PCK_INFO_STORE_DOUBLE_BIT;
+   case 4U:
+      return PVR_PCK_INFO_STORE_LARGE_BIT;
+   case 8U:
+      return PVR_PCK_INFO_STORE_LARGE_BIT | PVR_PCK_INFO_STORE_DOUBLE_BIT;
+   default:
+      return 0U;
+   }
+}
+
 uint32_t pco_setup_pck_info(enum pipe_format format)
 {
    bool scale = false;
@@ -642,6 +664,14 @@ uint32_t pco_setup_pck_info(enum pipe_format format)
       const uint32_t bytes = util_format_get_blocksize(format);
       pck_info |= (bytes & ((1U << PVR_PCK_INFO_BYTES_LENGTH) - 1U))
                   << PVR_PCK_INFO_BYTES_OFFSET;
+
+      const struct util_format_description *desc = util_format_description(format);
+      if (util_format_is_pure_integer(format) && desc->nr_channels > 1U &&
+          desc->channel[0].size < 32U) {
+         pck_info |= desc->channel[0].size << PVR_PCK_INFO_INT_BITS_OFFSET;
+      } else {
+         pck_info |= pck_info_store_bits(pck_format, bytes);
+      }
    }
 
    return pck_info;

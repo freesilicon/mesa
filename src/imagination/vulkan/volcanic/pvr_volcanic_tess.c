@@ -810,7 +810,7 @@ pvr_tess_collect_stage_slots_union(const nir_shader *producer,
 
 static nir_def *
 pvr_tess_load_dw(nir_builder *b,
-                 nir_variable *sh_var,
+                 nir_deref_instr *sh_var,
                  nir_def *global_va,
                  nir_def *dw_idx)
 {
@@ -819,13 +819,12 @@ pvr_tess_load_dw(nir_builder *b,
          b, 1, 32, pvr_gs_addr_add(b, global_va, nir_ishl_imm(b, dw_idx, 2U)),
          .access = ACCESS_COHERENT, .align_mul = 4);
    }
-   nir_deref_instr *base = nir_build_deref_var(b, sh_var);
-   return nir_load_deref(b, nir_build_deref_array(b, base, dw_idx));
+   return nir_load_deref(b, nir_build_deref_array(b, sh_var, dw_idx));
 }
 
 static void
 pvr_tess_store_dw(nir_builder *b,
-                  nir_variable *sh_var,
+                  nir_deref_instr *sh_var,
                   nir_def *global_va,
                   nir_def *dw_idx,
                   nir_def *val)
@@ -835,21 +834,40 @@ pvr_tess_store_dw(nir_builder *b,
    if (global_va) {
       nir_store_global_2x32(
          b, val, pvr_gs_addr_add(b, global_va, nir_ishl_imm(b, dw_idx, 2U)),
-         .write_mask = 1, .access = ACCESS_COHERENT, .align_mul = 4);
+         .access = ACCESS_COHERENT, .align_mul = 4);
       return;
    }
-   nir_deref_instr *base = nir_build_deref_var(b, sh_var);
-   nir_store_deref(b, nir_build_deref_array(b, base, dw_idx), val, 1);
+   for (unsigned c = 0U; c < val->num_components; c++) {
+      nir_store_deref(b, nir_build_deref_array(b, sh_var, nir_iadd_imm(b, dw_idx, c)),
+                      nir_channel(b, val, c), 1);
+   }
+}
+
+/* Store each run of written components at once. */
+static void
+pvr_tess_store_masked(nir_builder *b,
+                      nir_deref_instr *sh_var,
+                      nir_def *global_va,
+                      nir_def *dw_idx,
+                      nir_def *val,
+                      unsigned mask)
+{
+   while (mask) {
+      int start, count;
+      u_bit_scan_consecutive_range(&mask, &start, &count);
+      pvr_tess_store_dw(b, sh_var, global_va, nir_iadd_imm(b, dw_idx, start),
+                        nir_channels(b, val, BITFIELD_RANGE(start, count)));
+   }
 }
 
 struct pvr_tess_tcs_rewrite_ctx {
    const struct pvr_gs_slot_table *vs_to_tcs;
    const struct pvr_gs_slot_table *tcs_vtx_out;
    const struct pvr_gs_slot_table *tcs_patch_out;
-   nir_variable *sh_var;
+   nir_deref_instr *sh_var;
    nir_def *vs_global_va;
    nir_def *tcs_global_va;
-   uint32_t vs_sh_base;
+   uint32_t input_cps;
    uint32_t tcs_vtx_sh_base;
    uint32_t tcs_patch_sh_base;
    uint32_t tess_lvl_sh_base;
@@ -904,11 +922,11 @@ pvr_tess_rewrite_tcs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
          nir_def_replace(&intr->def, nir_imm_zero(b, ncomps, intr->def.bit_size));
          return true;
       }
-      nir_def *vtx_idx = nir_umod_imm(b, intr->src[0].ssa, 32U);
+      nir_def *vtx_idx = intr->src[0].ssa;
+      if (ctx->input_cps == 32U)
+         vtx_idx = nir_umod_imm(b, vtx_idx, 32U);
       nir_def *io_off = nir_get_io_offset_src(intr)->ssa;
       nir_def *vtx_base = nir_imul_imm(b, vtx_idx, ctx->vs_to_tcs->total_dwords);
-      if (!ctx->vs_global_va && ctx->vs_sh_base)
-         vtx_base = nir_iadd_imm(b, vtx_base, ctx->vs_sh_base);
       nir_def *slot_dw = nir_iadd_imm(b, nir_imul_imm(b, io_off, 4U), slot->offset_dw + comp);
       nir_def *base_dw = nir_iadd(b, vtx_base, slot_dw);
 
@@ -929,7 +947,7 @@ pvr_tess_rewrite_tcs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
       const struct pvr_gs_slot_info *slot = pvr_gs_find_slot(ctx->tcs_vtx_out, loc);
       if (slot) {
          const unsigned comp = nir_intrinsic_component(intr);
-         const unsigned wmask = nir_intrinsic_write_mask(intr);
+         unsigned wmask = nir_intrinsic_write_mask(intr);
          nir_def *src = intr->src[0].ssa;
          nir_def *vtx_idx = intr->src[1].ssa;
          nir_def *io_off = nir_get_io_offset_src(intr)->ssa;
@@ -939,16 +957,12 @@ pvr_tess_rewrite_tcs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
          nir_def *slot_dw = nir_iadd_imm(b, nir_imul_imm(b, io_off, 4U), slot->offset_dw + comp);
          nir_def *base_dw = nir_iadd(b, vtx_base, slot_dw);
 
-         u_foreach_bit (c, wmask) {
-            if (nir_src_is_const(*nir_get_io_offset_src(intr)) &&
-                nir_src_as_uint(*nir_get_io_offset_src(intr)) == 0U &&
-                comp + c >= slot->comps)
-               continue;
-            pvr_tess_store_dw(b, ctx->sh_var,
-                              ctx->use_global_tcs ? ctx->tcs_global_va : NULL,
-                              nir_iadd_imm(b, base_dw, c),
-                              nir_channel(b, src, c));
-         }
+         if (nir_src_is_const(*nir_get_io_offset_src(intr)) &&
+             nir_src_as_uint(*nir_get_io_offset_src(intr)) == 0U)
+            wmask &= BITFIELD_MASK(slot->comps) >> comp;
+         pvr_tess_store_masked(b, ctx->sh_var,
+                               ctx->use_global_tcs ? ctx->tcs_global_va : NULL,
+                               base_dw, src, wmask);
       }
       nir_instr_remove(&intr->instr);
       return true;
@@ -1014,12 +1028,9 @@ pvr_tess_rewrite_tcs_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
                base_dw = nir_iadd_imm(b, base_dw,
                                       ctx->tcs_vtx_sh_base); /* passed as tcs_vtx_total_dw */
             }
-            u_foreach_bit (c, wmask) {
-               pvr_tess_store_dw(b, ctx->sh_var,
-                                 ctx->use_global_tcs ? ctx->tcs_global_va : NULL,
-                                 nir_iadd_imm(b, base_dw, c),
-                                 nir_channel(b, src, c));
-            }
+            pvr_tess_store_masked(b, ctx->sh_var,
+                                  ctx->use_global_tcs ? ctx->tcs_global_va : NULL,
+                                  base_dw, src, wmask);
          }
       }
       nir_instr_remove(&intr->instr);
@@ -1126,7 +1137,7 @@ pvr_tess_rewrite_tes_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
             b, intr->def.num_components, 32,
             pvr_gs_addr_add_imm(b, ctx->pdesc_addr,
                                 offsetof(struct pvr_volcanic_tess_patch_desc, outer)),
-            .access = ACCESS_COHERENT, .align_mul = 4));
+            .access = ACCESS_NON_WRITEABLE, .align_mul = 4));
       return true;
 
    case nir_intrinsic_load_tess_level_inner:
@@ -1136,7 +1147,7 @@ pvr_tess_rewrite_tes_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
             b, intr->def.num_components, 32,
             pvr_gs_addr_add_imm(b, ctx->pdesc_addr,
                                 offsetof(struct pvr_volcanic_tess_patch_desc, inner)),
-            .access = ACCESS_COHERENT, .align_mul = 4));
+            .access = ACCESS_NON_WRITEABLE, .align_mul = 4));
       return true;
 
    case nir_intrinsic_load_per_vertex_input: {
@@ -1159,7 +1170,7 @@ pvr_tess_rewrite_tes_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
        */
       nir_def *addr = pvr_gs_addr_add(b, ctx->patch_ptr_va, nir_ishl_imm(b, dw_off, 2U));
       nir_def *val = nir_load_global_2x32(b, ncomps, 32, addr,
-         .access = ctx->eval_vs ? ACCESS_NON_WRITEABLE : ACCESS_COHERENT, .align_mul = 4);
+         .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
       nir_def_replace(&intr->def, intr->def.bit_size == 16U ? nir_u2u16(b, val) : val);
       return true;
    }
@@ -1181,7 +1192,7 @@ pvr_tess_rewrite_tes_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
             chans[c] = nir_load_global_2x32(
                b, 1, 32,
                pvr_gs_addr_add(b, ctx->pdesc_addr, nir_iadd_imm(b, byte_off, c * 4U)),
-               .access = ACCESS_COHERENT, .align_mul = 4);
+               .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
          }
          nir_def_replace(&intr->def, nir_vec(b, chans, ncomps));
          return true;
@@ -1200,7 +1211,7 @@ pvr_tess_rewrite_tes_intrinsics(nir_builder *b, nir_intrinsic_instr *intr, void 
          nir_def *addr =
             pvr_gs_addr_add(b, ctx->patch_ptr_va, nir_ishl_imm(b, nir_iadd_imm(b, dw_off, c), 2U));
          nir_def *val = nir_load_global_2x32(b, 1, 32, addr,
-                                             .access = ACCESS_COHERENT, .align_mul = 4);
+                                             .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
          if (intr->def.bit_size == 16U)
             val = nir_u2u16(b, val);
          chans[c] = val;
@@ -1455,15 +1466,22 @@ pvr_volcanic_get_tess_gen_pipeline(struct pvr_device *device,
    return res;
 }
 
+enum pvr_tess_prefix_mode {
+   PVR_TESS_PREFIX_SERIAL,
+   PVR_TESS_PREFIX_BLOCK,
+   PVR_TESS_PREFIX_SCAN_BLOCKS,
+};
+
 static VkResult
-pvr_tess_build_prefix_pipeline(struct pvr_device *device,
-                               void *mem_ctx,
-                               struct pvr_volcanic_pipeline **pipeline_out)
+pvr_tess_build_prefix_pipeline_mode(struct pvr_device *device,
+                                    void *mem_ctx,
+                                    enum pvr_tess_prefix_mode mode,
+                                    struct pvr_volcanic_pipeline **pipeline_out)
 {
    pco_ctx *ctx = device->pdevice->pco_ctx;
    const uint32_t wg = PVR_VOLCANIC_TESS_WORKGROUP_SIZE;
-   const uint32_t items = 8U;
-   const uint32_t chunk_patches = wg * items;
+   const uint32_t items = PVR_VOLCANIC_TESS_PREFIX_ITEMS;
+   const uint32_t chunk_patches = PVR_VOLCANIC_TESS_PREFIX_BLOCK_PATCHES;
    /* Double-buffered (ping-pong) Hillis-Steele arrays: each scan step needs
     * 1 barrier instead of 2, and consecutive chunks alternate buffers so no
     * trailing loop barrier is required.
@@ -1474,9 +1492,13 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
    const uint32_t buf_stride = wg * 2U;
    const uint32_t w_sh_base = wg * 4U;
 
+   const char *name =
+      mode == PVR_TESS_PREFIX_BLOCK ? "pvr_volcanic_tess_prefix_block" :
+      mode == PVR_TESS_PREFIX_SCAN_BLOCKS ? "pvr_volcanic_tess_prefix_scan_blocks" :
+      "pvr_volcanic_tess_prefix";
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   pco_ctx_nir_options(ctx),
-                                                  "pvr_volcanic_tess_prefix");
+                                                  "%s", name);
    ralloc_steal(mem_ctx, b.shader);
    b.shader->info.internal = false;
    b.shader->info.workgroup_size[0] = wg;
@@ -1486,22 +1508,42 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
 
    const struct glsl_type *sh_arr_t =
       glsl_array_type(glsl_uint_type(), wg * 5U, 4U);
-   nir_variable *sh_var =
-      nir_variable_create(b.shader, nir_var_mem_shared, sh_arr_t, "tess_pfx_sh");
+   nir_deref_instr *sh_var = nir_build_deref_var(
+      &b, nir_variable_create(b.shader, nir_var_mem_shared, sh_arr_t, "tess_pfx_sh"));
 
    nir_def *params_va = pvr_gs_load_va_preamble(&b, PVR_VOLCANIC_GS_PARAMS_SH_START);
    nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *wg_id = (mode == PVR_TESS_PREFIX_BLOCK)
+      ? nir_channel(&b, nir_load_workgroup_id(&b), 0)
+      : NULL;
 
    nir_def *draw_cmd_va =
       pvr_gs_load_u64(&b, params_va, (uint32_t)offsetof(struct pvr_volcanic_tess_params, draw_cmd_va));
    nir_def *patch_desc_va =
       pvr_gs_load_u64(&b, params_va, (uint32_t)offsetof(struct pvr_volcanic_tess_params, patch_desc_va));
+   nir_def *prefix_blocks_va =
+      (mode != PVR_TESS_PREFIX_SERIAL)
+         ? pvr_gs_load_u64(&b, params_va, (uint32_t)offsetof(struct pvr_volcanic_tess_params, prefix_blocks_va))
+         : NULL;
    nir_def *patch_count =
       pvr_gs_load_u32(&b, params_va, (uint32_t)offsetof(struct pvr_volcanic_tess_params, patch_count));
+   nir_def *scan_count =
+      (mode == PVR_TESS_PREFIX_SCAN_BLOCKS)
+         ? nir_ushr_imm(&b, nir_iadd_imm(&b, patch_count, chunk_patches - 1U), 9U)
+         : patch_count;
+   static_assert(PVR_VOLCANIC_TESS_PREFIX_BLOCK_PATCHES == 512U,
+                 "block shift mismatch");
    nir_def *chunk_vtx_limit =
       pvr_gs_load_u32(&b, params_va, (uint32_t)offsetof(struct pvr_volcanic_tess_params, chunk_vtx_limit));
    nir_def *chunk_idx_limit =
       pvr_gs_load_u32(&b, params_va, (uint32_t)offsetof(struct pvr_volcanic_tess_params, chunk_idx_limit));
+
+   const uint32_t elem_stride =
+      (mode == PVR_TESS_PREFIX_SCAN_BLOCKS)
+         ? 16U
+         : (uint32_t)sizeof(struct pvr_volcanic_tess_patch_desc);
+   nir_def *elem_base_va =
+      (mode == PVR_TESS_PREFIX_SCAN_BLOCKS) ? prefix_blocks_va : patch_desc_va;
 
    nir_def *zero = nir_imm_int(&b, 0U);
    nir_def *umax = nir_imm_int(&b, UINT32_MAX);
@@ -1511,35 +1553,41 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
    nir_variable *cur_i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "cur_i");
    nir_variable *wrap_var = nir_local_variable_create(b.impl, glsl_uint_type(), "wrap");
    nir_variable *buf_var = nir_local_variable_create(b.impl, glsl_uint_type(), "buf");
-   nir_store_var(&b, base_var, zero, 1);
+   nir_store_var(&b, base_var,
+                 mode == PVR_TESS_PREFIX_BLOCK
+                    ? nir_imul_imm(&b, wg_id, chunk_patches)
+                    : zero,
+                 1);
    nir_store_var(&b, cur_v_var, zero, 1);
    nir_store_var(&b, cur_i_var, zero, 1);
    nir_store_var(&b, wrap_var, zero, 1);
    nir_store_var(&b, buf_var, zero, 1);
 
    /* Deterministic submission-order exclusive prefix sum in uniform chunks of
-    * (wg * items) patches. Keeping wg=64 stays single-slot on 128-lane
+    * (wg * items) elements. Keeping wg=64 stays single-slot on 128-lane
     * Volcanic hardware (zero CTRL.WGBARRIER); all barriers execute in uniform
     * control flow.
     */
-   nir_push_loop(&b);
+   if (mode != PVR_TESS_PREFIX_BLOCK)
+      nir_push_loop(&b);
    {
       nir_def *base = nir_load_var(&b, base_var);
-      nir_push_if(&b, nir_uge(&b, base, patch_count));
-      nir_jump(&b, nir_jump_break);
-      nir_pop_if(&b, NULL);
+      if (mode != PVR_TESS_PREFIX_BLOCK) {
+         nir_push_if(&b, nir_uge(&b, base, scan_count));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+      }
 
       nir_def *p_base = nir_iadd(&b, base, nir_imul_imm(&b, lid, items));
       nir_def *pdesc_base = pvr_gs_addr_add(
-         &b, patch_desc_va,
-         nir_imul_imm(&b, p_base, (uint32_t)sizeof(struct pvr_volcanic_tess_patch_desc)));
+         &b, elem_base_va, nir_imul_imm(&b, p_base, elem_stride));
 
       nir_variable *pv_vars[8] = { NULL };
       nir_variable *pi_vars[8] = { NULL };
       nir_def *lane_v = zero;
       nir_def *lane_i = zero;
 
-      /* Load consecutive patches per lane and compute saturating lane totals. */
+      /* Load consecutive items per lane and compute saturating lane totals. */
       for (uint32_t j = 0U; j < items; j++) {
          pv_vars[j] = nir_local_variable_create(b.impl, glsl_uint_type(), "npts");
          pi_vars[j] = nir_local_variable_create(b.impl, glsl_uint_type(), "nidx");
@@ -1547,20 +1595,30 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
          nir_store_var(&b, pi_vars[j], zero, 1);
 
          nir_def *p = nir_iadd_imm(&b, p_base, j);
-         nir_def *pdesc_addr = pvr_gs_addr_add_imm(
-            &b, pdesc_base,
-            j * (uint32_t)sizeof(struct pvr_volcanic_tess_patch_desc));
-         nir_push_if(&b, nir_ult(&b, p, patch_count));
+         nir_def *pdesc_addr = pvr_gs_addr_add_imm(&b, pdesc_base, j * elem_stride);
+         nir_push_if(&b, nir_ult(&b, p, scan_count));
          {
-            nir_def *counts2 = nir_load_global_2x32(
-               &b, 2, 32,
-               pvr_gs_addr_add_imm(&b, pdesc_addr,
-                                   (uint32_t)offsetof(struct pvr_volcanic_tess_patch_desc, vtx_count)),
-               .access = ACCESS_COHERENT, .align_mul = 8);
-            nir_def *npts = nir_channel(&b, counts2, 0);
-            nir_def *nidx = nir_channel(&b, counts2, 1);
-            nir_store_var(&b, pv_vars[j], npts, 1);
-            nir_store_var(&b, pi_vars[j], nir_bcsel(&b, nir_ugt_imm(&b, npts, 0U), nidx, zero), 1);
+            if (mode == PVR_TESS_PREFIX_SCAN_BLOCKS) {
+               nir_def *blk3 = nir_load_global_2x32(
+                  &b, 3, 32, pdesc_addr, .align_mul = 16);
+               nir_def *bv = nir_channel(&b, blk3, 0);
+               nir_def *bi = nir_channel(&b, blk3, 1);
+               nir_def *bw = nir_channel(&b, blk3, 2);
+               nir_store_var(&b, pv_vars[j], bv, 1);
+               nir_store_var(&b, pi_vars[j], bi, 1);
+               nir_store_var(&b, wrap_var,
+                             nir_ior(&b, nir_load_var(&b, wrap_var), bw), 1);
+            } else {
+               nir_def *counts2 = nir_load_global_2x32(
+                  &b, 2, 32,
+                  pvr_gs_addr_add_imm(&b, pdesc_addr,
+                                      (uint32_t)offsetof(struct pvr_volcanic_tess_patch_desc, vtx_count)),
+                  .align_mul = 8);
+               nir_def *npts = nir_channel(&b, counts2, 0);
+               nir_def *nidx = nir_channel(&b, counts2, 1);
+               nir_store_var(&b, pv_vars[j], npts, 1);
+               nir_store_var(&b, pi_vars[j], nir_bcsel(&b, nir_ugt_imm(&b, npts, 0U), nidx, zero), 1);
+            }
          }
          nir_pop_if(&b, NULL);
 
@@ -1676,13 +1734,15 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
          nir_def *p = nir_iadd_imm(&b, p_base, j);
          nir_def *pv = nir_load_var(&b, pv_vars[j]);
          nir_def *pi = nir_load_var(&b, pi_vars[j]);
-         nir_def *has_pts = nir_ugt_imm(&b, pv, 0U);
-         nir_def *has_idx = nir_iand(&b, has_pts, nir_ugt_imm(&b, pi, 0U));
-         nir_def *pdesc_addr = pvr_gs_addr_add_imm(
-            &b, pdesc_base,
-            j * (uint32_t)sizeof(struct pvr_volcanic_tess_patch_desc));
+         nir_def *has_pts = (mode == PVR_TESS_PREFIX_SCAN_BLOCKS)
+            ? nir_imm_true(&b)
+            : nir_ugt_imm(&b, pv, 0U);
+         nir_def *has_idx = (mode == PVR_TESS_PREFIX_SCAN_BLOCKS)
+            ? nir_imm_true(&b)
+            : nir_iand(&b, has_pts, nir_ugt_imm(&b, pi, 0U));
+         nir_def *pdesc_addr = pvr_gs_addr_add_imm(&b, pdesc_base, j * elem_stride);
 
-         nir_push_if(&b, nir_ult(&b, p, patch_count));
+         nir_push_if(&b, nir_ult(&b, p, scan_count));
          {
             nir_def *w_vb = nir_iand(&b, has_pts, w_off_v);
             nir_def *w_ib = nir_iand(&b, has_idx, w_off_i);
@@ -1721,10 +1781,13 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
                     1);
       nir_store_var(&b, cur_v_var, nir_bcsel(&b, wnv, umax, nv), 1);
       nir_store_var(&b, cur_i_var, nir_bcsel(&b, wni, umax, ni), 1);
-      nir_store_var(&b, base_var, nir_iadd_imm(&b, base, chunk_patches), 1);
-      nir_store_var(&b, buf_var, nir_ixor(&b, buf, nir_imm_int(&b, 1U)), 1);
+      if (mode != PVR_TESS_PREFIX_BLOCK) {
+         nir_store_var(&b, base_var, nir_iadd_imm(&b, base, chunk_patches), 1);
+         nir_store_var(&b, buf_var, nir_ixor(&b, buf, nir_imm_int(&b, 1U)), 1);
+      }
    }
-   nir_pop_loop(&b, NULL);
+   if (mode != PVR_TESS_PREFIX_BLOCK)
+      nir_pop_loop(&b, NULL);
 
    pvr_tess_store_dw(&b, sh_var, NULL, nir_iadd_imm(&b, lid, w_sh_base),
                      nir_load_var(&b, wrap_var));
@@ -1743,45 +1806,55 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
       }
       nir_def *tot_v = nir_load_var(&b, cur_v_var);
       nir_def *tot_i = nir_load_var(&b, cur_i_var);
-      nir_def *is_ovf = nir_ior(&b,
-                                nir_ine_imm(&b, any_wrap, 0U),
-                                nir_ior(&b,
-                                        nir_ult(&b, chunk_vtx_limit, tot_v),
-                                        nir_ult(&b, chunk_idx_limit, tot_i)));
-      static_assert(offsetof(struct pvr_volcanic_tess_draw_cmd, chunk_patch_end) ==
-                       offsetof(struct pvr_volcanic_tess_draw_cmd, chunk_patch_start) + 4U,
-                    "chunk_patch_start/end must be contiguous");
-      nir_def *cmd4 = nir_vec4(&b, tot_v, tot_i, nir_b2i32(&b, is_ovf), zero);
-      nir_store_global_2x32(&b, cmd4, draw_cmd_va,
-                            .write_mask = 0xf, .access = ACCESS_COHERENT, .align_mul = 16);
-      /* Reset chunk patch range [0, patch_count) on the GPU ahead of Pass 2 so
-       * resubmitting a recorded CB (including after a prior !batch overflow
-       * replay mutated bytes 16..23) never needs a host queue drain or memcpy.
-       */
-      nir_def *cmd_range = nir_vec2(&b, zero, patch_count);
-      nir_def *cmd_range_va = pvr_gs_addr_add_imm(
-         &b, draw_cmd_va,
-         (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd, chunk_patch_start));
-      nir_store_global_2x32(&b, cmd_range, cmd_range_va,
-                            .write_mask = 0x3, .access = ACCESS_COHERENT, .align_mul = 8);
-      /* Publish the final vertex/index count directly into the embedded DCE
-       * indirect draw record so guaranteed non-overflowing draws skip CPU
-       * readback and queue drains completely. Zero the count if overflowed.
-       */
-      nir_def *tess_flags =
-         pvr_gs_load_u32(&b, params_va,
-                         (uint32_t)offsetof(struct pvr_volcanic_tess_params, tess_flags));
-      nir_def *is_point =
-         nir_ine_imm(&b, nir_iand_imm(&b, tess_flags, PVR_VOLCANIC_TESS_POINT_MODE_BIT), 0U);
-      nir_def *hw_cnt = nir_bcsel(&b, is_ovf, zero, nir_bcsel(&b, is_point, tot_v, tot_i));
-      nir_def *hw_off = nir_bcsel(
-         &b, is_point,
-         nir_imm_int(&b, (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd,
-                                            hw_draw.ni.vertex_count)),
-         nir_imm_int(&b, (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd,
-                                            hw_draw.idx.index_count)));
-      nir_store_global_2x32(&b, hw_cnt, pvr_gs_addr_add(&b, draw_cmd_va, hw_off),
-                            .write_mask = 0x1, .access = ACCESS_COHERENT, .align_mul = 4);
+      if (mode == PVR_TESS_PREFIX_BLOCK) {
+         nir_def *blk_addr = pvr_gs_addr_add(
+            &b, prefix_blocks_va, nir_imul_imm(&b, wg_id, 16U));
+         nir_def *blk4 = nir_vec4(&b, tot_v, tot_i,
+                                  nir_b2i32(&b, nir_ine_imm(&b, any_wrap, 0U)),
+                                  zero);
+         nir_store_global_2x32(&b, blk4, blk_addr,
+                               .write_mask = 0xf, .access = ACCESS_COHERENT, .align_mul = 16);
+      } else {
+         nir_def *is_ovf = nir_ior(&b,
+                                   nir_ine_imm(&b, any_wrap, 0U),
+                                   nir_ior(&b,
+                                           nir_ult(&b, chunk_vtx_limit, tot_v),
+                                           nir_ult(&b, chunk_idx_limit, tot_i)));
+         static_assert(offsetof(struct pvr_volcanic_tess_draw_cmd, chunk_patch_end) ==
+                          offsetof(struct pvr_volcanic_tess_draw_cmd, chunk_patch_start) + 4U,
+                       "chunk_patch_start/end must be contiguous");
+         nir_def *cmd4 = nir_vec4(&b, tot_v, tot_i, nir_b2i32(&b, is_ovf), zero);
+         nir_store_global_2x32(&b, cmd4, draw_cmd_va,
+                               .write_mask = 0xf, .access = ACCESS_COHERENT, .align_mul = 16);
+         /* Reset chunk patch range [0, patch_count) on the GPU ahead of Pass 2 so
+          * resubmitting a recorded CB (including after a prior !batch overflow
+          * replay mutated bytes 16..23) never needs a host queue drain or memcpy.
+          */
+         nir_def *cmd_range = nir_vec2(&b, zero, patch_count);
+         nir_def *cmd_range_va = pvr_gs_addr_add_imm(
+            &b, draw_cmd_va,
+            (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd, chunk_patch_start));
+         nir_store_global_2x32(&b, cmd_range, cmd_range_va,
+                               .write_mask = 0x3, .access = ACCESS_COHERENT, .align_mul = 8);
+         /* Publish the final vertex/index count directly into the embedded DCE
+          * indirect draw record so guaranteed non-overflowing draws skip CPU
+          * readback and queue drains completely. Zero the count if overflowed.
+          */
+         nir_def *tess_flags =
+            pvr_gs_load_u32(&b, params_va,
+                            (uint32_t)offsetof(struct pvr_volcanic_tess_params, tess_flags));
+         nir_def *is_point =
+            nir_ine_imm(&b, nir_iand_imm(&b, tess_flags, PVR_VOLCANIC_TESS_POINT_MODE_BIT), 0U);
+         nir_def *hw_cnt = nir_bcsel(&b, is_ovf, zero, nir_bcsel(&b, is_point, tot_v, tot_i));
+         nir_def *hw_off = nir_bcsel(
+            &b, is_point,
+            nir_imm_int(&b, (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd,
+                                               hw_draw.ni.vertex_count)),
+            nir_imm_int(&b, (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd,
+                                               hw_draw.idx.index_count)));
+         nir_store_global_2x32(&b, hw_cnt, pvr_gs_addr_add(&b, draw_cmd_va, hw_off),
+                               .write_mask = 0x1, .access = ACCESS_COHERENT, .align_mul = 4);
+      }
    }
    nir_pop_if(&b, NULL);
 
@@ -1803,6 +1876,175 @@ pvr_tess_build_prefix_pipeline(struct pvr_device *device,
       device, NULL, 0U, b.shader, cs_data,
       PVR_VOLCANIC_GS_PARAMS_SH_START, 2U, NULL, mem_ctx,
       pipeline_out);
+}
+
+static VkResult
+pvr_tess_build_prefix_pipeline(struct pvr_device *device,
+                               void *mem_ctx,
+                               struct pvr_volcanic_pipeline **pipeline_out)
+{
+   return pvr_tess_build_prefix_pipeline_mode(device, mem_ctx,
+                                              PVR_TESS_PREFIX_SERIAL,
+                                              pipeline_out);
+}
+
+static VkResult
+pvr_tess_build_prefix_add_pipeline(struct pvr_device *device,
+                                   void *mem_ctx,
+                                   struct pvr_volcanic_pipeline **pipeline_out)
+{
+   pco_ctx *ctx = device->pdevice->pco_ctx;
+   const uint32_t wg = PVR_VOLCANIC_TESS_WORKGROUP_SIZE;
+   const uint32_t items = PVR_VOLCANIC_TESS_PREFIX_ITEMS;
+   const uint32_t chunk_patches = PVR_VOLCANIC_TESS_PREFIX_BLOCK_PATCHES;
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "pvr_volcanic_tess_prefix_add");
+   ralloc_steal(mem_ctx, b.shader);
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = wg;
+   b.shader->info.workgroup_size[1] = 1U;
+   b.shader->info.workgroup_size[2] = 1U;
+   b.shader->info.shared_size = 0U;
+
+   nir_def *params_va = pvr_gs_load_va_preamble(&b, PVR_VOLCANIC_GS_PARAMS_SH_START);
+   nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *wg_id = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+
+   nir_push_if(&b, nir_ugt_imm(&b, wg_id, 0U));
+   {
+      nir_def *prefix_blocks_va =
+         pvr_gs_load_u64(&b, params_va,
+                         (uint32_t)offsetof(struct pvr_volcanic_tess_params, prefix_blocks_va));
+      nir_def *blk_addr =
+         pvr_gs_addr_add(&b, prefix_blocks_va, nir_imul_imm(&b, wg_id, 16U));
+      nir_def *blk_off = nir_load_global_2x32(
+         &b, 2, 32, blk_addr, .access = ACCESS_NON_WRITEABLE, .align_mul = 16);
+      nir_def *blk_v = nir_channel(&b, blk_off, 0);
+      nir_def *blk_i = nir_channel(&b, blk_off, 1);
+
+      nir_push_if(&b, nir_ine_imm(&b, nir_ior(&b, blk_v, blk_i), 0U));
+      {
+         nir_def *patch_desc_va =
+            pvr_gs_load_u64(&b, params_va,
+                            (uint32_t)offsetof(struct pvr_volcanic_tess_params, patch_desc_va));
+         nir_def *patch_count =
+            pvr_gs_load_u32(&b, params_va,
+                            (uint32_t)offsetof(struct pvr_volcanic_tess_params, patch_count));
+         nir_def *p_base = nir_iadd(&b, nir_imul_imm(&b, wg_id, chunk_patches),
+                                    nir_imul_imm(&b, lid, items));
+         nir_def *pdesc_base = pvr_gs_addr_add(
+            &b, patch_desc_va,
+            nir_imul_imm(&b, p_base,
+                         (uint32_t)sizeof(struct pvr_volcanic_tess_patch_desc)));
+         nir_def *zero = nir_imm_int(&b, 0U);
+         nir_def *umax = nir_imm_int(&b, UINT32_MAX);
+
+         for (uint32_t j = 0U; j < items; j++) {
+            nir_def *p = nir_iadd_imm(&b, p_base, j);
+            nir_def *pdesc_addr = pvr_gs_addr_add_imm(
+               &b, pdesc_base,
+               j * (uint32_t)sizeof(struct pvr_volcanic_tess_patch_desc));
+            nir_push_if(&b, nir_ult(&b, p, patch_count));
+            {
+               nir_def *pd4 = nir_load_global_2x32(
+                  &b, 4, 32, pdesc_addr, .align_mul = 16);
+               nir_def *lb_v = nir_channel(&b, pd4, 0);
+               nir_def *lb_i = nir_channel(&b, pd4, 1);
+               nir_def *npts = nir_channel(&b, pd4, 2);
+               nir_def *nidx = nir_channel(&b, pd4, 3);
+               nir_def *has_pts = nir_ugt_imm(&b, npts, 0U);
+               nir_def *has_idx = nir_iand(&b, has_pts, nir_ugt_imm(&b, nidx, 0U));
+               nir_def *sv = nir_iadd(&b, lb_v, blk_v);
+               nir_def *si = nir_iadd(&b, lb_i, blk_i);
+               nir_def *vb_out = nir_bcsel(&b, has_pts,
+                                           nir_bcsel(&b, nir_ult(&b, sv, lb_v), umax, sv),
+                                           zero);
+               nir_def *ib_out = nir_bcsel(&b, has_idx,
+                                           nir_bcsel(&b, nir_ult(&b, si, lb_i), umax, si),
+                                           zero);
+               nir_store_global_2x32(&b, nir_vec2(&b, vb_out, ib_out), pdesc_addr,
+                                     .write_mask = 0x3, .access = ACCESS_COHERENT,
+                                     .align_mul = 8);
+            }
+            nir_pop_if(&b, NULL);
+         }
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_index_ssa_defs(b.impl);
+   nir_progress(true, b.impl, nir_metadata_none);
+   pvr_tess_lower_temp_vars(b.shader);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   pco_data cs_data = {
+      .common = {
+         .preamble = {
+            .start = 0U,
+            .count = PVR_VOLCANIC_GS_PARAMS_SH_START + 2U,
+         },
+         .shareds = PVR_VOLCANIC_GS_PARAMS_SH_START + 2U,
+      },
+   };
+   return pvr_volcanic_compile_compute_nir_ex(
+      device, NULL, 0U, b.shader, cs_data,
+      PVR_VOLCANIC_GS_PARAMS_SH_START, 2U, NULL, mem_ctx,
+      pipeline_out);
+}
+
+VkResult
+pvr_volcanic_get_tess_prefix_parallel_pipelines(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline **block_out,
+   struct pvr_volcanic_pipeline **scan_blocks_out,
+   struct pvr_volcanic_pipeline **add_out)
+{
+   *block_out = NULL;
+   *scan_blocks_out = NULL;
+   *add_out = NULL;
+
+   simple_mtx_lock(&device->volcanic.tess_gen_mtx);
+   VkResult res = VK_SUCCESS;
+   void *local_ctx = NULL;
+   if (!device->volcanic.tess_prefix_block_pipeline ||
+       !device->volcanic.tess_prefix_scan_blocks_pipeline ||
+       !device->volcanic.tess_prefix_add_pipeline) {
+      local_ctx = ralloc_context(NULL);
+      if (!local_ctx)
+         res = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+   if (res == VK_SUCCESS && !device->volcanic.tess_prefix_block_pipeline) {
+      struct pvr_volcanic_pipeline *p = NULL;
+      res = pvr_tess_build_prefix_pipeline_mode(device, local_ctx,
+                                                PVR_TESS_PREFIX_BLOCK, &p);
+      if (res == VK_SUCCESS)
+         device->volcanic.tess_prefix_block_pipeline = p;
+   }
+   if (res == VK_SUCCESS && !device->volcanic.tess_prefix_scan_blocks_pipeline) {
+      struct pvr_volcanic_pipeline *p = NULL;
+      res = pvr_tess_build_prefix_pipeline_mode(device, local_ctx,
+                                                PVR_TESS_PREFIX_SCAN_BLOCKS, &p);
+      if (res == VK_SUCCESS)
+         device->volcanic.tess_prefix_scan_blocks_pipeline = p;
+   }
+   if (res == VK_SUCCESS && !device->volcanic.tess_prefix_add_pipeline) {
+      struct pvr_volcanic_pipeline *p = NULL;
+      res = pvr_tess_build_prefix_add_pipeline(device, local_ctx, &p);
+      if (res == VK_SUCCESS)
+         device->volcanic.tess_prefix_add_pipeline = p;
+   }
+   if (local_ctx)
+      ralloc_free(local_ctx);
+   if (res == VK_SUCCESS) {
+      *block_out = device->volcanic.tess_prefix_block_pipeline;
+      *scan_blocks_out = device->volcanic.tess_prefix_scan_blocks_pipeline;
+      *add_out = device->volcanic.tess_prefix_add_pipeline;
+   }
+   simple_mtx_unlock(&device->volcanic.tess_gen_mtx);
+   return res;
 }
 
 VkResult
@@ -1833,6 +2075,278 @@ pvr_volcanic_get_tess_prefix_pipeline(struct pvr_device *device,
 }
 
 static VkResult
+pvr_tess_build_pass_abort_pipeline(struct pvr_device *device,
+                                   void *mem_ctx,
+                                   struct pvr_volcanic_pipeline **pipeline_out)
+{
+   static_assert(sizeof(struct pvr_volcanic_tess_pass_abort_params) == 32U,
+                 "pass abort header must be 32 bytes");
+   static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                          normal_handle_count) == 4U,
+                 "normal_handle_count must be at offset 4");
+   static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                          dce_rdesc_va) == 8U,
+                 "dce_rdesc_va must be at offset 8");
+   static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                          normal_rdesc0) == 16U,
+                 "normal_rdesc0 must be at offset 16");
+   static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                          abort_rdesc0) == 24U,
+                 "abort_rdesc0 must be at offset 24");
+   static_assert(sizeof(struct pvr_volcanic_tess_pass_abort_entry) == 16U,
+                 "pass abort entry must be 16 bytes");
+   static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_entry, draw_cmd_va) == 0U,
+                 "draw_cmd_va must be at offset 0");
+   static_assert(offsetof(struct pvr_volcanic_tess_pass_abort_entry, hw_cnt_offset) == 8U,
+                 "hw_cnt_offset must be at offset 8");
+
+   pco_ctx *ctx = device->pdevice->pco_ctx;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "pvr_volcanic_tess_pass_abort");
+   ralloc_steal(mem_ctx, b.shader);
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 1U;
+   b.shader->info.workgroup_size[1] = 1U;
+   b.shader->info.workgroup_size[2] = 1U;
+   b.shader->info.shared_size = 0U;
+
+   nir_def *params_va = pvr_gs_load_va_preamble(&b, PVR_VOLCANIC_GS_PARAMS_SH_START);
+   nir_def *draw_count = pvr_gs_load_u32(
+      &b, params_va,
+      (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params, draw_count));
+   nir_def *entries_va = pvr_gs_addr_add_imm(
+      &b, params_va, (uint32_t)sizeof(struct pvr_volcanic_tess_pass_abort_params));
+   nir_def *zero = nir_imm_int(&b, 0U);
+
+   nir_variable *i_var = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *any_ovf_var =
+      nir_local_variable_create(b.impl, glsl_uint_type(), "any_ovf");
+   nir_store_var(&b, i_var, zero, 1);
+   nir_store_var(&b, any_ovf_var, zero, 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, i_var);
+      nir_push_if(&b, nir_uge(&b, i, draw_count));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *entry_va = pvr_gs_addr_add(&b, entries_va, nir_ishl_imm(&b, i, 4U));
+      nir_def *dc_va = pvr_gs_load_u64(&b, entry_va, 0U);
+      nir_def *ovf = nir_load_global_2x32(
+         &b, 1, 32,
+         pvr_gs_addr_add_imm(&b, dc_va,
+                             (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd,
+                                                overflow)),
+         .access = ACCESS_COHERENT, .align_mul = 4);
+      nir_store_var(&b, any_ovf_var,
+                    nir_ior(&b, nir_load_var(&b, any_ovf_var), ovf), 1);
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1U), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *any_ovf = nir_load_var(&b, any_ovf_var);
+   nir_def *is_ovf = nir_ine_imm(&b, any_ovf, 0U);
+   nir_def *normal_handle_count = pvr_gs_load_u32(
+      &b, params_va,
+      (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                         normal_handle_count));
+   nir_push_if(&b, nir_ine_imm(&b, normal_handle_count, 0U));
+   {
+      nir_def *rdesc_va = pvr_gs_load_u64(
+         &b, params_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                            dce_rdesc_va));
+      nir_def *norm_lo = pvr_gs_load_u32(
+         &b, params_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                            normal_rdesc0));
+      nir_def *norm_hi = pvr_gs_load_u32(
+         &b, params_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                            normal_rdesc0) + 4U);
+      nir_def *abrt_lo = pvr_gs_load_u32(
+         &b, params_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                            abort_rdesc0));
+      nir_def *abrt_hi = pvr_gs_load_u32(
+         &b, params_va,
+         (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_params,
+                            abort_rdesc0) + 4U);
+      nir_def *sel_lo = nir_bcsel(&b, is_ovf, abrt_lo, norm_lo);
+      nir_def *sel_hi = nir_bcsel(&b, is_ovf, abrt_hi, norm_hi);
+      nir_def *sel_hcnt = nir_bcsel(&b, is_ovf, nir_imm_int(&b, 1U),
+                                    normal_handle_count);
+      nir_store_global_2x32(&b, sel_lo, rdesc_va,
+                            .write_mask = 0x1, .access = ACCESS_COHERENT,
+                            .align_mul = 4);
+      nir_store_global_2x32(&b, sel_hi, pvr_gs_addr_add_imm(&b, rdesc_va, 4U),
+                            .write_mask = 0x1, .access = ACCESS_COHERENT,
+                            .align_mul = 4);
+      nir_store_global_2x32(&b, sel_hcnt,
+                            pvr_gs_addr_add_imm(&b, rdesc_va, 40U),
+                            .write_mask = 0x1, .access = ACCESS_COHERENT,
+                            .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_push_if(&b, is_ovf);
+   {
+      nir_store_var(&b, i_var, zero, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, i_var);
+         nir_push_if(&b, nir_uge(&b, i, draw_count));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_def *entry_va = pvr_gs_addr_add(&b, entries_va, nir_ishl_imm(&b, i, 4U));
+         nir_def *dc_va = pvr_gs_load_u64(&b, entry_va, 0U);
+         nir_def *hw_off = pvr_gs_load_u32(
+            &b, entry_va,
+            (uint32_t)offsetof(struct pvr_volcanic_tess_pass_abort_entry,
+                               hw_cnt_offset));
+         nir_store_global_2x32(&b, zero, pvr_gs_addr_add(&b, dc_va, hw_off),
+                               .write_mask = 0x1, .access = ACCESS_COHERENT,
+                               .align_mul = 4);
+         nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1U), 1);
+      }
+      nir_pop_loop(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_index_ssa_defs(b.impl);
+   nir_progress(true, b.impl, nir_metadata_none);
+   pvr_tess_lower_temp_vars(b.shader);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   pco_data cs_data = {
+      .common = {
+         .preamble = {
+            .start = 0U,
+            .count = PVR_VOLCANIC_GS_PARAMS_SH_START + 2U,
+         },
+         .shareds = PVR_VOLCANIC_GS_PARAMS_SH_START + 2U,
+      },
+   };
+   return pvr_volcanic_compile_compute_nir_ex(
+      device, NULL, 0U, b.shader, cs_data,
+      PVR_VOLCANIC_GS_PARAMS_SH_START, 2U, NULL, mem_ctx,
+      pipeline_out);
+}
+
+VkResult
+pvr_volcanic_get_tess_pass_abort_pipeline(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline **pipeline_out)
+{
+   *pipeline_out = NULL;
+
+   simple_mtx_lock(&device->volcanic.tess_gen_mtx);
+   struct pvr_volcanic_pipeline *abort_pipe =
+      device->volcanic.tess_pass_abort_pipeline;
+   VkResult res = VK_SUCCESS;
+   if (!abort_pipe) {
+      void *local_ctx = ralloc_context(NULL);
+      if (!local_ctx) {
+         res = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      } else {
+         res = pvr_tess_build_pass_abort_pipeline(device, local_ctx, &abort_pipe);
+         ralloc_free(local_ctx);
+         if (res == VK_SUCCESS)
+            device->volcanic.tess_pass_abort_pipeline = abort_pipe;
+      }
+   }
+   simple_mtx_unlock(&device->volcanic.tess_gen_mtx);
+
+   if (res == VK_SUCCESS)
+      *pipeline_out = abort_pipe;
+   return res;
+}
+
+static void
+pvr_tess_copy_to_patch(nir_builder *b,
+                       nir_deref_instr *sh_var,
+                       nir_def *src_dw,
+                       nir_def *patch_va,
+                       nir_def *dst_dw,
+                       unsigned count)
+{
+   nir_def *chans[4];
+   for (unsigned c = 0U; c < count; c++)
+      chans[c] = pvr_tess_load_dw(b, sh_var, NULL, nir_iadd_imm(b, src_dw, c));
+   pvr_tess_store_dw(b, NULL, patch_va, dst_dw, nir_vec(b, chans, count));
+}
+
+struct pvr_tess_tcs_access {
+   uint32_t input_cps; /* Input control points which can be read, 32 if unknown. */
+   bool reads_outputs; /* Other than the tessellation levels. */
+   bool indirect;
+};
+
+static struct pvr_tess_tcs_access
+pvr_tess_gather_tcs_access(nir_shader *vs, nir_shader *tcs, uint32_t tcs_out_cp)
+{
+   /* Never skip vertices whose shader has side effects. */
+   struct pvr_tess_tcs_access access = {
+      .input_cps = vs->info.writes_memory ? 32U : 1U,
+   };
+
+   nir_foreach_block (block, nir_shader_get_entrypoint(tcs)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         const nir_src *vertex = NULL;
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_per_vertex_input:
+         case nir_intrinsic_load_per_vertex_output:
+            vertex = &intr->src[0];
+            break;
+         case nir_intrinsic_store_per_vertex_output:
+            vertex = &intr->src[1];
+            break;
+         case nir_intrinsic_load_output:
+         case nir_intrinsic_store_output:
+            break;
+         default:
+            continue;
+         }
+
+         const gl_varying_slot loc = nir_intrinsic_io_semantics(intr).location;
+         if (intr->intrinsic == nir_intrinsic_load_per_vertex_output ||
+             (intr->intrinsic == nir_intrinsic_load_output &&
+              loc != VARYING_SLOT_TESS_LEVEL_OUTER && loc != VARYING_SLOT_TESS_LEVEL_INNER))
+            access.reads_outputs = true;
+
+         if (!nir_src_is_const(*nir_get_io_offset_src(intr)))
+            access.indirect = true;
+         if (!vertex)
+            continue;
+
+         uint32_t cps = 32U;
+         if (nir_src_is_const(*vertex)) {
+            cps = MIN2(nir_src_as_uint(*vertex), 31U) + 1U;
+         } else {
+            nir_intrinsic_instr *id = nir_src_as_intrinsic(*vertex);
+            if (id && id->intrinsic == nir_intrinsic_load_invocation_id)
+               cps = tcs_out_cp;
+            else
+               access.indirect = true;
+         }
+         if (intr->intrinsic == nir_intrinsic_load_per_vertex_input)
+            access.input_cps = MAX2(access.input_cps, cps);
+      }
+   }
+   return access;
+}
+
+/* Run as many patches per workgroup as possible. A workgroup occupies a USC
+ * slot of its own, which would otherwise only use one lane for each output
+ * control point.
+ */
+static VkResult
 pvr_tess_build_pass1_cs(struct pvr_device *device,
                         struct pvr_volcanic_pipeline *pipeline,
                         nir_shader *vs_nir,
@@ -1850,36 +2364,55 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
                         void *mem_ctx)
 {
    pco_ctx *ctx = device->pdevice->pco_ctx;
-   const uint32_t vs_ring_dw = 32U * vs_to_tcs->total_dwords;
+   const struct pvr_tess_tcs_access access =
+      pvr_tess_gather_tcs_access(vs_nir, tcs_nir, tcs_out_cp);
+   const uint32_t vs_ring_dw = access.input_cps * vs_to_tcs->total_dwords;
    const uint32_t tcs_vtx_dw = tcs_out_cp * tcs_vtx_out->total_dwords;
    const uint32_t tcs_patch_dw = tcs_patch_out->total_dwords;
    const uint32_t tess_lvl_dw = 6U;
    const uint32_t patch_stride_dw = MAX2(tcs_vtx_dw + tcs_patch_dw, 4U);
 
-   const bool use_global_tcs =
-      (tcs_vtx_dw + tcs_patch_dw + tess_lvl_dw) * 4U > PVR_TESS_MAX_SHARED_BYTES;
-   const bool use_global_vs =
-      use_global_tcs ||
-      ((vs_ring_dw + tcs_vtx_dw + tcs_patch_dw + tess_lvl_dw) * 4U > PVR_TESS_MAX_SHARED_BYTES);
+   /* A patch which only needs one lane doesn't share anything. */
+   const bool use_temps =
+      tcs_out_cp == 1U && access.input_cps == 1U && !access.indirect;
+   /* Write outputs to their buffer right away unless the TCS reads them. */
+   const bool use_global_tcs = !use_temps &&
+      (!access.reads_outputs ||
+       (tcs_vtx_dw + tcs_patch_dw + tess_lvl_dw) * 4U > PVR_TESS_MAX_SHARED_BYTES);
+   const uint32_t tcs_sh_dw = use_global_tcs ? 0U : tcs_vtx_dw + tcs_patch_dw;
+   const bool use_global_vs = !use_temps &&
+      (vs_ring_dw + tcs_sh_dw + tess_lvl_dw) * 4U > PVR_TESS_MAX_SHARED_BYTES;
    pipeline->graphics.tess_use_global_vs = use_global_vs;
 
-   const uint32_t vs_sh_base = 0U;
    const uint32_t tcs_vtx_sh_base = use_global_vs ? 0U : vs_ring_dw;
-   const uint32_t tcs_patch_sh_base =
-      use_global_tcs ? 0U : (tcs_vtx_sh_base + tcs_vtx_dw);
-   const uint32_t tess_lvl_sh_base =
-      use_global_tcs ? 0U : (tcs_patch_sh_base + tcs_patch_dw);
-   const uint32_t total_sh_dw = tess_lvl_sh_base + tess_lvl_dw;
+   const uint32_t tcs_patch_sh_base = tcs_vtx_sh_base + tcs_vtx_dw;
+   const uint32_t tess_lvl_sh_base = tcs_vtx_sh_base + tcs_sh_dw;
+   const uint32_t total_sh_dw = ALIGN_POT(tess_lvl_sh_base + tess_lvl_dw, 4U);
 
+   uint32_t group_patches = PVR_VOLCANIC_TESS_WORKGROUP_SIZE / tcs_out_cp;
+   if (!use_temps) {
+      /* Don't move shared memory out of the Common Store for more patches. */
+      const uint32_t local_patches = pco_volcanic_shmem_budget(ctx) / (total_sh_dw * 4U);
+      group_patches = MIN2(group_patches,
+                           local_patches ? local_patches
+                                         : PVR_TESS_MAX_SHARED_BYTES / (total_sh_dw * 4U));
+   }
+   /* Subgroups must not contain several patches. */
+   if (vs_nir->info.uses_wide_subgroup_intrinsics ||
+       tcs_nir->info.uses_wide_subgroup_intrinsics)
+      group_patches = 1U;
+
+   const nir_variable_mode sh_mode = use_temps ? nir_var_shader_temp : nir_var_mem_shared;
    const struct glsl_type *sh_arr_t =
-      glsl_array_type(glsl_uint_type(), total_sh_dw, 4U);
+      glsl_array_type(glsl_array_type(glsl_uint_type(), total_sh_dw, 4U),
+                      use_temps ? 1U : group_patches, total_sh_dw * 4U);
 
    nir_variable *vs_placeholder =
-      nir_variable_create(vs_nir, nir_var_mem_shared, sh_arr_t, "vs_tcs_sh");
+      nir_variable_create(vs_nir, sh_mode, sh_arr_t, "vs_tcs_sh");
    nir_function_impl *vs_impl = nir_shader_get_entrypoint(vs_nir);
    nir_function *vs_fn = vs_impl->function;
    vs_fn->is_entrypoint = false;
-   nir_parameter vs_param_specs[8] = {
+   nir_parameter vs_param_specs[9] = {
       { .num_components = 2, .bit_size = 32 }, /* 0: params_va */
       { .num_components = 1, .bit_size = 32 }, /* 1: v_idx */
       { .num_components = 1, .bit_size = 32 }, /* 2: base_v */
@@ -1888,6 +2421,7 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
       { .num_components = 1, .bit_size = 32 }, /* 5: draw_id */
       { .num_components = 1, .bit_size = 32 }, /* 6: k_idx */
       { .num_components = 2, .bit_size = 32 }, /* 7: vs_global_va */
+      { .num_components = 1, .bit_size = 32 }, /* 8: sh_patch */
    };
    vs_fn->num_params = ARRAY_SIZE(vs_param_specs);
    vs_fn->params = ralloc_array(vs_nir, nir_parameter, vs_fn->num_params);
@@ -1899,6 +2433,7 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
          .pipeline = pipeline,
          .vs_to_gs = vs_to_tcs,
          .vs_out_var = use_global_vs ? NULL : vs_placeholder,
+         .vs_out_patch = nir_load_param(&vb, 8),
          .vs_out_global_va = use_global_vs ? nir_load_param(&vb, 7) : NULL,
          .params_va = nir_load_param(&vb, 0),
          .vbos_param_off = (uint32_t)offsetof(struct pvr_volcanic_tess_params, vbos),
@@ -1910,6 +2445,7 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
          .k_idx = nir_load_param(&vb, 6),
       };
       struct util_dynarray vs_intrs = UTIL_DYNARRAY_INIT;
+      pvr_gs_coalesce_vs_load_inputs(vs_impl);
       pvr_gs_collect_intrinsics(vs_impl, &vs_intrs);
       util_dynarray_foreach (&vs_intrs, nir_intrinsic_instr *, intr_ptr) {
          pvr_gs_rewrite_vs_intrinsics(&vb, *intr_ptr, &rctx);
@@ -1919,11 +2455,11 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
    }
 
    nir_variable *tcs_placeholder =
-      nir_variable_create(tcs_nir, nir_var_mem_shared, sh_arr_t, "tcs_sh");
+      nir_variable_create(tcs_nir, sh_mode, sh_arr_t, "tcs_sh");
    nir_function_impl *tcs_impl = nir_shader_get_entrypoint(tcs_nir);
    nir_function *tcs_fn = tcs_impl->function;
    tcs_fn->is_entrypoint = false;
-   nir_parameter tcs_param_specs[8] = {
+   nir_parameter tcs_param_specs[9] = {
       { .num_components = 1, .bit_size = 32 }, /* 0: lid */
       { .num_components = 1, .bit_size = 32 }, /* 1: prim_id */
       { .num_components = 1, .bit_size = 32 }, /* 2: inst_id */
@@ -1932,6 +2468,7 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
       { .num_components = 1, .bit_size = 32 }, /* 5: draw_id */
       { .num_components = 2, .bit_size = 32 }, /* 6: vs_global_va */
       { .num_components = 2, .bit_size = 32 }, /* 7: tcs_global_va */
+      { .num_components = 1, .bit_size = 32 }, /* 8: sh_patch */
    };
    tcs_fn->num_params = ARRAY_SIZE(tcs_param_specs);
    tcs_fn->params = ralloc_array(tcs_nir, nir_parameter, tcs_fn->num_params);
@@ -1943,10 +2480,11 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
          .vs_to_tcs = vs_to_tcs,
          .tcs_vtx_out = tcs_vtx_out,
          .tcs_patch_out = tcs_patch_out,
-         .sh_var = tcs_placeholder,
+         .sh_var = nir_build_deref_array(&tb, nir_build_deref_var(&tb, tcs_placeholder),
+                                         nir_load_param(&tb, 8)),
          .vs_global_va = use_global_vs ? nir_load_param(&tb, 6) : NULL,
          .tcs_global_va = use_global_tcs ? nir_load_param(&tb, 7) : NULL,
-         .vs_sh_base = vs_sh_base,
+         .input_cps = access.input_cps,
          .tcs_vtx_sh_base = use_global_tcs ? tcs_vtx_dw : tcs_vtx_sh_base,
          .tcs_patch_sh_base = tcs_patch_sh_base,
          .tess_lvl_sh_base = tess_lvl_sh_base,
@@ -1973,17 +2511,26 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
    ralloc_steal(mem_ctx, b.shader);
    b.shader->info.internal = false;
    b.shader->info.api_subgroup_size = tcs_nir->info.api_subgroup_size;
-   b.shader->info.workgroup_size[0] = tcs_out_cp;
+   b.shader->info.workgroup_size[0] = group_patches * tcs_out_cp;
    b.shader->info.workgroup_size[1] = 1U;
    b.shader->info.workgroup_size[2] = 1U;
    b.shader->info.shared_size = 0U;
 
-   nir_variable *cs_sh_var =
-      nir_variable_create(b.shader, nir_var_mem_shared, sh_arr_t, "tess_sh");
+   nir_variable *cs_var = nir_variable_create(b.shader, sh_mode, sh_arr_t, "tess_sh");
 
    nir_def *params_va = pvr_gs_load_va_preamble(&b, PVR_VOLCANIC_GS_PARAMS_SH_START);
    nir_def *patch_idx = nir_channel(&b, nir_load_workgroup_id(&b), 0);
    nir_def *lid = nir_load_local_invocation_index(&b);
+   nir_def *sh_patch = nir_imm_int(&b, 0);
+   if (group_patches > 1U) {
+      nir_def *group_patch = nir_udiv_imm(&b, lid, tcs_out_cp);
+      lid = nir_umod_imm(&b, lid, tcs_out_cp);
+      patch_idx = nir_iadd(&b, nir_imul_imm(&b, patch_idx, group_patches), group_patch);
+      if (!use_temps)
+         sh_patch = group_patch;
+   }
+   nir_deref_instr *cs_sh_var =
+      nir_build_deref_array(&b, nir_build_deref_var(&b, cs_var), sh_patch);
 
    nir_def *patch_desc_va =
       pvr_gs_load_u64(&b, params_va, (uint32_t)offsetof(struct pvr_volcanic_tess_params, patch_desc_va));
@@ -2030,21 +2577,30 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
                         nir_imm_int(&b, 0U));
    nir_pop_if(&b, NULL);
 
-   /* Run VS across all patch_cp input vertices strided over lid .. patch_cp. */
+   /* Run VS across the input vertices which the TCS reads, strided over
+    * lid .. patch_cp.
+    */
    nir_push_if(&b, nir_ult(&b, patch_idx, patch_count));
    {
       nir_variable *k_var = nir_local_variable_create(b.impl, glsl_uint_type(), "tess_k");
       nir_store_var(&b, k_var, lid, 1);
 
       struct hash_table *vs_remap = _mesa_pointer_hash_table_create(mem_ctx);
-      _mesa_hash_table_insert(vs_remap, vs_placeholder, cs_sh_var);
+      _mesa_hash_table_insert(vs_remap, vs_placeholder, cs_var);
 
-      nir_push_loop(&b);
+      const bool loop = access.input_cps > tcs_out_cp;
+      nir_def *vs_count = nir_umin_imm(&b, patch_cp, access.input_cps);
+      if (loop)
+         nir_push_loop(&b);
+      else
+         nir_push_if(&b, nir_ult(&b, lid, vs_count));
       {
          nir_def *k = nir_load_var(&b, k_var);
-         nir_push_if(&b, nir_uge(&b, k, patch_cp));
-         nir_jump(&b, nir_jump_break);
-         nir_pop_if(&b, NULL);
+         if (loop) {
+            nir_push_if(&b, nir_uge(&b, k, vs_count));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+         }
 
          nir_def *raw_idx = nir_iadd(&b, nir_imul(&b, prim_idx, patch_cp), k);
          nir_variable *valid_var = nir_local_variable_create(b.impl, glsl_bool_type(), "vs_valid");
@@ -2053,69 +2609,71 @@ pvr_tess_build_pass1_cs(struct pvr_device *device,
                                                     index_buf_va, index_type, prim_restart,
                                                     index_count, valid_var);
 
-         nir_def *vs_args[8] = {
+         nir_def *vs_args[9] = {
             params_va, v_idx, base_v, inst_idx, first_inst, draw_id, k, vs_patch_va,
+            sh_patch,
          };
          nir_inline_function_impl(&b, vs_impl, vs_args, vs_remap);
 
-         nir_store_var(&b, k_var, nir_iadd_imm(&b, k, tcs_out_cp), 1);
+         if (loop)
+            nir_store_var(&b, k_var, nir_iadd_imm(&b, k, tcs_out_cp), 1);
       }
-      nir_pop_loop(&b, NULL);
+      if (loop)
+         nir_pop_loop(&b, NULL);
+      else
+         nir_pop_if(&b, NULL);
    }
    nir_pop_if(&b, NULL);
 
    /* Uniform workgroup barrier separating VS outputs from TCS reads. */
-   nir_barrier(&b,
-               .execution_scope = SCOPE_WORKGROUP,
-               .memory_scope = SCOPE_WORKGROUP,
-               .memory_semantics = NIR_MEMORY_ACQ_REL,
-               .memory_modes = nir_var_mem_shared | (use_global_vs ? nir_var_mem_global : 0U));
+   if (!use_temps) {
+      nir_barrier(&b,
+                  .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared | (use_global_vs ? nir_var_mem_global : 0U));
+   }
 
    /* Run TCS invocation `lid`. */
    nir_push_if(&b, nir_ult(&b, patch_idx, patch_count));
    {
       struct hash_table *tcs_remap = _mesa_pointer_hash_table_create(mem_ctx);
-      _mesa_hash_table_insert(tcs_remap, tcs_placeholder, cs_sh_var);
-      nir_def *tcs_args[8] = {
+      _mesa_hash_table_insert(tcs_remap, tcs_placeholder, cs_var);
+      nir_def *tcs_args[9] = {
          lid, nir_iadd(&b, prim_idx, pvr_gs_load_u32(
                  &b, params_va, offsetof(struct pvr_volcanic_tess_params, first_patch))),
-         inst_idx, first_inst, patch_cp, draw_id, vs_patch_va, tcs_patch_va,
+         inst_idx, first_inst, patch_cp, draw_id, vs_patch_va, tcs_patch_va, sh_patch,
       };
       nir_inline_function_impl(&b, tcs_impl, tcs_args, tcs_remap);
    }
    nir_pop_if(&b, NULL);
 
    /* Uniform post-TCS barrier before flushing shared outputs and counting tessellation. */
-   nir_barrier(&b,
-               .execution_scope = SCOPE_WORKGROUP,
-               .memory_scope = SCOPE_WORKGROUP,
-               .memory_semantics = NIR_MEMORY_ACQ_REL,
-               .memory_modes = nir_var_mem_shared | (use_global_tcs ? nir_var_mem_global : 0U));
+   if (!use_temps) {
+      nir_barrier(&b,
+                  .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared | (use_global_tcs ? nir_var_mem_global : 0U));
+   }
 
    nir_push_if(&b, nir_ult(&b, patch_idx, patch_count));
    {
       if (!use_global_tcs) {
          /* Thread `lid` flushes its output control point's per-vertex varyings. */
-         nir_def *vtx_sh_off =
-            nir_iadd_imm(&b, nir_imul_imm(&b, lid, tcs_vtx_out->total_dwords), tcs_vtx_sh_base);
-         nir_def *vtx_dst_va = pvr_gs_addr_add(
-            &b, tcs_patch_va,
-            nir_ishl_imm(&b, nir_imul_imm(&b, lid, tcs_vtx_out->total_dwords), 2U));
-         for (uint32_t d = 0U; d < tcs_vtx_out->total_dwords; d++) {
-            nir_def *v = pvr_tess_load_dw(&b, cs_sh_var, NULL, nir_iadd_imm(&b, vtx_sh_off, d));
-            nir_store_global_2x32(&b, v, pvr_gs_addr_add_imm(&b, vtx_dst_va, d * 4U),
-                                  .write_mask = 1, .access = ACCESS_COHERENT, .align_mul = 4);
+         nir_def *vtx_dw = nir_imul_imm(&b, lid, tcs_vtx_out->total_dwords);
+         for (uint32_t d = 0U; d < tcs_vtx_out->total_dwords; d += 4U) {
+            pvr_tess_copy_to_patch(&b, cs_sh_var, nir_iadd_imm(&b, vtx_dw, tcs_vtx_sh_base + d),
+                                   tcs_patch_va, nir_iadd_imm(&b, vtx_dw, d),
+                                   MIN2(tcs_vtx_out->total_dwords - d, 4U));
          }
 
-         /* Flush per-patch TCS outputs strided across lid .. tcs_patch_dw. */
-         for (uint32_t d = 0U; d < tcs_patch_dw; d += tcs_out_cp) {
-            nir_def *pd_var = nir_iadd_imm(&b, lid, d);
-            nir_push_if(&b, nir_ult_imm(&b, pd_var, tcs_patch_dw));
-            nir_def *v = pvr_tess_load_dw(
-               &b, cs_sh_var, NULL, nir_iadd_imm(&b, pd_var, tcs_patch_sh_base));
-            nir_def *dst_off = nir_ishl_imm(&b, nir_iadd_imm(&b, pd_var, tcs_vtx_dw), 2U);
-            nir_store_global_2x32(&b, v, pvr_gs_addr_add(&b, tcs_patch_va, dst_off),
-                                  .write_mask = 1, .access = ACCESS_COHERENT, .align_mul = 4);
+         /* Distribute the per-patch TCS outputs over all threads. */
+         for (uint32_t d = 0U; d < tcs_patch_dw; d += 4U) {
+            nir_push_if(&b, nir_ieq_imm(&b, lid, d / 4U % tcs_out_cp));
+            pvr_tess_copy_to_patch(&b, cs_sh_var, nir_imm_int(&b, tcs_patch_sh_base + d),
+                                   tcs_patch_va, nir_imm_int(&b, tcs_vtx_dw + d),
+                                   MIN2(tcs_patch_dw - d, 4U));
             nir_pop_if(&b, NULL);
          }
       }
@@ -2442,7 +3000,7 @@ pvr_tess_build_pass3(struct pvr_device *device,
          }
          nir_def *coord_addr = pvr_gs_addr_add(&b, tess_coord_va, nir_ishl_imm(&b, vid, 4U));
          nir_def *coord3 = nir_load_global_2x32(&b, 3, 32, coord_addr,
-                                                .access = ACCESS_COHERENT, .align_mul = 16);
+                                                .access = ACCESS_NON_WRITEABLE, .align_mul = 16);
          nir_def *uv = nir_channels(&b, coord3, 0x3);
          nir_def *patch_idx = nir_channel(&b, coord3, 2);
          if (level) {
@@ -2593,7 +3151,7 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
                  &b, 1, 32,
                  pvr_gs_addr_add(&b, tess_ibo_va,
                                  nir_ishl_imm(&b, nir_iadd_imm(&b, nir_imul_imm(&b, prim_id, k_verts), k), 2U)),
-                 .access = ACCESS_COHERENT, .align_mul = 4);
+                 .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
          /* After TES, PrimitiveId identifies the patch, not the
           * generated primitive. All its vertices share the same patch
           * index in the tessellator's (u, v, patch, pad) records.
@@ -2602,7 +3160,7 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
             nir_def *addr = pvr_gs_addr_add(&b, coord_va, nir_ishl_imm(&b, vid, 4));
             nir_def *patch = nir_load_global_2x32(
                &b, 1, 32, pvr_gs_addr_add_imm(&b, addr, 8U),
-               .access = ACCESS_COHERENT, .align_mul = 4);
+               .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
             nir_def *first_patch = pvr_gs_load_u32(
                &b, params_va, offsetof(struct pvr_volcanic_gs_params, first_patch));
             patch_id = nir_iadd(&b, first_patch, nir_umod(&b, patch, patches_per_instance));
@@ -2612,7 +3170,7 @@ pvr_tess_build_pass4_gs_cs(struct pvr_device *device,
          for (uint32_t d = 0U; d < tes_out->total_dwords; d++) {
             nir_def *val = nir_load_global_2x32(
                &b, 1, 32, pvr_gs_addr_add_imm(&b, vtx_addr, d * 4U),
-               .access = ACCESS_COHERENT, .align_mul = 4);
+               .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
             nir_store_deref(
                &b,
                nir_build_deref_array_imm(&b, arr_d, k * tes_out->total_dwords + d),
@@ -2780,6 +3338,9 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
          }
          pvr_gs_finalize_slot_table(&gs_out);
       }
+      pvr_gs_prune_dead_output_slots(
+         &gs_out, fs_nir, gs_nir,
+         pvr_volcanic_pre_rast_preserve_outputs(pipeline, fs_nir));
    } else {
       pvr_gs_collect_slots_from_shader_outputs(tes_nir, &tes_out, false);
       if (fs_nir) {
@@ -2817,6 +3378,9 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
          }
          pvr_gs_finalize_slot_table(&tes_out);
       }
+      pvr_gs_prune_dead_output_slots(
+         &tes_out, fs_nir, tes_nir,
+         pvr_volcanic_pre_rast_preserve_outputs(pipeline, fs_nir));
    }
 
    NIR_PASS(_, tcs_nir, nir_remove_dead_variables,

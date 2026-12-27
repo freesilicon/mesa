@@ -142,6 +142,7 @@ void pco_setup_nir_options(
       out_nir_options->lower_mul_high = true;
       out_nir_options->lower_mul_high16 = true;
       out_nir_options->lower_fceil = true;
+      out_nir_options->lower_fminmax_signed_zero = false; /* pco_nir_lower_alu */
       out_nir_options->lower_fsqrt = false;
       out_nir_options->lower_fsign = true;
       out_nir_options->lower_isign = true;
@@ -1499,7 +1500,7 @@ static bool volcanic_tight_ubo_budget(const pco_ctx *ctx, const nir_shader *nir)
           nir_static_workgroup_size(nir) > 4U * pco_ctx_subgroup_size(ctx);
 }
 
-static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
+void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool algebraic)
 {
    const bool avoid_unroll =
       pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data);
@@ -1556,7 +1557,9 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       pco_diag_set_substep(14U);
       NIR_PASS(progress, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
       nir_opt_peephole_select_options peep_opts = {
-         .limit = 64,
+         .limit = nir->info.stage == MESA_SHADER_FRAGMENT && ctx->dev_info &&
+                        ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC
+                     ? 8 : 64,
          .expensive_alu_ok = true,
       };
       pco_diag_set_substep(15U);
@@ -1570,7 +1573,9 @@ static void pco_nir_opt(pco_ctx *ctx, nir_shader *nir, pco_data *data, bool alge
       pco_diag_set_substep(18U);
       NIR_PASS(progress, nir, nir_lower_alu);
       pco_diag_set_substep(19U);
-      NIR_PASS(progress, nir, pco_nir_lower_alu);
+      /* pco_nir_opt_volcanic_minmax has removed the checks by the last call. */
+      NIR_PASS(progress, nir, pco_nir_lower_alu, algebraic || !ctx->dev_info ||
+               ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC);
       pco_diag_set_substep(20U);
       NIR_PASS(progress, nir, nir_lower_pack);
 
@@ -1838,6 +1843,9 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             UINT32_MAX);
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+
+   if (is_volcanic && !internal && nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, pco_nir_opt_dead_quads);
 
    if (!internal && !is_volcanic) {
       /* TODO: test with different size_threshold values. */
@@ -2251,7 +2259,19 @@ static bool volcanic_bounded_ubo(const nir_intrinsic_instr *intr,
       return false;
 
    const pco_binding_data *binding = volcanic_load_binding(intr, common);
-   return binding && binding->ubo_sh_eligible;
+   if (!binding)
+      return false;
+   if (binding->ubo_sh_eligible)
+      return true;
+
+   /* In-memory UBOs cannot be promoted to shared registers, but their
+    * aligned reads can still use predicated DMA instead of control flow.
+    */
+
+   nir_function_impl *impl = nir_cf_node_get_function(&intr->instr.block->cf_node);
+   return impl->function->shader->info.stage == MESA_SHADER_FRAGMENT &&
+          binding->is_ubo && !binding->is_inline_ubo &&
+          binding->buffer_offset_is_zero;
 }
 
 /* A read-only dword of a storage buffer. */
@@ -2327,7 +2347,17 @@ static bool volcanic_same_block(const struct volcanic_dword_load *a,
  * the bounds check of each dword. Blocks are aligned to 16 bytes from the start
  * of the buffer, so that the offset of a dword can't wrap.
  */
-static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *common)
+static bool volcanic_used_in_block(nir_def *def, const nir_block *block)
+{
+   nir_foreach_use_including_if (use, def) {
+      if (nir_src_get_block(use) != block)
+         return false;
+   }
+   return true;
+}
+
+static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *common,
+                                       bool local_only)
 {
    bool progress = false;
    struct hash_table *lsb = _mesa_pointer_hash_table_create(NULL);
@@ -2344,6 +2374,8 @@ static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *c
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (!volcanic_bounded_ubo(intr, common) && !volcanic_block_ssbo(intr, common))
+               continue;
+            if (local_only && !volcanic_used_in_block(&intr->def, block))
                continue;
 
             struct volcanic_dword_load load = { .intr = intr };
@@ -3807,7 +3839,7 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_mem_ubo, static_gfx_ubo, NULL);
          NIR_PASS(_, nir, nir_opt_cse);
-         NIR_PASS(_, nir, volcanic_merge_block_loads, &data->common);
+         NIR_PASS(_, nir, volcanic_merge_block_loads, &data->common, false);
          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                   lower_volcanic_bounded_ubo_load,
                   nir_metadata_control_flow, &data->common);
@@ -3833,6 +3865,9 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NIR_PASS(_, nir, nir_lower_io_to_scalar,
                      nir_var_mem_ubo | nir_var_mem_ssbo,
                      robustness_filter, &data->common);
+            if (!volcanic_tight_ubo_budget(ctx, nir) &&
+                pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data))
+               NIR_PASS(_, nir, volcanic_merge_block_loads, &data->common, true);
             NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                      lower_volcanic_bounded_ubo_load,
                      nir_metadata_control_flow, &data->common);
@@ -4298,6 +4333,16 @@ remat_load_const(nir_builder *b, nir_instr *instr, void *cb_data)
    return true;
 }
 
+static unsigned block_loop_depth(const nir_block *block)
+{
+   unsigned depth = 0U;
+   for (const nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
+      if (node->type == nir_cf_node_loop)
+         depth++;
+   }
+   return depth;
+}
+
 static bool remat_cheap_alu(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
 {
    if (instr->type != nir_instr_type_alu)
@@ -4333,14 +4378,27 @@ static bool remat_cheap_alu(nir_builder *b, nir_instr *instr, UNUSED void *cb_da
    if (list_is_singular(&alu->def.uses))
       return false;
 
-   bool progress = false;
-   nir_foreach_use_safe (src, &alu->def) {
+   /* Do not clone high-fanout values, values that must stay live for a phi/if
+    * use anyway, or loop-invariant ALU ops into deeper loops (e.g. rounded
+    * buffer sizes shared across many bounded loads).
+    */
+   const unsigned def_depth = block_loop_depth(instr->block);
+   unsigned uses = 0U;
+   nir_foreach_use_including_if (src, &alu->def) {
       if (nir_src_is_if(src))
-         continue;
+         return false;
       nir_instr *use_instr = nir_src_use_instr(src);
       if (use_instr->type == nir_instr_type_phi)
-         continue;
+         return false;
+      if (block_loop_depth(use_instr->block) > def_depth)
+         return false;
+      if (++uses > 8U)
+         return false;
+   }
 
+   bool progress = false;
+   nir_foreach_use_safe (src, &alu->def) {
+      nir_instr *use_instr = nir_src_use_instr(src);
       nir_instr *clone = nir_instr_clone(b->shader, instr);
       nir_instr_insert_before(use_instr, clone);
       nir_src_rewrite(src, &nir_instr_as_alu(clone)->def);
@@ -7230,13 +7288,346 @@ static bool input_has_distant_uses(const nir_intrinsic_instr *intr,
    return last > first + 32;
 }
 
+struct volcanic_licm {
+   nir_function_impl *impl;
+   nir_block *pre;
+   nir_block *exit;
+   unsigned *set; /* Union-find parent + 1 per def; zero if it has to stay. */
+   int *net; /* Per set: values that become live around the loop. */
+   unsigned *ops; /* Per set: instructions that are not free modifiers. */
+   uint8_t *size; /* Registers per def. */
+   BITSET_WORD *live; /* Scratch; also operands known to die in the preheader. */
+   unsigned num_live;
+};
+
+static bool volcanic_licm_in_loop(const struct volcanic_licm *licm, const nir_def *def)
+{
+   unsigned index = nir_def_block(def)->index;
+   return index > licm->pre->index && index < licm->exit->index;
+}
+
+static unsigned volcanic_licm_find(const struct volcanic_licm *licm, unsigned i)
+{
+   while (licm->set[i] != i + 1U)
+      i = licm->set[i] - 1U;
+   return i;
+}
+
+static nir_alu_instr *volcanic_licm_candidate(const struct volcanic_licm *licm,
+                                              nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return NULL;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   return licm->set[alu->def.index] ? alu : NULL;
+}
+
+/* The operand dies in the preheader if only this set reads it. Inputs,
+ * uniforms and comparisons may not be in a temp to begin with.
+ */
+static bool volcanic_licm_frees(const struct volcanic_licm *licm, nir_def *def,
+                                unsigned set)
+{
+   if (nir_def_instr(def)->type != nir_instr_type_alu || def->bit_size == 1)
+      return false;
+
+   nir_foreach_use_including_if (use, def) {
+      nir_alu_instr *user =
+         nir_src_is_if(use) ? NULL
+                            : volcanic_licm_candidate(licm, nir_src_use_instr(use));
+      if (!user || volcanic_licm_find(licm, user->def.index) != set)
+         return false;
+   }
+   return true;
+}
+
+static bool volcanic_licm_def_size(nir_def *def, void *data)
+{
+   struct volcanic_licm *licm = data;
+   nir_instr_type type = nir_def_instr(def)->type;
+   licm->size[def->index] =
+      type == nir_instr_type_load_const || type == nir_instr_type_undef
+         ? 0U
+         : def->num_components;
+   return true;
+}
+
+static bool volcanic_licm_def(nir_def *def, void *data)
+{
+   struct volcanic_licm *licm = data;
+   if (BITSET_TEST(licm->live, def->index)) {
+      BITSET_CLEAR(licm->live, def->index);
+      licm->num_live -= licm->size[def->index];
+   }
+   return true;
+}
+
+static bool volcanic_licm_use(nir_src *src, void *data)
+{
+   struct volcanic_licm *licm = data;
+   if (!BITSET_TEST(licm->live, src->ssa->index)) {
+      BITSET_SET(licm->live, src->ssa->index);
+      licm->num_live += licm->size[src->ssa->index];
+   }
+   return true;
+}
+
+/* How many more values can be live in the loop before it needs more
+ * registers than the rest of the shader does.
+ */
+static int volcanic_licm_headroom(struct volcanic_licm *licm)
+{
+   nir_function_impl *impl = licm->impl;
+   unsigned peak = 0U;
+   unsigned loop_peak = 0U;
+
+   nir_metadata_require(impl, nir_metadata_live_defs);
+   nir_foreach_block (block, impl) {
+      memset(licm->live, 0, BITSET_BYTES(impl->ssa_alloc));
+      licm->num_live = 0U;
+      U_SPARSE_BITSET_FOREACH_SET (&block->live_out, i) {
+         BITSET_SET(licm->live, i);
+         licm->num_live += licm->size[i];
+      }
+      nir_if *nif = nir_block_get_following_if(block);
+      if (nif)
+         volcanic_licm_use(&nif->condition, licm);
+
+      unsigned block_peak = licm->num_live;
+      nir_foreach_instr_reverse (instr, block) {
+         if (instr->type == nir_instr_type_phi)
+            break;
+         nir_foreach_def(instr, volcanic_licm_def, licm);
+         nir_foreach_src(instr, volcanic_licm_use, licm);
+         block_peak = MAX2(block_peak, licm->num_live);
+      }
+
+      peak = MAX2(peak, block_peak);
+      if (block->index > licm->pre->index && block->index < licm->exit->index)
+         loop_peak = MAX2(loop_peak, block_peak);
+   }
+   return (int)peak - (int)loop_peak;
+}
+
+static bool volcanic_licm_loop(struct volcanic_licm *licm, nir_loop *loop)
+{
+   if (!nir_loop_has_back_edge(loop))
+      return false;
+
+   unsigned num_defs = licm->impl->ssa_alloc;
+   licm->pre = nir_loop_predecessor_block(loop);
+   licm->exit = nir_loop_successor_block(loop);
+   memset(licm->set, 0, num_defs * sizeof(*licm->set));
+   memset(licm->net, 0, num_defs * sizeof(*licm->net));
+   memset(licm->ops, 0, num_defs * sizeof(*licm->ops));
+   memset(licm->live, 0, BITSET_BYTES(num_defs));
+
+   /* Group invariant instructions that feed each other. */
+   bool found = false;
+   nir_foreach_block_in_cf_node (block, &loop->cf_node) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
+         bool invariant = true;
+         for (unsigned i = 0; i < num_srcs && invariant; i++) {
+            nir_def *src = alu->src[i].src.ssa;
+            invariant = !volcanic_licm_in_loop(licm, src) || licm->set[src->index] ||
+                        nir_src_is_const(alu->src[i].src);
+         }
+         if (!invariant)
+            continue;
+
+         unsigned set = alu->def.index;
+         licm->set[set] = set + 1U;
+         for (unsigned i = 0; i < num_srcs; i++) {
+            nir_def *src = alu->src[i].src.ssa;
+            if (licm->set[src->index])
+               licm->set[volcanic_licm_find(licm, src->index)] = set + 1U;
+         }
+         found = true;
+      }
+   }
+   if (!found)
+      return false;
+
+   /* Each result still read in the loop takes a register for all of it,
+    * each operand read nowhere else gives one back.
+    */
+   nir_foreach_block_in_cf_node (block, &loop->cf_node) {
+      nir_foreach_instr (instr, block) {
+         nir_alu_instr *alu = volcanic_licm_candidate(licm, instr);
+         if (!alu)
+            continue;
+         unsigned set = volcanic_licm_find(licm, alu->def.index);
+         licm->ops[set] += alu->op != nir_op_mov && alu->op != nir_op_fneg &&
+                           alu->op != nir_op_fabs;
+
+         nir_foreach_use_including_if (use, &alu->def) {
+            if (nir_src_is_if(use) ||
+                !volcanic_licm_candidate(licm, nir_src_use_instr(use))) {
+               licm->net[set] += alu->def.num_components;
+               break;
+            }
+         }
+
+         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+            nir_def *src = alu->src[i].src.ssa;
+            if (nir_src_is_const(alu->src[i].src) || volcanic_licm_in_loop(licm, src) ||
+                BITSET_TEST(licm->live, src->index) ||
+                !volcanic_licm_frees(licm, src, set))
+               continue;
+            BITSET_SET(licm->live, src->index);
+            licm->net[set] -= util_bitcount(nir_def_components_read(src));
+         }
+      }
+   }
+
+   /* Sets that add live values have to fit in the headroom. */
+   int headroom = volcanic_licm_headroom(licm);
+   for (unsigned i = 0; i < num_defs; i++) {
+      if (licm->set[i] != i + 1U || !licm->ops[i] || licm->net[i] <= 0)
+         continue;
+      if (licm->net[i] > headroom)
+         licm->ops[i] = 0U;
+      else
+         headroom -= licm->net[i];
+   }
+
+   bool progress = false;
+   nir_foreach_block_in_cf_node (block, &loop->cf_node) {
+      nir_foreach_instr_safe (instr, block) {
+         nir_alu_instr *alu = volcanic_licm_candidate(licm, instr);
+         if (!alu || !licm->ops[volcanic_licm_find(licm, alu->def.index)])
+            continue;
+
+         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+            nir_def *src = alu->src[i].src.ssa;
+            if (nir_src_is_const(alu->src[i].src) && volcanic_licm_in_loop(licm, src))
+               nir_instr_move(nir_after_block(licm->pre), nir_def_instr(src));
+         }
+         nir_instr_move(nir_after_block(licm->pre), instr);
+         progress = true;
+      }
+   }
+   return nir_progress(progress, licm->impl, nir_metadata_control_flow);
+}
+
+static bool volcanic_licm_cf_list(struct volcanic_licm *licm, struct exec_list *list)
+{
+   bool progress = false;
+   foreach_list_typed (nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= volcanic_licm_cf_list(licm, &nif->then_list);
+         progress |= volcanic_licm_cf_list(licm, &nif->else_list);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= volcanic_licm_cf_list(licm, &loop->body);
+         progress |= volcanic_licm_loop(licm, loop);
+      }
+   }
+   return progress;
+}
+
+/* Hoist loop-invariant arithmetic, also out of conditional blocks, as long as
+ * the loop does not end up needing more registers than the rest of the shader.
+ */
+bool pco_nir_opt_volcanic_licm(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_block_index);
+      unsigned num_defs = impl->ssa_alloc;
+      struct volcanic_licm licm = {
+         .impl = impl,
+         .set = malloc(num_defs * sizeof(*licm.set)),
+         .net = malloc(num_defs * sizeof(*licm.net)),
+         .ops = malloc(num_defs * sizeof(*licm.ops)),
+         .size = malloc(num_defs),
+         .live = malloc(BITSET_BYTES(num_defs)),
+      };
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block)
+            nir_foreach_def(instr, volcanic_licm_def_size, &licm);
+      }
+      progress |= volcanic_licm_cf_list(&licm, &impl->body);
+      free(licm.set);
+      free(licm.net);
+      free(licm.ops);
+      free(licm.size);
+      free(licm.live);
+   }
+   return progress;
+}
+
+/* Coordinate arithmetic which can move down to the sample using it. */
+static nir_alu_instr *sinkable_coord(nir_def *def, nir_instr *use)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_alu || !list_is_singular(&def->uses))
+      return NULL;
+
+   nir_cf_node *parent = use->block->cf_node.parent;
+   if (instr->block != use->block &&
+       (parent->type != nir_cf_node_if ||
+        instr->block != nir_cf_node_cf_tree_prev(parent)))
+      return NULL;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   return nir_op_is_vec_or_mov(alu->op) || alu->op == nir_op_fadd ||
+                alu->op == nir_op_fmul || alu->op == nir_op_ffma
+             ? alu
+             : NULL;
+}
+
+/* The number of values which would live longer if \p def was computed at
+ * \p use: those which nothing else needs.
+ */
+static unsigned sink_cost(nir_def *def, nir_instr *use, unsigned depth)
+{
+   nir_alu_instr *alu = depth ? sinkable_coord(def, use) : NULL;
+   if (!alu)
+      return nir_def_instr(def)->type != nir_instr_type_load_const &&
+             list_is_singular(&def->uses);
+
+   unsigned cost = 0U;
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      cost += sink_cost(alu->src[i].src.ssa, use, depth - 1);
+   return cost;
+}
+
+/* Keep single-use coordinate arithmetic next to the sample. Otherwise
+ * each live pair can pin the sample's entire address tuple during RA.
+ */
+static bool sink_sample_src(nir_def *def, nir_instr *use, unsigned depth)
+{
+   nir_alu_instr *alu = depth ? sinkable_coord(def, use) : NULL;
+   if (!alu || (!nir_op_is_vec_or_mov(alu->op) &&
+                sink_cost(def, use, depth) > def->num_components))
+      return false;
+
+   bool progress = nir_instr_move(nir_before_instr(use), &alu->instr);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      progress |= sink_sample_src(alu->src[i].src.ssa, &alu->instr, depth - 1);
+   return progress;
+}
+
+static bool sink_sample_coords(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
+                               UNUSED void *data)
+{
+   return intr->intrinsic == nir_intrinsic_smp_pco &&
+          sink_sample_src(intr->src[0].ssa, &intr->instr, 4);
+}
+
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_POSTPROCESS);
    bool internal = nir->info.internal;
-   const bool volcanic_compute = ctx->dev_info &&
-      ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-      nir->info.stage == MESA_SHADER_COMPUTE;
+   const bool volcanic = ctx->dev_info &&
+      ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   const bool volcanic_compute = volcanic && nir->info.stage == MESA_SHADER_COMPUTE;
    const bool schedule_buffers = volcanic_compute && nir->info.shared_size &&
       !pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data);
 
@@ -7257,6 +7648,8 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                   input_has_distant_uses, NULL);
          move_options |= nir_move_load_input;
       }
+
+      NIR_PASS(_, nir, pco_nir_opt_volcanic_licm);
    }
 
    NIR_PASS(_, nir, nir_opt_sink, move_options);
@@ -7270,6 +7663,16 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 
       NIR_PASS(_, nir, nir_opt_algebraic_late);
       NIR_PASS(_, nir, pco_nir_lower_algebraic_late);
+      /* Removing one check copies the modifier of the source. The pattern for
+       * the check of the other source needs both uses to share it again.
+       */
+      bool folded = volcanic;
+      while (folded) {
+         folded = false;
+         NIR_PASS(folded, nir, pco_nir_opt_volcanic_minmax);
+         if (folded)
+            NIR_PASS(_, nir, nir_opt_cse);
+      }
       if (volcanic_compute)
          NIR_PASS(_, nir, pco_nir_opt_volcanic_int);
       if (schedule_buffers)
@@ -7507,6 +7910,35 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (scheduled)
          NIR_PASS(_, nir, nir_opt_dce);
    }
+
+   if (!data->volcanic.loop_pressure &&
+       pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data)) {
+      NIR_PASS(_, nir, pco_nir_sink_to_lca);
+      NIR_PASS(_, nir, pco_nir_schedule_high_pressure_blocks);
+      bool rematerialized = false;
+      NIR_PASS(rematerialized, nir, pco_nir_remat_loop_inputs);
+      if (rematerialized) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         bool sunk = false;
+         NIR_PASS(sunk, nir, pco_nir_sink_to_lca);
+         NIR_PASS(sunk, nir, pco_nir_schedule_high_pressure_blocks);
+         if (sunk) {
+            bool remat2 = false;
+            NIR_PASS(remat2, nir, pco_nir_remat_loop_inputs);
+            if (remat2) {
+               NIR_PASS(_, nir, nir_opt_dce);
+               NIR_PASS(_, nir, pco_nir_sink_to_lca);
+               NIR_PASS(_, nir, pco_nir_schedule_high_pressure_blocks);
+            }
+         }
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      data->volcanic.high_reg_pressure = pco_nir_has_high_reg_pressure(nir, 52U);
+   }
+
+   if (volcanic && nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, sink_sample_coords,
+               nir_metadata_control_flow, NULL);
 
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
    NIR_PASS(_, nir, nir_opt_copy_prop);

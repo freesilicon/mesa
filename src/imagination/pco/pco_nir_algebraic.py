@@ -123,6 +123,29 @@ opt_volcanic_int = [(
    ('imad', 'c', ('usub_sat', b, a), 'd'),
 )]
 
+# FMOVC returns the number if one source of an fmin or fmax is a NaN, so remove
+# the checks which pco_nir_lower_alu and the shaders add for it. This runs late to
+# keep the results of the other optimizations, fmul and fadd fusing in particular,
+# the same as with the checks.
+opt_volcanic_minmax = [
+   (('fcsel_gt@32', a, a, 0.0), ('fmax(preserve_nan_inf_sz)', a, 0.0)),
+]
+
+for op in ('fmin', 'fmax'):
+   for src in (a, ('fneg', a), ('fabs', a), ('fneg', ('fabs', a))):
+      opt_volcanic_minmax.append(
+         (('bcsel@32', ('fneu', a, a), b, (op, src, b)), (op + '(preserve_nan_inf)', src, b)))
+
+# Fold clamp(a, +0.0, 1.0) into fsat after the NaN checks are removed so
+# FADD/FMUL/FMAD producers can absorb .sat directly (or emit one FADD.sat).
+# fmax(a, +0.0) returns +0.0 on NaN and -0.0, matching fsat; skip when FP32
+# denormals must be preserved since FOP .sat flushes denormals to zero.
+opt_volcanic_minmax.append((
+   ('fmin@32', ('fmax', a, 0.0), 1.0),
+   ('fsat', a),
+   '!(info->float_controls_execution_mode & FLOAT_CONTROLS_DENORM_PRESERVE_FP32)',
+))
+
 # Share the workgroup and lane bases across accesses with different constant
 # displacements. Run after imad formation to retain the common base.
 opt_volcanic_shared_offsets = [
@@ -181,6 +204,7 @@ def run():
     print('#include "pco_internal.h"')
     print(nir_algebraic.AlgebraicPass('pco_nir_lower_algebraic', lower_algebraic, params=params).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_int', opt_volcanic_int).render())
+    print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_minmax', opt_volcanic_minmax).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_packed', opt_volcanic_packed).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_shared_offsets', opt_volcanic_shared_offsets).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_lower_algebraic_late', lower_algebraic_late, params=params).render())

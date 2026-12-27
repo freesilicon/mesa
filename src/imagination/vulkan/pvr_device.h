@@ -40,6 +40,7 @@ typedef struct _pdsc_program pdsc_program;
 
 struct pvr_border_color_table;
 struct pvr_volcanic_border_color_table;
+struct pvr_volcanic_draw_attr;
 struct pvr_volcanic_fbcdc_table;
 struct pvr_device_static_clear_state;
 struct pvr_instance;
@@ -168,6 +169,8 @@ struct pvr_device {
       simple_mtx_t shared_scratch_mtx;
       struct pvr_volcanic_shared_scratch shared_spill;
       struct pvr_volcanic_shared_scratch shared_private;
+      /* How long recording waits for jobs in flight to free scratch memory. */
+      uint32_t scratch_wait_ms;
 
       struct vk_device_dispatch_table command_dispatch;
       unsigned cdm_bisect;
@@ -229,6 +232,9 @@ struct pvr_device {
       uint32_t fbcdc_b2i_pipe_count;
       struct pvr_volcanic_xfer_pipeline fbcdc_extra_b2i_pipes[16];
       uint32_t fbcdc_extra_b2i_pipe_count;
+      struct pvr_volcanic_xfer_pipeline
+         fbcdc_int_b2i_pipes[PVR_VOLCANIC_FBCDC_INT_VIEW_COUNT];
+      uint32_t fbcdc_int_b2i_pipe_count;
       VkPipelineLayout fbcdc_i2i_pl;
       VkShaderModule fbcdc_i2i_fs;
       struct pvr_volcanic_xfer_pipeline
@@ -258,6 +264,7 @@ struct pvr_device {
       VkPipeline fbcdc_extra_i2b_pipe;
       VkPipeline fbcdc_bgra8_i2b_pipe;
       VkPipeline fbcdc_stencil_i2b_pipe;
+      VkPipeline fbcdc_int_i2b_pipes[PVR_VOLCANIC_FBCDC_INT_MODE_COUNT];
       simple_mtx_t internal_compute_mtx;
       struct pvr_volcanic_compute_ctx *internal_compute_ctx;
       /* Device-shared fixed-function tessellator generator compute pipelines
@@ -267,12 +274,18 @@ struct pvr_device {
       simple_mtx_t tess_gen_mtx;
       struct pvr_volcanic_pipeline *tess_gen_pipeline[3];
       struct pvr_volcanic_pipeline *tess_prefix_pipeline;
+      struct pvr_volcanic_pipeline *tess_prefix_block_pipeline;
+      struct pvr_volcanic_pipeline *tess_prefix_scan_blocks_pipeline;
+      struct pvr_volcanic_pipeline *tess_prefix_add_pipeline;
+      struct pvr_volcanic_pipeline *tess_pass_abort_pipeline;
       /* Device-shared direct-GS GPU compaction pipelines guarded by
-       * tess_gen_mtx: exclusive prefix sum over slot counts + dense 32-bit
-       * index buffer fill, plus a single-dispatch fused variant for
-       * slot_count <= 64.
+       * tess_gen_mtx: 2-level parallel exclusive prefix sum (block scan,
+       * block-total scan, block-offset add) + dense 32-bit index buffer fill,
+       * plus a single-dispatch fused variant for slot_count <= 64.
        */
-      struct pvr_volcanic_pipeline *gs_prefix_pipeline;
+      struct pvr_volcanic_pipeline *gs_prefix_block_pipeline;
+      struct pvr_volcanic_pipeline *gs_prefix_scan_blocks_pipeline;
+      struct pvr_volcanic_pipeline *gs_prefix_add_pipeline;
       struct pvr_volcanic_pipeline *gs_idx_fill_pipeline;
       struct pvr_volcanic_pipeline *gs_compact_fused_pipeline;
 #define PVR_VOLCANIC_USC_PROG_CACHE_SIZE 128U
@@ -320,6 +333,9 @@ struct pvr_device {
       } bgnd_mrt_cache[PVR_VOLCANIC_BGND_MRT_CACHE_SIZE];
       /* Append-only until device destroy; acquire/release published count. */
       uint32_t bgnd_mrt_cache_count;
+
+      /* Opt-in host-side draw/dispatch/barrier attribution (NULL when off). */
+      struct pvr_volcanic_draw_attr *draw_attr;
    } volcanic;
 
    /* Compute shaders for queries. */

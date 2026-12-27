@@ -19,6 +19,7 @@
 #ifdef HAVE_PVR_VK_BLIT_SPV
 #include "pvr_volcanic_blit_spv.h"
 #endif
+#include "vk_format.h"
 #include "volcanic/pvr_volcanic_csb.h"
 #include "volcanic/pvr_volcanic_fbcdc.h"
 
@@ -72,6 +73,8 @@ static void check_packed_load_clip(void)
    struct pvr_volcanic_fbcdc_image fbcdc = {
       .bound = true,
       .packed_8x8 = true,
+      .store_w = 16,
+      .store_h = 16,
    };
    struct pvr_volcanic_pbe_info pbe = {
       .minclip_x = 2,
@@ -109,8 +112,41 @@ static void check_packed_load_clip(void)
 
    fbcdc.bound = true;
    fbcdc.packed_8x8 = false;
+   fbcdc.store_w = fbcdc.store_h = 0;
    pvr_volcanic_fbcdc_adjust_pbe_clip(&fbcdc, extent, true, &pbe);
    assert(pbe.minclip_y == 8 && pbe.maxclip_x == 23);
+
+   /* Unaligned padded surface (80x45 -> 80x48): !load widens only the edge
+    * reaching extent; load widens interior edges to pad_w/pad_h.
+    */
+   const VkExtent3D u_ext = { 80, 45, 1 };
+   const struct pvr_volcanic_fbcdc_image u_fbcdc = {
+      .bound = true,
+      .store_w = 16,
+      .store_h = 8,
+      .pad_w = 80,
+      .pad_h = 48,
+   };
+   struct pvr_volcanic_pbe_info up = {
+      .minclip_x = 0, .maxclip_x = 79, .minclip_y = 0, .maxclip_y = 44,
+   };
+   pvr_volcanic_fbcdc_adjust_pbe_clip(&u_fbcdc, u_ext, false, &up);
+   assert(up.minclip_x == 0 && up.maxclip_x == 79 &&
+          up.minclip_y == 0 && up.maxclip_y == 47);
+
+   up = (struct pvr_volcanic_pbe_info){
+      .minclip_x = 0, .maxclip_x = 79, .minclip_y = 0, .maxclip_y = 39,
+   };
+   pvr_volcanic_fbcdc_adjust_pbe_clip(&u_fbcdc, u_ext, false, &up);
+   assert(up.minclip_x == 0 && up.maxclip_x == 79 &&
+          up.minclip_y == 0 && up.maxclip_y == 39);
+
+   up = (struct pvr_volcanic_pbe_info){
+      .minclip_x = 0, .maxclip_x = 79, .minclip_y = 0, .maxclip_y = 41,
+   };
+   pvr_volcanic_fbcdc_adjust_pbe_clip(&u_fbcdc, u_ext, true, &up);
+   assert(up.minclip_x == 0 && up.maxclip_x == 79 &&
+          up.minclip_y == 0 && up.maxclip_y == 47);
 }
 
 static void check_packed_clear_clip(void)
@@ -119,6 +155,8 @@ static void check_packed_clear_clip(void)
    struct pvr_volcanic_fbcdc_image fbcdc = {
       .bound = true,
       .packed_8x8 = true,
+      .store_w = 16,
+      .store_h = 16,
    };
    const VkRect2D odd = { { 2, 1 }, { 28, 14 } };
    const VkRect2D block = { { 8, 0 }, { 16, 16 } };
@@ -141,7 +179,79 @@ static void check_packed_clear_clip(void)
    assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, odd));
    fbcdc.bound = true;
    fbcdc.packed_8x8 = false;
+   fbcdc.store_w = fbcdc.store_h = 0;
    assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, odd));
+
+   /* Unaligned 80x45 (store=16x8, pad=80x48): full clear needs no load draw. */
+   const VkExtent3D u_ext = { 80, 45, 1 };
+   const struct pvr_volcanic_fbcdc_image u_fbcdc = {
+      .bound = true,
+      .store_w = 16,
+      .store_h = 8,
+      .pad_w = 80,
+      .pad_h = 48,
+   };
+   const VkRect2D u_full = { { 0, 0 }, { 80, 45 } };
+   const VkRect2D u_part = { { 0, 0 }, { 80, 42 } };
+   const VkRect2D u_align = { { 0, 0 }, { 80, 40 } };
+   assert(!pvr_volcanic_fbcdc_needs_clear_draw(&u_fbcdc, u_ext, u_full));
+   assert(pvr_volcanic_fbcdc_needs_clear_draw(&u_fbcdc, u_ext, u_part));
+   assert(!pvr_volcanic_fbcdc_needs_clear_draw(&u_fbcdc, u_ext, u_align));
+}
+
+/* A packed block is 1 KiB, so its size in pixels depends on the format. */
+static void check_packed_block_dims(void)
+{
+   static const struct {
+      uint32_t bpp, w, h;
+   } blocks[] = {
+      { 8, 32, 32 }, { 16, 32, 16 }, { 32, 16, 16 }, { 64, 16, 8 }, { 128, 8, 8 },
+   };
+   const VkExtent3D extent = { 128, 128, 1 };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(blocks); i++) {
+      const uint32_t w = blocks[i].w, h = blocks[i].h;
+      uint32_t got_w = 0, got_h = 0;
+      pvr_volcanic_fbcdc_packed_block_dims(blocks[i].bpp, &got_w, &got_h);
+      assert(got_w == w && got_h == h);
+      assert(w * h * blocks[i].bpp / 8U == 4U * VOLCANIC_FBCDC_TILE_BYTES);
+
+      const struct pvr_volcanic_fbcdc_image fbcdc = {
+         .bound = true,
+         .packed_8x8 = true,
+         .store_w = w,
+         .store_h = h,
+      };
+      const VkRect2D whole = { { w, h }, { 2 * w, h } };
+      assert(!pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, whole));
+
+      /* Move each of the edges by half a block. */
+      const VkRect2D split[] = {
+         { { w / 2, h }, { w / 2, h } },
+         { { w, h / 2 }, { w, h / 2 } },
+         { { w, h }, { w / 2, h } },
+         { { w, h }, { w, h / 2 } },
+      };
+      const uint32_t clip[][4] = {
+         { 0, w - 1, h, 2 * h - 1 },
+         { w, 2 * w - 1, 0, h - 1 },
+         { w, 2 * w - 1, h, 2 * h - 1 },
+         { w, 2 * w - 1, h, 2 * h - 1 },
+      };
+      for (unsigned j = 0; j < ARRAY_SIZE(split); j++) {
+         const VkRect2D area = split[j];
+         assert(pvr_volcanic_fbcdc_needs_clear_draw(&fbcdc, extent, area));
+         struct pvr_volcanic_pbe_info pbe = {
+            .minclip_x = area.offset.x,
+            .maxclip_x = area.offset.x + area.extent.width - 1,
+            .minclip_y = area.offset.y,
+            .maxclip_y = area.offset.y + area.extent.height - 1,
+         };
+         pvr_volcanic_fbcdc_adjust_pbe_clip(&fbcdc, extent, true, &pbe);
+         assert(pbe.minclip_x == clip[j][0] && pbe.maxclip_x == clip[j][1]);
+         assert(pbe.minclip_y == clip[j][2] && pbe.maxclip_y == clip[j][3]);
+      }
+   }
 }
 
 int main(void)
@@ -151,6 +261,7 @@ int main(void)
 #endif
    check_packed_load_clip();
    check_packed_clear_clip();
+   check_packed_block_dims();
 
    /* 1. encoded_vaddr construction (default 2048 slots & large 32 slots). */
    assert(pvr_volcanic_fbcdc_encode_vaddr(0U, false) ==
@@ -547,6 +658,39 @@ int main(void)
           xfer_mode == 13U && xfer_bpp == 4U);
    assert(pvr_volcanic_fbcdc_calc_header_size(UINT64_C(2048) * 1024U * 4U) == 0x8000U);
 
+   /* Views for integer copies must not change how FBCDC interprets the image, and
+    * must not convert SNORM, which would merge the two encodings of -1.0.
+    */
+   uint32_t int_views = 0U;
+   for (VkFormat fmt = VK_FORMAT_UNDEFINED; fmt <= VK_FORMAT_BC1_RGB_UNORM_BLOCK; fmt++) {
+      VkFormat view = VK_FORMAT_UNDEFINED;
+      uint32_t int_mode = 0U;
+      const bool has_view = pvr_volcanic_fbcdc_int_view(fmt, &view, &int_mode);
+      if (pvr_volcanic_fbcdc_gpu_transfer_info(fmt, &xfer_mode, &xfer_bpp) &&
+          xfer_mode >= PVR_VOLCANIC_FBCDC_INT_MODE_BASE) {
+         assert(has_view && int_mode == xfer_mode && vk_format_is_int(view));
+         assert(xfer_bpp == vk_format_get_blocksize(fmt));
+         int_views += view == fmt;
+      }
+      if (!has_view)
+         continue;
+      uint8_t view_pixfmt = 0U, view_swiz = 0U;
+      uint32_t view_mode = 0U;
+      assert(pvr_volcanic_fbcdc_supports_gpu_transfer(fmt));
+      assert(int_mode - PVR_VOLCANIC_FBCDC_INT_MODE_BASE <
+             PVR_VOLCANIC_FBCDC_INT_MODE_COUNT);
+      assert(pvr_volcanic_fbcdc_format_info(fmt, &pixfmt, &swiz));
+      assert(pvr_volcanic_fbcdc_format_info(view, &view_pixfmt, &view_swiz));
+      assert(view_pixfmt == pixfmt && view_swiz == swiz);
+      assert(pvr_volcanic_fbcdc_int_view(view, &view, &view_mode) &&
+             view_mode == int_mode);
+      assert(vk_format_get_blocksize(view) == vk_format_get_blocksize(fmt));
+      assert(vk_format_is_snorm(fmt) ? vk_format_is_sint(view)
+                                     : vk_format_is_int(view) || view == fmt);
+   }
+   assert(int_views == PVR_VOLCANIC_FBCDC_INT_VIEW_COUNT);
+   assert(ARRAY_SIZE(i2i_pipe_keys) + int_views <= PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP);
+
    /* 9. Twiddled 64bpp DIRECT_8X8 tile block alignment (8x8 pixels = 8x4 x 2). */
    uint32_t b64_tw = 0U, b64_th = 0U, b64_ts = 0U;
    assert(pvr_volcanic_fbcdc_tile_dims(VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
@@ -597,6 +741,65 @@ int main(void)
    raw_unaligned.data_bytes += 4U;
    assert(!pvr_volcanic_fbcdc_raw_copy_bytes(&raw_unaligned, &raw_unaligned, &raw_bytes));
    assert(!pvr_volcanic_fbcdc_raw_copy_bytes(NULL, &raw_base, &raw_bytes));
+
+   /* 11. Split-plane D32S8 stencil raw-copy compatibility invariants. */
+   const struct pvr_volcanic_fbcdc_image st_base = {
+      .bound = true,
+      .is_external = false,
+      .twiddled = true,
+      .packed_8x8 = true,
+      .lossy = false,
+      .split_ds = true,
+      .tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8,
+      .pixfmt = 0x12U,
+      .swizzle = 0x0U,
+      .msaa = 0U,
+      .header_size = 0x8000U,
+      .data_bytes = UINT64_C(0x800000),
+      .stencil = {
+         .packed_8x8 = false,
+         .pixfmt = 0x00U,
+         .swizzle = 0x0U,
+         .header_size = 0x2000U,
+         .data_bytes = UINT64_C(0x200000),
+      },
+   };
+   struct pvr_volcanic_fbcdc_image st_other = st_base;
+   uint64_t st_bytes = 0U;
+   assert(pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes) &&
+          st_bytes == UINT64_C(0x202000));
+   st_other = st_base; st_other.split_ds = false;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.bound = false;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.is_external = true;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.twiddled = false;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.stencil.packed_8x8 = true;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.lossy = true;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_16X4;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.stencil.pixfmt = 0x12U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.stencil.swizzle = 0x4U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.msaa = 1U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.stencil.header_size = 0x100U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   st_other = st_base; st_other.stencil.data_bytes = 0x10000U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_base, &st_other, &st_bytes));
+   struct pvr_volcanic_fbcdc_image st_unaligned = st_base;
+   st_unaligned.stencil.data_bytes += 4U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_unaligned, &st_unaligned, &st_bytes));
+   struct pvr_volcanic_fbcdc_image st_overflow = st_base;
+   st_overflow.stencil.header_size = 16U;
+   st_overflow.stencil.data_bytes = UINT64_MAX - 8U;
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(&st_overflow, &st_overflow, &st_bytes));
+   assert(!pvr_volcanic_fbcdc_stencil_raw_copy_bytes(NULL, &st_base, &st_bytes));
 
    return 0;
 }

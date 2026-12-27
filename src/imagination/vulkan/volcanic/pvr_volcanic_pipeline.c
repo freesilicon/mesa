@@ -11,9 +11,11 @@
 #include <string.h>
 #include <vulkan/vulkan.h>
 
+#include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_deref.h"
 #include "compiler/nir/nir_serialize.h"
+#include "compiler/shader_enums.h"
 #include "hwdef/pvr_hw_utils.h"
 #include "hwdef/volcanic_hw_utils.h"
 #include "pco/pco.h"
@@ -57,7 +59,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          37U
+#define PVR_VOLCANIC_CACHE_VERSION          49U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -147,6 +149,7 @@ struct pvr_volcanic_gfx_cache_header {
    bool vs_writes_memory;
    bool vs_reads_global_mem;
    bool vs_uses_non_ubo_desc;
+   uint64_t vs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
    uint16_t vs_clip_cull_planes;
    uint32_t vs_output_clip_planes;
    pco_range vs_point_sampler;
@@ -162,6 +165,9 @@ struct pvr_volcanic_gfx_cache_header {
    uint32_t vs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t vs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t vs_desc_set_dyn_sh_count[PVR_MAX_DESCRIPTOR_SETS];
+   uint64_t storage_image_used[PVR_MAX_DESCRIPTOR_SETS];
+   uint64_t storage_image_writable[PVR_MAX_DESCRIPTOR_SETS];
+   bool storage_image_unknown;
    uint32_t vs_push_const_start;
    uint32_t vs_push_const_count;
    uint32_t vs_scratch_size;
@@ -238,6 +244,9 @@ struct pvr_volcanic_cs_cache_header {
    uint32_t global_shmem_size;
    uint32_t desc_set_used_mask;
    uint32_t desc_set_in_memory_mask;
+   uint64_t storage_image_used[PVR_MAX_DESCRIPTOR_SETS];
+   uint64_t storage_image_writable[PVR_MAX_DESCRIPTOR_SETS];
+   bool storage_image_unknown;
    pco_range desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
    pco_range dynamic_desc_set_ranges[PVR_MAX_DESCRIPTOR_SETS];
    pco_range scratch_info;
@@ -414,9 +423,49 @@ pvr_volcanic_pipeline_robust_buffer_access(const struct pvr_device *device,
 
 static bool pvr_volcanic_needs_depth_clamp(const struct pvr_volcanic_pipeline *pipeline)
 {
-   return pipeline->graphics.depth_clamp_enable ||
-          BITSET_TEST(pipeline->graphics.dynamic_states, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE);
+   /* Dynamic DEPTH_CLAMP_ENABLE compiles the fast unclamped FS by default
+    * and lazily builds a clamped FS variant only if a draw actually enables
+    * depth clamping without depth clipping on a depth/stencil attachment.
+    */
+   return !BITSET_TEST(pipeline->graphics.dynamic_states,
+                       MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) &&
+          pipeline->graphics.depth_clamp_enable;
 }
+
+static bool
+pvr_volcanic_can_lazy_depth_clamp(const struct pvr_volcanic_pipeline *pipeline,
+                                  const nir_shader *vs,
+                                  const nir_shader *fs)
+{
+   if (!fs ||
+       !BITSET_TEST(pipeline->graphics.dynamic_states,
+                    MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) ||
+       fs->info.fs.early_fragment_tests ||
+       (vs && (vs->info.outputs_written & VARYING_BIT_VIEWPORT)))
+      return false;
+
+   if (!BITSET_TEST(pipeline->graphics.dynamic_states,
+                    MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE) &&
+       pipeline->graphics.depth_clip_enable == VK_MESA_DEPTH_CLIP_ENABLE_TRUE)
+      return false;
+
+   return true;
+}
+
+struct pvr_volcanic_clamp_state {
+   mtx_t lock;
+   struct pvr_volcanic_pipeline *pipe;
+   bool failed;
+   void *mem_ctx;
+   uint8_t *fs_nir_blob;
+   size_t fs_nir_size;
+   pco_data fs_data;
+   pco_data vs_data;
+   struct vk_pipeline_layout *layout;
+   unsigned clip_xy_loc;
+   uint32_t fs_vp_start;
+   uint32_t fs_vp_count;
+};
 
 static uint32_t
 pvr_volcanic_compute_cache_flags(bool cs_robust)
@@ -756,6 +805,10 @@ pvr_volcanic_cs_cache_header_size(const struct pvr_volcanic_cs_cache_header *hdr
                                  PCO_VOLCANIC_MAX_CONST_POOL,
                                  sizeof(uint32_t)))
       return false;
+   if (!pvr_cache_add_size(&sz, sizeof(uint32_t) +
+                                  sizeof(hdr->storage_image_used) +
+                                  sizeof(hdr->storage_image_writable)))
+      return false;
 
    *out_size = sz;
    return true;
@@ -874,6 +927,12 @@ pvr_volcanic_serialize_cs_cache_header(uint8_t *dst,
       pvr_cache_write_bytes(dst, &off, hdr->const_pool,
                             hdr->const_pool_count * sizeof(uint32_t));
    }
+   const uint32_t storage_unknown = hdr->storage_image_unknown ? 1U : 0U;
+   pvr_cache_write_bytes(dst, &off, &storage_unknown, sizeof(storage_unknown));
+   pvr_cache_write_bytes(dst, &off, hdr->storage_image_used,
+                         sizeof(hdr->storage_image_used));
+   pvr_cache_write_bytes(dst, &off, hdr->storage_image_writable,
+                         sizeof(hdr->storage_image_writable));
    return off;
 }
 
@@ -987,6 +1046,15 @@ pvr_volcanic_deserialize_cs_cache_entry(const uint8_t *data,
                              PCO_VOLCANIC_MAX_CONST_POOL,
                              sizeof(uint32_t)))
       return false;
+   uint32_t storage_unknown = 0U;
+   if (!pvr_cache_read_bytes(&r, &storage_unknown, sizeof(storage_unknown)) ||
+       storage_unknown > 1U ||
+       !pvr_cache_read_bytes(&r, hdr->storage_image_used,
+                             sizeof(hdr->storage_image_used)) ||
+       !pvr_cache_read_bytes(&r, hdr->storage_image_writable,
+                             sizeof(hdr->storage_image_writable)))
+      return false;
+   hdr->storage_image_unknown = storage_unknown != 0U;
 
    if (r.size - r.off != wire.binary_size)
       return false;
@@ -1038,6 +1106,8 @@ pvr_volcanic_gfx_cache_header_size(const struct pvr_volcanic_gfx_cache_header *h
              !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
             return false;
       }
+      if (!pvr_cache_add_size(&sz, sizeof(hdr->vs_non_ubo_bindings)))
+         return false;
       if ((hdr->vs_push_const_start != 0U || hdr->vs_push_const_count != 0U) &&
           !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
          return false;
@@ -1130,6 +1200,11 @@ pvr_volcanic_gfx_cache_header_size(const struct pvr_volcanic_gfx_cache_header *h
                                     sizeof(pco_desc_sh)))
          return false;
    }
+
+   if (!pvr_cache_add_size(&sz, sizeof(uint32_t) +
+                                  sizeof(hdr->storage_image_used) +
+                                  sizeof(hdr->storage_image_writable)))
+      return false;
 
    *out_size = sz;
    return true;
@@ -1259,6 +1334,8 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
             pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
          }
       }
+      pvr_cache_write_bytes(dst, &off, hdr->vs_non_ubo_bindings,
+                            sizeof(hdr->vs_non_ubo_bindings));
       if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_PUSH_CONST) {
          uint32_t pair[2] = { hdr->vs_push_const_start, hdr->vs_push_const_count };
          pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
@@ -1426,6 +1503,12 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
       }
    }
 
+   const uint32_t storage_unknown = hdr->storage_image_unknown ? 1U : 0U;
+   pvr_cache_write_bytes(dst, &off, &storage_unknown, sizeof(storage_unknown));
+   pvr_cache_write_bytes(dst, &off, hdr->storage_image_used,
+                         sizeof(hdr->storage_image_used));
+   pvr_cache_write_bytes(dst, &off, hdr->storage_image_writable,
+                         sizeof(hdr->storage_image_writable));
    return off;
 }
 
@@ -1551,6 +1634,9 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
             hdr->vs_desc_set_dyn_sh_count[s] = pair[1];
          }
       }
+      if (!pvr_cache_read_bytes(&r, hdr->vs_non_ubo_bindings,
+                                sizeof(hdr->vs_non_ubo_bindings)))
+         return false;
       if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_PUSH_CONST) {
          uint32_t pair[2];
          if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
@@ -1728,6 +1814,16 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
    } else if (hdr->fs_binary_size != 0U) {
       return false;
    }
+
+   uint32_t storage_unknown = 0U;
+   if (!pvr_cache_read_bytes(&r, &storage_unknown, sizeof(storage_unknown)) ||
+       storage_unknown > 1U ||
+       !pvr_cache_read_bytes(&r, hdr->storage_image_used,
+                             sizeof(hdr->storage_image_used)) ||
+       !pvr_cache_read_bytes(&r, hdr->storage_image_writable,
+                             sizeof(hdr->storage_image_writable)))
+      return false;
+   hdr->storage_image_unknown = storage_unknown != 0U;
 
    const size_t rem = r.size - r.off;
    if (hdr->vs_binary_size > rem ||
@@ -2010,6 +2106,11 @@ pvr_volcanic_fill_cs_cache_header(struct pvr_volcanic_cs_cache_header *hdr,
    hdr->global_shmem_size = pipeline->compute.global_shmem_size;
    hdr->desc_set_used_mask = pipeline->compute.desc_set_used_mask;
    hdr->desc_set_in_memory_mask = pipeline->compute.desc_set_in_memory_mask;
+   memcpy(hdr->storage_image_used, pipeline->compute.storage_image_used,
+          sizeof(hdr->storage_image_used));
+   memcpy(hdr->storage_image_writable, pipeline->compute.storage_image_writable,
+          sizeof(hdr->storage_image_writable));
+   hdr->storage_image_unknown = pipeline->compute.storage_image_unknown;
    memcpy(hdr->desc_set_ranges, pipeline->compute.desc_set_ranges,
           sizeof(hdr->desc_set_ranges));
    memcpy(hdr->dynamic_desc_set_ranges,
@@ -2086,6 +2187,11 @@ pvr_volcanic_restore_cs_pipeline(struct pvr_device *device,
    pipeline->compute.global_shmem_size = hdr->global_shmem_size;
    pipeline->compute.desc_set_used_mask = hdr->desc_set_used_mask;
    pipeline->compute.desc_set_in_memory_mask = hdr->desc_set_in_memory_mask;
+   memcpy(pipeline->compute.storage_image_used, hdr->storage_image_used,
+          sizeof(hdr->storage_image_used));
+   memcpy(pipeline->compute.storage_image_writable, hdr->storage_image_writable,
+          sizeof(hdr->storage_image_writable));
+   pipeline->compute.storage_image_unknown = hdr->storage_image_unknown;
    memcpy(pipeline->compute.desc_set_ranges, hdr->desc_set_ranges,
           sizeof(hdr->desc_set_ranges));
    memcpy(pipeline->compute.dynamic_desc_set_ranges,
@@ -2198,7 +2304,9 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
          ? info->pInputAssemblyState->topology
          : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
    uint8_t allow_psiz =
-      (input_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) ? 1U : 0U;
+      (input_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+       BITSET_TEST(pipeline->graphics.dynamic_states,
+                   MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY)) ? 1U : 0U;
    uint8_t elide_tao = pco_volcanic_elide_array_tao() ? 1U : 0U;
    uint32_t stage_mask =
       (vs_stage ? VK_SHADER_STAGE_VERTEX_BIT : 0U) |
@@ -2410,21 +2518,25 @@ pvr_volcanic_binding_sh_dwords(const struct pvr_descriptor_set_layout_binding *l
  * Dynamic buffers and later UBO copies are outside this count.
  */
 #define PVR_VOLCANIC_MAX_DESC_SHAREDS 256U
-/* A promoted fragment stage still pays for those extra shared registers on
- * every draw. Past this total the copies cost more than the loads they save.
+/* Same idea for dispatches: a set that is only in memory because of its size
+ * is promoted only while the descriptors before it leave this much room.
+ * Sets small enough to always have been in shared registers keep their old
+ * behaviour either way; push constants, spill and scratch slots, the
+ * constant pool and UBO preload spans are allocated around them and stay
+ * inside the 512 shared-register limit.
  */
-#define PVR_VOLCANIC_MAX_DRAW_SHAREDS 448U
+#define PVR_VOLCANIC_MAX_COMPUTE_DESC_SHAREDS 384U
 
-/* Decide which sets a vertex or fragment shader reads from memory. Later
- * passes can remove uses, but not add any. Sets with an indexed binding are
- * moved to memory once the index is known not to be constant.
+/* Which bindings the shader reads. Later passes can remove uses, but not
+ * add any. Sets with an indexed binding are moved to memory once the index
+ * is known not to be constant.
  */
-static void pvr_volcanic_place_descriptor_sets(pco_data *data,
-                                               nir_shader *nir,
-                                               const struct vk_pipeline_layout *layout)
+static void
+pvr_volcanic_scan_desc_uses(nir_shader *nir,
+                            const struct vk_pipeline_layout *layout,
+                            void *mem_ctx,
+                            uint8_t *uses[PVR_MAX_DESCRIPTOR_SETS])
 {
-   void *mem_ctx = ralloc_context(NULL);
-   uint8_t *uses[PVR_MAX_DESCRIPTOR_SETS] = { NULL };
    for (unsigned s = 0; s < layout->set_count; s++) {
       if (layout->set_layouts[s])
          uses[s] = rzalloc_array(
@@ -2452,7 +2564,8 @@ static void pvr_volcanic_place_descriptor_sets(pco_data *data,
                           nir_intrinsic_vulkan_resource_index) {
                set = nir_intrinsic_desc_set(nir_instr_as_intrinsic(instr));
                binding = nir_intrinsic_binding(nir_instr_as_intrinsic(instr));
-               if (set < layout->set_count && uses[set])
+               if (set < layout->set_count && uses[set] &&
+                   binding < vk_to_pvr_descriptor_set_layout(layout->set_layouts[set])->binding_count)
                   uses[set][binding] = 1;
                continue;
             }
@@ -2467,6 +2580,282 @@ static void pvr_volcanic_place_descriptor_sets(pco_data *data,
          }
       }
    }
+}
+
+struct pvr_volcanic_storage_image_usage {
+   uint64_t used[PVR_MAX_DESCRIPTOR_SETS];
+   uint64_t writable[PVR_MAX_DESCRIPTOR_SETS];
+   bool unknown;
+};
+
+static bool
+pvr_volcanic_storage_deref_dynamic(nir_deref_instr *deref)
+{
+   for (nir_deref_instr *d = deref; d; d = nir_deref_instr_parent(d)) {
+      if (d->deref_type == nir_deref_type_array &&
+          !nir_src_is_const(d->arr.index))
+         return true;
+      if (d->deref_type == nir_deref_type_var)
+         break;
+   }
+   return false;
+}
+
+static void
+pvr_volcanic_mark_storage_binding(struct pvr_volcanic_storage_image_usage *usage,
+                                  const struct vk_pipeline_layout *layout,
+                                  unsigned set,
+                                  unsigned binding,
+                                  bool writable)
+{
+   if (!layout || set >= PVR_MAX_DESCRIPTOR_SETS ||
+       set >= layout->set_count || !layout->set_layouts[set]) {
+      usage->unknown = true;
+      return;
+   }
+
+   const struct pvr_descriptor_set_layout *set_layout =
+      vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
+   if (binding >= set_layout->binding_count ||
+       binding >= PVR_VOLCANIC_STORAGE_BINDING_BITS) {
+      usage->unknown = true;
+      return;
+   }
+
+   const VkDescriptorType type = set_layout->bindings[binding].type;
+   if (type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+      usage->unknown = true;
+      return;
+   }
+   if (type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+      return;
+
+   usage->used[set] |= BITFIELD64_BIT(binding);
+   if (writable)
+      usage->writable[set] |= BITFIELD64_BIT(binding);
+}
+
+static bool
+pvr_volcanic_storage_intrinsic_write(nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_texel_address:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+pvr_volcanic_storage_intrinsic_access(nir_intrinsic_op op)
+{
+   switch (op) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_samples:
+   case nir_intrinsic_image_deref_levels:
+   case nir_intrinsic_image_deref_format:
+   case nir_intrinsic_image_deref_order:
+   case nir_intrinsic_image_deref_texel_address:
+   case nir_intrinsic_image_deref_samples_identical:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_sparse_load:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_image_size:
+   case nir_intrinsic_image_samples:
+   case nir_intrinsic_image_levels:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_sparse_load:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_bindless_image_size:
+   case nir_intrinsic_bindless_image_samples:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Record which STORAGE_IMAGE bindings a shader uses, and which of those it
+ * may write. Dynamic indices, bindless handles, mutable types, and bindings
+ * at or above 64 fail closed.
+ */
+static void
+pvr_volcanic_scan_storage_images(nir_shader *nir,
+                                 const struct vk_pipeline_layout *layout,
+                                 struct pvr_volcanic_storage_image_usage *usage)
+{
+   memset(usage, 0, sizeof(*usage));
+   if (!nir || !layout) {
+      usage->unknown = true;
+      return;
+   }
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            if (intrin->intrinsic == nir_intrinsic_vulkan_resource_index) {
+               const unsigned set = nir_intrinsic_desc_set(intrin);
+               const unsigned binding = nir_intrinsic_binding(intrin);
+               if (set >= layout->set_count || !layout->set_layouts[set]) {
+                  usage->unknown = true;
+                  continue;
+               }
+               const struct pvr_descriptor_set_layout *set_layout =
+                  vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
+               if (binding >= set_layout->binding_count) {
+                  usage->unknown = true;
+                  continue;
+               }
+               const VkDescriptorType type =
+                  set_layout->bindings[binding].type;
+               if (type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                   type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+                  continue;
+               if (!nir_src_is_const(intrin->src[0])) {
+                  usage->unknown = true;
+                  continue;
+               }
+               pvr_volcanic_mark_storage_binding(usage, layout, set, binding,
+                                                 true);
+               continue;
+            }
+
+            if (!pvr_volcanic_storage_intrinsic_access(intrin->intrinsic))
+               continue;
+
+            if (intrin->intrinsic == nir_intrinsic_bindless_image_load ||
+                intrin->intrinsic == nir_intrinsic_bindless_image_sparse_load ||
+                intrin->intrinsic == nir_intrinsic_bindless_image_store ||
+                intrin->intrinsic == nir_intrinsic_bindless_image_atomic ||
+                intrin->intrinsic == nir_intrinsic_bindless_image_atomic_swap ||
+                intrin->intrinsic == nir_intrinsic_bindless_image_size ||
+                intrin->intrinsic == nir_intrinsic_bindless_image_samples ||
+                intrin->intrinsic == nir_intrinsic_image_load ||
+                intrin->intrinsic == nir_intrinsic_image_sparse_load ||
+                intrin->intrinsic == nir_intrinsic_image_store ||
+                intrin->intrinsic == nir_intrinsic_image_atomic ||
+                intrin->intrinsic == nir_intrinsic_image_atomic_swap ||
+                intrin->intrinsic == nir_intrinsic_image_size ||
+                intrin->intrinsic == nir_intrinsic_image_samples ||
+                intrin->intrinsic == nir_intrinsic_image_levels) {
+               usage->unknown = true;
+               continue;
+            }
+
+            nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+            nir_variable *var =
+               deref ? nir_deref_instr_get_variable(deref) : NULL;
+            if (!var ||
+                !glsl_type_is_image(glsl_without_array(var->type))) {
+               usage->unknown = true;
+               continue;
+            }
+            if (pvr_volcanic_storage_deref_dynamic(deref)) {
+               usage->unknown = true;
+               continue;
+            }
+
+            bool writable =
+               pvr_volcanic_storage_intrinsic_write(intrin->intrinsic);
+            pvr_volcanic_mark_storage_binding(usage, layout,
+                                              var->data.descriptor_set,
+                                              var->data.binding, writable);
+         }
+      }
+   }
+}
+
+static void
+pvr_volcanic_merge_storage_usage(uint64_t *used,
+                                 uint64_t *writable,
+                                 bool *unknown,
+                                 const struct pvr_volcanic_storage_image_usage *usage)
+{
+   *unknown |= usage->unknown;
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      used[s] |= usage->used[s];
+      writable[s] |= usage->writable[s];
+   }
+}
+
+static void
+pvr_volcanic_scan_compute_storage(struct pvr_volcanic_pipeline *pipeline,
+                                  nir_shader *nir,
+                                  const struct vk_pipeline_layout *layout)
+{
+   struct pvr_volcanic_storage_image_usage usage;
+   pvr_volcanic_scan_storage_images(nir, layout, &usage);
+   memcpy(pipeline->compute.storage_image_used, usage.used,
+          sizeof(usage.used));
+   memcpy(pipeline->compute.storage_image_writable, usage.writable,
+          sizeof(usage.writable));
+   pipeline->compute.storage_image_unknown = usage.unknown;
+}
+
+static void
+pvr_volcanic_apply_storage_usage(struct pvr_volcanic_pipeline *pipeline,
+                                 const uint64_t *used,
+                                 const uint64_t *writable,
+                                 bool unknown)
+{
+   if (!pipeline->graphics.storage_image_scanned) {
+      memcpy(pipeline->graphics.storage_image_used, used,
+             sizeof(pipeline->graphics.storage_image_used));
+      memcpy(pipeline->graphics.storage_image_writable, writable,
+             sizeof(pipeline->graphics.storage_image_writable));
+      pipeline->graphics.storage_image_unknown = unknown;
+      pipeline->graphics.storage_image_scanned = true;
+      return;
+   }
+   struct pvr_volcanic_storage_image_usage usage = { .unknown = unknown };
+   memcpy(usage.used, used, sizeof(usage.used));
+   memcpy(usage.writable, writable, sizeof(usage.writable));
+   pvr_volcanic_merge_storage_usage(pipeline->graphics.storage_image_used,
+                                    pipeline->graphics.storage_image_writable,
+                                    &pipeline->graphics.storage_image_unknown,
+                                    &usage);
+}
+
+static void
+pvr_volcanic_scan_graphics_storage(struct pvr_volcanic_pipeline *pipeline,
+                                   nir_shader *nir,
+                                   const struct vk_pipeline_layout *layout)
+{
+   struct pvr_volcanic_storage_image_usage usage;
+   pvr_volcanic_scan_storage_images(nir, layout, &usage);
+   pvr_volcanic_apply_storage_usage(pipeline, usage.used, usage.writable,
+                                    usage.unknown);
+}
+
+/* Decide which sets a vertex or fragment shader reads from memory. */
+static void pvr_volcanic_place_descriptor_sets(pco_data *data,
+                                               nir_shader *nir,
+                                               const struct vk_pipeline_layout *layout)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   uint8_t *uses[PVR_MAX_DESCRIPTOR_SETS] = { NULL };
+   pvr_volcanic_scan_desc_uses(nir, layout, mem_ctx, uses);
 
    unsigned total = 0U, total_bindings = 0U;
    for (unsigned s = 0; s < layout->set_count; s++) {
@@ -2496,6 +2885,63 @@ static void pvr_volcanic_place_descriptor_sets(pco_data *data,
       } else {
          total += dwords;
          total_bindings += bindings;
+      }
+   }
+
+   ralloc_free(mem_ctx);
+}
+
+/* Decide which sets a compute shader (including the tessellation and
+ * geometry pre-passes, which compile as compute) reads from memory.
+ * Dispatches keep the set's own offsets and full array extents in shared
+ * registers, through the last binding the shader reads, so the upload in
+ * pvr_volcanic_emit_compute_shared_load() copies one prefix and dynamic
+ * indexing keeps working. Sets that can change after recording stay in
+ * memory, and a set that is only in memory because of its size is promoted
+ * only while its prefix (plus its dynamic buffers) fits the cap above.
+ * Sets that were always in shared registers are never demoted.
+ */
+static void
+pvr_volcanic_place_compute_descriptor_sets(pco_data *data,
+                                           nir_shader *nir,
+                                           const struct vk_pipeline_layout *layout)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   uint8_t *uses[PVR_MAX_DESCRIPTOR_SETS] = { NULL };
+   pvr_volcanic_scan_desc_uses(nir, layout, mem_ctx, uses);
+
+   unsigned total = 0U;
+   for (unsigned s = 0; s < layout->set_count; s++) {
+      if (!layout->set_layouts[s])
+         continue;
+
+      const struct pvr_descriptor_set_layout *set_layout =
+         vk_to_pvr_descriptor_set_layout(layout->set_layouts[s]);
+      if (set_layout->in_memory && !set_layout->in_memory_for_size) {
+         data->common.desc_sets[s].in_memory = true;
+         continue;
+      }
+
+      unsigned prefix_dw = 0U;
+      for (unsigned b = 0; b < set_layout->binding_count; b++) {
+         const struct pvr_descriptor_set_layout_binding *lb = &set_layout->bindings[b];
+         if (!uses[s][b] || lb->offset == ~0U)
+            continue;
+         prefix_dw = MAX2(prefix_dw,
+                          (lb->offset + lb->stride * lb->descriptor_count) /
+                             sizeof(uint32_t));
+      }
+      const unsigned dyn_dw =
+         (set_layout->dynamic_buffer_count *
+          sizeof(struct pvr_buffer_descriptor)) /
+         sizeof(uint32_t);
+      const unsigned cost = ALIGN_POT(prefix_dw, 2U) + dyn_dw;
+
+      if (set_layout->in_memory &&
+          total + cost > PVR_VOLCANIC_MAX_COMPUTE_DESC_SHAREDS) {
+         data->common.desc_sets[s].in_memory = true;
+      } else {
+         total += cost;
       }
    }
 
@@ -2565,8 +3011,11 @@ static void pvr_volcanic_init_descriptors_for_stages(
       container_of(layout->base.device, struct pvr_device, vk)->volcanic.robust_gfx_ssbos;
    const bool draw = nir->info.stage == MESA_SHADER_VERTEX ||
                      nir->info.stage == MESA_SHADER_FRAGMENT;
+   const bool compute = nir->info.stage == MESA_SHADER_COMPUTE;
    if (draw)
       pvr_volcanic_place_descriptor_sets(data, nir, layout);
+   else if (compute)
+      pvr_volcanic_place_compute_descriptor_sets(data, nir, layout);
 
    for (unsigned s = 0; s < layout->set_count; ++s) {
       if (!layout->set_layouts[s])
@@ -2578,7 +3027,7 @@ static void pvr_volcanic_init_descriptors_for_stages(
       if (!(desc_stage_mask & set_layout->stage_flags))
          continue;
 
-      if (!draw)
+      if (!draw && !compute)
          desc_set_data->in_memory = set_layout->in_memory;
       desc_set_data->binding_count = set_layout->binding_count;
       desc_set_data->bindings =
@@ -3082,6 +3531,74 @@ static void pvr_volcanic_strip_output(nir_shader *nir, gl_varying_slot slot)
    }
 }
 
+static inline bool
+pvr_volcanic_pipeline_allow_psiz(const struct pvr_volcanic_pipeline *pipeline)
+{
+   return pipeline->graphics.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+          BITSET_TEST(pipeline->graphics.dynamic_states,
+                      MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+}
+
+static bool
+pvr_volcanic_is_dead_depth_only_vs_output(int loc, bool allow_psiz)
+{
+   if (loc >= VARYING_SLOT_VAR0 ||
+       loc == VARYING_SLOT_COL0 ||
+       loc == VARYING_SLOT_COL1 ||
+       loc == VARYING_SLOT_PRIMITIVE_ID)
+      return true;
+   return loc == VARYING_SLOT_PSIZ && !allow_psiz;
+}
+
+static bool
+pvr_volcanic_strip_depth_only_vs_outputs(pco_ctx *ctx,
+                                         nir_shader *vs_nir,
+                                         pco_data *vs_data,
+                                         bool allow_psiz)
+{
+   bool progress = false;
+   nir_foreach_shader_out_variable_safe (var, vs_nir) {
+      if (!pvr_volcanic_is_dead_depth_only_vs_output(var->data.location, allow_psiz))
+         continue;
+      var->data.mode = nir_var_shader_temp;
+      progress = true;
+   }
+
+   nir_foreach_function_impl (impl, vs_nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_output) {
+               const int loc = (int)nir_intrinsic_io_semantics(intr).location;
+               if (pvr_volcanic_is_dead_depth_only_vs_output(loc, allow_psiz)) {
+                  nir_instr_remove(instr);
+                  progress = true;
+               }
+            }
+         }
+      }
+   }
+
+   if (!progress)
+      return false;
+
+   NIR_PASS(_, vs_nir, nir_fixup_deref_modes);
+   NIR_PASS(_, vs_nir, nir_remove_dead_variables, nir_var_shader_temp, NULL);
+   NIR_PASS(_, vs_nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, vs_nir, nir_lower_indirect_derefs_to_if_else_trees,
+            nir_var_function_temp | nir_var_shader_temp, UINT32_MAX);
+   pco_nir_opt(ctx, vs_nir, vs_data, true);
+   NIR_PASS(_, vs_nir, nir_remove_dead_derefs);
+   NIR_PASS(_, vs_nir, nir_remove_dead_variables,
+            nir_var_shader_in | nir_var_shader_out |
+               nir_var_function_temp | nir_var_shader_temp,
+            NULL);
+   nir_shader_gather_info(vs_nir, nir_shader_get_entrypoint(vs_nir));
+   return true;
+}
+
 static void xfb_slot_size(const struct glsl_type *type, unsigned *size,
                           unsigned *alignment)
 {
@@ -3346,16 +3863,17 @@ static uint32_t generic_varying_mask(nir_shader *nir, nir_variable_mode mode)
    return mask;
 }
 
-static void lower_fragment(struct pvr_volcanic_pipeline *pipeline,
-                           pco_ctx *ctx, nir_shader *vs, nir_shader *fs,
-                           pco_data *data)
+static void lower_fragment_ex(struct pvr_volcanic_pipeline *pipeline,
+                              pco_ctx *ctx, nir_shader *vs, nir_shader *fs,
+                              pco_data *data, bool force_depth_clamp)
 {
    /* With Z clipping off, the ISP interpolates clamped vertex depths.
     * Use unclamped Z and depth feedback instead. Share the viewport upload
     * with FragCoord.xy. Leave early tests and shader-selected viewports
     * to the clipper: they can't use a single late depth range.
     */
-   if (pvr_volcanic_needs_depth_clamp(pipeline) && !fs->info.fs.early_fragment_tests &&
+   if ((force_depth_clamp || pvr_volcanic_needs_depth_clamp(pipeline)) &&
+       !fs->info.fs.early_fragment_tests &&
        !(vs && (vs->info.outputs_written & VARYING_BIT_VIEWPORT))) {
       const unsigned start = MAX2(data->common.preamble.count, data->common.shareds);
       const unsigned count = PVR_VOLCANIC_FS_VIEWPORT_XYZ_DWORDS;
@@ -3365,6 +3883,13 @@ static void lower_fragment(struct pvr_volcanic_pipeline *pipeline,
       data->common.shareds = data->common.preamble.count = start + count;
    }
    pco_lower_nir(ctx, fs, data);
+}
+
+static void lower_fragment(struct pvr_volcanic_pipeline *pipeline,
+                           pco_ctx *ctx, nir_shader *vs, nir_shader *fs,
+                           pco_data *data)
+{
+   lower_fragment_ex(pipeline, ctx, vs, fs, data, false);
 }
 
 /* Vertices of up to 128 components work. Beyond that the fragment job locks
@@ -3470,8 +3995,26 @@ pvr_volcanic_reapply_fs_fragcoord_xy(struct pvr_volcanic_pipeline *pipeline,
                               &state);
 }
 
+/* The fragment shader already reads clip_xy at clip_xy_loc. Rebuild only the
+ * vertex side.
+ */
+static void
+pvr_volcanic_reapply_vs_fragcoord_xy(nir_shader *vs, unsigned clip_xy_loc)
+{
+   if (clip_xy_loc == ~0U)
+      return;
+
+   nir_variable *out =
+      nir_variable_create(vs, nir_var_shader_out, glsl_vec2_type(), "clip_xy");
+   out->data.location = clip_xy_loc;
+   out->data.interpolation = INTERP_MODE_SMOOTH;
+   struct fragcoord_state state = { .location = clip_xy_loc };
+   nir_shader_intrinsics_pass(vs, export_clip_xy, nir_metadata_control_flow,
+                              &state);
+}
+
 static bool
-pvr_volcanic_fs_shareds_over_budget(const pco_data *data)
+pvr_volcanic_draw_shareds_over_budget(const pco_data *data)
 {
    return data->common.shareds > PVR_VOLCANIC_MAX_DRAW_SHAREDS &&
           pvr_volcanic_draw_desc_promoted(data);
@@ -3687,6 +4230,26 @@ static bool pvr_volcanic_is_single_dword_unorm_rt(VkFormat format)
           format == VK_FORMAT_B8G8R8A8_UNORM;
 }
 
+static uint32_t pvr_volcanic_format_color_write_mask(VkFormat vk_fmt)
+{
+   if (vk_fmt == VK_FORMAT_UNDEFINED)
+      return 0xfU;
+
+   const enum pipe_format pfmt = vk_format_to_pipe_format(vk_fmt);
+   const struct util_format_description *desc = util_format_description(pfmt);
+   if (!desc || desc->nr_channels == 0U || desc->nr_channels > 4U)
+      return 0xfU;
+
+   uint32_t mask = 0U;
+   for (unsigned c = 0U; c < 4U; c++) {
+      if (desc->swizzle[c] <= PIPE_SWIZZLE_W)
+         mask |= 1U << c;
+   }
+   if (mask != BITFIELD_MASK(desc->nr_channels))
+      return 0xfU;
+   return mask;
+}
+
 static bool pvr_volcanic_blend_channel_is_opaque(VkBlendOp op,
                                                  VkBlendFactor src,
                                                  VkBlendFactor dst,
@@ -3838,21 +4401,30 @@ static void pvr_volcanic_init_fragment_data(
               u++) {
             if (pipeline->graphics.color_formats[u] == VK_FORMAT_UNDEFINED)
                continue;
+            const uint32_t fmt_mask =
+               pvr_volcanic_format_color_write_mask(
+                  pipeline->graphics.color_formats[u]);
             const VkPipelineColorBlendAttachmentState *att =
                &info->pColorBlendState->pAttachments[u];
-            if (att->colorWriteMask != 0xfU) {
+            if ((att->colorWriteMask & fmt_mask) != fmt_mask) {
                translucent = true;
                continue;
             }
+            const bool has_rgb = (fmt_mask & (VK_COLOR_COMPONENT_R_BIT |
+                                              VK_COLOR_COMPONENT_G_BIT |
+                                              VK_COLOR_COMPONENT_B_BIT)) != 0U;
+            const bool has_a = (fmt_mask & VK_COLOR_COMPONENT_A_BIT) != 0U;
             if (att->blendEnable == VK_TRUE &&
-                (!pvr_volcanic_blend_channel_is_opaque(att->colorBlendOp,
-                                                       att->srcColorBlendFactor,
-                                                       att->dstColorBlendFactor,
-                                                       true) ||
-                 !pvr_volcanic_blend_channel_is_opaque(att->alphaBlendOp,
-                                                       att->srcAlphaBlendFactor,
-                                                       att->dstAlphaBlendFactor,
-                                                       false))) {
+                ((has_rgb &&
+                  !pvr_volcanic_blend_channel_is_opaque(att->colorBlendOp,
+                                                        att->srcColorBlendFactor,
+                                                        att->dstColorBlendFactor,
+                                                        true)) ||
+                 (has_a &&
+                  !pvr_volcanic_blend_channel_is_opaque(att->alphaBlendOp,
+                                                        att->srcAlphaBlendFactor,
+                                                        att->dstAlphaBlendFactor,
+                                                        false)))) {
                translucent = true;
             }
          }
@@ -3862,9 +4434,15 @@ static void pvr_volcanic_init_fragment_data(
               u < info->pColorBlendState->attachmentCount &&
               u < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS;
               u++) {
+            const uint32_t fmt_mask =
+               u < rt_count
+                  ? pvr_volcanic_format_color_write_mask(
+                       pipeline->graphics.color_formats[u])
+                  : 0xfU;
             const VkPipelineColorBlendAttachmentState *att =
                &info->pColorBlendState->pAttachments[u];
-            if (att->blendEnable == VK_TRUE || att->colorWriteMask != 0xfU)
+            if (att->blendEnable == VK_TRUE ||
+                (att->colorWriteMask & fmt_mask) != fmt_mask)
                translucent = true;
          }
       }
@@ -3889,22 +4467,33 @@ static void pvr_volcanic_init_fragment_data(
       if (info && info->pColorBlendState &&
           a < info->pColorBlendState->attachmentCount &&
           info->pColorBlendState->pAttachments) {
+         const uint32_t fmt_mask = pvr_volcanic_format_color_write_mask(vk_fmt);
+         const bool has_rgb = (fmt_mask & (VK_COLOR_COMPONENT_R_BIT |
+                                           VK_COLOR_COMPONENT_G_BIT |
+                                           VK_COLOR_COMPONENT_B_BIT)) != 0U;
+         const bool has_a = (fmt_mask & VK_COLOR_COMPONENT_A_BIT) != 0U;
          const VkPipelineColorBlendAttachmentState *att =
             &info->pColorBlendState->pAttachments[a];
-         data->fs.blend_opts.rt[loc_idx].colormask = att->colorWriteMask;
+         const uint32_t eff_mask = att->colorWriteMask & fmt_mask;
+         data->fs.blend_opts.rt[loc_idx].colormask =
+            (eff_mask == fmt_mask) ? 0xfU : eff_mask;
          if (!data->fs.blend_opts.logicop_enable && att->blendEnable == VK_TRUE) {
-            data->fs.blend_opts.rt[loc_idx].rgb.func =
-               vk_blend_op_to_pipe(att->colorBlendOp);
-            data->fs.blend_opts.rt[loc_idx].rgb.src_factor =
-               vk_blend_factor_to_pipe(att->srcColorBlendFactor);
-            data->fs.blend_opts.rt[loc_idx].rgb.dst_factor =
-               vk_blend_factor_to_pipe(att->dstColorBlendFactor);
-            data->fs.blend_opts.rt[loc_idx].alpha.func =
-               vk_blend_op_to_pipe(att->alphaBlendOp);
-            data->fs.blend_opts.rt[loc_idx].alpha.src_factor =
-               vk_blend_factor_to_pipe(att->srcAlphaBlendFactor);
-            data->fs.blend_opts.rt[loc_idx].alpha.dst_factor =
-               vk_blend_factor_to_pipe(att->dstAlphaBlendFactor);
+            if (has_rgb) {
+               data->fs.blend_opts.rt[loc_idx].rgb.func =
+                  vk_blend_op_to_pipe(att->colorBlendOp);
+               data->fs.blend_opts.rt[loc_idx].rgb.src_factor =
+                  vk_blend_factor_to_pipe(att->srcColorBlendFactor);
+               data->fs.blend_opts.rt[loc_idx].rgb.dst_factor =
+                  vk_blend_factor_to_pipe(att->dstColorBlendFactor);
+            }
+            if (has_a) {
+               data->fs.blend_opts.rt[loc_idx].alpha.func =
+                  vk_blend_op_to_pipe(att->alphaBlendOp);
+               data->fs.blend_opts.rt[loc_idx].alpha.src_factor =
+                  vk_blend_factor_to_pipe(att->srcAlphaBlendFactor);
+               data->fs.blend_opts.rt[loc_idx].alpha.dst_factor =
+                  vk_blend_factor_to_pipe(att->dstAlphaBlendFactor);
+            }
          }
       }
    }
@@ -3940,6 +4529,24 @@ pvr_volcanic_nir_uses_global_mem(const nir_shader *nir)
             case nir_intrinsic_global_atomic_swap_2x32:
             case nir_intrinsic_global_atomic_swap_pco:
                return true;
+            case nir_intrinsic_load_deref:
+            case nir_intrinsic_store_deref:
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap:
+            case nir_intrinsic_deref_buffer_array_length: {
+               const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               if (deref && nir_deref_mode_may_be(deref, nir_var_mem_global))
+                  return true;
+               break;
+            }
+            case nir_intrinsic_copy_deref: {
+               const nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+               const nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+               if ((dst && nir_deref_mode_may_be(dst, nir_var_mem_global)) ||
+                   (src && nir_deref_mode_may_be(src, nir_var_mem_global)))
+                  return true;
+               break;
+            }
             default:
                break;
             }
@@ -3966,6 +4573,357 @@ static bool pvr_volcanic_uses_non_ubo_descriptors(const pco_common_data *common)
       }
    }
    return false;
+}
+
+/* Bit 63 marks a set whose non-UBO bindings cannot be named exactly. */
+#define PVR_VOLCANIC_VS_NON_UBO_UNKNOWN BITFIELD64_BIT(63)
+
+static void
+pvr_volcanic_fill_vs_non_ubo_bindings(uint64_t masks[PVR_MAX_DESCRIPTOR_SETS],
+                                      const pco_common_data *common)
+{
+   memset(masks, 0, sizeof(uint64_t) * PVR_MAX_DESCRIPTOR_SETS);
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      const pco_descriptor_set_data *set = &common->desc_sets[s];
+      if (!set->used)
+         continue;
+      if (!set->bindings || set->dynamic_access) {
+         masks[s] = PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+         continue;
+      }
+      for (unsigned b = 0U; b < set->binding_count; b++) {
+         if (!set->bindings[b].used || set->bindings[b].is_ubo)
+            continue;
+         if (b >= 63U) {
+            masks[s] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+            break;
+         }
+         masks[s] |= BITFIELD64_BIT(b);
+      }
+   }
+}
+
+static bool
+pvr_volcanic_deref_has_dynamic_index(const nir_deref_instr *deref)
+{
+   for (const nir_deref_instr *d = deref; d; d = nir_deref_instr_parent(d)) {
+      if (d->deref_type == nir_deref_type_array) {
+         if (!nir_scalar_is_const(nir_scalar_resolved(d->arr.index.ssa, 0)))
+            return true;
+      } else if (d->deref_type == nir_deref_type_var) {
+         return false;
+      } else if (d->deref_type != nir_deref_type_struct) {
+         return true;
+      }
+   }
+   return true;
+}
+
+static void
+pvr_volcanic_mark_pre_rast_non_ubo(bool *uses_non_ubo,
+                                   uint64_t masks[PVR_MAX_DESCRIPTOR_SETS],
+                                   const struct vk_pipeline_layout *layout,
+                                   unsigned set,
+                                   unsigned binding,
+                                   bool dynamic_index)
+{
+   if (!layout || set >= PVR_MAX_DESCRIPTOR_SETS ||
+       set >= layout->set_count || !layout->set_layouts[set]) {
+      *uses_non_ubo = true;
+      masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+      return;
+   }
+   const struct pvr_descriptor_set_layout *set_layout =
+      vk_to_pvr_descriptor_set_layout(layout->set_layouts[set]);
+   if (binding >= set_layout->binding_count) {
+      *uses_non_ubo = true;
+      masks[set] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+      return;
+   }
+   const VkDescriptorType type = set_layout->bindings[binding].type;
+   const bool is_non_mem =
+      type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+      type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+      type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+      type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+   if (is_non_mem)
+      return;
+
+   *uses_non_ubo = true;
+   if (dynamic_index || binding >= 63U) {
+      masks[set] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+      return;
+   }
+   masks[set] |= BITFIELD64_BIT(binding);
+}
+
+static bool
+pvr_volcanic_trace_vk_resource_index(const nir_def *def,
+                                     const nir_intrinsic_instr **res_idx_out,
+                                     bool *dynamic_out)
+{
+   bool dyn = false;
+   const nir_def *cur = def;
+   for (unsigned depth = 0U; depth < 64U && cur; depth++) {
+      const nir_instr *def_instr = nir_def_instr(cur);
+      if (def_instr->type != nir_instr_type_intrinsic)
+         return false;
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(def_instr);
+      if (intr->intrinsic == nir_intrinsic_vulkan_resource_reindex) {
+         if (!nir_scalar_is_const(nir_scalar_resolved(intr->src[1].ssa, 0)))
+            dyn = true;
+         cur = intr->src[0].ssa;
+      } else if (intr->intrinsic == nir_intrinsic_load_vulkan_descriptor) {
+         cur = intr->src[0].ssa;
+      } else if (intr->intrinsic == nir_intrinsic_vulkan_resource_index) {
+         if (!nir_scalar_is_const(nir_scalar_resolved(intr->src[0].ssa, 0)))
+            dyn = true;
+         *res_idx_out = intr;
+         *dynamic_out = dyn;
+         return true;
+      } else {
+         return false;
+      }
+   }
+   return false;
+}
+
+/* Scan a pre-lowered application pre-rasterization NIR stage (VS/TCS/TES/GS)
+ * before tess/GS compute lowering injects internal global-memory scratch and
+ * out_vbo accesses. Dynamic descriptor indexing, bindless handles, and
+ * bindings >= 63 fail closed to PVR_VOLCANIC_VS_NON_UBO_UNKNOWN.
+ */
+static void
+pvr_volcanic_scan_pre_rast_nir_stage(const nir_shader *nir,
+                                     const struct vk_pipeline_layout *layout,
+                                     bool *writes_mem,
+                                     bool *reads_global,
+                                     bool *uses_non_ubo,
+                                     uint64_t masks[PVR_MAX_DESCRIPTOR_SETS])
+{
+   if (!nir)
+      return;
+
+   *writes_mem |= nir->info.writes_memory;
+   *reads_global |= pvr_volcanic_nir_uses_global_mem(nir);
+   if (nir->info.uses_bindless) {
+      *uses_non_ubo = true;
+      masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+   }
+
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               const nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0 ||
+                   nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0 ||
+                   nir_tex_instr_src_index(tex, nir_tex_src_texture_offset) >= 0 ||
+                   nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset) >= 0) {
+                  *uses_non_ubo = true;
+                  masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+               }
+               bool saw_deref = false;
+               const nir_tex_src_type deref_srcs[2] = {
+                  nir_tex_src_texture_deref,
+                  nir_tex_src_sampler_deref,
+               };
+               for (unsigned i = 0U; i < ARRAY_SIZE(deref_srcs); i++) {
+                  const int idx = nir_tex_instr_src_index(tex, deref_srcs[i]);
+                  if (idx < 0)
+                     continue;
+                  saw_deref = true;
+                  const nir_deref_instr *deref = nir_src_as_deref(tex->src[idx].src);
+                  const nir_variable *var =
+                     deref ? nir_deref_instr_get_variable(deref) : NULL;
+                  if (!var) {
+                     *uses_non_ubo = true;
+                     masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+                     continue;
+                  }
+                  pvr_volcanic_mark_pre_rast_non_ubo(
+                     uses_non_ubo, masks, layout,
+                     var->data.descriptor_set, var->data.binding,
+                     pvr_volcanic_deref_has_dynamic_index(deref));
+               }
+               if (!saw_deref) {
+                  *uses_non_ubo = true;
+                  masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+               }
+               continue;
+            }
+
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (nir_intrinsic_writes_external_memory(intr)) {
+               *writes_mem = true;
+            } else if (intr->intrinsic == nir_intrinsic_copy_deref) {
+               const nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+               if (dst && nir_deref_mode_may_be(dst, nir_var_mem_ssbo |
+                                                     nir_var_mem_global))
+                  *writes_mem = true;
+            } else if (intr->intrinsic == nir_intrinsic_store_global_2x32 ||
+                       intr->intrinsic == nir_intrinsic_global_atomic_2x32 ||
+                       intr->intrinsic == nir_intrinsic_global_atomic_pco ||
+                       intr->intrinsic == nir_intrinsic_global_atomic_swap_2x32 ||
+                       intr->intrinsic == nir_intrinsic_global_atomic_swap_pco) {
+               *writes_mem = true;
+            }
+
+            switch (intr->intrinsic) {
+            case nir_intrinsic_vulkan_resource_index: {
+               const bool dyn =
+                  !nir_scalar_is_const(nir_scalar_resolved(intr->src[0].ssa, 0));
+               pvr_volcanic_mark_pre_rast_non_ubo(
+                  uses_non_ubo, masks, layout,
+                  nir_intrinsic_desc_set(intr), nir_intrinsic_binding(intr), dyn);
+               break;
+            }
+            case nir_intrinsic_vulkan_resource_reindex: {
+               const nir_intrinsic_instr *res_idx = NULL;
+               bool dyn = false;
+               if (pvr_volcanic_trace_vk_resource_index(&intr->def, &res_idx, &dyn)) {
+                  pvr_volcanic_mark_pre_rast_non_ubo(
+                     uses_non_ubo, masks, layout,
+                     nir_intrinsic_desc_set(res_idx),
+                     nir_intrinsic_binding(res_idx), dyn);
+               } else {
+                  *uses_non_ubo = true;
+                  masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+               }
+               break;
+            }
+            case nir_intrinsic_load_vulkan_descriptor: {
+               const VkDescriptorType dtype = nir_intrinsic_desc_type(intr);
+               const bool is_ubo =
+                  dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                  dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+                  dtype == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+               if (!is_ubo) {
+                  const nir_intrinsic_instr *res_idx = NULL;
+                  bool dyn = false;
+                  if (pvr_volcanic_trace_vk_resource_index(intr->src[0].ssa,
+                                                           &res_idx, &dyn)) {
+                     pvr_volcanic_mark_pre_rast_non_ubo(
+                        uses_non_ubo, masks, layout,
+                        nir_intrinsic_desc_set(res_idx),
+                        nir_intrinsic_binding(res_idx), dyn);
+                  } else {
+                     *uses_non_ubo = true;
+                     masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+                  }
+               }
+               break;
+            }
+            case nir_intrinsic_image_deref_load:
+            case nir_intrinsic_image_deref_sparse_load:
+            case nir_intrinsic_image_deref_store:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap:
+            case nir_intrinsic_image_deref_size:
+            case nir_intrinsic_image_deref_samples:
+            case nir_intrinsic_image_deref_levels:
+            case nir_intrinsic_image_deref_format:
+            case nir_intrinsic_image_deref_order:
+            case nir_intrinsic_image_deref_texel_address:
+            case nir_intrinsic_image_deref_samples_identical:
+            case nir_intrinsic_image_deref_input_attachment_load:
+            case nir_intrinsic_image_deref_depth_input_attachment_load:
+            case nir_intrinsic_image_deref_stencil_input_attachment_load: {
+               const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               const nir_variable *var =
+                  deref ? nir_deref_instr_get_variable(deref) : NULL;
+               if (!var) {
+                  *uses_non_ubo = true;
+                  masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+                  break;
+               }
+               pvr_volcanic_mark_pre_rast_non_ubo(
+                  uses_non_ubo, masks, layout,
+                  var->data.descriptor_set, var->data.binding,
+                  pvr_volcanic_deref_has_dynamic_index(deref));
+               break;
+            }
+            case nir_intrinsic_image_load:
+            case nir_intrinsic_image_sparse_load:
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+            case nir_intrinsic_image_size:
+            case nir_intrinsic_image_samples:
+            case nir_intrinsic_image_levels:
+            case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_bindless_image_sparse_load:
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
+            case nir_intrinsic_bindless_image_size:
+            case nir_intrinsic_bindless_image_samples:
+            case nir_intrinsic_image_heap_load:
+            case nir_intrinsic_image_heap_sparse_load:
+            case nir_intrinsic_image_heap_store:
+            case nir_intrinsic_image_heap_atomic:
+            case nir_intrinsic_image_heap_atomic_swap:
+            case nir_intrinsic_image_heap_size:
+            case nir_intrinsic_image_heap_samples:
+            case nir_intrinsic_image_heap_levels:
+               *uses_non_ubo = true;
+               masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+               break;
+            case nir_intrinsic_load_ssbo:
+            case nir_intrinsic_store_ssbo:
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_get_ssbo_size: {
+               const unsigned idx_src =
+                  intr->intrinsic == nir_intrinsic_store_ssbo ? 1U : 0U;
+               const nir_intrinsic_instr *res_idx = NULL;
+               bool dyn = false;
+               if (pvr_volcanic_trace_vk_resource_index(intr->src[idx_src].ssa,
+                                                        &res_idx, &dyn)) {
+                  pvr_volcanic_mark_pre_rast_non_ubo(
+                     uses_non_ubo, masks, layout,
+                     nir_intrinsic_desc_set(res_idx),
+                     nir_intrinsic_binding(res_idx), dyn);
+               } else {
+                  *uses_non_ubo = true;
+                  masks[0] |= PVR_VOLCANIC_VS_NON_UBO_UNKNOWN;
+               }
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+   }
+}
+
+static void
+pvr_volcanic_gather_pre_rast_hazard_info(
+   struct pvr_volcanic_pipeline *pipeline,
+   const nir_shader *const *stages,
+   unsigned stage_count,
+   const struct vk_pipeline_layout *layout)
+{
+   bool writes_mem = false;
+   bool reads_global = false;
+   bool uses_non_ubo = false;
+   uint64_t masks[PVR_MAX_DESCRIPTOR_SETS] = { 0 };
+
+   for (unsigned i = 0U; i < stage_count; i++) {
+      pvr_volcanic_scan_pre_rast_nir_stage(stages[i], layout,
+                                           &writes_mem, &reads_global,
+                                           &uses_non_ubo, masks);
+   }
+
+   pipeline->graphics.vs_writes_memory = writes_mem;
+   pipeline->graphics.vs_reads_global_mem = reads_global;
+   pipeline->graphics.vs_uses_non_ubo_desc = uses_non_ubo;
+   memcpy(pipeline->graphics.vs_non_ubo_bindings, masks,
+          sizeof(pipeline->graphics.vs_non_ubo_bindings));
 }
 
 static bool pvr_volcanic_nir_uses_intrinsic(const nir_shader *nir,
@@ -4395,6 +5353,8 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
 
    qsort(cands, merged, sizeof(cands[0]), cmp_ubo_sh_cand_score);
 
+   const unsigned base_shareds = data->common.shareds;
+place_spans:
    for (unsigned i = 0U; i < merged && *count < max_spans; i++) {
       const unsigned dw = cands[i].end_dw - cands[i].start_dw;
       if (data->common.shareds + dw > max_ubo_sh_end)
@@ -4416,6 +5376,15 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
       }
       spans[(*count)++] = span;
       data->common.shareds += dw;
+   }
+
+   if ((nir->info.stage == MESA_SHADER_VERTEX ||
+        nir->info.stage == MESA_SHADER_FRAGMENT) &&
+       pvr_volcanic_draw_should_trim_ubo_sh(base_shareds, data->common.shareds)) {
+      max_ubo_sh_end = PVR_VOLCANIC_FAST_DRAW_SHAREDS;
+      data->common.shareds = base_shareds;
+      *count = 0;
+      goto place_spans;
    }
 }
 
@@ -5057,7 +6026,8 @@ pvr_volcanic_prof_hash_shaders(const struct pvr_device *device,
                                const VkGraphicsPipelineLibraryCreateInfoEXT *gpl_info,
                                const VkPipelineLibraryCreateInfoKHR *lib_info)
 {
-   if (likely(!device->queues || !device->queues[0].kick_prof))
+   if (likely((!device->queues || !device->queues[0].kick_prof) &&
+              !device->volcanic.draw_attr))
       return;
 
    /* pStages is ignored without either of the shader subsets. */
@@ -5150,7 +6120,8 @@ static VkResult pvr_volcanic_compile_stage_nir(
    nir_shader **nir_out,
    pco_shader **shader_out,
    uint32_t *instr_count_out,
-   enum pco_encode_status *encode_status_out)
+   enum pco_encode_status *encode_status_out,
+   struct pvr_volcanic_storage_image_usage *storage_usage_out)
 {
    pco_ctx *ctx = device->pdevice->pco_ctx;
    pco_data data = {
@@ -5175,6 +6146,8 @@ static VkResult pvr_volcanic_compile_stage_nir(
       return VK_ERROR_INITIALIZATION_FAILED;
 
    pco_preprocess_nir(ctx, nir, &data);
+   if (storage_usage_out)
+      pvr_volcanic_scan_storage_images(nir, layout, storage_usage_out);
    pvr_volcanic_init_descriptors(&data, nir, layout, mem_ctx);
 
    *instr_count_out = pvr_volcanic_count_nir_instrs(nir);
@@ -5442,11 +6415,13 @@ pvr_volcanic_compile_compute_nir_ex(struct pvr_device *device,
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    pipe->type = PVR_PIPELINE_TYPE_COMPUTE;
+   pipe->compute.storage_image_unknown = true;
    if (layout)
       pipe->layout = vk_pipeline_layout_ref(layout);
    pco_get_target_info(dev_info, &pipe->target_info);
 
    pco_preprocess_nir(ctx, cs_nir, &cs_data);
+   pvr_volcanic_scan_compute_storage(pipe, cs_nir, layout);
    pvr_volcanic_init_descriptors_for_stages(&cs_data, cs_nir, desc_stage_mask,
                                             layout, mem_ctx);
    pco_lower_nir(ctx, cs_nir, &cs_data);
@@ -5630,6 +6605,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
       }
 
       pipeline->type = PVR_PIPELINE_TYPE_COMPUTE;
+      pipeline->compute.storage_image_unknown = true;
       pipeline->pipeline_flags = vk_compute_pipeline_create_flags(info);
       pipeline->layout = vk_pipeline_layout_from_handle(info->layout);
       if (pipeline->layout)
@@ -5637,7 +6613,8 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
 
       pco_get_target_info(dev_info, &pipeline->target_info);
       pipeline->binary_encoded = false;
-      if (unlikely(device->queues && device->queues[0].kick_prof)) {
+      if (unlikely((device->queues && device->queues[0].kick_prof) ||
+                   device->volcanic.draw_attr)) {
          uint32_t words;
          pvr_volcanic_diag_stage_hash_words(&info->stage,
                                             &pipeline->compute.prof_hash,
@@ -5704,6 +6681,7 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
       struct pvr_diag_op_token diag_cs_tok =
          PVR_DIAG_OP_BEGIN(PVR_DIAG_OP_COMPILE);
       pvr_volcanic_diag_compile_begin_stage(&info->stage);
+      struct pvr_volcanic_storage_image_usage storage_usage;
       result = pvr_volcanic_compile_stage_nir(device,
                                               pipeline->pipeline_flags,
                                               &info->stage,
@@ -5713,12 +6691,18 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
                                               &nir,
                                               &shader,
                                               &pipeline->compute.nir_instr_count,
-                                              &encode_status);
+                                              &encode_status,
+                                              &storage_usage);
       pvr_volcanic_diag_compile_end_stage();
       PVR_DIAG_OP_END(diag_cs_tok);
       stage_duration_ns = (uint64_t)MAX2(os_time_get_nano() - cs_stage_start_ns, 0);
       if (result != VK_SUCCESS)
          goto fail;
+      memcpy(pipeline->compute.storage_image_used, storage_usage.used,
+             sizeof(storage_usage.used));
+      memcpy(pipeline->compute.storage_image_writable, storage_usage.writable,
+             sizeof(storage_usage.writable));
+      pipeline->compute.storage_image_unknown = storage_usage.unknown;
       if (!shader || encode_status != PCO_ENCODE_STATUS_OK ||
           !pco_shader_binary_size(shader) || !pco_shader_binary_data(shader)) {
          result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
@@ -6437,6 +7421,278 @@ static VkResult pvr_volcanic_upload_graphics_shader(
                              pvr_get_slc_cache_line_size(&device->pdevice->dev_info), bo);
 }
 
+static void
+pvr_volcanic_save_clamp_state(struct pvr_device *device,
+                              struct pvr_volcanic_pipeline *pipeline,
+                              const nir_shader *vs_nir,
+                              nir_shader *fs_nir,
+                              const pco_data *fs_data,
+                              struct vk_pipeline_layout *layout)
+{
+   if (!pvr_volcanic_can_lazy_depth_clamp(pipeline, vs_nir, fs_nir))
+      return;
+
+   struct pvr_volcanic_clamp_state *cs =
+      vk_zalloc(&device->vk.alloc, sizeof(*cs), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!cs)
+      return;
+
+   struct blob b;
+   blob_init(&b);
+   nir_serialize(&b, fs_nir, false);
+   if (b.out_of_memory) {
+      blob_finish(&b);
+      vk_free(&device->vk.alloc, cs);
+      return;
+   }
+
+   cs->fs_nir_blob = vk_alloc(&device->vk.alloc, b.size, 8,
+                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!cs->fs_nir_blob) {
+      blob_finish(&b);
+      vk_free(&device->vk.alloc, cs);
+      return;
+   }
+   memcpy(cs->fs_nir_blob, b.data, b.size);
+   cs->fs_nir_size = b.size;
+   blob_finish(&b);
+
+   cs->mem_ctx = ralloc_context(NULL);
+   if (!cs->mem_ctx) {
+      vk_free(&device->vk.alloc, cs->fs_nir_blob);
+      vk_free(&device->vk.alloc, cs);
+      return;
+   }
+
+   mtx_init(&cs->lock, mtx_plain);
+   pvr_volcanic_save_draw_desc_data(&cs->fs_data, fs_data, cs->mem_ctx);
+   cs->layout = layout ? vk_pipeline_layout_ref(layout) : NULL;
+   cs->clip_xy_loc = ~0U;
+   cs->fs_vp_start = pipeline->graphics.fs_fragcoord_vp_start;
+   cs->fs_vp_count = pipeline->graphics.fs_fragcoord_vp_count;
+   pipeline->graphics.clamp_state = cs;
+}
+
+static void
+pvr_volcanic_destroy_clamp_state(struct pvr_device *device,
+                                 struct pvr_volcanic_clamp_state *cs)
+{
+   if (!cs)
+      return;
+
+   if (cs->pipe) {
+      pvr_bo_suballoc_free(cs->pipe->graphics.fs_pds_primary.pvr_bo);
+      if (cs->pipe->graphics.fs_coeff_pds.pvr_bo)
+         pvr_bo_suballoc_free(cs->pipe->graphics.fs_coeff_pds.pvr_bo);
+      if (cs->pipe->graphics.fs_coeff_pds_fan.pvr_bo)
+         pvr_bo_suballoc_free(cs->pipe->graphics.fs_coeff_pds_fan.pvr_bo);
+      pvr_bo_suballoc_free(cs->pipe->graphics.fs_shader_bo);
+      vk_free(&device->vk.alloc, cs->pipe);
+   }
+   vk_free(&device->vk.alloc, cs->fs_nir_blob);
+   ralloc_free(cs->mem_ctx);
+   if (cs->layout)
+      vk_pipeline_layout_unref(&device->vk, cs->layout);
+   mtx_destroy(&cs->lock);
+   vk_free(&device->vk.alloc, cs);
+}
+
+struct pvr_volcanic_pipeline *
+pvr_volcanic_get_clamp_pipeline(struct pvr_device *device,
+                                const struct pvr_volcanic_pipeline *pipe)
+{
+   struct pvr_volcanic_clamp_state *cs = pipe ? pipe->graphics.clamp_state : NULL;
+   if (!cs)
+      return NULL;
+
+   struct pvr_volcanic_pipeline *ready = p_atomic_read(&cs->pipe);
+   if (ready)
+      return ready;
+   if (p_atomic_read(&cs->failed))
+      return NULL;
+
+   mtx_lock(&cs->lock);
+   if (cs->pipe || cs->failed) {
+      struct pvr_volcanic_pipeline *out = cs->pipe;
+      mtx_unlock(&cs->lock);
+      return out;
+   }
+
+   struct pvr_volcanic_pipeline *cp =
+      vk_zalloc(&device->vk.alloc, sizeof(*cp), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   void *mem_ctx = ralloc_context(NULL);
+   if (!cp || !mem_ctx) {
+      vk_free(&device->vk.alloc, cp);
+      ralloc_free(mem_ctx);
+      p_atomic_set(&cs->failed, true);
+      mtx_unlock(&cs->lock);
+      return NULL;
+   }
+
+   *cp = *pipe;
+   cp->graphics.clamp_state = NULL;
+   memset(&cp->graphics.fs_pds_primary, 0, sizeof(cp->graphics.fs_pds_primary));
+   memset(&cp->graphics.fs_coeff_pds, 0, sizeof(cp->graphics.fs_coeff_pds));
+   memset(&cp->graphics.fs_coeff_pds_fan, 0, sizeof(cp->graphics.fs_coeff_pds_fan));
+   memset(&cp->graphics.fs_tex_pds, 0, sizeof(cp->graphics.fs_tex_pds));
+   cp->graphics.fs_shader_bo = NULL;
+   cp->graphics.fs_binary_copy = NULL;
+   cp->graphics.fs_binary_size = 0U;
+   cp->graphics.fs_nir_str = NULL;
+   cp->graphics.lto_vs_nir_blob = NULL;
+   cp->graphics.lto_tcs_nir_blob = NULL;
+   cp->graphics.lto_tes_nir_blob = NULL;
+   cp->graphics.lto_gs_nir_blob = NULL;
+   cp->graphics.lto_fs_nir_blob = NULL;
+   cp->graphics.vs_layout = NULL;
+   cp->graphics.fs_layout = NULL;
+   cp->graphics.tcs_cs_pipeline = NULL;
+   cp->graphics.tes_cs_pipeline = NULL;
+   cp->graphics.gs_cs_pipeline = NULL;
+   cp->layout = NULL;
+
+   pco_ctx *ctx = device->pdevice->pco_ctx;
+   struct blob_reader r;
+   blob_reader_init(&r, cs->fs_nir_blob, cs->fs_nir_size);
+   nir_shader *fs_nir = nir_deserialize(mem_ctx, pco_ctx_nir_options(ctx), &r);
+   if (!fs_nir)
+      goto fail;
+
+   pco_data fs_data = { 0 };
+   pvr_volcanic_save_draw_desc_data(&fs_data, &cs->fs_data, mem_ctx);
+   cp->graphics.fs_fragcoord_vp_start = cs->fs_vp_start;
+   cp->graphics.fs_fragcoord_vp_count = cs->fs_vp_count;
+   lower_fragment_ex(cp, ctx, NULL, fs_nir, &fs_data, true);
+   if (cs->clip_xy_loc != ~0U)
+      pvr_volcanic_reapply_fs_fragcoord_xy(cp, fs_nir, &fs_data, cs->clip_xy_loc);
+   pco_postprocess_nir(ctx, fs_nir, &fs_data);
+   pvr_volcanic_setup_fragment_data(&device->pdevice->dev_info,
+                                    cp, &fs_data, &cs->vs_data, fs_nir, cs->layout);
+   pvr_volcanic_setup_ubo_sh_spans(&fs_data, fs_nir, cs->layout,
+                                   &cp->graphics.fs_ubo_sh);
+
+   if (pvr_volcanic_draw_shareds_over_budget(&fs_data)) {
+      blob_reader_init(&r, cs->fs_nir_blob, cs->fs_nir_size);
+      fs_nir = nir_deserialize(mem_ctx, pco_ctx_nir_options(ctx), &r);
+      if (!fs_nir)
+         goto fail;
+      memset(&fs_data, 0, sizeof(fs_data));
+      pvr_volcanic_save_draw_desc_data(&fs_data, &cs->fs_data, mem_ctx);
+      pvr_volcanic_keep_draw_desc_in_memory(&fs_data);
+      cp->graphics.fs_fragcoord_vp_start = cs->fs_vp_start;
+      cp->graphics.fs_fragcoord_vp_count = cs->fs_vp_count;
+      lower_fragment_ex(cp, ctx, NULL, fs_nir, &fs_data, true);
+      if (cs->clip_xy_loc != ~0U)
+         pvr_volcanic_reapply_fs_fragcoord_xy(cp, fs_nir, &fs_data, cs->clip_xy_loc);
+      pco_postprocess_nir(ctx, fs_nir, &fs_data);
+      pvr_volcanic_setup_fragment_data(&device->pdevice->dev_info,
+                                       cp, &fs_data, &cs->vs_data, fs_nir, cs->layout);
+      pvr_volcanic_setup_ubo_sh_spans(&fs_data, fs_nir, cs->layout,
+                                      &cp->graphics.fs_ubo_sh);
+   }
+
+   if (pvr_volcanic_nir_uses_intrinsic(fs_nir, nir_intrinsic_load_packed_sample_location_pco) &&
+       fs_data.fs.sample_locations.count == 0U)
+      goto fail;
+
+   pco_shader *fs_shader = pco_trans_nir(ctx, fs_nir, &fs_data, mem_ctx);
+   uint8_t *tmp_bin = NULL;
+   VkResult res = pvr_volcanic_upload_graphics_shader(
+      device, &device->vk.alloc, fs_shader, &cp->graphics.fs_shader_bo,
+      &tmp_bin, &cp->graphics.fs_binary_size);
+   vk_free(&device->vk.alloc, tmp_bin);
+   cp->graphics.fs_binary_copy = NULL;
+   if (res != VK_SUCCESS)
+      goto fail;
+
+   const pco_data *sdata = pco_shader_data(fs_shader);
+   cp->graphics.fs_usc_temps = sdata->common.temps;
+   cp->graphics.fs_usc_coeffs = sdata->common.coeffs;
+   cp->graphics.fs_usc_shareds = sdata->common.shareds;
+   cp->graphics.fs_point_sampler = sdata->common.point_sampler;
+   cp->graphics.fs_entry_offset = sdata->common.entry_offset;
+   cp->graphics.fs_uses_w = sdata->fs.uses.w;
+   cp->graphics.fs_uses_z = sdata->fs.uses.z;
+   cp->graphics.fs_uses_depth_feedback =
+      !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.depth_feedback;
+   cp->graphics.fs_uses_discard =
+      !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.discard;
+   cp->graphics.fs_writes_memory = fs_nir->info.writes_memory;
+   cp->graphics.fs_color_write_mask =
+      pvr_volcanic_map_color_write_mask(
+         cp, pvr_volcanic_fs_color_output_mask(fs_nir));
+   cp->graphics.is_translucent |= sdata->fs.uses.fbfetch;
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      cp->graphics.fs_desc_set_used[s] = sdata->common.desc_sets[s].used;
+      cp->graphics.fs_desc_set_in_memory[s] = sdata->common.desc_sets[s].in_memory;
+      cp->graphics.fs_desc_set_sh_start[s] = sdata->common.desc_sets[s].range.start;
+      cp->graphics.fs_desc_set_sh_count[s] = sdata->common.desc_sets[s].range.count;
+      cp->graphics.fs_desc_set_dyn_sh_start[s] = sdata->common.desc_sets[s].dynamic_range.start;
+      cp->graphics.fs_desc_set_dyn_sh_count[s] = sdata->common.desc_sets[s].dynamic_range.count;
+   }
+   cp->graphics.fs_push_const_start = sdata->common.push_consts.range.start;
+   cp->graphics.fs_push_const_count = sdata->common.push_consts.range.count;
+   cp->graphics.fs_ia_sampler = sdata->common.ia_sampler;
+   cp->graphics.fs_blend_consts_start = sdata->fs.blend_consts.start;
+   cp->graphics.fs_blend_consts_count = sdata->fs.blend_consts.count;
+   cp->graphics.fs_blend_consts_needed = sdata->fs.blend_consts_needed;
+   cp->graphics.fs_meta_start = sdata->fs.meta.start;
+   cp->graphics.fs_meta_count = sdata->fs.meta.count;
+   cp->graphics.fs_tile_buffers_start = sdata->fs.tile_buffers.start;
+   cp->graphics.fs_tile_buffers_count = sdata->fs.tile_buffers.count;
+   cp->graphics.fs_front_face_op_start = sdata->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].start;
+   cp->graphics.fs_front_face_op_count = sdata->common.sys_vals[SYSTEM_VALUE_FRONT_FACE].count;
+   cp->graphics.fs_scratch_size = sdata->common.scratch;
+   cp->graphics.fs_scratch_start = sdata->common.scratch_info.start;
+   cp->graphics.fs_scratch_count = sdata->common.scratch_info.count;
+   cp->graphics.fs_spill_size = sdata->common.spilled_temps * sizeof(uint32_t);
+   cp->graphics.fs_spill_start = sdata->common.spill_info.start;
+   cp->graphics.fs_spill_count = sdata->common.spill_info.count;
+   cp->graphics.fs_subgroup_size =
+      fs_nir->info.api_subgroup_size ? fs_nir->info.api_subgroup_size
+                                     : cp->target_info.subgroup_size;
+   cp->graphics.fs_sg_shmem_size = sdata->fs.global_shmem_size;
+   cp->graphics.fs_sg_shmem_start = sdata->fs.shmem.start;
+   cp->graphics.fs_sg_shmem_count = sdata->fs.shmem.count;
+
+   const bool sample_rate =
+      (sdata->fs.uses.sample_shading || cp->graphics.sample_shading_enable) &&
+      sdata->fs.rasterization_samples > 1;
+   if (!pvr_volcanic_fs_coeff_common_fits(cp->graphics.fs_usc_coeffs,
+                                          sample_rate,
+                                          sdata->fs.rasterization_samples))
+      goto fail;
+   cp->graphics.fs_sample_rate = sample_rate;
+   res = pvr_volcanic_upload_fragment_pds(
+      device, cp, sample_rate, MAX2(sdata->fs.rasterization_samples, 1U));
+   if (res == VK_SUCCESS)
+      res = pvr_volcanic_upload_coeff_pds(device, cp);
+   if (res != VK_SUCCESS)
+      goto fail;
+
+   ralloc_free(mem_ctx);
+   p_atomic_set(&cs->pipe, cp);
+   mtx_unlock(&cs->lock);
+   return cp;
+
+fail:
+   if (cp->graphics.fs_pds_primary.pvr_bo)
+      pvr_bo_suballoc_free(cp->graphics.fs_pds_primary.pvr_bo);
+   if (cp->graphics.fs_coeff_pds.pvr_bo)
+      pvr_bo_suballoc_free(cp->graphics.fs_coeff_pds.pvr_bo);
+   if (cp->graphics.fs_coeff_pds_fan.pvr_bo)
+      pvr_bo_suballoc_free(cp->graphics.fs_coeff_pds_fan.pvr_bo);
+   if (cp->graphics.fs_shader_bo)
+      pvr_bo_suballoc_free(cp->graphics.fs_shader_bo);
+   vk_free(&device->vk.alloc, cp);
+   ralloc_free(mem_ctx);
+   p_atomic_set(&cs->failed, true);
+   mtx_unlock(&cs->lock);
+   return NULL;
+}
+
 static uint8_t pvr_volcanic_gpl_nir_base_type(nir_alu_type type)
 {
    switch (nir_alu_type_get_base_type(type)) {
@@ -6980,6 +8236,8 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.vs_writes_memory = src->graphics.vs_writes_memory;
          dst->graphics.vs_reads_global_mem = src->graphics.vs_reads_global_mem;
          dst->graphics.vs_uses_non_ubo_desc = src->graphics.vs_uses_non_ubo_desc;
+         memcpy(dst->graphics.vs_non_ubo_bindings, src->graphics.vs_non_ubo_bindings,
+                sizeof(dst->graphics.vs_non_ubo_bindings));
          dst->graphics.vs_clip_cull_planes = src->graphics.vs_clip_cull_planes;
          dst->graphics.vs_output_clip_planes = src->graphics.vs_output_clip_planes;
          dst->graphics.vs_point_sampler = src->graphics.vs_point_sampler;
@@ -7040,6 +8298,10 @@ static VkResult pvr_volcanic_gpl_merge_library(
          if (res != VK_SUCCESS)
             return res;
          dst->graphics.vs_binary_size = (uint32_t)vs_sz;
+         pvr_volcanic_apply_storage_usage(dst,
+                                          src->graphics.storage_image_used,
+                                          src->graphics.storage_image_writable,
+                                          src->graphics.storage_image_unknown);
          dst->graphics.lto_vs_robust = src->graphics.lto_vs_robust;
          res = pvr_volcanic_gpl_copy_blob(device, allocator,
                                           src->graphics.lto_vs_nir_blob,
@@ -7097,6 +8359,10 @@ static VkResult pvr_volcanic_gpl_merge_library(
 
       if (src->graphics.stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) {
          dst->graphics.stage_mask |= VK_SHADER_STAGE_FRAGMENT_BIT;
+         pvr_volcanic_apply_storage_usage(dst,
+                                          src->graphics.storage_image_used,
+                                          src->graphics.storage_image_writable,
+                                          src->graphics.storage_image_unknown);
          dst->graphics.fs_nir_instr_count = src->graphics.fs_nir_instr_count;
          dst->graphics.fs_fragcoord_vp_start = src->graphics.fs_fragcoord_vp_start;
          dst->graphics.fs_fragcoord_vp_count = src->graphics.fs_fragcoord_vp_count;
@@ -7233,6 +8499,7 @@ struct pvr_volcanic_gpl_vs_cache_hdr {
    bool vs_writes_memory;
    bool vs_reads_global_mem;
    bool vs_uses_non_ubo_desc;
+   uint64_t vs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
    uint16_t vs_clip_cull_planes;
    uint32_t vs_output_clip_planes;
    pco_range vs_point_sampler;
@@ -7248,6 +8515,9 @@ struct pvr_volcanic_gpl_vs_cache_hdr {
    uint32_t vs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t vs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t vs_desc_set_dyn_sh_count[PVR_MAX_DESCRIPTOR_SETS];
+   uint64_t storage_image_used[PVR_MAX_DESCRIPTOR_SETS];
+   uint64_t storage_image_writable[PVR_MAX_DESCRIPTOR_SETS];
+   bool storage_image_unknown;
    uint32_t vs_push_const_start;
    uint32_t vs_push_const_count;
    uint32_t vs_scratch_size;
@@ -7297,6 +8567,9 @@ struct pvr_volcanic_gpl_fs_cache_hdr {
    uint32_t fs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_dyn_sh_count[PVR_MAX_DESCRIPTOR_SETS];
+   uint64_t storage_image_used[PVR_MAX_DESCRIPTOR_SETS];
+   uint64_t storage_image_writable[PVR_MAX_DESCRIPTOR_SETS];
+   bool storage_image_unknown;
    uint32_t fs_push_const_start;
    uint32_t fs_push_const_count;
    uint32_t fs_meta_start;
@@ -7445,6 +8718,9 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                   pipeline->graphics.vs_writes_memory = hdr->vs_writes_memory;
                      pipeline->graphics.vs_reads_global_mem = hdr->vs_reads_global_mem;
                      pipeline->graphics.vs_uses_non_ubo_desc = hdr->vs_uses_non_ubo_desc;
+                     memcpy(pipeline->graphics.vs_non_ubo_bindings,
+                            hdr->vs_non_ubo_bindings,
+                            sizeof(hdr->vs_non_ubo_bindings));
                   pipeline->graphics.vs_clip_cull_planes = hdr->vs_clip_cull_planes;
                   pipeline->graphics.vs_output_clip_planes = hdr->vs_output_clip_planes;
                   pipeline->graphics.vs_point_sampler = hdr->vs_point_sampler;
@@ -7492,6 +8768,10 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                   pipeline->graphics.vs_gpl_output_count = hdr->vs_gpl_output_count;
                   memcpy(pipeline->graphics.vs_gpl_outputs, hdr->vs_gpl_outputs,
                          sizeof(hdr->vs_gpl_outputs));
+                  pvr_volcanic_apply_storage_usage(pipeline,
+                                                   hdr->storage_image_used,
+                                                   hdr->storage_image_writable,
+                                                   hdr->storage_image_unknown);
                   if (hit_app_cache_out)
                      *hit_app_cache_out = has_app_cache && cache_hit;
                }
@@ -7552,6 +8832,12 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       },
    };
    pco_preprocess_nir(ctx, vs_nir, &vs_data);
+   struct pvr_volcanic_storage_image_usage vs_storage_usage;
+   pvr_volcanic_scan_storage_images(vs_nir, stage_layout, &vs_storage_usage);
+   pvr_volcanic_apply_storage_usage(pipeline,
+                                    vs_storage_usage.used,
+                                    vs_storage_usage.writable,
+                                    vs_storage_usage.unknown);
    res = pvr_volcanic_lower_xfb(vs_nir, &vs_data, pipeline);
    if (res != VK_SUCCESS) {
       pvr_volcanic_diag_compile_end_stage();
@@ -7587,6 +8873,19 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
 
    pipeline->graphics.vs_nir_instr_count = pvr_volcanic_count_nir_instrs(vs_nir);
 
+   nir_shader *vs_pre_lower = NULL;
+   pco_data vs_pre_data = { 0 };
+   const pco_range vs_view_index_saved = pipeline->graphics.vs_view_index;
+   if (pvr_volcanic_draw_desc_promoted(&vs_data)) {
+      vs_pre_lower = nir_shader_clone(mem_ctx, vs_nir);
+      if (!vs_pre_lower) {
+         pvr_volcanic_diag_compile_end_stage();
+         PVR_DIAG_OP_END(diag_vs_tok);
+         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      pvr_volcanic_save_draw_desc_data(&vs_pre_data, &vs_data, mem_ctx);
+   }
+
    pvr_volcanic_gpl_lower_vs(ctx, vs_nir, &vs_data);
 
    /* Export clip_xy unconditionally in standalone GPL VS so any linked FS that
@@ -7609,6 +8908,34 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
    const bool allow_psiz =
       (vs_nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PSIZ)) != 0;
    pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, stage_layout, pipeline, NULL, allow_psiz);
+   pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, stage_layout,
+                                   &pipeline->graphics.vs_ubo_sh);
+   if (vs_pre_lower && pvr_volcanic_draw_shareds_over_budget(&vs_data)) {
+      vs_nir = vs_pre_lower;
+      vs_data = vs_pre_data;
+      pipeline->graphics.vs_view_index = vs_view_index_saved;
+      pvr_volcanic_keep_draw_desc_in_memory(&vs_data);
+      pvr_volcanic_gpl_lower_vs(ctx, vs_nir, &vs_data);
+
+      clip_xy_loc = ~0U;
+      uint32_t retry_free_slots = ~generic_varying_mask(vs_nir, nir_var_shader_out);
+      if (retry_free_slots != 0U) {
+         clip_xy_loc = VARYING_SLOT_VAR0 + u_bit_scan(&retry_free_slots);
+         nir_variable *out_clip =
+            nir_variable_create(vs_nir, nir_var_shader_out, glsl_vec2_type(), "gpl_clip_xy");
+         out_clip->data.location = clip_xy_loc;
+         out_clip->data.interpolation = INTERP_MODE_SMOOTH;
+         struct fragcoord_state fc_state = { .location = clip_xy_loc };
+         nir_shader_intrinsics_pass(vs_nir, export_clip_xy, nir_metadata_control_flow, &fc_state);
+      }
+
+      pco_postprocess_nir(ctx, vs_nir, &vs_data);
+      const bool retry_allow_psiz =
+         (vs_nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PSIZ)) != 0;
+      pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, stage_layout, pipeline, NULL, retry_allow_psiz);
+      pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, stage_layout,
+                                      &pipeline->graphics.vs_ubo_sh);
+   }
 
    if (vs_data.common.vtxins > 128U) {
       pvr_volcanic_diag_compile_end_stage();
@@ -7627,8 +8954,6 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       }
    }
 
-   pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, stage_layout,
-                                   &pipeline->graphics.vs_ubo_sh);
    pco_shader *vs_shader = pco_trans_nir(ctx, vs_nir, &vs_data, mem_ctx);
    if (!vs_shader) {
       pvr_volcanic_diag_compile_end_stage();
@@ -7697,6 +9022,8 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       pvr_volcanic_nir_uses_global_mem(vs_nir);
    pipeline->graphics.vs_uses_non_ubo_desc =
       pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
+   pvr_volcanic_fill_vs_non_ubo_bindings(pipeline->graphics.vs_non_ubo_bindings,
+                                         &sdata->common);
 
    struct pvr_volcanic_vertex_pds_info vpds = { 0 };
    if (sdata->common.sys_vals[SYSTEM_VALUE_VERTEX_ID_ZERO_BASE].count > 0U) {
@@ -7780,6 +9107,8 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
          hdr->vs_writes_memory = pipeline->graphics.vs_writes_memory;
          hdr->vs_reads_global_mem = pipeline->graphics.vs_reads_global_mem;
          hdr->vs_uses_non_ubo_desc = pipeline->graphics.vs_uses_non_ubo_desc;
+         memcpy(hdr->vs_non_ubo_bindings, pipeline->graphics.vs_non_ubo_bindings,
+                sizeof(hdr->vs_non_ubo_bindings));
          hdr->vs_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
          hdr->vs_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
          hdr->vs_point_sampler = pipeline->graphics.vs_point_sampler;
@@ -7803,6 +9132,11 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                 sizeof(hdr->vs_desc_set_dyn_sh_start));
          memcpy(hdr->vs_desc_set_dyn_sh_count, pipeline->graphics.vs_desc_set_dyn_sh_count,
                 sizeof(hdr->vs_desc_set_dyn_sh_count));
+         memcpy(hdr->storage_image_used, vs_storage_usage.used,
+                sizeof(hdr->storage_image_used));
+         memcpy(hdr->storage_image_writable, vs_storage_usage.writable,
+                sizeof(hdr->storage_image_writable));
+         hdr->storage_image_unknown = vs_storage_usage.unknown;
          hdr->vs_push_const_start = pipeline->graphics.vs_push_const_start;
          hdr->vs_push_const_count = pipeline->graphics.vs_push_const_count;
          hdr->vs_scratch_size = pipeline->graphics.vs_scratch_size;
@@ -7971,6 +9305,10 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                   pipeline->graphics.fs_gpl_input_count = hdr->fs_gpl_input_count;
                   memcpy(pipeline->graphics.fs_gpl_inputs, hdr->fs_gpl_inputs,
                          sizeof(hdr->fs_gpl_inputs));
+                  pvr_volcanic_apply_storage_usage(pipeline,
+                                                   hdr->storage_image_used,
+                                                   hdr->storage_image_writable,
+                                                   hdr->storage_image_unknown);
                   if (hit_app_cache_out)
                      *hit_app_cache_out = has_app_cache && cache_hit;
                }
@@ -8045,6 +9383,12 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
       },
    };
    pco_preprocess_nir(ctx, fs_nir, &fs_data);
+   struct pvr_volcanic_storage_image_usage fs_storage_usage;
+   pvr_volcanic_scan_storage_images(fs_nir, stage_layout, &fs_storage_usage);
+   pvr_volcanic_apply_storage_usage(pipeline,
+                                    fs_storage_usage.used,
+                                    fs_storage_usage.writable,
+                                    fs_storage_usage.unknown);
    /* Normalize FS input interpolation modes as pco_rev_link_nir does for
     * monolithic pipelines, since GPL FS libraries compile without a VS.
     */
@@ -8239,7 +9583,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
 
    pvr_volcanic_setup_ubo_sh_spans(&fs_data, fs_nir, stage_layout,
                                    &pipeline->graphics.fs_ubo_sh);
-   if (fs_pre_lower && pvr_volcanic_fs_shareds_over_budget(&fs_data)) {
+   if (fs_pre_lower && pvr_volcanic_draw_shareds_over_budget(&fs_data)) {
       fs_nir = fs_pre_lower;
       fs_data = fs_pre_data;
       pvr_volcanic_keep_draw_desc_in_memory(&fs_data);
@@ -8487,6 +9831,11 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                 sizeof(hdr->fs_desc_set_dyn_sh_start));
          memcpy(hdr->fs_desc_set_dyn_sh_count, pipeline->graphics.fs_desc_set_dyn_sh_count,
                 sizeof(hdr->fs_desc_set_dyn_sh_count));
+         memcpy(hdr->storage_image_used, fs_storage_usage.used,
+                sizeof(hdr->storage_image_used));
+         memcpy(hdr->storage_image_writable, fs_storage_usage.writable,
+                sizeof(hdr->storage_image_writable));
+         hdr->storage_image_unknown = fs_storage_usage.unknown;
          hdr->fs_push_const_start = pipeline->graphics.fs_push_const_start;
          hdr->fs_push_const_count = pipeline->graphics.fs_push_const_count;
          hdr->fs_meta_start = pipeline->graphics.fs_meta_start;
@@ -9416,22 +10765,16 @@ static VkResult pvr_volcanic_gpl_link_lto(
 
    if (fs_nir) {
       pco_preprocess_nir(ctx, fs_nir, &fs_data);
+      pvr_volcanic_scan_graphics_storage(pipeline, fs_nir, fs_layout);
       pvr_volcanic_init_descriptors(&fs_data, fs_nir, fs_layout, mem_ctx);
    }
 
    if (vs_nir && (tcs_nir || tes_nir)) {
       if (!tcs_nir || !tes_nir)
          return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
-      pipeline->graphics.vs_writes_memory =
-         vs_nir->info.writes_memory ||
-         tcs_nir->info.writes_memory ||
-         tes_nir->info.writes_memory ||
-         (gs_nir && gs_nir->info.writes_memory);
-      pipeline->graphics.vs_reads_global_mem =
-         pvr_volcanic_nir_uses_global_mem(vs_nir) ||
-         pvr_volcanic_nir_uses_global_mem(tcs_nir) ||
-         pvr_volcanic_nir_uses_global_mem(tes_nir) ||
-         pvr_volcanic_nir_uses_global_mem(gs_nir);
+      const nir_shader *pre_rast_nirs[4] = { vs_nir, tcs_nir, tes_nir, gs_nir };
+      pvr_volcanic_gather_pre_rast_hazard_info(
+         pipeline, pre_rast_nirs, ARRAY_SIZE(pre_rast_nirs), vs_layout);
       pipeline->graphics.tcs_subgroup_size =
          tcs_nir->info.api_subgroup_size ? tcs_nir->info.api_subgroup_size
                                          : pipeline->target_info.subgroup_size;
@@ -9455,17 +10798,22 @@ static VkResult pvr_volcanic_gpl_link_lto(
       vs_nir = post_tess_vs;
       vs_data = post_tess_vs_data;
       pco_preprocess_nir(ctx, vs_nir, &vs_data);
+      pvr_volcanic_scan_graphics_storage(pipeline, vs_nir, vs_layout);
+      if (tcs_nir)
+         pvr_volcanic_scan_graphics_storage(pipeline, tcs_nir, vs_layout);
+      if (tes_nir)
+         pvr_volcanic_scan_graphics_storage(pipeline, tes_nir, vs_layout);
+      if (gs_nir)
+         pvr_volcanic_scan_graphics_storage(pipeline, gs_nir, vs_layout);
       res = pvr_volcanic_lower_xfb(vs_nir, &vs_data, pipeline);
       if (res != VK_SUCCESS)
          return res;
       pvr_volcanic_init_descriptors(&vs_data, vs_nir, vs_layout, mem_ctx);
       pipeline->graphics.vs_nir_instr_count = pvr_volcanic_count_nir_instrs(vs_nir);
    } else if (vs_nir && gs_nir) {
-      pipeline->graphics.vs_writes_memory =
-         vs_nir->info.writes_memory || gs_nir->info.writes_memory;
-      pipeline->graphics.vs_reads_global_mem =
-         pvr_volcanic_nir_uses_global_mem(vs_nir) ||
-         pvr_volcanic_nir_uses_global_mem(gs_nir);
+      const nir_shader *pre_rast_nirs[2] = { vs_nir, gs_nir };
+      pvr_volcanic_gather_pre_rast_hazard_info(
+         pipeline, pre_rast_nirs, ARRAY_SIZE(pre_rast_nirs), vs_layout);
       pipeline->graphics.gs_subgroup_size =
          gs_nir->info.api_subgroup_size ? gs_nir->info.api_subgroup_size
                                         : pipeline->target_info.subgroup_size;
@@ -9480,6 +10828,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
       vs_nir = post_gs_vs;
       vs_data = post_gs_vs_data;
       pco_preprocess_nir(ctx, vs_nir, &vs_data);
+      pvr_volcanic_scan_graphics_storage(pipeline, vs_nir, vs_layout);
+      pvr_volcanic_scan_graphics_storage(pipeline, gs_nir, vs_layout);
       res = pvr_volcanic_lower_xfb(vs_nir, &vs_data, pipeline);
       if (res != VK_SUCCESS)
          return res;
@@ -9487,6 +10837,7 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.vs_nir_instr_count = pvr_volcanic_count_nir_instrs(vs_nir);
    } else if (vs_nir) {
       pco_preprocess_nir(ctx, vs_nir, &vs_data);
+      pvr_volcanic_scan_graphics_storage(pipeline, vs_nir, vs_layout);
       VkResult res = pvr_volcanic_lower_xfb(vs_nir, &vs_data, pipeline);
       if (res != VK_SUCCESS)
          return res;
@@ -9499,11 +10850,27 @@ static VkResult pvr_volcanic_gpl_link_lto(
          }
       }
    }
+   const bool static_rast_discard =
+      pipeline->graphics.rasterizer_discard &&
+      !BITSET_TEST(pipeline->graphics.dynamic_states,
+                   MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE);
+   const bool depth_only =
+      !fs_nir &&
+      (static_rast_discard ||
+       !(pipeline->graphics.stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT));
+   const bool allow_psiz = pvr_volcanic_pipeline_allow_psiz(pipeline);
    if (vs_nir && fs_nir) {
       pco_link_nir(ctx, vs_nir, fs_nir, &vs_data, &fs_data);
       PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
       PVR_DIAG_COMPILE_SUBSTEP(19U);
       pco_rev_link_nir(ctx, vs_nir, fs_nir);
+   } else if (vs_nir && depth_only && !pipeline->graphics.has_xfb) {
+      if (pvr_volcanic_strip_depth_only_vs_outputs(ctx, vs_nir, &vs_data, allow_psiz)) {
+         memset(vs_data.common.desc_sets, 0, sizeof(vs_data.common.desc_sets));
+         pvr_volcanic_init_descriptors(&vs_data, vs_nir, vs_layout, mem_ctx);
+         pipeline->graphics.vs_nir_instr_count =
+            pvr_volcanic_count_nir_instrs(vs_nir);
+      }
    }
    nir_shader *fs_pre_lower = NULL;
    pco_data fs_pre_data = { 0 };
@@ -9518,6 +10885,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
    }
 
    if (fs_nir) {
+      pvr_volcanic_save_clamp_state(device, pipeline, vs_nir, fs_nir,
+                                    &fs_data, fs_layout);
       PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
       PVR_DIAG_COMPILE_SUBSTEP(20U);
       lower_fragment(pipeline, ctx, vs_nir, fs_nir, &fs_data);
@@ -9525,10 +10894,17 @@ static VkResult pvr_volcanic_gpl_link_lto(
 
    VkResult result = VK_SUCCESS;
    if (vs_nir) {
-      const bool allow_psiz =
-         (pipeline->graphics.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
+      nir_shader *vs_pre_lower = NULL;
+      pco_data vs_pre_data = { 0 };
+      const pco_range vs_view_index_saved = pipeline->graphics.vs_view_index;
+      if (pvr_volcanic_draw_desc_promoted(&vs_data)) {
+         vs_pre_lower = nir_shader_clone(mem_ctx, vs_nir);
+         if (!vs_pre_lower)
+            return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         pvr_volcanic_save_draw_desc_data(&vs_pre_data, &vs_data, mem_ctx);
+      }
       unsigned clip_xy_loc = ~0U;
-      if (fs_nir)
+      if (fs_nir || depth_only)
          pco_lower_nir(ctx, vs_nir, &vs_data);
       else
          pvr_volcanic_gpl_lower_vs(ctx, vs_nir, &vs_data);
@@ -9539,7 +10915,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
          if (result != VK_SUCCESS)
             return result;
          fs_clip_xy_loc = pvr_volcanic_fs_clip_xy_loc(fs_nir);
-      } else if (pipeline->graphics.fs_gpl_uses_clip_xy) {
+         if (pipeline->graphics.clamp_state)
+            pipeline->graphics.clamp_state->clip_xy_loc = fs_clip_xy_loc;
+      } else if (!depth_only && pipeline->graphics.fs_gpl_uses_clip_xy) {
          uint32_t free_slots = ~generic_varying_mask(vs_nir, nir_var_shader_out);
          if (free_slots != 0U) {
             clip_xy_loc = VARYING_SLOT_VAR0 + u_bit_scan(&free_slots);
@@ -9557,6 +10935,39 @@ static VkResult pvr_volcanic_gpl_link_lto(
       PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
       PVR_DIAG_COMPILE_SUBSTEP(22U);
       pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, vs_layout, pipeline, fs_nir, allow_psiz);
+      pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, vs_layout,
+                                      &pipeline->graphics.vs_ubo_sh);
+      if (vs_pre_lower && pvr_volcanic_draw_shareds_over_budget(&vs_data)) {
+         vs_nir = vs_pre_lower;
+         vs_data = vs_pre_data;
+         pipeline->graphics.vs_view_index = vs_view_index_saved;
+         pvr_volcanic_keep_draw_desc_in_memory(&vs_data);
+         if (fs_nir || depth_only)
+            pco_lower_nir(ctx, vs_nir, &vs_data);
+         else
+            pvr_volcanic_gpl_lower_vs(ctx, vs_nir, &vs_data);
+         if (fs_nir) {
+            pvr_volcanic_reapply_vs_fragcoord_xy(vs_nir, fs_clip_xy_loc);
+         } else if (!depth_only && pipeline->graphics.fs_gpl_uses_clip_xy) {
+            clip_xy_loc = ~0U;
+            uint32_t retry_free_slots = ~generic_varying_mask(vs_nir, nir_var_shader_out);
+            if (retry_free_slots != 0U) {
+               clip_xy_loc = VARYING_SLOT_VAR0 + u_bit_scan(&retry_free_slots);
+               nir_variable *out_clip =
+                  nir_variable_create(vs_nir, nir_var_shader_out, glsl_vec2_type(), "gpl_clip_xy");
+               out_clip->data.location = clip_xy_loc;
+               out_clip->data.interpolation = INTERP_MODE_SMOOTH;
+               struct fragcoord_state fc_state = { .location = clip_xy_loc };
+               nir_shader_intrinsics_pass(vs_nir, export_clip_xy, nir_metadata_control_flow, &fc_state);
+            }
+         }
+         pco_postprocess_nir(ctx, vs_nir, &vs_data);
+         if (!allow_psiz)
+            pvr_volcanic_strip_output(vs_nir, VARYING_SLOT_PSIZ);
+         pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, vs_layout, pipeline, fs_nir, allow_psiz);
+         pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, vs_layout,
+                                         &pipeline->graphics.vs_ubo_sh);
+      }
       if (!fs_nir) {
          const unsigned pos_count = vs_data.vs.varyings[VARYING_SLOT_POS].count;
          pipeline->graphics.vs_gpl_output_count = 0U;
@@ -9585,8 +10996,6 @@ static VkResult pvr_volcanic_gpl_link_lto(
                };
          }
       }
-      pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, vs_layout,
-                                      &pipeline->graphics.vs_ubo_sh);
       pco_shader *vs_shader = pco_trans_nir(ctx, vs_nir, &vs_data, mem_ctx);
       vk_free2(&device->vk.alloc, allocator, pipeline->graphics.vs_binary_copy);
       pipeline->graphics.vs_binary_copy = NULL;
@@ -9630,17 +11039,23 @@ static VkResult pvr_volcanic_gpl_link_lto(
       pipeline->graphics.vs_f32_linear = sdata->vs.f32_smooth;
       pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
       pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
-      pipeline->graphics.vs_writes_memory |= vs_nir->info.writes_memory;
-      pipeline->graphics.vs_reads_global_mem |=
-         pvr_volcanic_nir_uses_global_mem(vs_nir);
-      pipeline->graphics.vs_uses_non_ubo_desc =
-         pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
+      if (!pipeline->graphics.is_tess && !pipeline->graphics.has_gs) {
+         pipeline->graphics.vs_writes_memory |= vs_nir->info.writes_memory;
+         pipeline->graphics.vs_reads_global_mem |=
+            pvr_volcanic_nir_uses_global_mem(vs_nir);
+         pipeline->graphics.vs_uses_non_ubo_desc =
+            pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
+         pvr_volcanic_fill_vs_non_ubo_bindings(pipeline->graphics.vs_non_ubo_bindings,
+                                               &sdata->common);
+      }
       result = pvr_volcanic_upload_vertex_pds(device, pipeline, sdata);
       if (result != VK_SUCCESS)
          return result;
    }
 
    if (fs_nir) {
+      if (pipeline->graphics.clamp_state)
+         pipeline->graphics.clamp_state->vs_data.vs = vs_data.vs;
       pco_postprocess_nir(ctx, fs_nir, &fs_data);
       PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
       PVR_DIAG_COMPILE_SUBSTEP(23U);
@@ -9649,7 +11064,7 @@ static VkResult pvr_volcanic_gpl_link_lto(
       PVR_DIAG_COMPILE_AUX(0U, 0U);
       pvr_volcanic_setup_ubo_sh_spans(&fs_data, fs_nir, fs_layout,
                                       &pipeline->graphics.fs_ubo_sh);
-      if (fs_pre_lower && pvr_volcanic_fs_shareds_over_budget(&fs_data)) {
+      if (fs_pre_lower && pvr_volcanic_draw_shareds_over_budget(&fs_data)) {
          fs_nir = fs_pre_lower;
          fs_data = fs_pre_data;
          pvr_volcanic_keep_draw_desc_in_memory(&fs_data);
@@ -9923,17 +11338,28 @@ static VkResult pvr_volcanic_create_gpl_pipeline(
     * retained NIR is available; otherwise execute True Fast-Link with zero
     * VS/FS NIR/PCO shader recompilation.
     */
+   const bool fail_on_compile =
+      (pipeline->pipeline_flags &
+       VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0;
+   const bool static_rast_discard =
+      pipeline->graphics.rasterizer_discard &&
+      !BITSET_TEST(pipeline->graphics.dynamic_states,
+                   MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE);
+   const bool depth_only_lto =
+      !fail_on_compile &&
+      !pipeline->graphics.has_xfb &&
+      (static_rast_discard ||
+       !(pipeline->graphics.stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT));
    const bool has_pre_rast_compute_lto =
       (pipeline->graphics.lto_tcs_nir_blob && pipeline->graphics.lto_tes_nir_blob) ||
       pipeline->graphics.lto_gs_nir_blob != NULL;
-   if ((request_lto || has_pre_rast_compute_lto) &&
+   if ((request_lto || has_pre_rast_compute_lto || depth_only_lto) &&
        pipeline->graphics.lto_vs_nir_blob &&
        (pipeline->graphics.rasterizer_discard ||
         !(pipeline->graphics.stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) ||
         pipeline->graphics.lto_fs_nir_blob ||
         pipeline->graphics.fs_binary_copy)) {
-      if (pipeline->pipeline_flags &
-          VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
+      if (fail_on_compile)
          return VK_PIPELINE_COMPILE_REQUIRED;
       VkResult res = pvr_volcanic_gpl_link_lto(device, cache, pipeline, allocator, mem_ctx);
       if (res != VK_SUCCESS)
@@ -10043,6 +11469,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       }
 
       pipeline->type = PVR_PIPELINE_TYPE_GRAPHICS;
+      pipeline->graphics.storage_image_unknown = true;
       pipeline->pipeline_flags = vk_graphics_pipeline_create_flags(info);
       pipeline->layout = vk_pipeline_layout_from_handle(info->layout);
       if (pipeline->layout)
@@ -10383,6 +11810,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.vs_writes_memory = hdr->vs_writes_memory;
                      pipeline->graphics.vs_reads_global_mem = hdr->vs_reads_global_mem;
                      pipeline->graphics.vs_uses_non_ubo_desc = hdr->vs_uses_non_ubo_desc;
+                     memcpy(pipeline->graphics.vs_non_ubo_bindings,
+                            hdr->vs_non_ubo_bindings,
+                            sizeof(hdr->vs_non_ubo_bindings));
                      pipeline->graphics.vs_clip_cull_planes = hdr->vs_clip_cull_planes;
                      pipeline->graphics.vs_output_clip_planes = hdr->vs_output_clip_planes;
                      pipeline->graphics.vs_point_sampler = hdr->vs_point_sampler;
@@ -10609,6 +12039,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                            break;
                         }
                         sub_pipe->type = PVR_PIPELINE_TYPE_COMPUTE;
+                        sub_pipe->compute.storage_image_unknown = true;
                         if (pipeline->layout)
                            sub_pipe->layout = vk_pipeline_layout_ref(pipeline->layout);
                         pco_get_target_info(dev_info, &sub_pipe->target_info);
@@ -10633,6 +12064,15 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                   vk_pipeline_cache_object_unref(&device->vk, obj);
                   if (result != VK_SUCCESS)
                      goto fail;
+                  memcpy(pipeline->graphics.storage_image_used,
+                         hdr->storage_image_used,
+                         sizeof(hdr->storage_image_used));
+                  memcpy(pipeline->graphics.storage_image_writable,
+                         hdr->storage_image_writable,
+                         sizeof(hdr->storage_image_writable));
+                  pipeline->graphics.storage_image_unknown =
+                     hdr->storage_image_unknown;
+                  pipeline->graphics.storage_image_scanned = true;
                   pipeline->binary_encoded = true;
                   ralloc_free(mem_ctx);
                   pvr_volcanic_write_pipeline_feedback(
@@ -10683,9 +12123,13 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             if (gs_stage_info || tcs_stage_info || tes_stage_info) {
                /* Keep raw VS NIR for compute-lowered Tess / VS+GS fusion below. */
                vs_nir = nir;
+               pvr_volcanic_scan_graphics_storage(pipeline, vs_nir,
+                                                  pipeline->layout);
             } else {
                vs_data.common.robust_buffer_access = stage_robust;
                pco_preprocess_nir(ctx, nir, &vs_data);
+               pvr_volcanic_scan_graphics_storage(pipeline, nir,
+                                                  pipeline->layout);
                result = pvr_volcanic_lower_xfb(nir, &vs_data, pipeline);
                if (result != VK_SUCCESS) {
                   pvr_volcanic_diag_compile_end_stage();
@@ -10700,15 +12144,22 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          } else if (stage_info->stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) {
             tcs_stage_robust = stage_robust;
             tcs_nir = nir;
+            pvr_volcanic_scan_graphics_storage(pipeline, tcs_nir,
+                                               pipeline->layout);
          } else if (stage_info->stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) {
             tes_stage_robust = stage_robust;
             tes_nir = nir;
+            pvr_volcanic_scan_graphics_storage(pipeline, tes_nir,
+                                               pipeline->layout);
          } else if (stage_info->stage == VK_SHADER_STAGE_GEOMETRY_BIT) {
             gs_stage_robust = stage_robust;
             gs_nir = nir;
+            pvr_volcanic_scan_graphics_storage(pipeline, gs_nir,
+                                               pipeline->layout);
          } else if (stage_info->stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
             fs_data.common.robust_buffer_access = stage_robust;
             pco_preprocess_nir(ctx, nir, &fs_data);
+            pvr_volcanic_scan_graphics_storage(pipeline, nir, pipeline->layout);
             pvr_volcanic_init_descriptors(&fs_data, nir, pipeline->layout, mem_ctx);
             pipeline->graphics.fs_nir_instr_count =
                pvr_volcanic_count_nir_instrs(nir);
@@ -10726,16 +12177,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
             goto fail;
          }
-         pipeline->graphics.vs_writes_memory =
-            vs_nir->info.writes_memory ||
-            tcs_nir->info.writes_memory ||
-            tes_nir->info.writes_memory ||
-            (gs_nir && gs_nir->info.writes_memory);
-         pipeline->graphics.vs_reads_global_mem =
-            pvr_volcanic_nir_uses_global_mem(vs_nir) ||
-            pvr_volcanic_nir_uses_global_mem(tcs_nir) ||
-            pvr_volcanic_nir_uses_global_mem(tes_nir) ||
-            pvr_volcanic_nir_uses_global_mem(gs_nir);
+         const nir_shader *pre_rast_nirs[4] = { vs_nir, tcs_nir, tes_nir, gs_nir };
+         pvr_volcanic_gather_pre_rast_hazard_info(
+            pipeline, pre_rast_nirs, ARRAY_SIZE(pre_rast_nirs), pipeline->layout);
          pipeline->graphics.tcs_subgroup_size =
             tcs_nir->info.api_subgroup_size ? tcs_nir->info.api_subgroup_size
                                             : pipeline->target_info.subgroup_size;
@@ -10769,11 +12213,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
             goto fail;
          }
-         pipeline->graphics.vs_writes_memory =
-            vs_nir->info.writes_memory || gs_nir->info.writes_memory;
-         pipeline->graphics.vs_reads_global_mem =
-            pvr_volcanic_nir_uses_global_mem(vs_nir) ||
-            pvr_volcanic_nir_uses_global_mem(gs_nir);
+         const nir_shader *pre_rast_nirs[2] = { vs_nir, gs_nir };
+         pvr_volcanic_gather_pre_rast_hazard_info(
+            pipeline, pre_rast_nirs, ARRAY_SIZE(pre_rast_nirs), pipeline->layout);
          pipeline->graphics.gs_subgroup_size =
             gs_nir->info.api_subgroup_size ? gs_nir->info.api_subgroup_size
                                            : pipeline->target_info.subgroup_size;
@@ -10796,12 +12238,20 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             pvr_volcanic_count_nir_instrs(vs_nir);
       }
 
+      const bool allow_psiz = pvr_volcanic_pipeline_allow_psiz(pipeline);
       if (result == VK_SUCCESS && vs_nir && fs_nir) {
          pvr_volcanic_diag_compile_set_link_pair(vs_stage_info, fs_stage_info);
          pco_link_nir(ctx, vs_nir, fs_nir, &vs_data, &fs_data);
          PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
          PVR_DIAG_COMPILE_SUBSTEP(19U);
          pco_rev_link_nir(ctx, vs_nir, fs_nir);
+      } else if (result == VK_SUCCESS && vs_nir && !fs_nir && !pipeline->graphics.has_xfb) {
+         if (pvr_volcanic_strip_depth_only_vs_outputs(ctx, vs_nir, &vs_data, allow_psiz)) {
+            memset(vs_data.common.desc_sets, 0, sizeof(vs_data.common.desc_sets));
+            pvr_volcanic_init_descriptors(&vs_data, vs_nir, pipeline->layout, mem_ctx);
+            pipeline->graphics.vs_nir_instr_count =
+               pvr_volcanic_count_nir_instrs(vs_nir);
+         }
       }
 
       if (result != VK_SUCCESS)
@@ -10822,14 +12272,25 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
       }
 
       if (fs_nir) {
+         pvr_volcanic_save_clamp_state(device, pipeline, vs_nir, fs_nir,
+                                       &fs_data, pipeline->layout);
          PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
          PVR_DIAG_COMPILE_SUBSTEP(20U);
          lower_fragment(pipeline, ctx, vs_nir, fs_nir, &fs_data);
       }
 
       if (result == VK_SUCCESS && vs_nir) {
-         const bool allow_psiz =
-            (pipeline->graphics.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
+         nir_shader *vs_pre_lower = NULL;
+         pco_data vs_pre_data = { 0 };
+         const pco_range vs_view_index_saved = pipeline->graphics.vs_view_index;
+         if (pvr_volcanic_draw_desc_promoted(&vs_data)) {
+            vs_pre_lower = nir_shader_clone(mem_ctx, vs_nir);
+            if (!vs_pre_lower) {
+               result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+               goto fail;
+            }
+            pvr_volcanic_save_draw_desc_data(&vs_pre_data, &vs_data, mem_ctx);
+         }
          pco_lower_nir(ctx, vs_nir, &vs_data);
          if (fs_nir) {
             PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
@@ -10838,6 +12299,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             if (result != VK_SUCCESS)
                goto fail;
             fs_clip_xy_loc = pvr_volcanic_fs_clip_xy_loc(fs_nir);
+            if (pipeline->graphics.clamp_state)
+               pipeline->graphics.clamp_state->clip_xy_loc = fs_clip_xy_loc;
          }
          pco_postprocess_nir(ctx, vs_nir, &vs_data);
          if (!allow_psiz)
@@ -10846,6 +12309,24 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          PVR_DIAG_COMPILE_SUBSTEP(22U);
          pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, pipeline->layout,
                                         pipeline, fs_nir, allow_psiz);
+         pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, pipeline->layout,
+                                         &pipeline->graphics.vs_ubo_sh);
+         if (vs_pre_lower && pvr_volcanic_draw_shareds_over_budget(&vs_data)) {
+            vs_nir = vs_pre_lower;
+            vs_data = vs_pre_data;
+            pipeline->graphics.vs_view_index = vs_view_index_saved;
+            pvr_volcanic_keep_draw_desc_in_memory(&vs_data);
+            pco_lower_nir(ctx, vs_nir, &vs_data);
+            if (fs_nir)
+               pvr_volcanic_reapply_vs_fragcoord_xy(vs_nir, fs_clip_xy_loc);
+            pco_postprocess_nir(ctx, vs_nir, &vs_data);
+            if (!allow_psiz)
+               pvr_volcanic_strip_output(vs_nir, VARYING_SLOT_PSIZ);
+            pvr_volcanic_setup_vertex_data(&vs_data, vs_nir, pipeline->layout,
+                                           pipeline, fs_nir, allow_psiz);
+            pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, pipeline->layout,
+                                            &pipeline->graphics.vs_ubo_sh);
+         }
          if (capture_ir) {
             pipeline->graphics.vs_nir_str = nir_shader_as_str(vs_nir, NULL);
             if (!pipeline->graphics.vs_nir_str) {
@@ -10854,8 +12335,6 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             }
          }
 
-         pvr_volcanic_setup_ubo_sh_spans(&vs_data, vs_nir, pipeline->layout,
-                                         &pipeline->graphics.vs_ubo_sh);
          pvr_volcanic_diag_compile_begin_stage(vs_stage_info);
          pco_shader *vs_shader = pco_trans_nir(ctx, vs_nir, &vs_data, mem_ctx);
          result = pvr_volcanic_upload_graphics_shader(device, pAllocator, vs_shader,
@@ -10905,16 +12384,22 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          pipeline->graphics.vs_f32_linear = sdata->vs.f32_smooth;
          pipeline->graphics.vs_f32_npc = sdata->vs.f32_npc;
          pipeline->graphics.vs_f32_flat = sdata->vs.f32_flat;
-         pipeline->graphics.vs_writes_memory |= vs_nir->info.writes_memory;
-         pipeline->graphics.vs_reads_global_mem |=
-            pvr_volcanic_nir_uses_global_mem(vs_nir);
-         pipeline->graphics.vs_uses_non_ubo_desc =
-            pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
+         if (!pipeline->graphics.is_tess && !pipeline->graphics.has_gs) {
+            pipeline->graphics.vs_writes_memory |= vs_nir->info.writes_memory;
+            pipeline->graphics.vs_reads_global_mem |=
+               pvr_volcanic_nir_uses_global_mem(vs_nir);
+            pipeline->graphics.vs_uses_non_ubo_desc =
+               pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
+            pvr_volcanic_fill_vs_non_ubo_bindings(
+               pipeline->graphics.vs_non_ubo_bindings, &sdata->common);
+         }
 
          result = pvr_volcanic_upload_vertex_pds(device, pipeline, sdata);
       }
 
       if (result == VK_SUCCESS && fs_nir) {
+         if (pipeline->graphics.clamp_state)
+            pipeline->graphics.clamp_state->vs_data.vs = vs_data.vs;
          pco_postprocess_nir(ctx, fs_nir, &fs_data);
          PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
          PVR_DIAG_COMPILE_SUBSTEP(23U);
@@ -10930,7 +12415,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          }
          pvr_volcanic_setup_ubo_sh_spans(&fs_data, fs_nir, pipeline->layout,
                                          &pipeline->graphics.fs_ubo_sh);
-         if (fs_pre_lower && pvr_volcanic_fs_shareds_over_budget(&fs_data)) {
+         if (fs_pre_lower && pvr_volcanic_draw_shareds_over_budget(&fs_data)) {
             fs_nir = fs_pre_lower;
             fs_data = fs_pre_data;
             pvr_volcanic_keep_draw_desc_in_memory(&fs_data);
@@ -11157,6 +12642,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          gfx_hdr.vs_binary_size = vs_sz;
          gfx_hdr.fs_binary_size = fs_sz;
          gfx_hdr.aux_size = (uint32_t)aux_sz;
+         memcpy(gfx_hdr.storage_image_used, pipeline->graphics.storage_image_used,
+                sizeof(gfx_hdr.storage_image_used));
+         memcpy(gfx_hdr.storage_image_writable,
+                pipeline->graphics.storage_image_writable,
+                sizeof(gfx_hdr.storage_image_writable));
+         gfx_hdr.storage_image_unknown = pipeline->graphics.storage_image_unknown;
 
          if (vs_nir) {
             gfx_hdr.has_xfb = pipeline->graphics.has_xfb;
@@ -11176,6 +12667,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             gfx_hdr.vs_writes_memory = pipeline->graphics.vs_writes_memory;
             gfx_hdr.vs_reads_global_mem = pipeline->graphics.vs_reads_global_mem;
             gfx_hdr.vs_uses_non_ubo_desc = pipeline->graphics.vs_uses_non_ubo_desc;
+            memcpy(gfx_hdr.vs_non_ubo_bindings,
+                   pipeline->graphics.vs_non_ubo_bindings,
+                   sizeof(gfx_hdr.vs_non_ubo_bindings));
             gfx_hdr.vs_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
             gfx_hdr.vs_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
             gfx_hdr.vs_point_sampler = pipeline->graphics.vs_point_sampler;
@@ -11397,6 +12891,7 @@ void PVR_PER_ARCH(DestroyPipeline)(VkDevice _device,
       vk_free2(&device->vk.alloc, pAllocator, pipeline->graphics.lto_tes_nir_blob);
       vk_free2(&device->vk.alloc, pAllocator, pipeline->graphics.lto_gs_nir_blob);
       vk_free2(&device->vk.alloc, pAllocator, pipeline->graphics.lto_fs_nir_blob);
+      pvr_volcanic_destroy_clamp_state(device, pipeline->graphics.clamp_state);
       if (pipeline->graphics.vs_layout)
          vk_pipeline_layout_unref(&device->vk, pipeline->graphics.vs_layout);
       if (pipeline->graphics.fs_layout)

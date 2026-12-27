@@ -1,0 +1,24 @@
+/*
+ * Copyright © 2026 FreeSilicon Contributors
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * Reverses more words than there are registers for, so it spills. It has no
+ * shared memory.
+ */
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+#define N 256
+
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 2) buffer Buf { uint data[]; };
+
+void main()
+{
+   uint words[N];
+   [[unroll]] for (uint i = 0; i < N; i++)
+      words[i] = data[i];
+   [[unroll]] for (uint i = 0; i < N; i++)
+      data[i] = words[N - 1 - i];
+}

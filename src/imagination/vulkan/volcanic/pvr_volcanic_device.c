@@ -25,6 +25,7 @@
 #include "pvr_volcanic_csb.h"
 #include "pvr_volcanic_fbcdc.h"
 #include "pvr_volcanic_private.h"
+#include "pvr_volcanic_draw_attr.h"
 #include "pvr_volcanic_shader_layout.h"
 #include "pvr_winsys.h"
 #include "util/u_atomic.h"
@@ -967,8 +968,8 @@ static enum pvr_volcanic_cdm_fence_mode pvr_volcanic_get_cdm_fence_mode(void)
 }
 
 /* PVR_VOLCANIC_GPU_3D_B2I selects how buffers are copied to twiddled 3D images:
- *    unset, 0: on the CPU, once the queue is idle
- *    1:        with a compute shader
+ *    unset, 1: with a compute shader
+ *    0:        on the CPU, once the queue is idle (kill-switch)
  *    pace:     like 1, but the CPU waits for the queue before each copy
  *    sync:     like 1, but the CPU waits for the queue after each copy
  * The last two are for debugging. If "sync" fixes a problem and "pace" does
@@ -979,6 +980,8 @@ static enum pvr_volcanic_gpu_3d_b2i pvr_volcanic_get_gpu_3d_b2i(void)
 {
    const char *env = getenv("PVR_VOLCANIC_GPU_3D_B2I");
    if (!env)
+      return PVR_VOLCANIC_GPU_3D_B2I_ON;
+   if (strcmp(env, "0") == 0)
       return PVR_VOLCANIC_GPU_3D_B2I_OFF;
    if (strcmp(env, "1") == 0)
       return PVR_VOLCANIC_GPU_3D_B2I_ON;
@@ -986,7 +989,7 @@ static enum pvr_volcanic_gpu_3d_b2i pvr_volcanic_get_gpu_3d_b2i(void)
       return PVR_VOLCANIC_GPU_3D_B2I_PACE;
    if (strcmp(env, "sync") == 0)
       return PVR_VOLCANIC_GPU_3D_B2I_SYNC;
-   return PVR_VOLCANIC_GPU_3D_B2I_OFF;
+   return PVR_VOLCANIC_GPU_3D_B2I_ON;
 }
 
 static void pvr_volcanic_finish_pipeline_cache(struct pvr_device *device)
@@ -1101,10 +1104,10 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->volcanic.gpu_3d_b2i = pvr_volcanic_get_gpu_3d_b2i();
    const char *load_clip_env = getenv("PVR_VOLCANIC_LOAD_TILE_CLIP");
    device->volcanic.load_tile_clip =
-      load_clip_env && strcmp(load_clip_env, "1") == 0;
+      !load_clip_env || strcmp(load_clip_env, "0") != 0;
    const char *region_clip_env = getenv("PVR_VOLCANIC_REGION_CLIP");
    device->volcanic.region_clip =
-      region_clip_env && strcmp(region_clip_env, "1") == 0;
+      !region_clip_env || strcmp(region_clip_env, "0") != 0;
    device->volcanic.robust_gfx_ssbos = pvr_volcanic_app_needs_robust_ssbos(
       instance->vk.app_info.app_name, instance->vk.app_info.engine_name,
       device->vk.enabled_features.robustBufferAccess);
@@ -1135,6 +1138,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    const char *debug_3d_env = getenv("PVR_VOLCANIC_DEBUG_3D");
    device->volcanic.debug_3d =
       debug_3d_env && debug_3d_env[0] != '\0' && debug_3d_env[0] != '0';
+   device->volcanic.draw_attr = pvr_volcanic_draw_attr_create();
 
    const struct vk_pipeline_cache_create_info mem_cache_info = {
       .force_enable = true,
@@ -1287,6 +1291,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    device->volcanic.internal_compute_ctx = NULL;
    simple_mtx_init(&device->compute_shmem_pool_mtx, mtx_plain);
    simple_mtx_init(&device->volcanic.shared_scratch_mtx, mtx_plain);
+   device->volcanic.scratch_wait_ms = 10000U;
    list_inithead(&device->compute_shmem_idle_slots);
    for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++)
       list_inithead(&device->compute_shmem_inflight_slots[q]);
@@ -1346,12 +1351,61 @@ err_free_list_destroy:
          NULL);
       device->volcanic.tess_prefix_pipeline = NULL;
    }
-   if (device->volcanic.gs_prefix_pipeline) {
+   if (device->volcanic.tess_prefix_block_pipeline) {
       PVR_PER_ARCH(DestroyPipeline)(
          pvr_device_to_handle(device),
-         pvr_volcanic_pipeline_to_handle(device->volcanic.gs_prefix_pipeline),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.tess_prefix_block_pipeline),
          NULL);
-      device->volcanic.gs_prefix_pipeline = NULL;
+      device->volcanic.tess_prefix_block_pipeline = NULL;
+   }
+   if (device->volcanic.tess_prefix_scan_blocks_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.tess_prefix_scan_blocks_pipeline),
+         NULL);
+      device->volcanic.tess_prefix_scan_blocks_pipeline = NULL;
+   }
+   if (device->volcanic.tess_prefix_add_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.tess_prefix_add_pipeline),
+         NULL);
+      device->volcanic.tess_prefix_add_pipeline = NULL;
+   }
+   if (device->volcanic.tess_pass_abort_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.tess_pass_abort_pipeline),
+         NULL);
+      device->volcanic.tess_pass_abort_pipeline = NULL;
+   }
+   if (device->volcanic.gs_prefix_block_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.gs_prefix_block_pipeline),
+         NULL);
+      device->volcanic.gs_prefix_block_pipeline = NULL;
+   }
+   if (device->volcanic.gs_prefix_scan_blocks_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.gs_prefix_scan_blocks_pipeline),
+         NULL);
+      device->volcanic.gs_prefix_scan_blocks_pipeline = NULL;
+   }
+   if (device->volcanic.gs_prefix_add_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.gs_prefix_add_pipeline),
+         NULL);
+      device->volcanic.gs_prefix_add_pipeline = NULL;
    }
    if (device->volcanic.gs_idx_fill_pipeline) {
       PVR_PER_ARCH(DestroyPipeline)(
@@ -1378,7 +1432,7 @@ err_free_list_destroy:
    simple_mtx_destroy(&device->rs_mtx);
 err_finish_null_pages:
    pvr_volcanic_fbcdc_table_finish(device, unquiesced);
-   pvr_volcanic_border_color_table_finish(device);
+   pvr_volcanic_border_color_table_finish(device, unquiesced);
    pvr_volcanic_finish_null_pages(device, unquiesced);
 err_dec_device_count:
    p_atomic_dec(&instance->active_device_count);
@@ -1422,12 +1476,61 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
          NULL);
       device->volcanic.tess_prefix_pipeline = NULL;
    }
-   if (device->volcanic.gs_prefix_pipeline) {
+   if (device->volcanic.tess_prefix_block_pipeline) {
       PVR_PER_ARCH(DestroyPipeline)(
          pvr_device_to_handle(device),
-         pvr_volcanic_pipeline_to_handle(device->volcanic.gs_prefix_pipeline),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.tess_prefix_block_pipeline),
          NULL);
-      device->volcanic.gs_prefix_pipeline = NULL;
+      device->volcanic.tess_prefix_block_pipeline = NULL;
+   }
+   if (device->volcanic.tess_prefix_scan_blocks_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.tess_prefix_scan_blocks_pipeline),
+         NULL);
+      device->volcanic.tess_prefix_scan_blocks_pipeline = NULL;
+   }
+   if (device->volcanic.tess_prefix_add_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.tess_prefix_add_pipeline),
+         NULL);
+      device->volcanic.tess_prefix_add_pipeline = NULL;
+   }
+   if (device->volcanic.tess_pass_abort_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.tess_pass_abort_pipeline),
+         NULL);
+      device->volcanic.tess_pass_abort_pipeline = NULL;
+   }
+   if (device->volcanic.gs_prefix_block_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.gs_prefix_block_pipeline),
+         NULL);
+      device->volcanic.gs_prefix_block_pipeline = NULL;
+   }
+   if (device->volcanic.gs_prefix_scan_blocks_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.gs_prefix_scan_blocks_pipeline),
+         NULL);
+      device->volcanic.gs_prefix_scan_blocks_pipeline = NULL;
+   }
+   if (device->volcanic.gs_prefix_add_pipeline) {
+      PVR_PER_ARCH(DestroyPipeline)(
+         pvr_device_to_handle(device),
+         pvr_volcanic_pipeline_to_handle(
+            device->volcanic.gs_prefix_add_pipeline),
+         NULL);
+      device->volcanic.gs_prefix_add_pipeline = NULL;
    }
    if (device->volcanic.gs_idx_fill_pipeline) {
       PVR_PER_ARCH(DestroyPipeline)(
@@ -1489,10 +1592,13 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
 
    pvr_volcanic_finish_gpu_xfer(device, unquiesced);
    pvr_volcanic_fbcdc_table_finish(device, unquiesced);
-   pvr_volcanic_border_color_table_finish(device);
+   pvr_volcanic_border_color_table_finish(device, unquiesced);
    pvr_volcanic_finish_null_pages(device, unquiesced);
    pvr_volcanic_drain_deferred_bos(device, unquiesced);
    pvr_volcanic_finish_suballocators(device, unquiesced);
+
+   pvr_volcanic_draw_attr_destroy(device->volcanic.draw_attr);
+   device->volcanic.draw_attr = NULL;
 
    simple_mtx_destroy(&device->volcanic.gpu_xfer_mtx);
 

@@ -65,11 +65,14 @@ struct pvr_descriptor_set_layout {
 
    /* Volcanic descriptor indexing metadata. */
    bool has_update_after_bind;
+   /* Like above, but only for bindings with sampled images. */
+   bool has_sampled_image_update_after_bind;
+   bool has_storage_image_update_after_bind;
    bool has_variable_descriptor_count;
    bool has_mutable_descriptor;
    bool in_memory;
-   /* Only in memory because of its size. A draw can still have the bindings
-    * that its shaders use in shared registers.
+   /* Only in memory because of its size. A draw or dispatch can still have
+    * the bindings that its shader uses in shared registers.
     */
    bool in_memory_for_size;
    uint32_t variable_binding;
@@ -122,12 +125,35 @@ struct pvr_descriptor_set {
    uint64_t *storage_image_sizes;
    uint32_t storage_image_size_count;
 
+   /* Host-side sampled/combined/texel BO ranges. Volcanic image meta holds
+    * TEXSTATE WORD2/WORD3, so draw-time hazard checks cannot recover size
+    * from the descriptor mapping.
+    */
+   uint64_t *sampled_image_addrs;
+   uint64_t *sampled_image_sizes;
+   uint32_t sampled_image_count;
+
+   /* FBCDC images with STORAGE usage that descriptors in this set refer to, as
+    * PVR_FBCDC_STORAGE_REF() per slot. Only tracked for application sets, and
+    * not for update-after-bind bindings: these can change after recording, and
+    * several threads may update them at once.
+    */
+   bool track_fbcdc_storage;
+   uint32_t *fbcdc_storage_refs;
+   uint32_t fbcdc_storage_ref_count;
+   uint32_t fbcdc_storage_refs_used; /** Number of slots that aren't 0. */
+   /* Has copies of update-after-bind descriptors, which aren't tracked. */
+   bool has_unknown_fbcdc_refs;
+
    /* Active VkDescriptorType + 1 (0 = unset) per mutable descriptor slot. */
    uint8_t *mutable_types;
    uint32_t mutable_slot_count;
 
    struct pvr_buffer_descriptor dynamic_buffers[];
 };
+
+#define PVR_FBCDC_STORAGE_REF(id, is_storage) \
+   (((uint32_t)(id) << 1) | ((is_storage) ? 1U : 0U))
 
 struct pvr_push_descriptor_set {
    struct pvr_descriptor_set_layout *layout;

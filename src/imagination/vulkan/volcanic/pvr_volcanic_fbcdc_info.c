@@ -192,24 +192,43 @@ bool pvr_volcanic_fbcdc_tile_dims(uint32_t tile_shape,
    return true;
 }
 
-/* Packed stores must not split a 2x2 group of 8x8 blocks. */
-#define PACKED_GROUP_MASK (16U - 1U)
+/* packed_8x8 compresses four tiles that are consecutive in Morton order
+ * together. That is 1 KiB of pixels, and the block is square or twice as wide
+ * as high: 32x32 at 8bpp, 32x16 at 16bpp, 16x16 at 32bpp, 16x8 at 64bpp and
+ * 8x8 at 128bpp.
+ */
+void pvr_volcanic_fbcdc_packed_block_dims(uint32_t bpp_bits,
+                                          uint32_t *w_out,
+                                          uint32_t *h_out)
+{
+   assert(bpp_bits >= 8U && bpp_bits <= 128U);
+   const uint32_t pixels_log2 =
+      util_logbase2(4U * VOLCANIC_FBCDC_TILE_BYTES * 8U / bpp_bits);
 
+   *w_out = 1U << DIV_ROUND_UP(pixels_log2, 2U);
+   *h_out = 1U << (pixels_log2 / 2U);
+}
+
+/* Whether a render area splits blocks that can only be stored as a whole. A
+ * clear then has to be a draw on top of the loaded image.
+ */
 bool pvr_volcanic_fbcdc_needs_clear_draw(
    const struct pvr_volcanic_fbcdc_image *fbcdc,
    VkExtent3D extent,
    VkRect2D area)
 {
-   if (!fbcdc->bound || !fbcdc->packed_8x8 || !area.extent.width ||
-       !area.extent.height)
+   if (!fbcdc->bound || !area.extent.width || !area.extent.height)
       return false;
+
+   const uint32_t mask_x = MAX2(fbcdc->store_w, 1U) - 1U;
+   const uint32_t mask_y = MAX2(fbcdc->store_h, 1U) - 1U;
 
    /* A clear at the view edge has no border to preserve on that side. */
    const uint32_t x1 = area.offset.x + area.extent.width;
    const uint32_t y1 = area.offset.y + area.extent.height;
-   return ((area.offset.x | area.offset.y) & PACKED_GROUP_MASK) ||
-          (x1 < extent.width && (x1 & PACKED_GROUP_MASK)) ||
-          (y1 < extent.height && (y1 & PACKED_GROUP_MASK));
+   return (area.offset.x & mask_x) || (area.offset.y & mask_y) ||
+          (x1 < extent.width && (x1 & mask_x)) ||
+          (y1 < extent.height && (y1 & mask_y));
 }
 
 void pvr_volcanic_fbcdc_adjust_pbe_clip(
@@ -218,19 +237,30 @@ void pvr_volcanic_fbcdc_adjust_pbe_clip(
    bool load,
    struct pvr_volcanic_pbe_info *pbe)
 {
-   if (!fbcdc->bound || !fbcdc->packed_8x8 || !load || pbe->emptytile)
+   if (!fbcdc->bound || pbe->emptytile)
       return;
 
-   /* Clipping a packed 2x2 group of 8x8 blocks can corrupt the other
-    * blocks in the group. LOAD has populated the border from the image
-    * and draws are scissored to renderArea, so widen only the PBE store.
-    * The upper clip coordinates are inclusive.
+   if (!load) {
+      if (fbcdc->pad_w && pbe->maxclip_x + 1U == extent.width)
+         pbe->maxclip_x = (uint32_t)fbcdc->pad_w - 1U;
+      if (fbcdc->pad_h && pbe->maxclip_y + 1U == extent.height)
+         pbe->maxclip_y = (uint32_t)fbcdc->pad_h - 1U;
+      return;
+   }
+
+   /* Clipping a packed block can corrupt the rest of the block. LOAD has
+    * populated the border from the image and draws are scissored to
+    * renderArea, so widen only the PBE store. The upper clip coordinates
+    * are inclusive.
     */
-   const uint32_t mask = PACKED_GROUP_MASK;
-   pbe->minclip_x &= ~mask;
-   pbe->minclip_y &= ~mask;
-   pbe->maxclip_x = MIN2(pbe->maxclip_x | mask, extent.width - 1U);
-   pbe->maxclip_y = MIN2(pbe->maxclip_y | mask, extent.height - 1U);
+   const uint32_t mask_x = MAX2(fbcdc->store_w, 1U) - 1U;
+   const uint32_t mask_y = MAX2(fbcdc->store_h, 1U) - 1U;
+   const uint32_t clip_w = fbcdc->pad_w ? fbcdc->pad_w : extent.width;
+   const uint32_t clip_h = fbcdc->pad_h ? fbcdc->pad_h : extent.height;
+   pbe->minclip_x &= ~mask_x;
+   pbe->minclip_y &= ~mask_y;
+   pbe->maxclip_x = MIN2(pbe->maxclip_x | mask_x, clip_w - 1U);
+   pbe->maxclip_y = MIN2(pbe->maxclip_y | mask_y, clip_h - 1U);
 }
 
 uint32_t pvr_volcanic_fbcdc_calc_header_size(uint64_t data_bytes)
@@ -320,6 +350,9 @@ bool pvr_volcanic_fbcdc_format_info(VkFormat vk_format,
                                     uint8_t *pixfmt_out,
                                     uint8_t *swizzle_out)
 {
+   /* Packed D32S8 FBCDC corrupts both aspects. Such images are split into
+    * two separate FBCDC planes instead, see pvr_volcanic_fbcdc_image::split_ds.
+    */
    if (vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT)
       return false;
 
@@ -342,6 +375,97 @@ bool pvr_volcanic_fbcdc_format_info(VkFormat vk_format,
    return true;
 }
 
+/* The view that copies the texels of a color format without converting them, and
+ * the integer transfer mode for its channel layout.
+ *
+ * SNORM has two encodings of -1.0, which can't be told apart once the texture
+ * unit has converted them to float, so these formats are viewed as SINT. The view
+ * has to have the same FBCDC pixel format and swizzle as the image, which holds
+ * for SNORM and SINT, and for UNORM and UINT. 32-bit floats are never converted,
+ * and have a pixel format of their own.
+ */
+bool pvr_volcanic_fbcdc_int_view(VkFormat vk_format,
+                                 VkFormat *view_format_out,
+                                 uint32_t *mode_out)
+{
+   enum {
+      INT_R8 = PVR_VOLCANIC_FBCDC_INT_MODE_BASE,
+      INT_R8G8,
+      INT_R8G8B8A8,
+      INT_R16,
+      INT_R16G16,
+      INT_R16G16B16A16,
+      INT_R32,
+      INT_R32G32,
+      INT_R32G32B32A32,
+      INT_R10G10B10A2,
+      INT_END,
+   };
+   STATIC_ASSERT(INT_END - INT_R8 == PVR_VOLCANIC_FBCDC_INT_MODE_COUNT);
+
+   VkFormat view_format = vk_format;
+   uint32_t mode;
+   switch (vk_format) {
+#define UNSIGNED_AND_SIGNED(channels)                                          \
+   case VK_FORMAT_##channels##_UNORM:                                          \
+   case VK_FORMAT_##channels##_UINT:                                           \
+      view_format = VK_FORMAT_##channels##_UINT;                               \
+      mode = INT_##channels;                                                   \
+      break;                                                                   \
+   case VK_FORMAT_##channels##_SNORM:                                          \
+   case VK_FORMAT_##channels##_SINT:                                           \
+      view_format = VK_FORMAT_##channels##_SINT;                               \
+      mode = INT_##channels;                                                   \
+      break
+   UNSIGNED_AND_SIGNED(R8);
+   UNSIGNED_AND_SIGNED(R8G8);
+   UNSIGNED_AND_SIGNED(R8G8B8A8);
+   UNSIGNED_AND_SIGNED(R16);
+   UNSIGNED_AND_SIGNED(R16G16);
+   UNSIGNED_AND_SIGNED(R16G16B16A16);
+#undef UNSIGNED_AND_SIGNED
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+   case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+      view_format = VK_FORMAT_R8G8B8A8_UINT;
+      mode = INT_R8G8B8A8;
+      break;
+   case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+      view_format = VK_FORMAT_R8G8B8A8_SINT;
+      mode = INT_R8G8B8A8;
+      break;
+   case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+   case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+      view_format = VK_FORMAT_A2B10G10R10_UINT_PACK32;
+      mode = INT_R10G10B10A2;
+      break;
+   case VK_FORMAT_R32_UINT:
+   case VK_FORMAT_R32_SINT:
+   case VK_FORMAT_R32_SFLOAT:
+      mode = INT_R32;
+      break;
+   case VK_FORMAT_R32G32_UINT:
+   case VK_FORMAT_R32G32_SINT:
+   case VK_FORMAT_R32G32_SFLOAT:
+      mode = INT_R32G32;
+      break;
+   case VK_FORMAT_R32G32B32A32_UINT:
+   case VK_FORMAT_R32G32B32A32_SINT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+      mode = INT_R32G32B32A32;
+      break;
+   default:
+      return false;
+   }
+   if (view_format_out)
+      *view_format_out = view_format;
+   if (mode_out)
+      *mode_out = mode;
+   return true;
+}
+
 bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
                                           uint32_t *mode_out,
                                           uint32_t *bpp_out)
@@ -350,6 +474,8 @@ bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
    switch (vk_format) {
    case VK_FORMAT_R8G8B8A8_UNORM:
    case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+   case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
       mode = 0U;
       bpp = 4U;
       break;
@@ -418,7 +544,10 @@ bool pvr_volcanic_fbcdc_gpu_transfer_info(VkFormat vk_format,
       bpp = 1U;
       break;
    default:
-      return false;
+      if (!pvr_volcanic_fbcdc_int_view(vk_format, NULL, &mode))
+         return false;
+      bpp = vk_format_get_blocksize(vk_format);
+      break;
    }
    if (mode_out)
       *mode_out = mode;
@@ -452,6 +581,36 @@ bool pvr_volcanic_fbcdc_raw_copy_bytes(
       return false;
 
    const uint64_t copy_bytes = (uint64_t)src->header_size + src->data_bytes;
+   if (copy_bytes == 0U || (copy_bytes & 15ULL) != 0ULL)
+      return false;
+
+   if (copy_bytes_out)
+      *copy_bytes_out = copy_bytes;
+   return true;
+}
+
+bool pvr_volcanic_fbcdc_stencil_raw_copy_bytes(
+   const struct pvr_volcanic_fbcdc_image *src,
+   const struct pvr_volcanic_fbcdc_image *dst,
+   uint64_t *copy_bytes_out)
+{
+   if (!src || !dst || !src->bound || !dst->bound ||
+       !src->split_ds || !dst->split_ds ||
+       src->is_external || dst->is_external ||
+       !src->twiddled || !dst->twiddled ||
+       src->stencil.packed_8x8 || dst->stencil.packed_8x8 ||
+       src->lossy != dst->lossy ||
+       src->tile_shape != dst->tile_shape ||
+       src->stencil.pixfmt != dst->stencil.pixfmt ||
+       src->stencil.swizzle != dst->stencil.swizzle ||
+       src->msaa != dst->msaa ||
+       src->stencil.header_size != dst->stencil.header_size ||
+       src->stencil.data_bytes != dst->stencil.data_bytes ||
+       src->stencil.header_size > UINT64_MAX - src->stencil.data_bytes)
+      return false;
+
+   const uint64_t copy_bytes =
+      (uint64_t)src->stencil.header_size + src->stencil.data_bytes;
    if (copy_bytes == 0U || (copy_bytes & 15ULL) != 0ULL)
       return false;
 

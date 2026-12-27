@@ -26,6 +26,7 @@ libpowervr_compiler_files = files(
   'pco_nir_pressure.c',
   'pco_nir_pvfio.c',
   'pco_nir_sync.c',
+  'pco_nir_early_exit.c',
   'pco_nir_empty_tickets.c',
   'pco_nir_tickets.c',
   'pco_nir_tess.c',

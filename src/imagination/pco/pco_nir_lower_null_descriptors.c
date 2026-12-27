@@ -88,11 +88,19 @@ static nir_def *get_is_null(nir_builder *b,
  */
 static nir_def *volcanic_swiz_oob_value(nir_builder *b,
                                         nir_def *state,
+                                        nir_def *is_null,
                                         nir_alu_type dest_type,
                                         const nir_def *def)
 {
    assert(def->num_components <= 4);
    nir_def *w0_lo = nir_channel(b, state, 0);
+   /* Fragment shaders decode ahead of the fetch, see lower(). Clear all ONE
+    * selectors of a null view with one select rather than masking the decoded
+    * vector.
+    */
+   const bool share = b->shader->info.stage == MESA_SHADER_FRAGMENT;
+   if (share && is_null)
+      w0_lo = nir_bcsel(b, is_null, nir_imm_int(b, 0), w0_lo);
    const bool is_float =
       nir_alu_type_get_base_type(dest_type) == nir_type_float;
    nir_def *one = is_float ? nir_imm_floatN_t(b, 1.0, def->bit_size)
@@ -101,10 +109,20 @@ static nir_def *volcanic_swiz_oob_value(nir_builder *b,
    nir_def *comps[4];
    for (unsigned c = 0; c < def->num_components; c++) {
       unsigned shift = 12U - 3U * c;
-      nir_def *swiz = nir_ubitfield_extract_imm(b, w0_lo, shift, 3U);
-      comps[c] = nir_bcsel(b, nir_ieq_imm(b, swiz, 4U), one, zero);
+      if (share) {
+         nir_def *swiz = nir_iand_imm(b, w0_lo, 7U << shift);
+         comps[c] = nir_bcsel(b, nir_ieq_imm(b, swiz, 4U << shift), one, zero);
+      } else {
+         nir_def *swiz = nir_ubitfield_extract_imm(b, w0_lo, shift, 3U);
+         comps[c] = nir_bcsel(b, nir_ieq_imm(b, swiz, 4U), one, zero);
+      }
    }
-   return nir_vec(b, comps, def->num_components);
+   nir_def *value = nir_vec(b, comps, def->num_components);
+   return share || !is_null
+             ? value
+             : nir_bcsel(b, is_null,
+                         nir_imm_zero(b, def->num_components, def->bit_size),
+                         value);
 }
 
 static nir_def *volcanic_image_oob(nir_builder *b,
@@ -332,20 +350,24 @@ static bool lower(nir_builder *b, nir_instr *instr, void *data)
       return false;
 
    nir_def *fallback = NULL;
+   const bool decode_swiz = def && vg.is_load && vg.is_oob && vg.state;
+   /* Fragment shaders decode the swizzle before branching, so that repeated
+    * fetches can share it. That keeps it live across the fetch, which costs
+    * large compute shaders more registers than it saves.
+    */
+   const bool share = b->shader->info.stage == MESA_SHADER_FRAGMENT;
+   if (decode_swiz && share)
+      fallback = volcanic_swiz_oob_value(b, vg.state, vg.is_null, vg.dest_type,
+                                         def);
    nir_if *nif = nir_push_if(b, nir_inot(b, skip));
    nir_instr_remove(instr);
    nir_builder_instr_insert(b, instr);
-   if (def) {
+   if (def && !fallback) {
       nir_push_else(b, nif);
-      nir_def *zero = nir_imm_zero(b, def->num_components, def->bit_size);
-      if (vg.is_load && vg.is_oob && vg.state) {
-         nir_def *oob_val =
-            volcanic_swiz_oob_value(b, vg.state, vg.dest_type, def);
-         fallback = vg.is_null ? nir_bcsel(b, vg.is_null, zero, oob_val)
-                               : oob_val;
-      } else {
-         fallback = zero;
-      }
+      fallback = decode_swiz
+                    ? volcanic_swiz_oob_value(b, vg.state, vg.is_null,
+                                              vg.dest_type, def)
+                    : nir_imm_zero(b, def->num_components, def->bit_size);
    }
    nir_pop_if(b, nif);
 

@@ -706,6 +706,7 @@ static void test_independent_copies(void)
       { "vkCmdFillBuffer", fill_buffer },
       { "vkCmdUpdateBuffer", update_buffer },
       { "vkCmdCopyBufferToImage, 2D", copy_buffer_to_image },
+      { "vkCmdCopyBufferToImage, 3D", copy_buffer_to_3d_image },
       { "vkCmdCopyImageToBuffer", copy_image_to_buffer },
       { "vkCmdDispatch", dispatch },
    };
