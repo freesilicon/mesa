@@ -2881,12 +2881,20 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
       pco_movi32(&tctx->b, *dynidx_stride, pco_ref_imm32(stride));
    }
 
+   const unsigned smp_meta_dw =
+      (tctx->pco_ctx->dev_info &&
+       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       (tctx->stage == MESA_SHADER_VERTEX ||
+        tctx->stage == MESA_SHADER_FRAGMENT))
+         ? PCO_VOLCANIC_SAMPLER_SH_META_COUNT
+         : PCO_SAMPLER_META_COUNT;
+
    pco_ref state_words =
       pco_ref_hwreg_vec(sh_index, PCO_REG_CLASS_SHARED, chans);
 
    if (meta) {
       assert(start_comp + chans <=
-             (smp ? PCO_SAMPLER_META_COUNT : PCO_IMAGE_META_COUNT));
+             (smp ? smp_meta_dw : PCO_IMAGE_META_COUNT));
 
       /* Metadata comes after state words. */
       state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
@@ -2909,7 +2917,7 @@ static pco_ref lookup_load_tex_smp_state(trans_ctx *tctx,
       /* Gather sampler words come after standard sampler state and metadata. */
       if (smp && (nir_intrinsic_flags(intr) & PCO_SMP_STATE_FLAG_GATHER)) {
          state_words = pco_ref_offset(state_words, ROGUE_NUM_TEXSTATE_DWORDS);
-         state_words = pco_ref_offset(state_words, PCO_SAMPLER_META_COUNT);
+         state_words = pco_ref_offset(state_words, smp_meta_dw);
       }
    }
 

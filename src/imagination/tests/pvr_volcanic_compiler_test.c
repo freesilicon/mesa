@@ -17022,10 +17022,119 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
             struct pco_volcanic_smp dec;
             if (pco_volcanic_decode_smp(words + w, len, &dec, NULL) &&
                 dec.sb_mode == sb_cases[i].expect_sb_mode) {
+               const unsigned expect_smp_sh =
+                  (sb_cases[i].op == nir_texop_tg4)
+                     ? (ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_COUNT +
+                        ROGUE_NUM_TEXSTATE_DWORDS +
+                        PCO_VOLCANIC_SAMPLER_SH_META_COUNT)
+                     : (ROGUE_NUM_TEXSTATE_DWORDS + PCO_IMAGE_META_COUNT);
+               test_check(dec.smp_base.bank == PCO_VOLCANIC_BANK_SH &&
+                             dec.smp_base.index == expect_smp_sh,
+                          "ISA_SMP used compact draw shared sampler index");
                saw_sb = true;
             }
          }
          test_check(saw_sb, "ISA_SMP emitted expected sb_mode");
+         ralloc_free(b.shader);
+         ralloc_free(mem_ctx);
+      }
+
+      /* Separate sampler tg4 reads gather_idx from compact SH offset +5
+       * (after SAMPLER_WORD0 padding and COMPARE_OP only, skipping RSVD0..2).
+       */
+      {
+         void *mem_ctx = ralloc_context(NULL);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT,
+            pco_ctx_nir_options(volcanic_ctx),
+            "volcanic_sep_smp_tg4_compact");
+         b.shader->info.internal = false;
+
+         nir_variable *in_uv = nir_variable_create(b.shader, nir_var_shader_in,
+                                                   glsl_vec2_type(), "uv");
+         in_uv->data.location = VARYING_SLOT_VAR0;
+         nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
+                                                   glsl_vec4_type(), "color");
+         out_c->data.location = FRAG_RESULT_DATA0;
+
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+         tex->op = nir_texop_tg4;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2U;
+         tex->component = 0U;
+         tex->texture_index = pco_pack_desc(0U, 0U);
+         tex->sampler_index = pco_pack_desc(0U, 1U);
+         tex->backend_flags = PCO_TEX_BACKEND_FLAG_BARE_SAMPLER;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                           nir_load_var(&b, in_uv));
+         nir_def_init(&tex->instr, &tex->def, 4U, 32U);
+         nir_builder_instr_insert(&b, &tex->instr);
+         nir_store_var(&b, out_c, &tex->def, 0xf);
+
+         pco_binding_data binds[2] = {
+            {
+               .range = { .start = 0U, .count = 8U, .stride = 8U },
+               .used = true,
+            },
+            {
+               .range = { .start = 8U, .count = 6U, .stride = 6U },
+               .is_separate_sampler = true,
+               .used = true,
+            },
+         };
+         pco_data data = { 0 };
+         data.fs.z_replicate = ~0u;
+         data.fs.rasterization_samples = 1U;
+         data.fs.varyings[VARYING_SLOT_VAR0] = (pco_range){ .start = 0U, .count = 6U };
+         data.common.coeffs = 6U;
+         data.fs.outputs[FRAG_RESULT_DATA0] = (pco_range){ .start = 0U, .count = 1U };
+         data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+         const nir_lower_blend_channel replace = {
+            .func = PIPE_BLEND_ADD,
+            .src_factor = PIPE_BLENDFACTOR_ONE,
+            .dst_factor = PIPE_BLENDFACTOR_ZERO,
+         };
+         data.fs.blend_opts.scalar_blend_const = true;
+         data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+         data.fs.blend_opts.rt[0].rgb = replace;
+         data.fs.blend_opts.rt[0].alpha = replace;
+         data.fs.blend_opts.rt[0].colormask = 0xfU;
+         data.common.desc_sets[0].used = true;
+         data.common.desc_sets[0].binding_count = 2U;
+         data.common.desc_sets[0].bindings = binds;
+         data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 14U };
+         data.common.shareds = 14U;
+
+         pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+         pco_lower_nir(volcanic_ctx, b.shader, &data);
+         pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+         pvr_volcanic_alloc_shader_constants(&data, MESA_SHADER_FRAGMENT);
+
+         pco_shader *sh = pco_trans_nir(volcanic_ctx, b.shader, &data, mem_ctx);
+         test_check(sh != NULL, "sep tg4 trans_nir");
+
+         const unsigned expect_sep_gather =
+            8U + ROGUE_NUM_TEXSTATE_DWORDS + PCO_VOLCANIC_SAMPLER_SH_META_COUNT;
+         bool saw_gather_sh = false;
+         pco_foreach_func_in_shader (func, sh) {
+            pco_foreach_instr_in_func (instr, func) {
+               if (instr->op == PCO_OP_IADD32) {
+                  for (unsigned s = 0U; s < instr->num_srcs; ++s) {
+                     if (pco_ref_is_hwreg(instr->src[s]) &&
+                         pco_ref_get_reg_class(instr->src[s]) == PCO_REG_CLASS_SHARED &&
+                         pco_ref_get_reg_index(instr->src[s]) == expect_sep_gather)
+                        saw_gather_sh = true;
+                  }
+               }
+            }
+         }
+         test_check(saw_gather_sh,
+                    "separate sampler tg4 reads compact gather_idx SH[13]");
+         pco_process_ir(volcanic_ctx, sh);
+         pco_encode_ir(volcanic_ctx, sh);
+         test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                    "sep tg4 encode OK");
          ralloc_free(b.shader);
          ralloc_free(mem_ctx);
       }

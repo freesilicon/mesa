@@ -77,7 +77,7 @@ test_cache_find_all_magic(const uint8_t *blob, size_t blob_sz, uint32_t magic,
          uint32_t w0 = 0U, w1 = 0U;
          memcpy(&w0, blob + off, sizeof(w0));
          memcpy(&w1, blob + off + 4U, sizeof(w1));
-         if (w0 == magic && w1 == 49U) {
+         if (w0 == magic && w1 == 50U) {
             out_entries[n++] = (struct test_cache_entry){
                .data_size_off = data_sz_off,
                .data_off = off,
@@ -40946,7 +40946,7 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
    LOAD_DEV(vkDestroyPipeline);
 
    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE, many = VK_NULL_HANDLE;
-   VkShaderModule ubo_run = VK_NULL_HANDLE;
+   VkShaderModule ubo_run = VK_NULL_HANDLE, smp15_ubo2 = VK_NULL_HANDLE;
    assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = sizeof(desc_sh_vert_spv), .pCode = desc_sh_vert_spv,
@@ -40963,6 +40963,10 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = sizeof(desc_sh_ubo_run_frag_spv), .pCode = desc_sh_ubo_run_frag_spv,
    }, NULL, &ubo_run) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(desc_sh_15smp_2ubo_frag_spv), .pCode = desc_sh_15smp_2ubo_frag_spv,
+   }, NULL, &smp15_ubo2) == VK_SUCCESS);
 
    const struct {
       const char *name;
@@ -40973,9 +40977,11 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
       /* Read this many matrices from one UBO. */
       int ubo_mat4s;
       unsigned min_shareds, max_shareds;
+      bool smp15_ubo2;
    } cases[] = {
       { "large unused", 40, 0, false, false },
       { "update after bind", 40, VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, false, true },
+      { "15 samplers + 2 UBOs fit", 0, 0, false, false, 0, 0, 0, true },
       { "too many used", 0, 0, true, true },
       { "UBO copies fit", 0, 0, false, false, 25, 401, 416 },
       /* 416 dwords and the descriptor. The shortest copy is left out. */
@@ -40987,7 +40993,20 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
       VkDescriptorSetLayoutBinding binds[21];
       VkDescriptorBindingFlags bind_flags[21];
       unsigned n = 0;
-      if (cases[t].many) {
+      if (cases[t].smp15_ubo2) {
+         for (unsigned b = 2U; b < 4U; b++) {
+            binds[n] = (VkDescriptorSetLayoutBinding){
+               b, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+               VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+            bind_flags[n++] = cases[t].flags;
+         }
+         for (unsigned b = 4U; b < 19U; b++) {
+            binds[n] = (VkDescriptorSetLayoutBinding){
+               b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+               VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
+            bind_flags[n++] = cases[t].flags;
+         }
+      } else if (cases[t].many) {
          for (; n < 20; n++) {
             binds[n] = (VkDescriptorSetLayoutBinding){
                n, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
@@ -41031,7 +41050,9 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
            .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main" },
          { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
            .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-           .module = cases[t].many ? many : cases[t].ubo_mat4s ? ubo_run : fs,
+           .module = cases[t].smp15_ubo2 ? smp15_ubo2 :
+                     cases[t].many ? many :
+                     cases[t].ubo_mat4s ? ubo_run : fs,
            .pName = "main",
            .pSpecializationInfo = cases[t].ubo_mat4s ? &(VkSpecializationInfo){
               .mapEntryCount = 1,
@@ -41079,6 +41100,17 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
                  cases[t].name, gp->graphics.fs_desc_set_in_memory[0]);
       assert(gp->graphics.fs_desc_set_in_memory[0] == cases[t].in_memory);
       assert(gp->graphics.fs_usc_shareds <= 512U);
+      if (cases[t].smp15_ubo2) {
+         assert(gp->graphics.fs_ubo_sh.desc_count == 17U);
+         unsigned desc_dw_total = 0U;
+         for (unsigned i = 0U; i < gp->graphics.fs_ubo_sh.desc_count; i++) {
+            const pco_desc_sh *d = &gp->graphics.fs_ubo_sh.descs[i];
+            const unsigned expect_dw = (d->binding < 4U) ? 4U : 14U;
+            assert(d->set == 0U && d->dwords == expect_dw);
+            desc_dw_total += d->dwords;
+         }
+         assert(desc_dw_total == 2U * 4U + 15U * 14U);
+      }
       if (cases[t].ubo_mat4s) {
          fprintf(stderr, "desc SH case \"%s\": %u shareds, %u copies\n", cases[t].name,
                  gp->graphics.fs_usc_shareds, gp->graphics.fs_ubo_sh.count);
@@ -41099,6 +41131,7 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
       p_vkDestroyDescriptorSetLayout(device, set_layout, NULL);
    }
 
+   p_vkDestroyShaderModule(device, smp15_ubo2, NULL);
    p_vkDestroyShaderModule(device, ubo_run, NULL);
    p_vkDestroyShaderModule(device, many, NULL);
    p_vkDestroyShaderModule(device, fs, NULL);
