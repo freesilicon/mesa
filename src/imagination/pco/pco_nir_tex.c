@@ -1295,26 +1295,32 @@ static void volcanic_store_texel(nir_builder *b,
  * store with as few of them as possible.
  */
 static void
-volcanic_store_formatless(nir_builder *b,
-                          const struct volcanic_formatless_store *store)
+volcanic_store_formatless_group(nir_builder *b,
+                                const struct volcanic_formatless_store *stores,
+                                unsigned count)
 {
-   nir_def *pck_info = store->pck_info;
+   assert(count >= 1U);
+   nir_def *pck_info = stores[0].pck_info;
 
    nir_push_if(b, nir_test_mask(b, pck_info, PVR_PCK_INFO_STORE_LARGE_BIT));
    {
       nir_push_if(b, nir_test_mask(b, pck_info, PVR_PCK_INFO_STORE_DOUBLE_BIT));
-      volcanic_store_texel(b, store, 8U, true);
+      for (unsigned s = 0; s < count; s++)
+         volcanic_store_texel(b, &stores[s], 8U, true);
       nir_push_else(b, NULL);
-      volcanic_store_texel(b, store, 4U, true);
+      for (unsigned s = 0; s < count; s++)
+         volcanic_store_texel(b, &stores[s], 4U, true);
       nir_pop_if(b, NULL);
    }
    nir_push_else(b, NULL);
    {
       nir_push_if(b, nir_test_mask(b, pck_info, PVR_PCK_INFO_STORE_BYTE_BIT));
-      volcanic_store_texel(b, store, 1U, true);
+      for (unsigned s = 0; s < count; s++)
+         volcanic_store_texel(b, &stores[s], 1U, true);
       nir_push_else(b, NULL);
       nir_push_if(b, nir_test_mask(b, pck_info, PVR_PCK_INFO_STORE_DOUBLE_BIT));
-      volcanic_store_texel(b, store, 2U, true);
+      for (unsigned s = 0; s < count; s++)
+         volcanic_store_texel(b, &stores[s], 2U, true);
       nir_push_else(b, NULL);
       {
          /* Other formats. Null images have no size, so nothing gets stored. */
@@ -1325,7 +1331,8 @@ volcanic_store_formatless(nir_builder *b,
                                                          PVR_PCK_INFO_BYTES_LENGTH);
          for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
             nir_push_if(b, nir_ieq_imm(b, texel_size, sizes[i]));
-            volcanic_store_texel(b, store, sizes[i], false);
+            for (unsigned s = 0; s < count; s++)
+               volcanic_store_texel(b, &stores[s], sizes[i], false);
             if (i + 1U < ARRAY_SIZE(sizes))
                nir_push_else(b, NULL);
          }
@@ -1336,6 +1343,509 @@ volcanic_store_formatless(nir_builder *b,
       nir_pop_if(b, NULL);
    }
    nir_pop_if(b, NULL);
+}
+
+static void
+volcanic_store_formatless(nir_builder *b,
+                          const struct volcanic_formatless_store *store)
+{
+   volcanic_store_formatless_group(b, store, 1U);
+}
+
+static bool
+volcanic_formatless_store_eligible(const nir_intrinsic_instr *intr)
+{
+   if (intr->intrinsic != nir_intrinsic_image_deref_store)
+      return false;
+   if (nir_intrinsic_format(intr) != PIPE_FORMAT_NONE)
+      return false;
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   if (dim == GLSL_SAMPLER_DIM_MS || dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
+      return false;
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (access & (ACCESS_COHERENT | ACCESS_VOLATILE))
+      return false;
+   return intr->num_components == 4 && intr->src[3].ssa->num_components == 4;
+}
+
+static bool
+volcanic_same_formatless_image(const nir_intrinsic_instr *a,
+                               const nir_intrinsic_instr *b)
+{
+   if (nir_intrinsic_image_dim(a) != nir_intrinsic_image_dim(b) ||
+       nir_intrinsic_image_array(a) != nir_intrinsic_image_array(b))
+      return false;
+
+   const nir_scalar sa0 = nir_scalar_resolved(a->src[0].ssa, 0);
+   const nir_scalar sb0 = nir_scalar_resolved(b->src[0].ssa, 0);
+   const nir_scalar sa1 = nir_scalar_resolved(a->src[0].ssa, 1);
+   const nir_scalar sb1 = nir_scalar_resolved(b->src[0].ssa, 1);
+   if (!nir_scalar_is_const(sa0) || !nir_scalar_is_const(sb0) ||
+       !nir_scalar_is_const(sa1) || !nir_scalar_is_const(sb1))
+      return false;
+   if (nir_scalar_as_uint(sa0) != nir_scalar_as_uint(sb0) ||
+       nir_scalar_as_uint(sa1) != nir_scalar_as_uint(sb1))
+      return false;
+
+   return nir_scalar_equal(nir_scalar_resolved(a->src[0].ssa, 2),
+                           nir_scalar_resolved(b->src[0].ssa, 2));
+}
+
+static bool
+volcanic_tex_may_alias_image(const nir_tex_instr *tex,
+                             unsigned desc_set,
+                             unsigned binding)
+{
+   unsigned tex_desc_set, tex_binding;
+   pco_unpack_desc(tex->texture_index, &tex_desc_set, &tex_binding);
+   return tex_desc_set == desc_set && tex_binding == binding;
+}
+
+static bool
+volcanic_is_global_shmem_addr(nir_def *addr_def)
+{
+   nir_scalar addr = nir_scalar_resolved(addr_def, 0);
+   if (!nir_scalar_is_alu(addr) || nir_scalar_alu_op(addr) != nir_op_uadd64_32)
+      return false;
+   nir_scalar base = nir_scalar_chase_alu_src(addr, 0);
+   return nir_scalar_is_intrinsic(base) &&
+          nir_scalar_intrinsic_op(base) == nir_intrinsic_load_shared_base_ptr;
+}
+
+static bool
+volcanic_instr_blocks_store_group(const nir_instr *instr,
+                                  unsigned desc_set,
+                                  unsigned binding)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+   case nir_instr_type_deref:
+   case nir_instr_type_phi:
+      return false;
+
+   case nir_instr_type_tex:
+      return volcanic_tex_may_alias_image(nir_instr_as_tex(instr),
+                                          desc_set, binding);
+
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_ssbo_bounded_pco:
+      case nir_intrinsic_load_ssbo_block_pco:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_vulkan_descriptor:
+      case nir_intrinsic_vulkan_resource_index:
+      case nir_intrinsic_vulkan_resource_reindex:
+      case nir_intrinsic_load_tex_state_pco:
+      case nir_intrinsic_load_tex_meta_pco:
+      case nir_intrinsic_load_smp_state_pco:
+      case nir_intrinsic_load_shared:
+      case nir_intrinsic_store_shared:
+      case nir_intrinsic_load_cluster_num_pco:
+      case nir_intrinsic_load_slot_num_pco:
+      case nir_intrinsic_load_shared_base_ptr:
+      case nir_intrinsic_load_local_invocation_id:
+      case nir_intrinsic_load_local_invocation_index:
+      case nir_intrinsic_load_global_invocation_id:
+      case nir_intrinsic_load_workgroup_id:
+      case nir_intrinsic_load_num_workgroups:
+      case nir_intrinsic_load_subgroup_invocation:
+      case nir_intrinsic_load_subgroup_id:
+      case nir_intrinsic_load_num_subgroups:
+      case nir_intrinsic_load_subgroup_size:
+      case nir_intrinsic_load_barycentric_pixel:
+      case nir_intrinsic_load_barycentric_centroid:
+      case nir_intrinsic_load_barycentric_sample:
+      case nir_intrinsic_load_frag_coord:
+      case nir_intrinsic_load_input:
+      case nir_intrinsic_load_interpolated_input:
+      case nir_intrinsic_get_ubo_size:
+      case nir_intrinsic_get_ssbo_size:
+         return false;
+      case nir_intrinsic_load_global_2x32:
+         return (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)) ||
+                !volcanic_is_global_shmem_addr(intr->src[0].ssa);
+      case nir_intrinsic_store_global_2x32:
+         return (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)) ||
+                !volcanic_is_global_shmem_addr(intr->src[1].ssa);
+      case nir_intrinsic_load_ssbo:
+         return !nir_intrinsic_can_reorder(intr);
+      default:
+         return true;
+      }
+   }
+
+   default:
+      return true;
+   }
+}
+
+static bool
+volcanic_cf_list_blocks_store_group(const struct exec_list *cf_list,
+                                    unsigned desc_set,
+                                    unsigned binding)
+{
+   foreach_list_typed (nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block) {
+         nir_foreach_instr (instr, nir_cf_node_as_block(node)) {
+            if (volcanic_instr_blocks_store_group(instr, desc_set, binding))
+               return true;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         const nir_if *nif = nir_cf_node_as_if(node);
+         if (volcanic_cf_list_blocks_store_group(&nif->then_list,
+                                                 desc_set, binding) ||
+             volcanic_cf_list_blocks_store_group(&nif->else_list,
+                                                 desc_set, binding))
+            return true;
+      } else {
+         return true;
+      }
+   }
+   return false;
+}
+
+static void
+volcanic_prep_formatless_store(nir_builder *b,
+                               nir_intrinsic_instr *intr,
+                               struct state *state,
+                               nir_def *tex_state,
+                               nir_def *smp_state,
+                               nir_def *tex_meta,
+                               nir_def *pck_info,
+                               struct volcanic_formatless_store *out)
+{
+   pco_data *data = state->data;
+   enum glsl_sampler_dim image_dim = nir_intrinsic_image_dim(intr);
+   bool is_array = nir_intrinsic_image_array(intr);
+   nir_def *coords = nir_trim_vector(b, intr->src[1].ssa,
+                                     nir_image_intrinsic_coord_components(intr));
+   nir_def *write_data = intr->src[3].ssa;
+   nir_alu_type type = nir_intrinsic_src_type(intr);
+   bool hw_array_support = !PCO_DEBUG(VOLCANIC_ARRAY_TAO);
+
+   if (data->common.image_sliced_view_of_3d &&
+       image_dim == GLSL_SAMPLER_DIM_3D) {
+      nir_def *z_slice_pck = nir_channel(b, tex_meta, PCO_IMAGE_META_Z_SLICE);
+      nir_def *z_offset = nir_ubitfield_extract_imm(b,
+                                                    z_slice_pck,
+                                                    PVR_SLICED_VIEW_OFFSET_OFFSET,
+                                                    PVR_SLICED_VIEW_OFFSET_LENGTH);
+      nir_def *z = nir_iadd(b, nir_channel(b, coords, 2), z_offset);
+      coords = nir_vector_insert_imm(b, coords, z, 2);
+   }
+
+   if (image_dim == GLSL_SAMPLER_DIM_BUF && !data->common.robust_buffer_access) {
+      nir_def *elements = nir_channel(b, tex_meta, PCO_IMAGE_META_BUFFER_ELEMS);
+      nir_def *last = nir_bcsel(b, nir_ieq_imm(b, elements, 0),
+                                nir_imm_int(b, 0),
+                                nir_iadd_imm(b, elements, -1));
+      coords = nir_umin(b, coords, last);
+   }
+
+   if (image_dim == GLSL_SAMPLER_DIM_BUF) {
+      image_dim = GLSL_SAMPLER_DIM_2D;
+      coords = nir_vec2(b,
+                        nir_umod_imm(b, coords, PVR_BUFFER_VIEW_WIDTH),
+                        nir_udiv_imm(b, coords, PVR_BUFFER_VIEW_WIDTH));
+   } else if (image_dim == GLSL_SAMPLER_DIM_CUBE) {
+      image_dim = GLSL_SAMPLER_DIM_2D;
+      is_array = true;
+   } else if (data->common.image_2d_view_of_3d &&
+              image_dim == GLSL_SAMPLER_DIM_2D && !is_array) {
+      image_dim = GLSL_SAMPLER_DIM_3D;
+      nir_def *z_slice = nir_channel(b, tex_meta, PCO_IMAGE_META_Z_SLICE);
+      coords = nir_pad_vector(b, coords, 3);
+      coords = nir_vector_insert_imm(b, coords, z_slice, 2);
+   }
+
+   nir_def *float_coords, *int_coords, *float_array_index, *int_array_index;
+   process_coords(b, is_array, false, coords, &float_coords, &int_coords,
+                  &float_array_index, &int_array_index);
+
+   pco_smp_params params = {
+      .tex_state = tex_state,
+      .smp_state = smp_state,
+      .dest_type = type,
+      .sampler_dim = image_dim,
+      .nncoords = false,
+      .coords = int_coords,
+      .write_data = write_data,
+      .int_mode = true,
+   };
+
+   if (is_array) {
+      if (hw_array_support) {
+         params.array_index = int_array_index;
+      } else {
+         nir_def *array_index = int_array_index;
+         assert(array_index);
+         nir_def *array_max =
+            usclib_volcanic_tex_state_array_max(b, nir_channels(b, tex_state, 0xc));
+         array_index = nir_iclamp(b, array_index, nir_imm_int(b, 0), array_max);
+         nir_def *array_stride =
+            nir_channel(b, tex_meta, PCO_IMAGE_META_LAYER_SIZE);
+         nir_def *array_offset = nir_imul(b, array_index, array_stride);
+         nir_def *base_addr =
+            usclib_volcanic_tex_state_address(b, nir_channels(b, tex_state, 0xc));
+         nir_def *addr = nir_uadd64_32(b,
+                                       nir_channel(b, base_addr, 0),
+                                       nir_channel(b, base_addr, 1),
+                                       array_offset);
+         params.addr_lo = nir_channel(b, addr, 0);
+         params.addr_hi = nir_channel(b, addr, 1);
+         data->common.uses.usclib = true;
+      }
+   }
+
+   *out = (struct volcanic_formatless_store){
+      .params = params,
+      .pck_info = pck_info,
+      .access = nir_intrinsic_access(intr),
+   };
+}
+
+struct volcanic_store_group {
+   unsigned count;
+   nir_intrinsic_instr **intrs;
+};
+
+static bool
+volcanic_record_store_group(nir_function_impl *impl,
+                            struct util_dynarray *groups,
+                            struct util_dynarray *group)
+{
+   const unsigned count = util_dynarray_num_elements(group, nir_intrinsic_instr *);
+   if (count >= 2U) {
+      struct volcanic_store_group *rec =
+         util_dynarray_grow(groups, struct volcanic_store_group, 1);
+      rec->count = count;
+      rec->intrs = ralloc_array(impl, nir_intrinsic_instr *, count);
+      memcpy(rec->intrs, util_dynarray_begin(group),
+             count * sizeof(nir_intrinsic_instr *));
+   }
+   util_dynarray_clear(group);
+   return count >= 2U;
+}
+
+static bool
+volcanic_emit_store_group(nir_function_impl *impl,
+                          struct state *state,
+                          const struct volcanic_store_group *rec)
+{
+   const unsigned count = rec->count;
+   nir_intrinsic_instr **intrs = rec->intrs;
+   nir_intrinsic_instr *first = intrs[0];
+   nir_intrinsic_instr *last = intrs[count - 1U];
+   const unsigned desc_set =
+      nir_scalar_as_uint(nir_scalar_resolved(first->src[0].ssa, 0));
+   const unsigned binding =
+      nir_scalar_as_uint(nir_scalar_resolved(first->src[0].ssa, 1));
+
+   nir_builder b = nir_builder_at(nir_before_instr(&last->instr));
+   nir_def *elem = nir_channel(&b, first->src[0].ssa, 2);
+   nir_def *tex_state = nir_load_tex_state_pco(&b,
+                                               ROGUE_NUM_TEXSTATE_DWORDS,
+                                               elem,
+                                               .desc_set = desc_set,
+                                               .binding = binding);
+   nir_def *tex_meta = nir_load_tex_meta_pco(&b,
+                                             PCO_IMAGE_META_COUNT,
+                                             elem,
+                                             .desc_set = desc_set,
+                                             .binding = binding);
+   nir_def *smp_state = nir_load_smp_state_pco(&b,
+                                               ROGUE_NUM_TEXSTATE_DWORDS,
+                                               nir_imm_int(&b, 0),
+                                               nir_undef(&b, 1, 32),
+                                               .desc_set = PCO_POINT_SAMPLER,
+                                               .binding = PCO_POINT_SAMPLER);
+   nir_def *pck_info = nir_channel(&b, tex_meta, PCO_IMAGE_META_PCK_INFO);
+
+   struct volcanic_formatless_store *stores =
+      ralloc_array(impl, struct volcanic_formatless_store, count);
+   for (unsigned i = 0; i < count; i++) {
+      volcanic_prep_formatless_store(&b, intrs[i], state, tex_state, smp_state,
+                                     tex_meta, pck_info, &stores[i]);
+   }
+   volcanic_store_formatless_group(&b, stores, count);
+   ralloc_free(stores);
+
+   for (unsigned i = 0; i < count; i++)
+      nir_instr_remove(&intrs[i]->instr);
+
+   return true;
+}
+
+static nir_intrinsic_instr *
+volcanic_guarded_formatless_store(const nir_if *nif)
+{
+   foreach_list_typed (nir_cf_node, node, node, &nif->else_list) {
+      if (node->type != nir_cf_node_block)
+         return NULL;
+      if (!exec_list_is_empty(&nir_cf_node_as_block(node)->instr_list))
+         return NULL;
+   }
+
+   nir_intrinsic_instr *found = NULL;
+   foreach_list_typed (nir_cf_node, node, node, &nif->then_list) {
+      if (node->type != nir_cf_node_block)
+         return NULL;
+      nir_foreach_instr (instr, nir_cf_node_as_block(node)) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!found && volcanic_formatless_store_eligible(intr)) {
+               const nir_scalar s0 = nir_scalar_resolved(intr->src[0].ssa, 0);
+               const nir_scalar s1 = nir_scalar_resolved(intr->src[0].ssa, 1);
+               if (nir_scalar_is_const(s0) && nir_scalar_is_const(s1)) {
+                  found = intr;
+                  continue;
+               }
+            }
+         }
+         return NULL;
+      }
+   }
+   return found;
+}
+
+static void
+volcanic_scan_cf_list_for_stores(nir_function_impl *impl,
+                                 const struct exec_list *cf_list,
+                                 struct util_dynarray *groups,
+                                 struct util_dynarray *group)
+{
+   nir_intrinsic_instr *anchor = NULL;
+   nir_scalar anchor_cond = { 0 };
+   bool anchor_guarded = false;
+   unsigned desc_set = 0U, binding = 0U;
+   util_dynarray_clear(group);
+
+   foreach_list_typed (nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_block) {
+         nir_foreach_instr (instr, nir_cf_node_as_block(node)) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (volcanic_formatless_store_eligible(intr)) {
+                  const nir_scalar s0 = nir_scalar_resolved(intr->src[0].ssa, 0);
+                  const nir_scalar s1 = nir_scalar_resolved(intr->src[0].ssa, 1);
+                  if (nir_scalar_is_const(s0) && nir_scalar_is_const(s1)) {
+                     if (!anchor) {
+                        anchor = intr;
+                        anchor_guarded = false;
+                        desc_set = nir_scalar_as_uint(s0);
+                        binding = nir_scalar_as_uint(s1);
+                        util_dynarray_append(group, intr);
+                        continue;
+                     }
+                     if (!anchor_guarded && volcanic_same_formatless_image(anchor, intr)) {
+                        util_dynarray_append(group, intr);
+                        continue;
+                     }
+                     volcanic_record_store_group(impl, groups, group);
+                     anchor = intr;
+                     anchor_guarded = false;
+                     desc_set = nir_scalar_as_uint(s0);
+                     binding = nir_scalar_as_uint(s1);
+                     util_dynarray_append(group, intr);
+                     continue;
+                  }
+               }
+            }
+
+            if (anchor && volcanic_instr_blocks_store_group(instr, desc_set,
+                                                            binding)) {
+               volcanic_record_store_group(impl, groups, group);
+               anchor = NULL;
+            }
+         }
+      } else if (node->type == nir_cf_node_if) {
+         const nir_if *nif = nir_cf_node_as_if(node);
+         nir_intrinsic_instr *guarded = volcanic_guarded_formatless_store(nif);
+         if (guarded) {
+            const nir_scalar cond =
+               nir_scalar_chase_movs(nir_get_scalar(nif->condition.ssa, 0));
+            const nir_scalar s0 = nir_scalar_resolved(guarded->src[0].ssa, 0);
+            const nir_scalar s1 = nir_scalar_resolved(guarded->src[0].ssa, 1);
+            if (!anchor) {
+               anchor = guarded;
+               anchor_guarded = true;
+               anchor_cond = cond;
+               desc_set = nir_scalar_as_uint(s0);
+               binding = nir_scalar_as_uint(s1);
+               util_dynarray_append(group, guarded);
+               continue;
+            }
+            if (anchor_guarded && nir_scalar_equal(anchor_cond, cond) &&
+                volcanic_same_formatless_image(anchor, guarded)) {
+               util_dynarray_append(group, guarded);
+               continue;
+            }
+            volcanic_record_store_group(impl, groups, group);
+            anchor = guarded;
+            anchor_guarded = true;
+            anchor_cond = cond;
+            desc_set = nir_scalar_as_uint(s0);
+            binding = nir_scalar_as_uint(s1);
+            util_dynarray_append(group, guarded);
+            continue;
+         }
+         if (anchor &&
+             !volcanic_cf_list_blocks_store_group(&nif->then_list, desc_set,
+                                                  binding) &&
+             !volcanic_cf_list_blocks_store_group(&nif->else_list, desc_set,
+                                                  binding)) {
+            continue;
+         }
+         if (anchor) {
+            volcanic_record_store_group(impl, groups, group);
+            anchor = NULL;
+         }
+         struct util_dynarray sub = UTIL_DYNARRAY_INIT;
+         volcanic_scan_cf_list_for_stores(impl, &nif->then_list, groups, &sub);
+         volcanic_scan_cf_list_for_stores(impl, &nif->else_list, groups, &sub);
+         util_dynarray_fini(&sub);
+      } else if (node->type == nir_cf_node_loop) {
+         if (anchor) {
+            volcanic_record_store_group(impl, groups, group);
+            anchor = NULL;
+         }
+         struct util_dynarray sub = UTIL_DYNARRAY_INIT;
+         volcanic_scan_cf_list_for_stores(impl, &nir_cf_node_as_loop(node)->body,
+                                          groups, &sub);
+         util_dynarray_fini(&sub);
+      }
+   }
+
+   if (anchor)
+      volcanic_record_store_group(impl, groups, group);
+}
+
+static bool
+volcanic_share_formatless_image_stores(nir_shader *shader, struct state *state)
+{
+   bool progress = false;
+   struct util_dynarray group = UTIL_DYNARRAY_INIT;
+   struct util_dynarray groups = UTIL_DYNARRAY_INIT;
+
+   nir_foreach_function_impl (impl, shader) {
+      util_dynarray_clear(&groups);
+      volcanic_scan_cf_list_for_stores(impl, &impl->body, &groups, &group);
+
+      bool impl_progress = false;
+      util_dynarray_foreach (&groups, struct volcanic_store_group, rec) {
+         impl_progress |= volcanic_emit_store_group(impl, state, rec);
+         ralloc_free(rec->intrs);
+      }
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+
+   util_dynarray_fini(&groups);
+   util_dynarray_fini(&group);
+   return progress;
 }
 
 static bool
@@ -2152,10 +2662,15 @@ bool pco_nir_lower_images(nir_shader *shader, pco_data *data, pco_ctx *ctx)
       .ctx = ctx,
    };
 
-   return nir_shader_intrinsics_pass(shader,
-                                     lower_image,
-                                     nir_metadata_none,
-                                     &state);
+   bool progress = false;
+   if (ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      progress |= volcanic_share_formatless_image_stores(shader, &state);
+
+   progress |= nir_shader_intrinsics_pass(shader,
+                                          lower_image,
+                                          nir_metadata_none,
+                                          &state);
+   return progress;
 }
 
 struct image_desc_load {
