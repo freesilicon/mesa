@@ -144,6 +144,9 @@ enum pco_encode_status pco_shader_encode_status(const pco_shader *shader);
 unsigned pco_volcanic_shmem_budget(const pco_ctx *ctx);
 unsigned pco_volcanic_alu_const_reserve(nir_shader *nir);
 bool pco_volcanic_elide_array_tao(void);
+bool pco_volcanic_can_try_cross_block_load_merge(const pco_ctx *ctx,
+                                                 nir_shader *nir,
+                                                 const pco_data *data);
 
 void pco_validate_shader(pco_shader *shader, const char *when);
 

@@ -20,6 +20,7 @@
 #include "nir/nir_xfb_info.h"
 #include "util/format/u_format.h"
 #include "util/u_debug.h"
+#include "util/u_math.h"
 
 #include <stdbool.h>
 
@@ -446,8 +447,41 @@ typedef struct _pco_data {
       bool omit_ctrl_end; /**< Drain fences and fall through instead of CTRL.END. */
       bool olchk_pre_emitted; /**< Predecessor phase already emitted CTRL.OLCHK. */
       bool olchk_was_emitted; /**< Output: whether CTRL.OLCHK was emitted. */
+      bool merge_cross_block_loads; /**< Allow cross-block load merges on compute. */
+      bool has_cross_block_loads; /**< Output: local_only skipped a cross-block merge. */
    } volcanic;
 } pco_data;
+
+static inline unsigned pco_volcanic_compute_occ_bucket(unsigned temps)
+{
+   /* Volcanic cluster temp pool behaves like two halves of 480 registers
+    * with 8-register allocation granularity (see
+    * pvr_volcanic_compute_barrier_common_size). Higher values mean more
+    * resident tasks per half.
+    */
+   return 480U / ALIGN_POT(MAX2(temps, 1U), 8U);
+}
+
+static inline bool
+pco_volcanic_accept_cross_block_load_merge(const pco_data *baseline,
+                                           const pco_data *merged)
+{
+   if (!baseline || !merged)
+      return false;
+   if (merged->common.spilled_temps > baseline->common.spilled_temps)
+      return false;
+   if (merged->common.scratch > baseline->common.scratch)
+      return false;
+   if (pco_volcanic_compute_occ_bucket(merged->common.temps) <
+       pco_volcanic_compute_occ_bucket(baseline->common.temps))
+      return false;
+   const unsigned base_total = baseline->common.temps + baseline->common.vtxins;
+   const unsigned merged_total = merged->common.temps + merged->common.vtxins;
+   if (pco_volcanic_compute_occ_bucket(merged_total) <
+       pco_volcanic_compute_occ_bucket(base_total))
+      return false;
+   return true;
+}
 
 static inline bool pco_volcanic_address_ivs_preserve_schedule(const pco_data *candidate,
                                                               unsigned waves,

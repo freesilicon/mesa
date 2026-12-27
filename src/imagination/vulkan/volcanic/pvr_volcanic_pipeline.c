@@ -6178,8 +6178,54 @@ static VkResult pvr_volcanic_compile_stage_nir(
    *encode_status_out = PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA;
 
    if (stage_info->stage == VK_SHADER_STAGE_COMPUTE_BIT) {
+      const bool try_cross_block =
+         pco_volcanic_can_try_cross_block_load_merge(ctx, nir, &data);
+      nir_shader *alt_nir =
+         try_cross_block ? nir_shader_clone(mem_ctx, nir) : NULL;
+      pco_data alt_data = data;
+
       pco_lower_nir(ctx, nir, &data);
       shader = pvr_volcanic_compile_scheduled_compute(device, &nir, data, layout, mem_ctx);
+
+      if (alt_nir && data.volcanic.has_cross_block_loads &&
+          shader && pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK) {
+         const bool debug_print = getenv("PCO_DEBUG_PRINT") != NULL;
+         alt_data.volcanic.merge_cross_block_loads = true;
+         alt_data.volcanic.quiet = debug_print;
+         pco_lower_nir(ctx, alt_nir, &alt_data);
+         pco_shader *alt_shader =
+            pvr_volcanic_compile_scheduled_compute(device, &alt_nir, alt_data,
+                                                   layout, mem_ctx);
+         if (alt_shader &&
+             pco_shader_encode_status(alt_shader) == PCO_ENCODE_STATUS_OK &&
+             pco_volcanic_accept_cross_block_load_merge(pco_shader_data(shader),
+                                                        pco_shader_data(alt_shader))) {
+            if (debug_print) {
+               const struct pvr_device_ident *ident =
+                  &device->pdevice->dev_info.ident;
+               const bool scheduled =
+                  (ident->device_id == 0x71244812 ||
+                   ident->device_id == 0x70244810) &&
+                  alt_data.cs.global_shmem && !alt_data.cs.local_shmem &&
+                  alt_nir->info.shared_size &&
+                  alt_nir->info.shared_size < 8192 &&
+                  debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true);
+               if (!scheduled) {
+                  pco_print_binary(alt_shader, stdout, "after encoding");
+                  pco_print_shader_stats(alt_shader, stdout);
+               }
+            }
+            ralloc_free(shader);
+            ralloc_free(nir);
+            shader = alt_shader;
+            nir = alt_nir;
+         } else {
+            ralloc_free(alt_shader);
+            ralloc_free(alt_nir);
+         }
+      } else {
+         ralloc_free(alt_nir);
+      }
       if (shader) {
          *encode_status_out = pco_shader_encode_status(shader);
          assert(pco_shader_binary_size(shader) == 0U ||
