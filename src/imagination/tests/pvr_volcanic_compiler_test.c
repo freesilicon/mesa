@@ -23384,6 +23384,93 @@ int main(void)
          ralloc_free(rb.shader);
       }
 
+      /* 4d. pco_nir_remat_live_through rematerializes complementary 1-bit
+       *     bool (b and ~b) and live-through binary ALU past a high-pressure
+       *     non-loop block, and pco_schedule serializes fmul/fmad runs when
+       *     high_reg_pressure is set.
+       */
+      {
+         nir_builder lb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                         pco_ctx_nir_options(volcanic_ctx),
+                                                         "volcanic_remat_live_through");
+         lb.shader->info.workgroup_size[0] = 8;
+         lb.shader->info.workgroup_size[1] = 8;
+         lb.shader->info.workgroup_size[2] = 1;
+         nir_def *gid = nir_channel(&lb, nir_load_global_invocation_id(&lb, 32), 0);
+         nir_def *cond_b = nir_ieq_imm(&lb, gid, 0);
+         nir_def *cond_not = nir_inot(&lb, cond_b);
+         nir_def *scale = nir_load_ubo(&lb, 1, 32, nir_imm_int(&lb, 0),
+                                       nir_imm_int(&lb, 0), .align_mul = 4);
+         nir_def *base = nir_load_ssbo(&lb, 1, 32, nir_imm_int(&lb, 0),
+                                       nir_iadd_imm(&lb, gid, 0));
+         nir_def *scaled = nir_fmul(&lb, base, scale);
+
+         nir_if *nif = nir_push_if(&lb, cond_not);
+         nir_def *hi[10];
+         nir_def *sum = nir_imm_float(&lb, 0.0f);
+         for (unsigned i = 0; i < ARRAY_SIZE(hi); i++)
+            hi[i] = nir_load_ssbo(&lb, 1, 32, nir_imm_int(&lb, 0),
+                                  nir_iadd_imm(&lb, gid, (int)((i + 1U) * 4U)));
+         for (unsigned i = 0; i < ARRAY_SIZE(hi); i++)
+            sum = nir_fadd(&lb, sum, hi[i]);
+         nir_store_ssbo(&lb, sum, nir_imm_int(&lb, 0), nir_imm_int(&lb, 64));
+         nir_pop_if(&lb, nif);
+         nir_block *merge_blk = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+
+         nir_def *keep_b = nir_bcsel(&lb, cond_b, base, scale);
+         nir_def *use_not = nir_bcsel(&lb, cond_not, scaled, keep_b);
+         nir_store_ssbo(&lb, use_not, nir_imm_int(&lb, 0), nir_imm_int(&lb, 68));
+         nir_progress(true, lb.impl, nir_metadata_none);
+
+         test_check(pco_nir_remat_live_through(lb.shader, 8U),
+                    "pco_nir_remat_live_through rematerializes live-through defs");
+         nir_alu_instr *un_alu = nir_instr_as_alu(nir_def_instr(use_not));
+         test_check(nir_def_instr(un_alu->src[0].src.ssa)->block == merge_blk,
+                    "pco_nir_remat_live_through clones ~b into post-if merge block");
+         test_check(nir_def_instr(un_alu->src[1].src.ssa)->block == merge_blk,
+                    "pco_nir_remat_live_through clones binary fmul into post-if merge block");
+         nir_validate_shader(lb.shader, "after pco_nir_remat_live_through");
+         ralloc_free(lb.shader);
+
+         nir_builder sb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                         pco_ctx_nir_options(volcanic_ctx),
+                                                         "volcanic_serialize_fop_pairs");
+         pco_shader *ss = pco_shader_create(volcanic_ctx, sb.shader, sb.shader);
+         ss->data.volcanic.high_reg_pressure = true;
+         pco_func *sf = pco_func_create(ss, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+         pco_block *sblk = pco_block_create(sf);
+         sblk->cf_node.parent = &sf->cf_node;
+         list_addtail(&sblk->cf_node.link, &sf->body);
+         pco_builder pb = pco_builder_create(sf, pco_cursor_after_block(sblk));
+         pco_ref a = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+         pco_ref b = pco_ref_hwreg(1, PCO_REG_CLASS_SHARED);
+         pco_ref x[3], y[3], m[3], d[3];
+         for (unsigned i = 0; i < 3; i++) {
+            x[i] = pco_ref_hwreg(2 + i, PCO_REG_CLASS_SHARED);
+            y[i] = pco_ref_hwreg(5 + i, PCO_REG_CLASS_SHARED);
+            m[i] = pco_ref_new_ssa32(sf);
+            d[i] = pco_ref_new_ssa32(sf);
+         }
+         for (unsigned i = 0; i < 3; i++)
+            pco_fmul(&pb, m[i], a, x[i]);
+         for (unsigned i = 0; i < 3; i++)
+            pco_fmad(&pb, d[i], b, y[i], m[i]);
+         pco_schedule(ss);
+         enum pco_op ops[6];
+         unsigned cnt = 0;
+         pco_foreach_instr_in_block (ins, sblk) {
+            if (cnt < ARRAY_SIZE(ops))
+               ops[cnt++] = ins->op;
+         }
+         test_check(cnt == 6 &&
+                    ops[0] == PCO_OP_FMUL && ops[1] == PCO_OP_FMAD &&
+                    ops[2] == PCO_OP_FMUL && ops[3] == PCO_OP_FMAD &&
+                    ops[4] == PCO_OP_FMUL && ops[5] == PCO_OP_FMAD,
+                    "pco_schedule serializes (fmul x 3, fmad x 3) under high_reg_pressure");
+         ralloc_free(ss);
+         ralloc_free(sb.shader);
+      }
+
       /* 5. Volcanic binary emitter dead-TEMP hole reuse for scalar scratch
        *    (integer PCO_OP_MAX with source modifier) and quad-aligned even pair.
        */

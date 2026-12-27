@@ -7911,8 +7911,20 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, nir_opt_dce);
    }
 
+   const bool volcanic_cs_barrier =
+      pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data);
+   bool has_any_barrier = data->common.uses.barriers;
+   if (volcanic_compute && !internal && !has_any_barrier && !volcanic_cs_barrier)
+      nir_shader_intrinsics_pass(nir, pco_nir_has_wg_barrier_cb,
+                                 nir_metadata_all, &has_any_barrier);
+   const bool volcanic_nonbarrier_cs_pressure =
+      volcanic_compute && !internal && !volcanic_cs_barrier &&
+      !has_any_barrier && !nir->info.shared_size &&
+      !data->volcanic.stream_shared_loads &&
+      !data->volcanic.stream_packed_mma &&
+      pco_nir_has_high_reg_pressure(nir, 52U);
    if (!data->volcanic.loop_pressure &&
-       pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data)) {
+       (volcanic_cs_barrier || volcanic_nonbarrier_cs_pressure)) {
       NIR_PASS(_, nir, pco_nir_sink_to_lca);
       NIR_PASS(_, nir, pco_nir_schedule_high_pressure_blocks);
       bool rematerialized = false;
@@ -7932,6 +7944,12 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             }
          }
          NIR_PASS(_, nir, nir_opt_dce);
+      }
+      if (volcanic_nonbarrier_cs_pressure) {
+         bool remat_lt = false;
+         NIR_PASS(remat_lt, nir, pco_nir_remat_live_through, 56U);
+         if (remat_lt)
+            NIR_PASS(_, nir, nir_opt_dce);
       }
       data->volcanic.high_reg_pressure = pco_nir_has_high_reg_pressure(nir, 52U);
    }

@@ -1604,3 +1604,250 @@ pco_nir_remat_loop_inputs(nir_shader *nir)
    }
    return progress;
 }
+
+static bool
+lt_is_unary_remat_op(nir_op op)
+{
+   switch (op) {
+   case nir_op_inot:
+   case nir_op_ffloor:
+   case nir_op_fceil:
+   case nir_op_ftrunc:
+   case nir_op_fneg:
+   case nir_op_fabs:
+   case nir_op_i2f32:
+   case nir_op_u2f32:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+lt_is_binary_remat_op(nir_op op)
+{
+   switch (op) {
+   case nir_op_fmul:
+   case nir_op_fadd:
+   case nir_op_fsub:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ishl:
+   case nir_op_ushr:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+lt_binary_candidate(nir_def *def, nir_block *high_blk,
+                    nir_def **pin0, nir_def **pin1)
+{
+   if (def->num_components != 1U)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (!lt_is_binary_remat_op(alu->op))
+      return false;
+
+   nir_def *s0 = alu->src[0].src.ssa;
+   nir_def *s1 = alu->src[1].src.ssa;
+   if (s0->num_components != 1U || s1->num_components != 1U)
+      return false;
+
+   bool s0_const = nir_def_instr(s0)->type == nir_instr_type_load_const ||
+                   nir_def_instr(s0)->type == nir_instr_type_undef;
+   bool s1_const = nir_def_instr(s1)->type == nir_instr_type_load_const ||
+                   nir_def_instr(s1)->type == nir_instr_type_undef;
+   bool s0_live = s0_const ||
+      (u_sparse_bitset_test(&high_blk->live_in, s0->index) &&
+       u_sparse_bitset_test(&high_blk->live_out, s0->index));
+   bool s1_live = s1_const ||
+      (u_sparse_bitset_test(&high_blk->live_in, s1->index) &&
+       u_sparse_bitset_test(&high_blk->live_out, s1->index));
+   if (!s0_live || !s1_live)
+      return false;
+
+   *pin0 = s0_const ? NULL : s0;
+   *pin1 = s1_const ? NULL : s1;
+   return true;
+}
+
+static bool
+lt_unary_candidate(nir_def *def, nir_block *high_blk)
+{
+   if (def->num_components != 1U)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (!lt_is_unary_remat_op(alu->op))
+      return false;
+   nir_def *src = alu->src[0].src.ssa;
+   if (src->num_components != 1U ||
+       nir_def_instr(src)->type == nir_instr_type_load_const ||
+       nir_def_instr(src)->type == nir_instr_type_undef)
+      return false;
+   if (alu->op == nir_op_inot &&
+       nir_def_instr(src)->type == nir_instr_type_alu &&
+       nir_instr_as_alu(nir_def_instr(src))->op == nir_op_inot)
+      return false;
+   return u_sparse_bitset_test(&high_blk->live_in, src->index) &&
+          u_sparse_bitset_test(&high_blk->live_out, src->index);
+}
+
+static bool
+lt_def_used_in_block(nir_def *def, nir_block *block)
+{
+   nir_foreach_use_including_if (use, def) {
+      if (nir_src_get_block(use) == block)
+         return true;
+   }
+   return false;
+}
+
+static bool
+remat_live_through_impl(nir_shader *nir, nir_function_impl *impl,
+                        unsigned threshold)
+{
+   const unsigned num_defs = impl->ssa_alloc;
+   if (!num_defs)
+      return false;
+
+   void *mem_ctx = ralloc_context(NULL);
+   nir_def **defs = rzalloc_array(mem_ctx, nir_def *, num_defs);
+   struct live_count count = {
+      .live = BITSET_RZALLOC(mem_ctx, num_defs),
+   };
+   unsigned *pressure = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block)
+         nir_foreach_def(instr, record_def, defs);
+   }
+
+   nir_block *high_blk = NULL;
+   unsigned max_pressure = threshold;
+   nir_foreach_block (block, impl) {
+      unsigned p = block_pressure(block, defs, &count, num_defs);
+      pressure[block->index] = p;
+      if (enclosing_loop(&block->cf_node) == NULL && p > max_pressure) {
+         max_pressure = p;
+         high_blk = block;
+      }
+   }
+
+   if (!high_blk) {
+      ralloc_free(mem_ctx);
+      return false;
+   }
+
+   bool progress = false;
+   unsigned rematted = 0U;
+
+   nir_block **copied_in = rzalloc_array(mem_ctx, nir_block *, impl->num_blocks);
+   nir_def **copies = rzalloc_array(mem_ctx, nir_def *, impl->num_blocks);
+   BITSET_WORD *pinned = BITSET_RZALLOC(mem_ctx, num_defs);
+   BITSET_WORD *removed = BITSET_RZALLOC(mem_ctx, num_defs);
+   unsigned epoch = 0U;
+   unsigned *seen_epoch = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
+
+   U_SPARSE_BITSET_FOREACH_SET (&high_blk->live_in, idx) {
+      if (rematted >= 16U)
+         break;
+      if (idx >= num_defs || !defs[idx] || BITSET_TEST(pinned, idx))
+         continue;
+      if (!u_sparse_bitset_test(&high_blk->live_out, idx))
+         continue;
+
+      nir_def *def = defs[idx];
+      if (lt_def_used_in_block(def, high_blk))
+         continue;
+      nir_def *pin0 = NULL, *pin1 = NULL;
+      bool is_unary = lt_unary_candidate(def, high_blk);
+      bool is_bin = !is_unary && lt_binary_candidate(def, high_blk, &pin0, &pin1);
+      if (!is_unary && !is_bin)
+         continue;
+      if (is_unary)
+         pin0 = nir_def_as_alu(def)->src[0].src.ssa;
+      if ((pin0 && pin0->index < num_defs && BITSET_TEST(removed, pin0->index)) ||
+          (pin1 && pin1->index < num_defs && BITSET_TEST(removed, pin1->index)))
+         continue;
+
+      /* Require at least one post-high_blk use, and reject if any such use
+       * sits in a phi, inside a loop, or inside another high-pressure block.
+       */
+      unsigned post_uses = 0U;
+      bool safe = true;
+      nir_foreach_use_including_if (use, def) {
+         nir_block *use_blk = nir_src_get_block(use);
+         if (use_blk->index <= high_blk->index)
+            continue;
+         if (!nir_src_is_if(use) &&
+             nir_src_use_instr(use)->type == nir_instr_type_phi) {
+            safe = false;
+            break;
+         }
+         if (enclosing_loop(&use_blk->cf_node) != NULL ||
+             pressure[use_blk->index] > threshold) {
+            safe = false;
+            break;
+         }
+         post_uses++;
+      }
+      if (!safe || !post_uses || (is_bin && post_uses > 4U))
+         continue;
+
+      epoch++;
+      nir_foreach_use_including_if_safe (use, def) {
+         nir_block *use_blk = nir_src_get_block(use);
+         if (use_blk->index <= high_blk->index)
+            continue;
+
+         nir_def *rep;
+         if (seen_epoch[use_blk->index] == epoch &&
+             copied_in[use_blk->index] == use_blk) {
+            rep = copies[use_blk->index];
+         } else {
+            nir_instr *clone = nir_instr_clone(nir, nir_def_instr(def));
+            nir_instr_insert(nir_after_phis(use_blk), clone);
+            rep = nir_instr_def(clone);
+            seen_epoch[use_blk->index] = epoch;
+            copied_in[use_blk->index] = use_blk;
+            copies[use_blk->index] = rep;
+         }
+         nir_src_rewrite(use, rep);
+      }
+
+      if (pin0 && pin0->index < num_defs)
+         BITSET_SET(pinned, pin0->index);
+      if (pin1 && pin1->index < num_defs)
+         BITSET_SET(pinned, pin1->index);
+      BITSET_SET(removed, idx);
+
+      progress = true;
+      rematted++;
+   }
+
+   ralloc_free(mem_ctx);
+   return progress;
+}
+
+bool
+pco_nir_remat_live_through(nir_shader *nir, unsigned threshold)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_live_defs | nir_metadata_dominance |
+                                 nir_metadata_block_index);
+      progress |= nir_progress(remat_live_through_impl(nir, impl, threshold),
+                               impl, nir_metadata_control_flow);
+   }
+   return progress;
+}

@@ -862,6 +862,95 @@ static bool pco_instr_reads_vreg(const pco_instr *ins, pco_ref vreg)
    return false;
 }
 
+/* Under high register pressure, un-interleave consecutive (fmul x k) +
+ * (fmad x k) runs into scalar (fmul, fmad) pairs so each product dies
+ * immediately instead of holding k live intermediates simultaneously.
+ */
+static bool serialize_volcanic_ssa_fop_pairs(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      unsigned *uses = calloc(func->next_ssa, sizeof(*uses));
+      if (!uses)
+         continue;
+
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (src, instr)
+            uses[src->val]++;
+      }
+
+      pco_foreach_block_in_func (block, func) {
+         pco_instr *instr = pco_first_instr(block);
+         while (instr && instr->parent_block == block) {
+            pco_instr *muls[4], *mads[4];
+            unsigned k = 0;
+            pco_instr *cur = instr;
+
+            while (k < 4U && is_volcanic_compute_fop(cur, block) &&
+                   cur->op == PCO_OP_FMUL && pco_ref_is_ssa(cur->dest[0]) &&
+                   uses[cur->dest[0].val] == 1U) {
+               muls[k++] = cur;
+               cur = pco_next_instr(cur);
+            }
+
+            if (k < 2U) {
+               instr = pco_next_instr(instr);
+               continue;
+            }
+
+            bool ok = true;
+            for (unsigned i = 0; i < k; ++i) {
+               if (!is_volcanic_compute_fop(cur, block) ||
+                   cur->op != PCO_OP_FMAD || !pco_ref_is_ssa(cur->dest[0])) {
+                  ok = false;
+                  break;
+               }
+               bool uses_own = false;
+               pco_foreach_instr_src_ssa (src, cur) {
+                  if (src->val == muls[i]->dest[0].val) {
+                     uses_own = true;
+                  } else {
+                     for (unsigned j = 0; j < k; ++j) {
+                        if (src->val == muls[j]->dest[0].val ||
+                            (j < i && src->val == mads[j]->dest[0].val))
+                           ok = false;
+                     }
+                  }
+               }
+               if (!uses_own)
+                  ok = false;
+               if (!ok)
+                  break;
+               mads[i] = cur;
+               cur = pco_next_instr(cur);
+            }
+
+            if (!ok) {
+               instr = pco_next_instr(instr);
+               continue;
+            }
+
+            struct list_head *anchor = muls[0]->link.prev;
+            for (unsigned i = 0; i < k; ++i) {
+               list_del(&muls[i]->link);
+               list_add(&muls[i]->link, anchor);
+               anchor = &muls[i]->link;
+               list_del(&mads[i]->link);
+               list_add(&mads[i]->link, anchor);
+               anchor = &mads[i]->link;
+            }
+            progress = true;
+            instr = cur;
+         }
+      }
+
+      free(uses);
+   }
+
+   return progress;
+}
+
 /* Group runs of 4 independent compute (fmul + fmad) chains inside loops so
  * the 4 fmuls coalesce onto one tail fence and the 4 fmads wait once
  * instead of stalling on every scalar pair.
@@ -1172,9 +1261,15 @@ bool pco_schedule(pco_shader *shader)
       }
    }
    if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-       pco_volcanic_wf_tail_enabled() &&
-       !shader->data.volcanic.high_reg_pressure)
-      progress |= schedule_volcanic_ssa_fop_waves(shader);
+       pco_volcanic_wf_tail_enabled()) {
+      if (!shader->data.volcanic.high_reg_pressure)
+         progress |= schedule_volcanic_ssa_fop_waves(shader);
+      else if (shader->stage == MESA_SHADER_COMPUTE &&
+               !shader->data.common.uses.barriers &&
+               !shader->data.volcanic.uses_packed_mma &&
+               !shader->data.volcanic.stream_shared_loads)
+         progress |= serialize_volcanic_ssa_fop_pairs(shader);
+   }
    if (shader->stage == MESA_SHADER_COMPUTE &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        pco_volcanic_wf_tail_enabled()) {
