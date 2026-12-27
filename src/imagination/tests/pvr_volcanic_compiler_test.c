@@ -15763,6 +15763,284 @@ static void test_volcanic_smp_war_avoid(pco_ctx *ctx)
    ralloc_free(mem_ctx);
 }
 
+static pco_instr *emit_test_smp(pco_builder *b, pco_ref dst, pco_ref coords)
+{
+   return pco_smp(b, dst, pco_ref_drc(PCO_DRC_0),
+                  pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4), coords,
+                  pco_ref_hwreg_vec(4, PCO_REG_CLASS_SHARED, 4),
+                  pco_ref_null(), pco_ref_imm8(4), .dim = PCO_DIM_2D,
+                  .fcnorm = true, .lod_mode = PCO_LOD_MODE_REPLACE);
+}
+
+static bool instr_precedes(const pco_instr *a, const pco_instr *b)
+{
+   for (const pco_instr *cur = pco_next_instr((pco_instr *)a);
+        cur && cur->parent_block == a->parent_block;
+        cur = pco_next_instr((pco_instr *)cur)) {
+      if (cur == b)
+         return true;
+   }
+   return false;
+}
+
+static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
+{
+   const pco_ref uv = pco_ref_hwreg_vec(0, PCO_REG_CLASS_COEFF, 2);
+   const pco_ref c0 = pco_ref_hwreg(10, PCO_REG_CLASS_SHARED);
+
+   /* 1. Positive: disjoint scalar mutable vreg consumers batch S0+S1. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_disjoint");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref v2 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_f1 = pco_fmad(&b, v1, c0, r0, v1);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+      pco_mbyp(&b, v2, r1);
+
+      test_check(pco_schedule(sh), "smp_vreg_disjoint schedules");
+      test_check(instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_m0) && instr_precedes(i_m0, i_f1) &&
+                    instr_precedes(i_f1, i_c1),
+                 "smp_vreg_disjoint batches S0+S1 before vreg consumers");
+      ralloc_free(sh->nir);
+   }
+
+   /* 2. Negative (RAW): S1 reads vreg written by S0's consumer. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_raw");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v0);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
+                    instr_precedes(i_m0, i_s1),
+                 "smp_vreg_raw blocks S1 past vreg producer");
+      ralloc_free(sh->nir);
+   }
+
+   /* 3. Negative (WAR): intervening write to vreg read by pending consumer. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_war");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_use = pco_fmad(&b, r1, v0, r0, c0);
+      pco_instr *i_clob = pco_mbyp(&b, v0, c0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+
+      test_check(pco_schedule(sh), "smp_vreg_war schedules");
+      test_check(instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_use) && instr_precedes(i_use, i_clob),
+                 "smp_vreg_war keeps clobber after pending vreg reader");
+      ralloc_free(sh->nir);
+   }
+
+   /* 4. Negative (WAW): intervening overwrite of vreg written by pending consumer. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_waw");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_w0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_w1 = pco_mbyp(&b, v0, c0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+
+      test_check(pco_schedule(sh), "smp_vreg_waw schedules");
+      test_check(instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_w0) && instr_precedes(i_w0, i_w1),
+                 "smp_vreg_waw preserves final vreg writer order");
+      ralloc_free(sh->nir);
+   }
+
+   /* 5. Negative (WAR against SMP src): S1 reads vreg clobbered after S0. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_smp_war");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, v0);
+      pco_instr *i_clob = pco_mbyp(&b, v0, c0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v0);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_clob) && instr_precedes(i_clob, i_s1),
+                 "smp_vreg_smp_war blocks S1 reading clobbered vreg");
+      ralloc_free(sh->nir);
+   }
+
+   /* 6. Negative & Positive (multi-channel vreg span overlap vs disjoint). */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_span_ov");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, pco_ref_chans(v0, 2), r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v1);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
+                    instr_precedes(i_m0, i_s1),
+                 "smp_vreg_span_ov catches [0,1] overlapping [1,1]");
+      ralloc_free(sh->nir);
+   }
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_span_dj");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      (void)pco_ref_new_vreg(b.func);
+      pco_ref v2 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, pco_ref_chans(v0, 2), r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v2);
+
+      test_check(pco_schedule(sh), "smp_vreg_span_dj schedules");
+      test_check(instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_m0),
+                 "smp_vreg_span_dj batches [0,1] disjoint from [2,2]");
+      ralloc_free(sh->nir);
+   }
+
+   /* 7. Negative: fail closed on indexed ref, vreg vec/comp, dest.elem, 64-bit vreg. */
+   for (unsigned mode = 0; mode < 4; mode++) {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_fail_closed");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_bad = NULL;
+      if (mode == 0) {
+         pco_ref idx = v0;
+         idx.type = PCO_REF_TYPE_IDX_REG;
+         idx.idx_reg.num = 0;
+         idx.idx_reg.offset = 0;
+         i_bad = pco_mbyp(&b, idx, r0);
+      } else if (mode == 1) {
+         i_bad = pco_comp(&b, v0, s0, pco_ref_val16(0));
+      } else if (mode == 2) {
+         i_bad = pco_mbyp(&b, pco_ref_elem(v0, PCO_ELEM_E1), r0);
+      } else {
+         pco_ref v64 = v0;
+         v64.bits = PCO_BITS_64;
+         i_bad = pco_mbyp(&b, v64, r0);
+      }
+      pco_instr *i_s1 = emit_test_smp(&b, s1, v1);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_bad) &&
+                    instr_precedes(i_bad, i_s1),
+                 "smp_vreg_fail_closed blocks unsupported vreg form");
+      ralloc_free(sh->nir);
+   }
+
+   /* 8. Batch cap stays at 3 samples with disjoint vregs. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_cap3");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_VERTEX;
+      pco_instr *smps[4];
+      pco_instr *mbs[4];
+      for (unsigned i = 0; i < 4; i++) {
+         pco_ref s = pco_ref_new_ssa(b.func, 32, 4);
+         pco_ref r = pco_ref_new_ssa32(b.func);
+         pco_ref v = pco_ref_new_vreg(b.func);
+         smps[i] = emit_test_smp(&b, s, uv);
+         pco_comp(&b, r, s, pco_ref_val16(0));
+         mbs[i] = pco_mbyp(&b, v, r);
+      }
+
+      test_check(pco_schedule(sh), "smp_vreg_cap3 schedules");
+      test_check(instr_precedes(smps[0], smps[1]) &&
+                    instr_precedes(smps[1], smps[2]) &&
+                    instr_precedes(smps[2], mbs[0]) &&
+                    instr_precedes(mbs[0], mbs[1]) &&
+                    instr_precedes(mbs[2], smps[3]),
+                 "smp_vreg_cap3 caps batch at 3 samples");
+      ralloc_free(sh->nir);
+   }
+
+   /* 9. Fragment stage stays SSA-only (does not cross mutable vregs). */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_vreg_fs_guard");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_FRAGMENT;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+      pco_mbyp(&b, v1, r1);
+
+      pco_schedule(sh);
+      test_check(instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
+                    instr_precedes(i_m0, i_s1) && instr_precedes(i_s1, i_c1),
+                 "smp_vreg_fs_guard keeps FS sample window SSA-only");
+      ralloc_free(sh->nir);
+   }
+}
+
 static void test_volcanic_array_tao_elision(pco_ctx *ctx)
 {
    const uint64_t saved_debug = pco_debug;
@@ -20107,6 +20385,7 @@ int main(void)
    test_volcanic_pbr_smp_schedule(volcanic_ctx);
    test_volcanic_vs_sample_schedule(volcanic_ctx);
    test_volcanic_smp_war_avoid(volcanic_ctx);
+   test_volcanic_smp_vreg_alias(volcanic_ctx);
    test_volcanic_compute_tap_batch(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);

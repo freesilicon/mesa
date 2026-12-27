@@ -497,15 +497,80 @@ static bool schedule_volcanic_packed_folds(pco_shader *shader)
    return progress;
 }
 
-/* Only cross side-effect-free SSA ops, immutable input/constant reads,
- * read-only normal-cached loads (including bounded loads, since no op in the
- * window uses P0 and P0 select scheduling runs afterward), and direct or
- * SSA-descriptor texture reads within a single basic block under the default
- * execution mask. In particular, exclude writes, atomics, barriers, control
- * flow, discards, predicates, and references to mutable registers so
- * implicit-derivative quad semantics hold.
+/* Only cross side-effect-free SSA (plus mutable-vreg on VS) ops, immutable
+ * input/constant reads, read-only normal-cached loads (including bounded loads,
+ * since no op in the window uses P0 and P0 select scheduling runs afterward),
+ * and direct or SSA-descriptor texture reads within a single basic block under
+ * the default execution mask. Mutable vregs are tracked precisely for
+ * RAW/WAR/WAW hazards in schedule_volcanic_samples(); indirect/indexed refs,
+ * vreg vec/comp ops, writes, atomics, barriers, control flow, discards, and
+ * predicates stay excluded so implicit-derivative quad semantics hold.
+ *
+ * FS stays SSA-only for now: FS lacks the post-RA occupancy-cliff retry gate
+ * used by VS, and widening FS sample windows across mutable vregs currently
+ * drops occupancy on 3 corpus shaders and triggers slot-LIMM D0 drains in the
+ * encoder.
  */
-static bool in_sample_window(const pco_instr *instr)
+static bool is_trackable_vreg(pco_ref ref)
+{
+   if (!pco_ref_is_vreg(ref))
+      return false;
+
+   unsigned bits = pco_ref_get_bits(ref);
+   unsigned idx = pco_ref_get_reg_index(ref);
+   unsigned chans = pco_ref_get_chans(ref);
+   if (bits == 0 || bits > 32 || chans == 0 || idx > UINT32_MAX - (chans - 1))
+      return false;
+
+   return true;
+}
+
+static bool vregs_overlap(pco_ref a, pco_ref b)
+{
+   if (!pco_ref_is_vreg(a) || !pco_ref_is_vreg(b))
+      return false;
+
+   return pco_refs_are_overlapping_regs(a, b);
+}
+
+static bool instr_has_sample_window_dep(const pco_instr *earlier,
+                                        const pco_instr *later)
+{
+   /* RAW/WAW against earlier's destination (SSA RAW, vreg RAW/WAW). */
+   if (earlier->num_dests == 1) {
+      pco_ref ed = earlier->dest[0];
+      if (pco_ref_is_ssa(ed)) {
+         pco_foreach_instr_src_ssa (src, later) {
+            if (src->val == ed.val)
+               return true;
+         }
+      } else if (pco_ref_is_vreg(ed)) {
+         pco_foreach_instr_src (src, later) {
+            if (vregs_overlap(ed, *src))
+               return true;
+         }
+         for (unsigned d = 0; d < later->num_dests; d++) {
+            if (vregs_overlap(ed, later->dest[d]))
+               return true;
+         }
+      }
+   }
+
+   /* WAR: later writes a vreg that earlier reads. */
+   for (unsigned d = 0; d < later->num_dests; d++) {
+      pco_ref ld = later->dest[d];
+      if (!pco_ref_is_vreg(ld))
+         continue;
+      pco_foreach_instr_src (src, earlier) {
+         if (vregs_overlap(ld, *src))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool in_sample_window(const pco_instr *instr, bool allow_vreg_stage)
 {
    switch (instr->op) {
    case PCO_OP_SMP: {
@@ -595,7 +660,14 @@ static bool in_sample_window(const pco_instr *instr)
       return false;
    }
 
-   if (instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]) ||
+   if (instr->num_dests != 1)
+      return false;
+
+   bool allow_vreg = allow_vreg_stage &&
+                     instr->op != PCO_OP_VEC && instr->op != PCO_OP_COMP;
+   bool dest_is_vreg = is_trackable_vreg(instr->dest[0]);
+   if ((!pco_ref_is_ssa(instr->dest[0]) && (!allow_vreg || !dest_is_vreg)) ||
+       (dest_is_vreg && instr->dest[0].elem != 0) ||
        !pco_instr_has_default_exec(instr) ||
        (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) ||
        (pco_instr_has_end(instr) && pco_instr_get_end(instr)) ||
@@ -606,6 +678,8 @@ static bool in_sample_window(const pco_instr *instr)
    pco_foreach_instr_src (src, instr) {
       if (pco_ref_is_ssa(*src) || pco_ref_is_imm(*src) ||
           pco_ref_is_null(*src) || pco_ref_is_drc(*src))
+         continue;
+      if (allow_vreg && is_trackable_vreg(*src))
          continue;
       if (!pco_ref_is_hwreg(*src))
          return false;
@@ -624,16 +698,18 @@ static bool in_sample_window(const pco_instr *instr)
 }
 
 /* The first use of a sample drains all outstanding D0 reads. Sink the
- * transitive SSA users past independent samples, preserving both sample and
- * consumer order. Stop at a dependent sample or any non-SSA/side effect.
- * The encoder still handles physical register hazards after allocation.
+ * transitive SSA and mutable-vreg (RAW/WAR/WAW) users past independent
+ * samples, preserving both sample and consumer order. Stop at a dependent
+ * sample or any untracked ref/side effect. The encoder still handles physical
+ * register hazards after allocation.
  */
-static bool schedule_volcanic_samples(pco_block *block)
+static bool schedule_volcanic_samples(pco_block *block, bool allow_vreg_stage)
 {
    bool progress = false;
    pco_instr *first = pco_first_instr(block);
    while (first && first->parent_block == block) {
-      if (first->op != PCO_OP_SMP || !in_sample_window(first)) {
+      if (first->op != PCO_OP_SMP ||
+          !in_sample_window(first, allow_vreg_stage)) {
          first = pco_next_instr(first);
          continue;
       }
@@ -646,13 +722,16 @@ static bool schedule_volcanic_samples(pco_block *block)
       unsigned count = 1, samples = 1, end = 1;
       pco_instr *next = pco_next_instr(first);
       for (unsigned i = 1; i < ARRAY_SIZE(pending); i++, next = pco_next_instr(next)) {
-         if (!next || next->parent_block != block || !in_sample_window(next))
+         if (!next || next->parent_block != block ||
+             !in_sample_window(next, allow_vreg_stage))
             break;
 
          bool dependent = false;
-         pco_foreach_instr_src_ssa (src, next) {
-            for (unsigned j = 0; j < count; j++)
-               dependent |= src->val == pending[j]->dest[0].val;
+         for (unsigned j = 0; j < count; j++) {
+            if (instr_has_sample_window_dep(pending[j], next)) {
+               dependent = true;
+               break;
+            }
          }
          if (next->op == PCO_OP_SMP) {
             if (dependent)
@@ -1261,9 +1340,10 @@ bool pco_schedule(pco_shader *shader)
          !shader->data.volcanic.disable_sample_schedule)) &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
       bool sample_progress = false;
+      const bool allow_vreg = shader->stage == MESA_SHADER_VERTEX;
       pco_foreach_func_in_shader (func, shader) {
          pco_foreach_block_in_func (block, func)
-            sample_progress |= schedule_volcanic_samples(block);
+            sample_progress |= schedule_volcanic_samples(block, allow_vreg);
       }
       shader->data.volcanic.sample_schedule_applied |= sample_progress;
       progress |= sample_progress;
