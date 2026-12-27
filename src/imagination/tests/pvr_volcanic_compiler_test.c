@@ -11125,6 +11125,147 @@ static void test_volcanic_cxtp_ap_atomic_wf_tracking(pco_ctx *csf4_ctx)
    free(saved_wf_copy);
 }
 
+static void test_volcanic_cxtp_ap_wf_fold(pco_ctx *csf4_ctx)
+{
+   const char *saved_wf = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved_wf_copy = saved_wf ? strdup(saved_wf) : NULL;
+   const char *saved_dt = getenv("PVR_VOLCANIC_DOT_TREE");
+   char *saved_dt_copy = saved_dt ? strdup(saved_dt) : NULL;
+   test_check(!saved_wf || saved_wf_copy, "strdup wf");
+   test_check(!saved_dt || saved_dt_copy, "strdup dt");
+   test_check(setenv("PVR_VOLCANIC_WF_MODE", "tail", 1) == 0, "setenv wf");
+   test_check(setenv("PVR_VOLCANIC_DOT_TREE", "2", 1) == 0, "setenv dt");
+
+   enum {
+      CASE_W0_RENAME_TO_AP,
+      CASE_AP_D0_TO_D1_PING_PONG,
+      CASE_BAR_FOLD_W0,
+      CASE_BAR_FOLD_W1,
+      CASE_COUNT,
+   };
+
+   for (unsigned tc = 0; tc < CASE_COUNT; ++tc) {
+      pco_builder b = volcanic_schedule_test_builder(csf4_ctx, "ap_wf_fold");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+      pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+      pco_ref r9 = pco_ref_hwreg(9, PCO_REG_CLASS_TEMP);
+
+      switch (tc) {
+      case CASE_W0_RENAME_TO_AP:
+         pco_iadd32(&b, r0, r1, r2, pco_ref_null());
+         pco_atomic_local(&b, r9, pco_ref_imm16(4U), r0, r3,
+                          .atom_op = PCO_ATOM_OP_ADD);
+         break;
+      case CASE_AP_D0_TO_D1_PING_PONG:
+         pco_atomic_local(&b, r9, pco_ref_imm16(4U), r0, r1,
+                          .atom_op = PCO_ATOM_OP_ADD);
+         pco_atomic_local(&b, r4, pco_ref_imm16(5U), r2, r3,
+                          .atom_op = PCO_ATOM_OP_ADD, .s = true);
+         pco_ld_buffer(&b, pco_ref_hwreg_vec(6, PCO_REG_CLASS_TEMP, 2),
+                       pco_ref_drc(PCO_DRC_0), pco_ref_imm8(2U),
+                       pco_ref_hwreg_vec(12, PCO_REG_CLASS_SHARED, 2),
+                       pco_ref_hwreg(5, PCO_REG_CLASS_TEMP));
+         break;
+      case CASE_BAR_FOLD_W0:
+         pco_iadd32(&b, r0, r1, r2, pco_ref_null());
+         pco_nop(&b);
+         pco_mutex(&b, pco_ref_imm8(PCO_MUTEX_ID_BARRIER),
+                   .mutex_op = PCO_MUTEX_OP_RELEASE_WAKEUP);
+         break;
+      case CASE_BAR_FOLD_W1:
+         pco_iadd32(&b, r0, r1, r2, pco_ref_null());
+         pco_iadd32(&b, r3, r0, r4, pco_ref_null());
+         pco_nop(&b);
+         pco_mutex(&b, pco_ref_imm8(PCO_MUTEX_ID_BARRIER),
+                   .mutex_op = PCO_MUTEX_OP_RELEASE_WAKEUP);
+         break;
+      }
+
+      pco_end(shader);
+      pco_encode_ir(csf4_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "ap_wf_fold encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(shader);
+      unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+      unsigned ap_count = 0U;
+      unsigned nops_before_last_ap = 0U;
+      bool saw_target_ap = false;
+      bool saw_d1_ld_wait = false;
+
+      for (unsigned off = 0, len; off < count; off += len) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+         len = pco_volcanic_packet_len(words + off, count - off);
+         test_check(len != 0U && off + len <= count, "ap_wf_fold len valid");
+
+         if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl ctrl;
+            if (pco_volcanic_decode_ctrl(words + off, len, &ctrl, NULL) &&
+                ctrl.op == PCO_VOLCANIC_CTRL_NOP) {
+               if (!saw_target_ap)
+                  nops_before_last_ap++;
+               if (tc == CASE_AP_D0_TO_D1_PING_PONG && ap_count == 2U &&
+                   (ctrl.fence_wait & 2U))
+                  saw_d1_ld_wait = true;
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_AP) {
+            struct pco_volcanic_ap ap;
+            test_check(pco_volcanic_decode_ap(words + off, len, &ap, NULL),
+                       "ap_wf_fold decode OK");
+            ap_count++;
+            if (tc == CASE_W0_RENAME_TO_AP && ap.barrier_mode == 0U &&
+                ap.sf_type == 1U && ap.sf_sub == 0U &&
+                ap.fence_set == 1U && ap.fence_wait == 2U) {
+               saw_target_ap = true;
+            } else if (tc == CASE_AP_D0_TO_D1_PING_PONG && ap_count == 2U &&
+                       ap.barrier_mode == 0U &&
+                       ap.sf_type == 1U && ap.sf_sub == 1U &&
+                       ap.fence_set == 2U && ap.fence_wait == 1U) {
+               saw_target_ap = true;
+            } else if (tc == CASE_BAR_FOLD_W0 && ap.barrier_mode == 2U &&
+                       ap.op == 3U && ap.sf_type == 2U &&
+                       ap.fence_set == 0U && ap.fence_wait == 1U) {
+               saw_target_ap = true;
+            } else if (tc == CASE_BAR_FOLD_W1 && ap.barrier_mode == 2U &&
+                       ap.op == 3U && ap.sf_type == 2U &&
+                       ap.fence_set == 0U && ap.fence_wait == 2U) {
+               saw_target_ap = true;
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_DMA &&
+                    tc == CASE_AP_D0_TO_D1_PING_PONG && ap_count == 2U) {
+            struct pco_volcanic_dma dma;
+            if (pco_volcanic_decode_dma(words + off, len, &dma, NULL) &&
+                dma.op == PCO_VOLCANIC_DMA_LD && (dma.fence_wait & 2U))
+               saw_d1_ld_wait = true;
+         }
+      }
+
+      test_check(saw_target_ap, "ap_wf_fold saw expected folded ISA_AP");
+      test_check(nops_before_last_ap == 0U,
+                 "ap_wf_fold emitted 0 CTRL.NOP before folded ISA_AP");
+      if (tc == CASE_AP_D0_TO_D1_PING_PONG)
+         test_check(saw_d1_ld_wait,
+                    "ap_wf_fold D1 s=1 ISA_AP waits on fw=2 before DMA.LD");
+      ralloc_free(shader->nir);
+   }
+
+   if (saved_dt_copy)
+      test_check(setenv("PVR_VOLCANIC_DOT_TREE", saved_dt_copy, 1) == 0, "restore dt");
+   else
+      test_check(unsetenv("PVR_VOLCANIC_DOT_TREE") == 0, "unset dt");
+   if (saved_wf_copy)
+      test_check(setenv("PVR_VOLCANIC_WF_MODE", saved_wf_copy, 1) == 0, "restore wf");
+   else
+      test_check(unsetenv("PVR_VOLCANIC_WF_MODE") == 0, "unset wf");
+   free(saved_dt_copy);
+   free(saved_wf_copy);
+   printf("PASS: volcanic_cxtp_ap_wf_fold (W0->W1 AP fw=2, D0->D1 fw=1, BAR fw=1/2, 0 NOP)\n");
+}
+
 /* Post-LUT LSR reads amt[13:8] as an extraction width, so a dynamic amount
  * must be masked with 0x1f first. Return the number of LSRs with a TEMP
  * amount, checking that a mask feeds each one.
@@ -11941,6 +12082,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
    test_check(csf4_ctx != NULL, "csf4_ctx != NULL");
    test_volcanic_cxtp_ap_lm_atomics(csf4_ctx, volcanic_ctx);
    test_volcanic_cxtp_ap_atomic_wf_tracking(csf4_ctx);
+   test_volcanic_cxtp_ap_wf_fold(csf4_ctx);
    test_volcanic_stale_const_shift(csf4_ctx);
    test_volcanic_smp_local_mem(csf4_ctx, volcanic_ctx);
    test_volcanic_device_barriers(csf4_ctx);
