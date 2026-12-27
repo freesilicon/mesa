@@ -853,19 +853,15 @@ pvr_volcanic_upload_tex_state_cached(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 
    uint64_t words[6] = { 0 };
    memcpy(words, data, size);
-   uint64_t h = (uint64_t)size * UINT64_C(0x9e3779b97f4a7c15);
-   const uint32_t nq = size / 8U;
-   for (uint32_t i = 0U; i < nq; i++)
-      h = (h ^ words[i]) * UINT64_C(0xbf58476d1ce4e5b9);
-   h ^= h >> 31;
 
    struct pvr_volcanic_cmd_draw_caches *caches =
       pvr_volcanic_cmd_ensure_caches(cmd_buffer);
-   struct pvr_volcanic_tex_state_cache_entry *slot =
-      caches ? &caches->tex_state_cache[h & (PVR_VOLCANIC_TEX_STATE_CACHE_SIZE - 1U)]
-             : NULL;
-   if (slot && slot->valid_gen == cmd_buffer->cache_gen &&
-       slot->size == size && memcmp(slot->words, words, size) == 0) {
+   struct pvr_volcanic_tex_state_cache_entry *slot = NULL;
+   if (caches &&
+       pvr_volcanic_tex_state_cache_lookup(caches->tex_state_cache,
+                                           &caches->tex_state_cache_next,
+                                           cmd_buffer->cache_gen,
+                                           words, size, &slot)) {
       *index_out = slot->base_idx;
       return true;
    }
@@ -884,7 +880,7 @@ pvr_volcanic_upload_tex_state_cached(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                      &idx))
       return false;
 
-   if (slot) {
+   if (slot && cmd_buffer->cache_gen != 0U) {
       memcpy(slot->words, words, size);
       slot->valid_gen = cmd_buffer->cache_gen;
       slot->size = size;
@@ -1544,6 +1540,8 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       cmd_buffer->caches->fs_desc_tmpl_next = 0U;
       cmd_buffer->caches->vs_desc_tmpl_next = 0U;
       cmd_buffer->caches->vbo_pds_cache_next = 0U;
+      cmd_buffer->caches->tex_state_cache_next = 0U;
+      cmd_buffer->caches->combined_cache.next = 0U;
       cmd_buffer->caches->bgnd_load_pds_cache_next = 0U;
       cmd_buffer->caches->recorded_bo_cache_next = 0U;
       cmd_buffer->caches->recorded_pipe_cache_next = 0U;
