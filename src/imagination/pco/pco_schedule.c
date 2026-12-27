@@ -1346,8 +1346,7 @@ bool pco_schedule(pco_shader *shader)
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
       bool sample_progress = false;
       const bool is_compute = shader->stage == MESA_SHADER_COMPUTE;
-      const bool allow_vreg = !is_compute &&
-                              !shader->data.volcanic.disable_sample_vreg_alias;
+      const bool allow_vreg = !shader->data.volcanic.disable_sample_vreg_alias;
       const unsigned max_samples = is_compute ? 2U : 3U;
       pco_foreach_func_in_shader (func, shader) {
          pco_foreach_block_in_func (block, func)
