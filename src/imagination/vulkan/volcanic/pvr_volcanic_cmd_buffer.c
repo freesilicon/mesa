@@ -11911,6 +11911,63 @@ pvr_volcanic_tmpl_dyn_gens_match(
    return true;
 }
 
+struct pvr_volcanic_stage_scratch_key {
+   uint64_t scratch_addr;
+   uint64_t spill_addr;
+   uint64_t sg_shmem_addr;
+   uint32_t scratch_stride;
+   uint32_t spill_stride;
+};
+
+static inline bool
+pvr_volcanic_stage_scratch_key_get(
+   const struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   bool fragment,
+   bool scratch_active,
+   uint32_t scratch_size,
+   bool spill_active,
+   uint32_t spill_size,
+   bool sg_shmem_active,
+   uint32_t sg_shmem_size,
+   struct pvr_volcanic_stage_scratch_key *out)
+{
+   *out = (struct pvr_volcanic_stage_scratch_key){ 0 };
+   bool ready = true;
+   if (scratch_active) {
+      if (cmd_buffer->scratch.bo && cmd_buffer->scratch.stride >= scratch_size) {
+         out->scratch_addr = cmd_buffer->scratch.bo->vma->dev_addr.addr;
+         out->scratch_stride = cmd_buffer->scratch.stride;
+      } else {
+         ready = false;
+      }
+   }
+   if (spill_active) {
+      if (cmd_buffer->spill.bo && cmd_buffer->spill.stride >= spill_size) {
+         out->spill_addr = cmd_buffer->spill.bo->vma->dev_addr.addr;
+         out->spill_stride = cmd_buffer->spill.stride;
+      } else {
+         ready = false;
+      }
+   }
+   if (sg_shmem_active) {
+      const uint32_t stride = pco_global_shmem_stride(sg_shmem_size);
+      const struct util_dynarray *slot_bos =
+         fragment ? &cmd_buffer->fs_sg_shmem_bos
+                  : &cmd_buffer->vs_sg_shmem_bos;
+      bool found = false;
+      util_dynarray_foreach (slot_bos, struct pvr_volcanic_slot_bo, slot_bo) {
+         if (slot_bo->stride == stride) {
+            out->sg_shmem_addr = slot_bo->bo->vma->dev_addr.addr;
+            found = true;
+            break;
+         }
+      }
+      if (!found)
+         ready = false;
+   }
+   return ready;
+}
+
 static inline bool
 pvr_volcanic_stage_tmpl_matches(
    const struct pvr_volcanic_cmd_buffer *cmd_buffer,
@@ -11923,6 +11980,7 @@ pvr_volcanic_stage_tmpl_matches(
    const float *blend_vals,
    uint32_t total_sh_dw,
    uint32_t used_mask,
+   const struct pvr_volcanic_stage_scratch_key *scratch_key,
    const struct pvr_volcanic_stage_desc_template *cand)
 {
    if (cand->valid_gen != cmd_buffer->cache_gen ||
@@ -11930,6 +11988,11 @@ pvr_volcanic_stage_tmpl_matches(
        cand->total_dw != total_sh_dw ||
        cand->used_mask != used_mask ||
        cand->xfb_active ||
+       cand->scratch_addr != scratch_key->scratch_addr ||
+       cand->scratch_stride != scratch_key->scratch_stride ||
+       cand->spill_addr != scratch_key->spill_addr ||
+       cand->spill_stride != scratch_key->spill_stride ||
+       cand->sg_shmem_addr != scratch_key->sg_shmem_addr ||
        (fragment && pipe->graphics.fs_front_face_op_count &&
         cand->front_face_op != front_face_op) ||
        (fragment && meta_count > 0U &&
@@ -11964,7 +12027,8 @@ pvr_volcanic_stage_tmpl_bucket(
    uint32_t fs_meta,
    const float *blend_vals,
    uint32_t total_sh_dw,
-   uint32_t used_mask)
+   uint32_t used_mask,
+   const struct pvr_volcanic_stage_scratch_key *scratch_key)
 {
    uint64_t h = (uint64_t)(uintptr_t)pipe;
    h ^= (uint64_t)total_sh_dw << 1;
@@ -12005,6 +12069,19 @@ pvr_volcanic_stage_tmpl_bucket(
          h ^= bc_words[i];
          h *= UINT64_C(0x94d049bb133111eb);
       }
+   }
+   if (unlikely(scratch_key->scratch_addr || scratch_key->scratch_stride ||
+                scratch_key->spill_addr || scratch_key->spill_stride ||
+                scratch_key->sg_shmem_addr)) {
+      h ^= scratch_key->scratch_addr;
+      h *= UINT64_C(0x9e3779b97f4a7c15);
+      h ^= scratch_key->spill_addr;
+      h *= UINT64_C(0xbf58476d1ce4e5b9);
+      h ^= scratch_key->sg_shmem_addr;
+      h *= UINT64_C(0x94d049bb133111eb);
+      h ^= (uint64_t)scratch_key->scratch_stride |
+           ((uint64_t)scratch_key->spill_stride << 32);
+      h *= UINT64_C(0x9e3779b97f4a7c15);
    }
    h ^= h >> 30;
    h *= UINT64_C(0xbf58476d1ce4e5b9);
@@ -12677,6 +12754,27 @@ pvr_volcanic_build_stage_sh_pds_slow(
    }
 
    if (use_template) {
+      struct pvr_volcanic_stage_scratch_key scratch_key = { 0 };
+      const bool scratch_active =
+         scratch_count >= 3U && scratch_size > 0U &&
+         scratch_start + 3U <= total_sh_dw;
+      const bool spill_active =
+         spill_count >= 3U && spill_size > 0U &&
+         spill_start + 3U <= total_sh_dw;
+      const bool sg_shmem_active =
+         sg_shmem_count >= 2U && sg_shmem_size > 0U &&
+         sg_shmem_start + 2U <= total_sh_dw;
+      if (unlikely(scratch_active || spill_active || sg_shmem_active)) {
+         if (!pvr_volcanic_stage_scratch_key_get(
+                cmd_buffer, fragment, scratch_active, scratch_size,
+                spill_active, spill_size, sg_shmem_active, sg_shmem_size,
+                &scratch_key))
+            goto upload_image;
+         tmpl_bucket = pvr_volcanic_stage_tmpl_bucket(
+            cmd_buffer, pipe, fragment, viewport, front_face_op,
+            meta_count, fs_meta, blend_vals, total_sh_dw, used_mask,
+            &scratch_key);
+      }
       const uint32_t tmpl_base_slot =
          tmpl_bucket * PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS;
       uint32_t tmpl_slot =
@@ -12706,6 +12804,11 @@ pvr_volcanic_build_stage_sh_pds_slow(
       tmpl->front_face_op = front_face_op;
       tmpl->fs_meta = fs_meta;
       tmpl->xfb_active = false;
+      tmpl->scratch_addr = scratch_key.scratch_addr;
+      tmpl->spill_addr = scratch_key.spill_addr;
+      tmpl->sg_shmem_addr = scratch_key.sg_shmem_addr;
+      tmpl->scratch_stride = scratch_key.scratch_stride;
+      tmpl->spill_stride = scratch_key.spill_stride;
       if (fragment && pipe->graphics.fs_fragcoord_vp_count)
          tmpl->viewport = *viewport;
       if (blend_vals)
@@ -12935,10 +13038,22 @@ static bool pvr_volcanic_build_stage_sh_pds(
    const uint32_t meta_count = fragment ? pipe->graphics.fs_meta_count : 0U;
    const uint32_t scratch_size =
       fragment ? pipe->graphics.fs_scratch_size : pipe->graphics.vs_scratch_size;
+   const uint32_t scratch_start =
+      fragment ? pipe->graphics.fs_scratch_start : pipe->graphics.vs_scratch_start;
+   const uint32_t scratch_count =
+      fragment ? pipe->graphics.fs_scratch_count : pipe->graphics.vs_scratch_count;
    const uint32_t spill_size =
       fragment ? pipe->graphics.fs_spill_size : pipe->graphics.vs_spill_size;
+   const uint32_t spill_start =
+      fragment ? pipe->graphics.fs_spill_start : pipe->graphics.vs_spill_start;
+   const uint32_t spill_count =
+      fragment ? pipe->graphics.fs_spill_count : pipe->graphics.vs_spill_count;
    const uint32_t sg_shmem_size =
       fragment ? pipe->graphics.fs_sg_shmem_size : pipe->graphics.vs_sg_shmem_size;
+   const uint32_t sg_shmem_start =
+      fragment ? pipe->graphics.fs_sg_shmem_start : pipe->graphics.vs_sg_shmem_start;
+   const uint32_t sg_shmem_count =
+      fragment ? pipe->graphics.fs_sg_shmem_count : pipe->graphics.vs_sg_shmem_count;
    const pco_range view = fragment ? pipe->graphics.fs_view_index
                                    : pipe->graphics.vs_view_index;
    const pco_gfx_ubo_sh *ubo_sh = fragment ? &pipe->graphics.fs_ubo_sh
@@ -12954,9 +13069,19 @@ static bool pvr_volcanic_build_stage_sh_pds(
       (fragment && meta_count > 0U && meta_start < total_sh_dw)
          ? pvr_volcanic_build_fs_meta(cmd_buffer, pipe)
          : 0U;
-   const bool use_template = !view.count && !scratch_size && !spill_size &&
-                             !sg_shmem_size && !xfb_active &&
+   const bool use_template = !view.count && !xfb_active &&
                              (fragment || !pipe->graphics.vs_gs_out_va_count);
+   const bool scratch_active =
+      scratch_count >= 3U && scratch_size > 0U &&
+      scratch_start + 3U <= total_sh_dw;
+   const bool spill_active =
+      spill_count >= 3U && spill_size > 0U &&
+      spill_start + 3U <= total_sh_dw;
+   const bool sg_shmem_active =
+      sg_shmem_count >= 2U && sg_shmem_size > 0U &&
+      sg_shmem_start + 2U <= total_sh_dw;
+   const bool has_scratch_key =
+      scratch_active || spill_active || sg_shmem_active;
    const uint32_t used_mask = pvr_volcanic_desc_set_used_mask(desc_set_used);
 
    const uint32_t *const_pool = fragment ? pipe->graphics.fs_const_pool
@@ -12985,7 +13110,8 @@ static bool pvr_volcanic_build_stage_sh_pds(
        const_pool_sh_start <= total_sh_dw &&
        const_pool_count <= total_sh_dw - const_pool_sh_start);
    const bool stage_push_only =
-      use_template && !ubo_sh->count && !push_const_start && push_const_count &&
+      use_template && !scratch_size && !spill_size && !sg_shmem_size &&
+      !ubo_sh->count && !push_const_start && push_const_count &&
       push_const_count <= PVR_MAX_PUSH_CONSTANTS_SIZE / sizeof(uint32_t) &&
       push_const_count <= total_sh_dw &&
       total_sh_dw <= ARRAY_SIZE(caches->vs_push.words) &&
@@ -13132,30 +13258,42 @@ push_only_hit:
    struct pvr_volcanic_stage_desc_template *tmpl = NULL;
    uint32_t tmpl_bucket = 0U;
    if (use_template) {
-      struct pvr_volcanic_stage_desc_template *mru = *last_tmpl;
-      if (mru && pvr_volcanic_stage_tmpl_matches(cmd_buffer, pipe, fragment,
-                                                 viewport, front_face_op,
-                                                 meta_count, fs_meta, blend_vals,
-                                                 total_sh_dw, used_mask, mru)) {
-         tmpl = mru;
-      } else {
-         struct pvr_volcanic_stage_desc_template *tmpls =
-            fragment ? caches->fs_desc_tmpl : caches->vs_desc_tmpl;
-         tmpl_bucket = pvr_volcanic_stage_tmpl_bucket(cmd_buffer, pipe, fragment,
-                                                      viewport, front_face_op,
-                                                      meta_count, fs_meta, blend_vals,
-                                                      total_sh_dw, used_mask);
-         for (uint32_t w = 0U; w < PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS; w++) {
-            struct pvr_volcanic_stage_desc_template *cand =
-               &tmpls[tmpl_bucket * PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS + w];
-            if (cand != mru &&
-                pvr_volcanic_stage_tmpl_matches(cmd_buffer, pipe, fragment,
-                                                viewport, front_face_op,
-                                                meta_count, fs_meta, blend_vals,
-                                                total_sh_dw, used_mask, cand)) {
-               tmpl = cand;
-               *last_tmpl = cand;
-               break;
+      struct pvr_volcanic_stage_scratch_key scratch_key = { 0 };
+      const bool scratch_ready =
+         likely(!has_scratch_key) ||
+         pvr_volcanic_stage_scratch_key_get(
+            cmd_buffer, fragment, scratch_active, scratch_size,
+            spill_active, spill_size, sg_shmem_active, sg_shmem_size,
+            &scratch_key);
+      if (scratch_ready) {
+         struct pvr_volcanic_stage_desc_template *mru = *last_tmpl;
+         if (mru && pvr_volcanic_stage_tmpl_matches(cmd_buffer, pipe, fragment,
+                                                    viewport, front_face_op,
+                                                    meta_count, fs_meta, blend_vals,
+                                                    total_sh_dw, used_mask,
+                                                    &scratch_key, mru)) {
+            tmpl = mru;
+         } else {
+            struct pvr_volcanic_stage_desc_template *tmpls =
+               fragment ? caches->fs_desc_tmpl : caches->vs_desc_tmpl;
+            tmpl_bucket = pvr_volcanic_stage_tmpl_bucket(cmd_buffer, pipe, fragment,
+                                                         viewport, front_face_op,
+                                                         meta_count, fs_meta, blend_vals,
+                                                         total_sh_dw, used_mask,
+                                                         &scratch_key);
+            for (uint32_t w = 0U; w < PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS; w++) {
+               struct pvr_volcanic_stage_desc_template *cand =
+                  &tmpls[tmpl_bucket * PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS + w];
+               if (cand != mru &&
+                   pvr_volcanic_stage_tmpl_matches(cmd_buffer, pipe, fragment,
+                                                   viewport, front_face_op,
+                                                   meta_count, fs_meta, blend_vals,
+                                                   total_sh_dw, used_mask,
+                                                   &scratch_key, cand)) {
+                  tmpl = cand;
+                  *last_tmpl = cand;
+                  break;
+               }
             }
          }
       }
