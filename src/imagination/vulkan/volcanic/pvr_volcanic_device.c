@@ -108,6 +108,27 @@ static VkResult pvr_volcanic_init_null_pages(struct pvr_device *device)
 
    memset(device->null_state.zero_bo->bo->map, 0, size);
 
+   const struct pvr_volcanic_tex_image_info null_image_info = {
+      .width = 1U,
+      .height = 1U,
+      .depth = 1U,
+      .texformat = VOLCANIC_TEXSTATE_FORMAT_U8U8U8U8,
+      .textype = VOLCANIC_TEXSTATE_TEXTYPE_2D,
+      .texaddr = device->null_state.zero_bo->vma->dev_addr,
+      .num_mip_levels = 1U,
+      .has_swizzle = true,
+      .swiz = {
+         VOLCANIC_TEXSTATE_SWIZ_SRC_ZERO,
+         VOLCANIC_TEXSTATE_SWIZ_SRC_ZERO,
+         VOLCANIC_TEXSTATE_SWIZ_SRC_ZERO,
+         VOLCANIC_TEXSTATE_SWIZ_SRC_ZERO,
+      },
+   };
+   memset(&device->null_state.null_image, 0,
+          sizeof(device->null_state.null_image));
+   pvr_volcanic_pack_tex_image_words(&null_image_info,
+                                     device->null_state.null_image.words);
+
    result = pvr_bo_alloc(device,
                          device->heaps.general_heap,
                          size,

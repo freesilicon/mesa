@@ -4975,6 +4975,9 @@ static bool pvr_volcanic_upload_static_desc(
        */
       struct pvr_combined_image_sampler_descriptor desc;
       memcpy(&desc, src, sizeof(desc));
+      struct pvr_combined_image_sampler_descriptor tpu_desc = desc;
+      if (!tpu_desc.image.words[1] && cmd_buffer->device->null_state.zero_bo)
+         tpu_desc.image = cmd_buffer->device->null_state.null_image;
       STATIC_ASSERT(offsetof(struct pvr_combined_image_sampler_descriptor,
                              sampler.meta) == 48U);
       const bool gather = words_fit && dst_dw + 12U + smp_meta_dw < total_sh_dw;
@@ -4982,20 +4985,20 @@ static bool pvr_volcanic_upload_static_desc(
       uint32_t img_idx, gather_idx = 0U;
       if (gather && cmd_buffer->caches &&
           pvr_volcanic_combined_cache_lookup(&cmd_buffer->caches->combined_cache,
-                                             cmd_buffer->cache_gen, &desc, &entry)) {
+                                             cmd_buffer->cache_gen, &tpu_desc, &entry)) {
          img_idx = entry->image_idx;
          gather_idx = entry->gather_idx;
       } else {
-         if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, &desc, 48U, 2U,
+         if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, &tpu_desc, 48U, 2U,
                                                    &img_idx) ||
              !pvr_volcanic_upload_gather_sampler(cmd_buffer,
-                                                 (const uint8_t *)&desc.sampler,
+                                                 (const uint8_t *)&tpu_desc.sampler,
                                                  gather, &gather_idx))
             return false;
 
          /* Publish only complete pairs, never a partial SH range. */
          if (entry) {
-            entry->desc = desc;
+            entry->desc = tpu_desc;
             entry->image_idx = img_idx;
             entry->gather_idx = gather_idx;
             entry->valid_gen = cmd_buffer->cache_gen;
@@ -5021,7 +5024,13 @@ static bool pvr_volcanic_upload_static_desc(
    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: {
       uint32_t img_idx = 0U;
       const bool sampled = binding->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-      if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, src, 32U, 0U,
+      const void *tpu_src = src;
+      if (binding->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+          !((const struct pvr_image_descriptor *)src)->words[1] &&
+          cmd_buffer->device->null_state.zero_bo) {
+         tpu_src = &cmd_buffer->device->null_state.null_image;
+      }
+      if (!pvr_volcanic_upload_tex_state_cached(cmd_buffer, tpu_src, 32U, 0U,
                                                 &img_idx))
          return false;
       if (words_fit && dst_dw + 8U <= total_sh_dw) {

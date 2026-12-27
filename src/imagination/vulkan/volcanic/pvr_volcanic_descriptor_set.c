@@ -668,10 +668,15 @@ static void pvr_volcanic_write_image(
    if (tex_dst && binding->tex_state_stride >= sizeof(state)) {
       if (is_mutable)
          memset(tex_dst, 0, binding->tex_state_stride);
-      if (iview)
+      if (iview) {
          memcpy(tex_dst, &state, sizeof(state));
-      else if (!is_mutable)
+      } else if ((desc_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                  desc_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) &&
+                 device && device->null_state.zero_bo) {
+         memcpy(tex_dst, &device->null_state.null_image, sizeof(state));
+      } else if (!is_mutable) {
          memset(tex_dst, 0, sizeof(state));
+      }
    }
 
    if (is_mutable)
@@ -767,6 +772,8 @@ static void pvr_volcanic_write_combined(
          memset(tex_dst, 0, binding->tex_state_stride);
       if (iview)
          memcpy(tex_dst, &state, img_sz);
+      else if (device && device->null_state.zero_bo)
+         memcpy(tex_dst, &device->null_state.null_image, img_sz);
       else if (!is_mutable)
          memset(tex_dst, 0, img_sz);
    }

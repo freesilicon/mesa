@@ -454,6 +454,8 @@ typedef struct _pco_data {
       bool olchk_was_emitted; /**< Output: whether CTRL.OLCHK was emitted. */
       bool merge_cross_block_loads; /**< Allow cross-block load merges on compute. */
       bool has_cross_block_loads; /**< Output: local_only skipped a cross-block merge. */
+      bool disable_sample_schedule; /**< Skip Volcanic sample batching on VS. */
+      bool sample_schedule_applied; /**< Output: sample batching reordered IR. */
    } volcanic;
 } pco_data;
 
@@ -498,6 +500,17 @@ pco_volcanic_accept_cross_block_load_merge(const pco_data *baseline,
        pco_volcanic_compute_occ_bucket(base_total))
       return false;
    return true;
+}
+
+static inline bool
+pco_volcanic_accept_vs_sample_schedule(const pco_data *unbatched,
+                                       const pco_data *batched)
+{
+   if (!unbatched || !batched)
+      return false;
+   if (batched->common.spilled_temps != 0U)
+      return false;
+   return pco_volcanic_accept_cross_block_load_merge(unbatched, batched);
 }
 
 static inline bool pco_volcanic_address_ivs_preserve_schedule(const pco_data *candidate,
