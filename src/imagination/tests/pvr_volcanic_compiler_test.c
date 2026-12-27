@@ -6776,7 +6776,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
          }
          off_w += len;
       }
-      assert(saw_idf && saw_membarrier3 && saw_wgbarrier);
+      assert(!saw_idf && saw_membarrier3 && saw_wgbarrier);
       ralloc_free(b.shader);
    }
 
@@ -11275,6 +11275,154 @@ static void test_volcanic_workgroup_image_barriers(pco_ctx *ctx)
    test_check(ok, "workgroup image barrier sequences");
 }
 
+static void test_volcanic_membarrier_dedup(pco_ctx *ctx)
+{
+   enum membarrier_dedup_case {
+      MB_DEDUP_IDF_MUTEX,
+      MB_DEDUP_IDF_ALU_MUTEX,
+      MB_DEDUP_IDF_TEXINVAL_MUTEX,
+      MB_DEDUP_TEXINVAL_ONLY_MUTEX,
+      MB_DEDUP_IDF_STORE_MUTEX,
+      MB_DEDUP_IDF_ATOMIC_MUTEX,
+      MB_DEDUP_IDF_BLOCK_MUTEX,
+      MB_DEDUP_SH_IDF_MUTEX,
+      MB_DEDUP_MB3_SH_IDF_MUTEX,
+   };
+   static const struct {
+      enum membarrier_dedup_case kind;
+      const char *name;
+      unsigned expect_mb3;
+      unsigned expect_mb2;
+      unsigned expect_idf;
+      unsigned expect_nop_fw1;
+      unsigned expect_wgb_fw;
+   } cases[] = {
+      /* IDF(null, false) + MUTEX(BARRIER): 1 MEMBARRIER3, NOP(fw=1) fused into WGBARRIER(fw=1). */
+      { MB_DEDUP_IDF_MUTEX, "idf_mutex", 1U, 0U, 0U, 0U, 1U },
+      /* Pure ALU between IDF(null, false) and MUTEX(BARRIER): still 1 MEMBARRIER3.
+       * WGBARRIER waits on W0 produced by the intervening iadd32.
+       */
+      { MB_DEDUP_IDF_ALU_MUTEX, "idf_alu_mutex", 1U, 0U, 0U, 1U, 1U },
+      /* MEMBARRIER3 followed by MEMBARRIER2 (no stores) then MUTEX(BARRIER): 1 MB3 + 1 MB2. */
+      { MB_DEDUP_IDF_TEXINVAL_MUTEX, "idf_texinval_mutex", 1U, 1U, 0U, 2U, 0U },
+      /* MEMBARRIER2 alone does NOT drain stores: MUTEX(BARRIER) must emit MEMBARRIER3. */
+      { MB_DEDUP_TEXINVAL_ONLY_MUTEX, "texinval_only_mutex", 1U, 1U, 0U, 1U, 1U },
+      /* Intervening DMA store forces a fresh MEMBARRIER3 before MUTEX(BARRIER).
+       * The extra NOP(fw=1) drains the DMA.ST W0 before the D0 MEMBARRIER3.
+       */
+      { MB_DEDUP_IDF_STORE_MUTEX, "idf_store_mutex", 2U, 0U, 0U, 2U, 1U },
+      /* Intervening atomic forces a fresh MEMBARRIER3 before MUTEX(BARRIER). */
+      { MB_DEDUP_IDF_ATOMIC_MUTEX, "idf_atomic_mutex", 2U, 0U, 0U, 1U, 1U },
+      /* Basic-block boundary forces a fresh MEMBARRIER3 before MUTEX(BARRIER). */
+      { MB_DEDUP_IDF_BLOCK_MUTEX, "idf_block_mutex", 2U, 0U, 0U, 1U, 1U },
+      /* Non-null shmem IDF immediately before CSF5 WGBARRIER is subsumed by MEMBARRIER3. */
+      { MB_DEDUP_SH_IDF_MUTEX, "sh_idf_mutex", 1U, 0U, 0U, 0U, 1U },
+      /* MEMBARRIER3 + non-null shmem IDF + CSF5 WGBARRIER: 1 MB3, 0 DMA.IDF. */
+      { MB_DEDUP_MB3_SH_IDF_MUTEX, "mb3_sh_idf_mutex", 1U, 0U, 0U, 1U, 0U },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      pco_builder b = volcanic_schedule_test_builder(ctx, cases[i].name);
+      pco_shader *shader = b.func->parent_shader;
+      shader->data.cs.workgroup_size[0] = 256;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref sh = pco_ref_hwreg_vec(8, PCO_REG_CLASS_SHARED, 2);
+
+      if (cases[i].kind != MB_DEDUP_TEXINVAL_ONLY_MUTEX &&
+          cases[i].kind != MB_DEDUP_SH_IDF_MUTEX)
+         pco_idf(&b, pco_ref_drc(PCO_DRC_0), pco_ref_null(), .tex_inval = false);
+
+      switch (cases[i].kind) {
+      case MB_DEDUP_IDF_MUTEX:
+         break;
+      case MB_DEDUP_IDF_ALU_MUTEX:
+         pco_iadd32(&b, r0, r1, r2, pco_ref_null());
+         break;
+      case MB_DEDUP_IDF_TEXINVAL_MUTEX:
+      case MB_DEDUP_TEXINVAL_ONLY_MUTEX:
+         pco_idf(&b, pco_ref_drc(PCO_DRC_0), pco_ref_null(), .tex_inval = true);
+         break;
+      case MB_DEDUP_IDF_STORE_MUTEX:
+         pco_st32_buffer(&b, r0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1U), sh, r1);
+         break;
+      case MB_DEDUP_IDF_ATOMIC_MUTEX:
+         pco_atomic(&b, r0, pco_ref_drc(PCO_DRC_0),
+                    pco_ref_hwreg_vec(4, PCO_REG_CLASS_TEMP, 3),
+                    .atom_op = PCO_ATOM_OP_ADD);
+         break;
+      case MB_DEDUP_IDF_BLOCK_MUTEX: {
+         pco_block *blk2 = pco_block_create(b.func);
+         blk2->cf_node.parent = &b.func->cf_node;
+         list_addtail(&blk2->cf_node.link, &b.func->body);
+         b.cursor = pco_cursor_after_block(blk2);
+         break;
+      }
+      case MB_DEDUP_SH_IDF_MUTEX:
+      case MB_DEDUP_MB3_SH_IDF_MUTEX:
+         pco_idf(&b, pco_ref_drc(PCO_DRC_0), sh);
+         break;
+      }
+
+      pco_mutex(&b, pco_ref_imm8(PCO_MUTEX_ID_BARRIER),
+                .mutex_op = PCO_MUTEX_OP_RELEASE_WAKEUP);
+      pco_end(shader);
+
+      pco_encode_ir(ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "membarrier_dedup encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(shader);
+      unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+      unsigned mb3 = 0U, mb2 = 0U, idf = 0U, nop_fw1 = 0U, wgb = 0U, wgb_fw = 0U;
+      for (unsigned off = 0, len; off < count; off += len) {
+         len = pco_volcanic_packet_len(words + off, count - off);
+         test_check(len != 0U && off + len <= count, "membarrier_dedup len valid");
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+         if (fam == PCO_VOLCANIC_FAM_DMA) {
+            struct pco_volcanic_dma dma;
+            test_check(pco_volcanic_decode_dma(words + off, len, &dma, NULL),
+                       "membarrier_dedup DMA decode OK");
+            if (dma.op == PCO_VOLCANIC_DMA_MEMBARRIER3)
+               mb3++;
+            else if (dma.op == PCO_VOLCANIC_DMA_MEMBARRIER2)
+               mb2++;
+            else if (dma.op == PCO_VOLCANIC_DMA_IDF)
+               idf++;
+         } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl ctrl;
+            test_check(pco_volcanic_decode_ctrl(words + off, len, &ctrl, NULL),
+                       "membarrier_dedup CTRL decode OK");
+            if (ctrl.op == PCO_VOLCANIC_CTRL_NOP && (ctrl.fence_wait & 1U))
+               nop_fw1++;
+            if (ctrl.op == PCO_VOLCANIC_CTRL_WGBARRIER) {
+               wgb++;
+               wgb_fw = ctrl.fence_wait;
+            }
+         }
+      }
+
+      if (mb3 != cases[i].expect_mb3 || mb2 != cases[i].expect_mb2 ||
+          idf != cases[i].expect_idf || nop_fw1 != cases[i].expect_nop_fw1 ||
+          wgb != 1U || wgb_fw != cases[i].expect_wgb_fw) {
+         fprintf(stderr,
+                 "membarrier_dedup %s: mb3=%u(exp %u) mb2=%u(exp %u) "
+                 "idf=%u(exp %u) nop_fw1=%u(exp %u) wgb=%u wgb_fw=%u(exp %u)\n",
+                 cases[i].name, mb3, cases[i].expect_mb3, mb2, cases[i].expect_mb2,
+                 idf, cases[i].expect_idf, nop_fw1, cases[i].expect_nop_fw1, wgb,
+                 wgb_fw, cases[i].expect_wgb_fw);
+      }
+      test_check(mb3 == cases[i].expect_mb3, "membarrier_dedup mb3 count");
+      test_check(mb2 == cases[i].expect_mb2, "membarrier_dedup mb2 count");
+      test_check(idf == cases[i].expect_idf, "membarrier_dedup idf count");
+      test_check(nop_fw1 == cases[i].expect_nop_fw1, "membarrier_dedup nop fw1 count");
+      test_check(wgb == 1U && wgb_fw == cases[i].expect_wgb_fw,
+                 "membarrier_dedup wgbarrier fw");
+      ralloc_free(shader->nir);
+   }
+}
+
 static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
                                                     const struct pvr_device_runtime_info *rt_info)
 {
@@ -11292,6 +11440,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
    test_volcanic_smp_local_mem(csf4_ctx, volcanic_ctx);
    test_volcanic_device_barriers(csf4_ctx);
    test_volcanic_device_barriers(volcanic_ctx);
+   test_volcanic_membarrier_dedup(volcanic_ctx);
    test_volcanic_image_load_cache_bypass(csf4_ctx);
    test_volcanic_image_load_cache_bypass(volcanic_ctx);
    test_volcanic_workgroup_image_barriers(csf4_ctx);
