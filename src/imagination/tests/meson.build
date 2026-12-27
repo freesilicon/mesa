@@ -451,6 +451,13 @@ if with_imagination_vk and with_tools.contains('drm-shim')
   )
   test('pvr_drm_bo_reimport', pvr_drm_bo_reimport_test, suite : ['imagination'])
 
+  pvr_volcanic_drm_shim_c_args = [
+    imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC',
+  ]
+  if get_option('freepvr-diag-telemetry')
+    pvr_volcanic_drm_shim_c_args += ['-DPVR_VOLCANIC_DIAG_TELEMETRY']
+  endif
+
   pvr_volcanic_drm_shim_test = executable(
     'pvr_volcanic_drm_shim_test',
     files('pvr_volcanic_drm_shim_test.c'),
@@ -467,7 +474,7 @@ if with_imagination_vk and with_tools.contains('drm-shim')
       dep_dl, dep_valgrind, idep_mesautilformat,
       idep_vulkan_runtime_headers, idep_vulkan_util_headers,
     ],
-    c_args : [imagination_c_args, no_override_init_args, '-DPVR_BUILD_ARCH_VOLCANIC'],
+    c_args : pvr_volcanic_drm_shim_c_args,
   )
 
   test(

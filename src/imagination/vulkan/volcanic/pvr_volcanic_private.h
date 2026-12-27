@@ -1909,7 +1909,10 @@ struct pvr_volcanic_vs_push_upload {
    uint32_t valid_gen;
    uint32_t push_gen;
    uint32_t push_dw, total_dw;
-   uint32_t words[PVR_MAX_PUSH_CONSTANTS_SIZE / sizeof(uint32_t)];
+   const struct pvr_volcanic_pipeline *pipe;
+   uint32_t const_pool_sh_start;
+   uint32_t const_pool_count;
+   uint32_t words[PVR_VOLCANIC_MAX_STAGE_SHAREDS];
    uint32_t code_offset, data_offset;
 };
 
