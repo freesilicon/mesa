@@ -2862,7 +2862,11 @@ struct vemit_ctx {
    uint8_t next_scratch_slot;  /* sl0..sl3 for LIMM / uniform staging (DXT-48-1536 has 4 SLOT regs) */
    uint8_t slot_alloc_cursor;  /* Rotating graphics SLOT allocator cursor across a block. */
    uint8_t scratch_slot_mask; /* Slots claimed by the current PCO instruction. */
-   struct { bool valid; uint32_t val; } slot_const[4];
+   uint8_t slot_clobber_mask; /* Bitmask of SLOT[0..3] written by emitted ops. */
+   struct vslot_const_entry {
+      bool valid;
+      uint32_t val;
+   } slot_const[4];
    bool direct_limm, sc_f16, limm_drain_wf1;
    /* The last sampler index that was copied to a slot, if both are unchanged. */
    struct pco_volcanic_reg smp_slot;
@@ -2945,6 +2949,20 @@ struct vemit_ctx {
 static inline uint32_t vemit_cur_dword(const struct vemit_ctx *vc)
 {
    return util_dynarray_num_elements(&vc->dwords, uint32_t);
+}
+
+static inline void vemit_mark_slot_clobber(struct vemit_ctx *vc,
+                                           unsigned base,
+                                           unsigned count)
+{
+   if (base >= ARRAY_SIZE(vc->slot_const))
+      return;
+   const unsigned n = MIN2(count, (unsigned)ARRAY_SIZE(vc->slot_const) - base);
+   for (unsigned k = 0U; k < n; ++k) {
+      const unsigned idx = base + k;
+      vc->slot_const[idx].valid = false;
+      vc->slot_clobber_mask |= (uint8_t)(1U << idx);
+   }
 }
 
 static inline void vemit_invalidate_smp_slot(struct vemit_ctx *vc)
@@ -3332,11 +3350,7 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
             vemit_invalidate_smp_slot(vc);
       }
       if (dst->reg.bank == PCO_VOLCANIC_BANK_SLOT) {
-         for (unsigned k = 0; k < dst->count; ++k) {
-            unsigned idx = dst->reg.index + k;
-            if (idx < ARRAY_SIZE(vc->slot_const))
-               vc->slot_const[idx].valid = false;
-         }
+         vemit_mark_slot_clobber(vc, dst->reg.index, dst->count);
       } else if (dst->reg.bank == PCO_VOLCANIC_BANK_INTERNAL) {
          for (unsigned k = 0; k < dst->count; ++k) {
             unsigned idx = dst->reg.index + k;
@@ -3502,6 +3516,7 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
                                       : c.op != PCO_VOLCANIC_CTRL_NOP)
       vemit_invalidate_smp_slot(vc);
    if (c.op == PCO_VOLCANIC_CTRL_LIMM) {
+      vemit_mark_slot_clobber(vc, c.dst, 1U);
       if (c.dst < ARRAY_SIZE(vc->slot_const)) {
          vc->slot_const[c.dst].valid = (c.bcc == 1);
          vc->slot_const[c.dst].val = c.imm;
@@ -7423,6 +7438,15 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
    if (!vemit_dma(vc, ld))
       return false;
 
+   /* Preserve non-clobbered slot_const entries across the closed internal
+    * CNDST -> CTRL.BR -> per-dword fallback -> CNDEND diamond. Do not restore
+    * fences, p0_valid, or any other block cache.
+    */
+   struct vslot_const_entry saved_slot_const[ARRAY_SIZE(vc->slot_const)];
+   memcpy(saved_slot_const, vc->slot_const, sizeof(saved_slot_const));
+   const uint8_t saved_slot_clobber_mask = vc->slot_clobber_mask;
+   vc->slot_clobber_mask = 0U;
+
    /* Skip the rest unless a lane is left. */
    if (!vemit_cond(vc, (struct pco_volcanic_cond){
           .op = PCO_VOLCANIC_COND_CNDST,
@@ -7562,12 +7586,20 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
    memcpy((uint32_t *)vc->dwords.data + br_dword, w, 2U * sizeof(*w));
    vc->wf_tail.fence = 0;
    vc->wf_chain_start = UINT32_MAX;
-   return vemit_cond(vc, (struct pco_volcanic_cond){
-      .op = PCO_VOLCANIC_COND_CNDEND,
-      .cc = PCO_VOLCANIC_CC_ALWAYS,
-      .sf = 4,
-      .p0 = 1,
-   });
+   if (!vemit_cond(vc, (struct pco_volcanic_cond){
+          .op = PCO_VOLCANIC_COND_CNDEND,
+          .cc = PCO_VOLCANIC_CC_ALWAYS,
+          .sf = 4,
+          .p0 = 1,
+       }))
+      return false;
+   const uint8_t diamond_clobber = vc->slot_clobber_mask;
+   for (unsigned s = 0U; s < ARRAY_SIZE(vc->slot_const); ++s) {
+      if (saved_slot_const[s].valid && !(diamond_clobber & (1U << s)))
+         vc->slot_const[s] = saved_slot_const[s];
+   }
+   vc->slot_clobber_mask = saved_slot_clobber_mask | diamond_clobber;
+   return true;
 }
 
 static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
@@ -7629,11 +7661,7 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
                vc->int_sh[idx].valid = false;
          }
       } else if (reg.bank == PCO_VOLCANIC_BANK_SLOT) {
-         for (unsigned k = 0U; k < count; ++k) {
-            unsigned idx = reg.index + k;
-            if (idx < ARRAY_SIZE(vc->slot_const))
-               vc->slot_const[idx].valid = false;
-         }
+         vemit_mark_slot_clobber(vc, reg.index, count);
       }
    }
 

@@ -21061,6 +21061,7 @@ static void test_volcanic_desched_d0_prepare(pco_ctx *ctx);
 static void test_volcanic_mov_d0_d1_rename(pco_ctx *ctx);
 static void test_volcanic_loop_break_pred(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
+static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
@@ -21252,6 +21253,7 @@ int main(void)
    test_volcanic_mov_d0_d1_rename(volcanic_ctx);
    test_volcanic_loop_break_pred(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
+   test_volcanic_ld_block_slot_const(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
    test_volcanic_psb_wr_validator(volcanic_ctx);
@@ -31743,4 +31745,291 @@ test_volcanic_bcsel_p0_cache(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_bcsel_p0_cache (4ch, self-clobber, BCMP/SCMP/TAP, cc mismatch, block boundary)\n");
+}
+
+static unsigned
+count_volcanic_limm_imm(pco_shader *shader, uint32_t imm)
+{
+   const uint32_t *words = pco_shader_binary_data(shader);
+   const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+   unsigned hits = 0U;
+   for (unsigned pos = 0U, len; pos < count; pos += len) {
+      struct pco_volcanic_ctrl ctrl;
+      len = pco_volcanic_packet_len(words + pos, count - pos);
+      assert(len);
+      if (pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL) &&
+          ctrl.op == PCO_VOLCANIC_CTRL_LIMM && ctrl.imm == imm)
+         hits++;
+   }
+   return hits;
+}
+
+static void
+test_volcanic_ld_block_slot_const(pco_ctx *volcanic_ctx)
+{
+   const uint32_t k0 = 0x28U;
+   const uint32_t k1 = 0xfffffffcU;
+   const uint32_t k2 = 0xfffffff0U;
+   const uint32_t k3 = 0x34U;
+   const uint32_t k_all[4] = { k0, k1, k2, k3 };
+
+   /* 1) Back-to-back LD_BLOCK sharing non-SC constants (0x28 / 0xfffffffc)
+    * emits 1 CTRL.LIMM per constant instead of 2+.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+         "ld_block_slot_const_reuse");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 20U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref off = pco_ref_hwreg(10U, PCO_REG_CLASS_TEMP);
+      pco_ref lim = pco_ref_hwreg(11U, PCO_REG_CLASS_TEMP);
+      pco_ref blim = pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP);
+      pco_ref dst0 = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 4U);
+      pco_ref dst1 = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 4U);
+      pco_ref t0 = pco_ref_hwreg(13U, PCO_REG_CLASS_TEMP);
+      pco_ref t1 = pco_ref_hwreg(14U, PCO_REG_CLASS_TEMP);
+      pco_ref t2 = pco_ref_hwreg(15U, PCO_REG_CLASS_TEMP);
+      pco_ref t3 = pco_ref_hwreg(16U, PCO_REG_CLASS_TEMP);
+
+      pco_iadd32(&b, t0, off, pco_ref_imm32(k0), pco_ref_null());
+      pco_iadd32(&b, t1, off, pco_ref_imm32(k1), pco_ref_null());
+      pco_ld_block(&b, dst0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_iadd32(&b, t2, off, pco_ref_imm32(k0), pco_ref_null());
+      pco_ld_block(&b, dst1, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_iadd32(&b, t3, off, pco_ref_imm32(k1), pco_ref_null());
+      pco_uvsw_write_emit_endtask(&b, t3, pco_ref_imm8(0U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "ld_block_slot_const reuse encode OK");
+      test_check(count_volcanic_limm_imm(s, k0) == 1U,
+                 "ld_block_slot_const preserves 0x28 across LD_BLOCK");
+      test_check(count_volcanic_limm_imm(s, k1) == 1U,
+                 "ld_block_slot_const preserves 0xfffffffc across LD_BLOCK");
+      test_check(count_volcanic_limm_imm(s, 0xcU) == 0U,
+                 "ld_block_slot_const fast-shifted fallback emits no 0xc LIMM");
+      ralloc_free(nir.shader);
+   }
+
+   /* 2) Back-to-back LD_BOUNDED sharing non-SC constants emits 1 CTRL.LIMM. */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+         "ld_bounded_slot_const_reuse");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 20U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref off = pco_ref_hwreg(10U, PCO_REG_CLASS_TEMP);
+      pco_ref lim = pco_ref_hwreg(11U, PCO_REG_CLASS_TEMP);
+      pco_ref dst0 = pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP);
+      pco_ref dst1 = pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP);
+      pco_ref t0 = pco_ref_hwreg(13U, PCO_REG_CLASS_TEMP);
+      pco_ref t1 = pco_ref_hwreg(14U, PCO_REG_CLASS_TEMP);
+      pco_ref t2 = pco_ref_hwreg(15U, PCO_REG_CLASS_TEMP);
+      pco_ref t3 = pco_ref_hwreg(16U, PCO_REG_CLASS_TEMP);
+
+      pco_iadd32(&b, t0, off, pco_ref_imm32(k0), pco_ref_null());
+      pco_iadd32(&b, t1, off, pco_ref_imm32(k1), pco_ref_null());
+      pco_ld_bounded(&b, dst0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1U),
+                     sh_addr, off, off, lim,
+                     .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_iadd32(&b, t2, off, pco_ref_imm32(k0), pco_ref_null());
+      pco_ld_bounded(&b, dst1, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1U),
+                     sh_addr, off, off, lim,
+                     .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_iadd32(&b, t3, off, pco_ref_imm32(k1), pco_ref_null());
+      pco_uvsw_write_emit_endtask(&b, t3, pco_ref_imm8(0U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "ld_bounded_slot_const reuse encode OK");
+      test_check(count_volcanic_limm_imm(s, k0) == 1U,
+                 "ld_bounded_slot_const preserves 0x28 across LD_BOUNDED");
+      test_check(count_volcanic_limm_imm(s, k1) == 1U,
+                 "ld_bounded_slot_const preserves 0xfffffffc across LD_BOUNDED");
+      ralloc_free(nir.shader);
+   }
+
+   /* 3) If the cold fallback writes SLOT[k] (offset == dst + 3 forces
+    * skip_first_add == false and LIMM 0xc into SLOT[k]), slot_const[k] MUST
+    * stay invalidated after CNDEND and re-emit CTRL.LIMM while non-clobbered
+    * slots stay cached.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+         "ld_block_slot_const_clobber");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 24U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref dst = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 4U);
+      /* offset == dst[3] (start) forces skip_first_add == false -> LIMM 0xc. */
+      pco_ref off = pco_ref_hwreg(3U, PCO_REG_CLASS_TEMP);
+      pco_ref lim = pco_ref_hwreg(11U, PCO_REG_CLASS_TEMP);
+      pco_ref blim = pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP);
+      pco_ref src = pco_ref_hwreg(13U, PCO_REG_CLASS_TEMP);
+      for (unsigned i = 0U; i < 4U; i++)
+         pco_iadd32(&b, pco_ref_hwreg(14U + i, PCO_REG_CLASS_TEMP),
+                    src, pco_ref_imm32(k_all[i]), pco_ref_null());
+      pco_ld_block(&b, dst, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      /* Probe the 3 untouched constants (k1..k3) before k0 so reloading k0
+       * (clobbered by LIMM 0xc) cannot evict an untouched slot via cursor rotation.
+       */
+      for (unsigned i = 1U; i < 4U; i++)
+         pco_iadd32(&b, pco_ref_hwreg(18U + i, PCO_REG_CLASS_TEMP),
+                    src, pco_ref_imm32(k_all[i]), pco_ref_null());
+      pco_iadd32(&b, pco_ref_hwreg(18U, PCO_REG_CLASS_TEMP),
+                 src, pco_ref_imm32(k_all[0]), pco_ref_null());
+      pco_uvsw_write_emit_endtask(&b, pco_ref_hwreg(18U, PCO_REG_CLASS_TEMP),
+                                  pco_ref_imm8(0U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "ld_block_slot_const clobber encode OK");
+      const uint32_t *words = pco_shader_binary_data(s);
+      const unsigned count = pco_shader_binary_size(s) / sizeof(*words);
+      int slot_of_const[4] = { -1, -1, -1, -1 };
+      int clobber_slot = -1;
+      bool in_diamond = false;
+      for (unsigned pos = 0U, len; pos < count; pos += len) {
+         struct pco_volcanic_cond cond;
+         struct pco_volcanic_ctrl ctrl;
+         len = pco_volcanic_packet_len(words + pos, count - pos);
+         assert(len);
+         if (pco_volcanic_decode_cond(words + pos, len, &cond, NULL)) {
+            if (cond.op == PCO_VOLCANIC_COND_CNDST && cond.cc2 == 3)
+               in_diamond = true;
+            else if (cond.op == PCO_VOLCANIC_COND_CNDEND)
+               in_diamond = false;
+         } else if (pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL) &&
+                    ctrl.op == PCO_VOLCANIC_CTRL_LIMM) {
+            if (in_diamond) {
+               assert(ctrl.imm == 0xcU);
+               clobber_slot = (int)ctrl.dst;
+            } else if (clobber_slot < 0) {
+               for (unsigned i = 0U; i < 4U; i++) {
+                  if (ctrl.imm == k_all[i])
+                     slot_of_const[i] = (int)ctrl.dst;
+               }
+            }
+         }
+      }
+      test_check(clobber_slot >= 0 && slot_of_const[0] == clobber_slot,
+                 "ld_block_slot_const fallback actually clobbered k0 slot");
+      unsigned clobbered_reloads = 0U;
+      unsigned preserved_count = 0U;
+      for (unsigned i = 0U; i < 4U; i++) {
+         const unsigned n = count_volcanic_limm_imm(s, k_all[i]);
+         if (slot_of_const[i] == clobber_slot) {
+            test_check(n == 2U,
+                       "ld_block_slot_const clobbered slot re-emits CTRL.LIMM");
+            clobbered_reloads++;
+         } else {
+            test_check(n == 1U,
+                       "ld_block_slot_const untouched slot stays cached");
+            preserved_count++;
+         }
+      }
+      test_check(clobbered_reloads == 1U && preserved_count == 3U,
+                 "ld_block_slot_const invalidates only clobbered SLOT[k]");
+      ralloc_free(nir.shader);
+   }
+
+   /* 4) p0_valid MUST remain invalidated after vemit_ld_block(). */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+         "ld_block_p0_invalidated");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 20U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref dst = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 4U);
+      pco_ref off = pco_ref_hwreg(10U, PCO_REG_CLASS_TEMP);
+      pco_ref lim = pco_ref_hwreg(11U, PCO_REG_CLASS_TEMP);
+      pco_ref blim = pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP);
+      pco_ref s0 = pco_ref_hwreg(13U, PCO_REG_CLASS_TEMP);
+      pco_ref s1 = pco_ref_hwreg(14U, PCO_REG_CLASS_TEMP);
+      pco_ref s2 = pco_ref_hwreg(15U, PCO_REG_CLASS_TEMP);
+      pco_ref d0 = pco_ref_hwreg(16U, PCO_REG_CLASS_TEMP);
+      pco_ref d1 = pco_ref_hwreg(17U, PCO_REG_CLASS_TEMP);
+
+      pco_bcsel(&b, d0, s0, s1, s2, .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_ld_block(&b, dst, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_bcsel(&b, d1, s0, s1, s2, .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_uvsw_write_emit_endtask(&b, d1, pco_ref_imm8(0U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "ld_block_p0_invalidated encode OK");
+      const uint32_t *words = pco_shader_binary_data(s);
+      const unsigned count = pco_shader_binary_size(s) / sizeof(*words);
+      unsigned post_cndend_cmps = 0U, post_cndend_sels = 0U;
+      bool after_cndend = false;
+      for (unsigned pos = 0U, len; pos < count; pos += len) {
+         struct pco_volcanic_cond cond;
+         struct pco_volcanic_int alu;
+         struct pco_volcanic_fop fop;
+         len = pco_volcanic_packet_len(words + pos, count - pos);
+         assert(len);
+         if (pco_volcanic_decode_cond(words + pos, len, &cond, NULL) &&
+             cond.op == PCO_VOLCANIC_COND_CNDEND) {
+            after_cndend = true;
+         } else if (after_cndend &&
+                    pco_volcanic_decode_int(words + pos, len, &alu, NULL) &&
+                    alu.pred_out_en) {
+            post_cndend_cmps++;
+         } else if (after_cndend &&
+                    pco_volcanic_decode_fop(words + pos, len, &fop, NULL) &&
+                    fop.op == PCO_VOLCANIC_FOP_FMOVC_PRED) {
+            post_cndend_sels++;
+         }
+      }
+      test_check(post_cndend_cmps == 1U && post_cndend_sels == 1U,
+                 "ld_block_slot_const leaves p0_valid invalidated after CNDEND");
+      ralloc_free(nir.shader);
+   }
+
+   printf("PASS: volcanic_ld_block_slot_const (LD_BLOCK/LD_BOUNDED reuse, fallback SLOT[k] clobber, p0_valid invalidated)\n");
 }
