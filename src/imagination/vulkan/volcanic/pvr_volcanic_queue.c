@@ -8186,15 +8186,22 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                da_join_reasons |= PVR_DA_BLK_TIMESTAMP;
          }
          uint8_t wait_lanes = ordered ? PVR_VOLCANIC_LANE_ALL : sub_cmd->wait_lanes;
-         /* Only the render right after a pre-pass knows what both depend on. It
-          * may be the fragments of a clear or blit, which geom_wait_frag doesn't
-          * tell.
+         /* Only the render right after a pre-pass knows what both depend on.
+          * Join the graphics lane when the render's dependency on prior
+          * graphics reaches geometry/pre-pass stages or is unproven (e.g. a
+          * bare wait_lanes flag). When every dependency adding LANE_GFX was
+          * fragment-only (or compute->gfx) and no draw check hit prior
+          * fragment writes, keep the lanes open so submit_compute_sub_cmd_opts
+          * waits on (geom_wait_sync, compute_sync) and overlaps prior frag.
           */
          if (sub_cmd->is_gs_pre_compute &&
              sub_cmd->link.next != &cmd_buffer->sub_cmds) {
             const struct pvr_volcanic_sub_cmd *render =
                list_entry(sub_cmd->link.next, struct pvr_volcanic_sub_cmd, link);
-            wait_lanes |= render->wait_lanes & PVR_VOLCANIC_LANE_GFX;
+            if ((render->wait_lanes & PVR_VOLCANIC_LANE_GFX) &&
+                (!render->wait_gfx_geom_safe ||
+                 pvr_volcanic_effective_geom_wait_frag(queue, render)))
+               wait_lanes |= PVR_VOLCANIC_LANE_GFX;
          }
          pvr_volcanic_queue_join_lanes_reason(
             device, queue, wait_lanes, da_join_reasons,

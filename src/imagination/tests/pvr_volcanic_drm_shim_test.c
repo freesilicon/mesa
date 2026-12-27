@@ -50477,6 +50477,135 @@ run_tess_gs_geom_hazard_child(void)
       }
    }
 
+   /* 6. Direct GS hw_indirect checks pre-rast hazard (pipes[9] writes SSBO in GS). */
+   {
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdPipelineBarrier2(cb, &all_sync_dep);
+      p_vkCmdBeginRendering(cb, &ri_color);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[0]);
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0U, 1U,
+                                &dset_disjoint, 0U, NULL);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRendering(cb);
+
+      p_vkCmdPipelineBarrier2(cb, &narrow_color_dep);
+
+      p_vkCmdBeginRendering(cb, &ri_color);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[9]);
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0U, 1U,
+                                &dset_disjoint, 0U, NULL);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+      struct pvr_volcanic_sub_cmd *gfx_sub =
+         find_last_gfx_sub_cmd(pvr_volcanic_cmd_buffer_from_handle(cb));
+      assert(gfx_sub && gfx_sub->gs_pre_compute_sub_cmd);
+      assert(gfx_sub->geom_wait_frag && !gfx_sub->geom_wait_frag_defer_to_queue);
+      assert(gfx_sub->gs_pre_compute_sub_cmd->geom_wait_frag &&
+             !gfx_sub->gs_pre_compute_sub_cmd->geom_wait_frag_defer_to_queue);
+   }
+
+   /* 7. Speculative tess overflow=1 replay ordering invariant + CB resubmit. */
+   {
+      const VkDependencyInfo frag_only_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1U,
+         .pMemoryBarriers = &(VkMemoryBarrier2){
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      /* Pass 1: prior fragment work. */
+      p_vkCmdBeginRendering(cb, &ri_color);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[0]);
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0U, 1U,
+                                &dset_disjoint, 0U, NULL);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRendering(cb);
+
+      /* Frag-only barrier -> speculative tess pass (200 instances). */
+      p_vkCmdPipelineBarrier2(cb, &frag_only_dep);
+      p_vkCmdBeginRendering(cb, &ri_color);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[2]);
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_no_img,
+                                0U, 1U, &dset_no_img, 0U, NULL);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+      p_vkCmdDraw(cb, 3U, 200U, 0U, 0U);
+      p_vkCmdEndRendering(cb);
+
+      /* Pass 3: forces resolve_tess_guards_ex() on entry (line 8163). */
+      p_vkCmdBeginRendering(cb, &ri_color);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[0]);
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0U, 1U,
+                                &dset_disjoint, 0U, NULL);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+      struct pvr_volcanic_cmd_buffer *cb_rec =
+         pvr_volcanic_cmd_buffer_from_handle(cb);
+      struct pvr_volcanic_sub_cmd *spec_sub = NULL;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, s, &cb_rec->sub_cmds, link) {
+         if (s->type == PVR_SUB_CMD_TYPE_GRAPHICS && s->spec_tess_hw_ind) {
+            spec_sub = s;
+            break;
+         }
+      }
+      assert(spec_sub && spec_sub->gs_pre_compute_sub_cmd);
+      assert((spec_sub->wait_lanes & PVR_VOLCANIC_LANE_GFX) != 0U);
+      assert(spec_sub->wait_gfx_geom_safe);
+      assert(!spec_sub->geom_wait_frag &&
+             !spec_sub->gs_pre_compute_sub_cmd->geom_wait_frag);
+
+      struct pvr_volcanic_tess_draw_cmd *dcmds[4] = { 0 };
+      uint32_t ndcmds = 0U;
+      util_dynarray_foreach (&spec_sub->gs_pre_compute_sub_cmd->tess_resets,
+                             struct pvr_volcanic_tess_reset,
+                             rop) {
+         if (rop->draw_cmd_map && ndcmds < ARRAY_SIZE(dcmds))
+            dcmds[ndcmds++] = rop->draw_cmd_map;
+      }
+      assert(ndcmds >= 1U && dcmds[0] != NULL);
+
+      /* Resubmit twice: iter 0 with overflow=0 (no replay), iter 1 with
+       * overflow=1 (replay runs strictly before Pass 3 and drains guard list).
+       */
+      for (unsigned iter = 0U; iter < 2U; iter++) {
+         dcmds[0]->overflow = iter;
+         g_gs_pre_wait_spy.compute_calls = 0U;
+         g_gs_pre_wait_spy.null_calls = 0U;
+         g_gs_pre_wait_spy.render_calls = 0U;
+         g_gs_pre_wait_spy.first_render_geom_signal = NULL;
+         assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U, .pCommandBuffers = &cb,
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_gs_pre_wait_spy.compute_calls == 1U);
+         assert(g_gs_pre_wait_spy.last_compute_wait ==
+                g_gs_pre_wait_spy.first_render_geom_signal);
+         assert(g_gs_pre_wait_spy.render_calls == (iter ? 4U : 3U));
+         assert(p_atomic_read(&pvr_queue_from_handle(queue)->volcanic_tess_ovf_guard_count) == 0);
+         assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+      }
+      dcmds[0]->overflow = 0U;
+   }
+
    pvr_dev->ws->ops = g_gs_pre_wait_spy.orig_ops;
    assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
 
