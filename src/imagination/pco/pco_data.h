@@ -456,6 +456,8 @@ typedef struct _pco_data {
       bool has_cross_block_loads; /**< Output: local_only skipped a cross-block merge. */
       bool disable_sample_schedule; /**< Skip Volcanic sample batching on VS. */
       bool sample_schedule_applied; /**< Output: sample batching reordered IR. */
+      bool disable_smp_war_pin; /**< Skip SMP source WAR avoidance in RA. */
+      bool smp_war_pin_applied; /**< Output: RA avoided an SMP source WAR. */
    } volcanic;
 } pco_data;
 
