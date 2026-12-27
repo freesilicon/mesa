@@ -40280,8 +40280,11 @@ struct overlap_wave2_spy_state {
    uint32_t null_calls;
    uint32_t last_null_wait_count;
    struct vk_sync *last_null_waits[2];
+   struct vk_sync *null_waits[4][2];
+   struct vk_sync *null_signals[4];
    struct vk_sync *last_null_signal;
    bool fail_next_null;
+   uint32_t fail_null_on_call;
 };
 
 static struct overlap_wave2_spy_state g_overlap_w2_spy;
@@ -40332,12 +40335,22 @@ spy_overlap_w2_null_job_submit(struct pvr_winsys *ws,
                                struct vk_sync_signal *signal_sync)
 {
    g_overlap_w2_spy.null_calls++;
+   const uint32_t call_idx = g_overlap_w2_spy.null_calls - 1U;
    g_overlap_w2_spy.last_null_wait_count = wait_count;
-   for (uint32_t i = 0U; i < 2U; i++)
-      g_overlap_w2_spy.last_null_waits[i] = (i < wait_count) ? waits[i].sync : NULL;
+   for (uint32_t i = 0U; i < 2U; i++) {
+      struct vk_sync *wsync = (i < wait_count) ? waits[i].sync : NULL;
+      g_overlap_w2_spy.last_null_waits[i] = wsync;
+      if (call_idx < ARRAY_SIZE(g_overlap_w2_spy.null_waits))
+         g_overlap_w2_spy.null_waits[call_idx][i] = wsync;
+   }
    g_overlap_w2_spy.last_null_signal = signal_sync ? signal_sync->sync : NULL;
-   if (g_overlap_w2_spy.fail_next_null) {
+   if (call_idx < ARRAY_SIZE(g_overlap_w2_spy.null_signals))
+      g_overlap_w2_spy.null_signals[call_idx] = g_overlap_w2_spy.last_null_signal;
+   if (g_overlap_w2_spy.fail_next_null ||
+       (g_overlap_w2_spy.fail_null_on_call != 0U &&
+        g_overlap_w2_spy.null_calls == g_overlap_w2_spy.fail_null_on_call)) {
       g_overlap_w2_spy.fail_next_null = false;
+      g_overlap_w2_spy.fail_null_on_call = 0U;
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
    return g_overlap_w2_spy.orig_ops->null_job_submit(ws, waits, wait_count,
@@ -40363,8 +40376,11 @@ overlap_w2_spy_reset_counts(void)
    g_overlap_w2_spy.last_null_wait_count = 0U;
    g_overlap_w2_spy.last_null_waits[0] = NULL;
    g_overlap_w2_spy.last_null_waits[1] = NULL;
+   memset(g_overlap_w2_spy.null_waits, 0, sizeof(g_overlap_w2_spy.null_waits));
+   memset(g_overlap_w2_spy.null_signals, 0, sizeof(g_overlap_w2_spy.null_signals));
    g_overlap_w2_spy.last_null_signal = NULL;
    g_overlap_w2_spy.fail_next_null = false;
+   g_overlap_w2_spy.fail_null_on_call = 0U;
 }
 
 /* An image barrier after a fragment pass must hold back the geometry of the next
@@ -42237,6 +42253,234 @@ static void check_geom_wait_frag_image_reads(const char *bvnc)
          }, VK_NULL_HANDLE) == VK_SUCCESS);
          assert(g_overlap_w2_spy.compute_calls == 1U);
          assert(g_overlap_w2_spy.last_compute_wait == g1_frag);
+
+         /* --- Frag-only external queue waits preserve open lanes --- */
+         {
+            VkSemaphore sem_mixed = VK_NULL_HANDLE;
+            assert(p_vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            }, NULL, &sem_mixed) == VK_SUCCESS);
+
+            VkCommandBuffer cb_comp_to_vs = VK_NULL_HANDLE;
+            assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+               .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+               .commandPool = pool,
+               .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+               .commandBufferCount = 1U,
+            }, &cb_comp_to_vs) == VK_SUCCESS);
+            assert(p_vkBeginCommandBuffer(cb_comp_to_vs, &begin) == VK_SUCCESS);
+            p_vkCmdPipelineBarrier2(cb_comp_to_vs, &(VkDependencyInfo){
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = 1U,
+               .pMemoryBarriers = &(VkMemoryBarrier2){
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                  .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+                  .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                  .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+               },
+            });
+            p_vkCmdBeginRendering(cb_comp_to_vs, &rendering);
+            p_vkCmdBindPipeline(cb_comp_to_vs, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[NONE]);
+            p_vkCmdDraw(cb_comp_to_vs, 3U, 1U, 0U, 0U);
+            p_vkCmdEndRendering(cb_comp_to_vs);
+            assert(p_vkEndCommandBuffer(cb_comp_to_vs) == VK_SUCCESS);
+
+            const VkPipelineStageFlags frag_dst =
+               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            const VkPipelineStageFlags mixed_dst[2] = {
+               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+               VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+            };
+            const VkPipelineStageFlags all_dst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            const VkSemaphore two_sems[2] = { sem_frag, sem_mixed };
+
+            /* (a) Closed-lane frag-only wait preserves geom wait & skips gfx join reason. */
+            assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+               .signalSemaphoreCount = 1U, .pSignalSemaphores = &sem_frag,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            g1_geom = pvr_q->volcanic_geom_wait_sync;
+            g1_frag = pvr_q->volcanic_wait_sync;
+            assert(g1_geom != NULL && g1_frag != NULL &&
+                   pvr_q->volcanic_gfx_sync == NULL &&
+                   pvr_q->volcanic_compute_sync == NULL);
+            const uint32_t saved_gfx_join = pvr_q->da_gfx_join_reasons;
+            overlap_w2_spy_reset_counts();
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .waitSemaphoreCount = 1U, .pWaitSemaphores = &sem_frag,
+               .pWaitDstStageMask = &frag_dst,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(pvr_q->da_gfx_join_reasons == saved_gfx_join);
+            assert(g_overlap_w2_spy.null_calls == 1U &&
+                   g_overlap_w2_spy.last_null_wait_count == 2U &&
+                   g_overlap_w2_spy.null_waits[0][0] == g1_frag);
+            assert(g_overlap_w2_spy.render_calls == 1U);
+            assert(g_overlap_w2_spy.last_geom_wait == g1_geom);
+            assert(g_overlap_w2_spy.last_frag_wait == g_overlap_w2_spy.null_signals[0]);
+            assert(g_overlap_w2_spy.last_frag_wait != g1_frag &&
+                   g_overlap_w2_spy.last_frag_wait != g1_geom);
+
+            /* Closed-lane wait-only frag-only semaphore clears pre_gfx_compute_sync
+             * so a subsequent async compute waits on the merged wait sync.
+             */
+            assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+               .signalSemaphoreCount = 1U, .pSignalSemaphores = &sem_frag,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(render_ctx->pre_gfx_compute_valid);
+            overlap_w2_spy_reset_counts();
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .waitSemaphoreCount = 1U, .pWaitSemaphores = &sem_frag,
+               .pWaitDstStageMask = &frag_dst,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(!render_ctx->pre_gfx_compute_valid);
+            struct vk_sync *closed_merged_w = g_overlap_w2_spy.null_signals[0];
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[5],
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(g_overlap_w2_spy.compute_calls == 1U &&
+                   g_overlap_w2_spy.last_compute_wait == closed_merged_w);
+
+            /* (b) Open async-compute lane + frag-only wait fails closed to LANE_ALL
+             * so neither geometry nor compute drops coverage of async compute.
+             */
+            assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+               .signalSemaphoreCount = 1U, .pSignalSemaphores = &sem_frag,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            g1_geom = pvr_q->volcanic_geom_wait_sync;
+            g1_frag = pvr_q->volcanic_wait_sync;
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[5],
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            struct vk_sync *w_open = pvr_q->volcanic_wait_sync;
+            assert(pvr_q->volcanic_compute_sync != NULL &&
+                   pvr_q->volcanic_gfx_sync == g1_frag &&
+                   pvr_q->volcanic_geom_wait_sync == g1_geom &&
+                   w_open != g1_frag);
+            overlap_w2_spy_reset_counts();
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .waitSemaphoreCount = 1U, .pWaitSemaphores = &sem_frag,
+               .pWaitDstStageMask = &frag_dst,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(g_overlap_w2_spy.null_calls == 1U &&
+                   g_overlap_w2_spy.null_waits[0][0] == w_open);
+            struct vk_sync *new_w = g_overlap_w2_spy.null_signals[0];
+            assert(pvr_q->volcanic_wait_sync == new_w &&
+                   pvr_q->volcanic_gfx_sync == NULL &&
+                   pvr_q->volcanic_compute_sync == NULL &&
+                   pvr_q->volcanic_geom_wait_sync == NULL &&
+                   !pvr_q->volcanic_geom_overlap_allowed &&
+                   !pvr_q->volcanic_wait_sync_is_frag_only &&
+                   render_ctx->pending_frag_writes.unknown);
+            overlap_w2_spy_reset_counts();
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(g_overlap_w2_spy.render_calls == 1U &&
+                   g_overlap_w2_spy.last_geom_wait == new_w &&
+                   g_overlap_w2_spy.last_frag_wait == new_w);
+
+            /* (c) Dependent COMPUTE->VERTEX GFX3 after async compute + frag-only wait waits on new_w. */
+            assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+               .signalSemaphoreCount = 1U, .pSignalSemaphores = &sem_frag,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[5],
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .waitSemaphoreCount = 1U, .pWaitSemaphores = &sem_frag,
+               .pWaitDstStageMask = &frag_dst,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            new_w = pvr_q->volcanic_wait_sync;
+            overlap_w2_spy_reset_counts();
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &cb_comp_to_vs,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(g_overlap_w2_spy.render_calls == 1U &&
+                   g_overlap_w2_spy.last_geom_wait == new_w &&
+                   g_overlap_w2_spy.last_frag_wait == new_w);
+
+            /* (d) Mixed-stage (FRAG + VERTEX) and ALL_COMMANDS waits fail closed to LANE_ALL. */
+            assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+               .signalSemaphoreCount = 2U, .pSignalSemaphores = two_sems,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .waitSemaphoreCount = 2U, .pWaitSemaphores = two_sems,
+               .pWaitDstStageMask = mixed_dst,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(pvr_q->volcanic_gfx_sync == NULL &&
+                   pvr_q->volcanic_compute_sync == NULL &&
+                   pvr_q->volcanic_geom_wait_sync == NULL &&
+                   !pvr_q->volcanic_geom_overlap_allowed &&
+                   render_ctx->pending_frag_writes.unknown);
+
+            assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+               .signalSemaphoreCount = 1U, .pSignalSemaphores = &sem_frag,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .waitSemaphoreCount = 1U, .pWaitSemaphores = &sem_frag,
+               .pWaitDstStageMask = &all_dst,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(pvr_q->volcanic_gfx_sync == NULL &&
+                   pvr_q->volcanic_compute_sync == NULL &&
+                   pvr_q->volcanic_geom_wait_sync == NULL &&
+                   !pvr_q->volcanic_geom_overlap_allowed &&
+                   render_ctx->pending_frag_writes.unknown);
+
+            /* (e) Merge failure on closed-lane frag-only wait fails closed and returns error. */
+            assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 1U, .pCommandBuffers = &w2_cbs[0],
+               .signalSemaphoreCount = 1U, .pSignalSemaphores = &sem_frag,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(pvr_q->volcanic_geom_wait_sync != NULL &&
+                   pvr_q->volcanic_geom_overlap_allowed);
+            overlap_w2_spy_reset_counts();
+            g_overlap_w2_spy.fail_null_on_call = 1U;
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .waitSemaphoreCount = 1U, .pWaitSemaphores = &sem_frag,
+               .pWaitDstStageMask = &frag_dst,
+            }, VK_NULL_HANDLE) != VK_SUCCESS);
+            assert(pvr_q->volcanic_gfx_sync == NULL &&
+                   pvr_q->volcanic_compute_sync == NULL &&
+                   pvr_q->volcanic_geom_wait_sync == NULL &&
+                   !pvr_q->volcanic_geom_overlap_allowed &&
+                   render_ctx->pending_frag_writes.unknown);
+
+            p_vkFreeCommandBuffers(device, pool, 1U, &cb_comp_to_vs);
+            p_vkDestroySemaphore(device, sem_mixed, NULL);
+         }
 
          assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
          pvr_dev->ws->ops = g_overlap_w2_spy.orig_ops;
