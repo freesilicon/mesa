@@ -21058,6 +21058,7 @@ static void test_volcanic_compute_limm_fw_fold(pco_ctx *ctx);
 static void test_volcanic_smp_narrow_components(pco_ctx *ctx);
 static void test_volcanic_desched_d0_prepare(pco_ctx *ctx);
 static void test_volcanic_mov_d0_d1_rename(pco_ctx *ctx);
+static void test_volcanic_loop_break_pred(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
@@ -21246,6 +21247,7 @@ int main(void)
    test_volcanic_smp_narrow_components(volcanic_ctx);
    test_volcanic_desched_d0_prepare(volcanic_ctx);
    test_volcanic_mov_d0_d1_rename(volcanic_ctx);
+   test_volcanic_loop_break_pred(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
    test_volcanic_psb_wr_validator(volcanic_ctx);
@@ -30940,4 +30942,401 @@ test_volcanic_mov_d0_d1_rename(pco_ctx *ctx)
       free(saved_wf_copy);
    }
    printf("PASS: volcanic_mov_d0_d1_rename (mid-chain swap, uvsw_d0_pending/conv_fmt0/psb_wr/compute/wf_stores/cndend negatives)\n");
+}
+
+static void
+test_volcanic_loop_break_pred(pco_ctx *volcanic_ctx)
+{
+   void *mem_ctx = ralloc_context(NULL);
+
+   /* 1. Continue-free loop with single `if (i >= bound) break;`:
+    *    - Predicated CNDSM (p0=0, adj=2, cc2 in {1,3}) without if CNDST/CNDEND.
+    *    - Interlogue omits CNDEND 1; CNDST 1.
+    *    - BR.ALLINST after CNDSM targets epilogue CNDEND 2 directly.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "volcanic_loop_break_pred_nocont");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *bound = nir_load_global_2x32(&b, 1, 32,
+                                            nir_vec2(&b, nir_imm_int(&b, 0x80400), nir_imm_int(&b, 0)),
+                                            .align_mul = 4);
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_variable *idx = nir_local_variable_create(b.impl, glsl_uint_type(), "idx");
+      nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_push_if(&b, nir_uge(&b, i, bound));
+         {
+            nir_jump(&b, nir_jump_break);
+         }
+         nir_pop_if(&b, NULL);
+
+         nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), nir_iadd(&b, i, tid)), 1);
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *dst = nir_vec2(&b, nir_iadd_imm(&b, nir_ishl_imm(&b, tid, 2), 0x80000),
+                              nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, nir_load_var(&b, acc), dst, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_shader *shader = compile_compute_end_to_end(volcanic_ctx, b.shader, &data, mem_ctx);
+      assert(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK);
+      const uint32_t *w = pco_shader_binary_data(shader);
+      const unsigned dw = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, dw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned cndst1 = 0, cndend1 = 0, cndend2 = 0, cndsm_pred = 0;
+      bool br_targets_cndend2 = false;
+      bool prev_was_cndsm = false;
+      for (unsigned off = 0; off < dw;) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
+         unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+         if (fam == PCO_VOLCANIC_FAM_COND) {
+            struct pco_volcanic_cond cv;
+            assert(pco_volcanic_decode_cond(w + off, dw - off, &cv, NULL));
+            if (cv.op == PCO_VOLCANIC_COND_CNDST && !cv.neg0 && cv.p0 == 1U)
+               cndst1++;
+            else if (cv.op == PCO_VOLCANIC_COND_CNDEND && cv.p0 == 1U)
+               cndend1++;
+            else if (cv.op == PCO_VOLCANIC_COND_CNDEND && cv.p0 == 2U)
+               cndend2++;
+            else if (cv.op == PCO_VOLCANIC_COND_CNDSM) {
+               assert(cv.p0 == 0U && cv.adj == 2U);
+               assert(cv.cc2 == 1U || cv.cc2 == 3U);
+               cndsm_pred++;
+               prev_was_cndsm = true;
+               off += len;
+               continue;
+            }
+         } else if (prev_was_cndsm && fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl ct;
+            assert(pco_volcanic_decode_ctrl(w + off, dw - off, &ct, NULL));
+            if (ct.op == PCO_VOLCANIC_CTRL_BR && ct.bcc == 2U) {
+               int32_t rel = (int32_t)((uint32_t)ct.imm << 2) >> 2;
+               int32_t tgt = (int32_t)off + rel;
+               assert(tgt >= 0 && (unsigned)tgt < dw);
+               if (pco_volcanic_classify_w0(w[tgt]) == PCO_VOLCANIC_FAM_COND) {
+                  struct pco_volcanic_cond tc;
+                  assert(pco_volcanic_decode_cond(w + tgt, dw - (unsigned)tgt, &tc, NULL));
+                  if (tc.op == PCO_VOLCANIC_COND_CNDEND && tc.p0 == 2U)
+                     br_targets_cndend2 = true;
+               }
+            }
+         }
+         prev_was_cndsm = false;
+         off += len;
+      }
+      assert(cndsm_pred == 1U);
+      assert(cndst1 == 0U);
+      assert(cndend1 == 0U);
+      assert(cndend2 == 1U);
+      assert(br_targets_cndend2);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Loop WITH `continue` and `break` (direct PCO IR so nir_opt_if cannot
+    *    rewrite away PCO_OP_CONTINUE before pco_cf runs):
+    *    - Single break/continue ifs are predicated (pif->pred_exec == true).
+    *    - Interlogue MUST preserve CNDEND 1; CNDST 1 before BR.ANYINST.
+    *    - Break BR.ALLINST MUST target interlogue CNDEND 1 (not epilogue).
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       pco_ctx_nir_options(volcanic_ctx),
+                                                       "volcanic_loop_with_continue");
+      pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+
+      pco_loop *loop = pco_loop_create(func);
+      loop->cf_node.parent = &func->cf_node;
+      loop->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&loop->cf_node.link, &func->body);
+
+      pco_block *pre = pco_block_create(func);
+      pre->cf_node.parent = &loop->cf_node;
+      pre->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&pre->cf_node.link, &loop->body);
+
+      pco_if *if_brk = pco_if_create(func);
+      if_brk->cf_node.parent = &loop->cf_node;
+      if_brk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      if_brk->cond = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      list_addtail(&if_brk->cf_node.link, &loop->body);
+      pco_block *brk_blk = pco_block_create(func);
+      brk_blk->cf_node.parent = &if_brk->cf_node;
+      brk_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&brk_blk->cf_node.link, &if_brk->then_body);
+      pco_builder bb = pco_builder_create(func, pco_cursor_after_block(brk_blk));
+      pco_break(&bb);
+
+      pco_block *mid = pco_block_create(func);
+      mid->cf_node.parent = &loop->cf_node;
+      mid->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&mid->cf_node.link, &loop->body);
+
+      pco_if *if_cont = pco_if_create(func);
+      if_cont->cf_node.parent = &loop->cf_node;
+      if_cont->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      if_cont->cond = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      list_addtail(&if_cont->cf_node.link, &loop->body);
+      pco_block *cont_blk = pco_block_create(func);
+      cont_blk->cf_node.parent = &if_cont->cf_node;
+      cont_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&cont_blk->cf_node.link, &if_cont->then_body);
+      pco_builder bc = pco_builder_create(func, pco_cursor_after_block(cont_blk));
+      pco_continue(&bc);
+
+      pco_block *tail = pco_block_create(func);
+      tail->cf_node.parent = &loop->cf_node;
+      tail->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&tail->cf_node.link, &loop->body);
+
+      pco_block *func_end = pco_block_create(func);
+      func_end->cf_node.parent = &func->cf_node;
+      func_end->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&func_end->cf_node.link, &func->body);
+
+      assert(pco_cf(shader));
+      assert(if_brk->pred_exec && if_cont->pred_exec);
+
+      pco_block *inter = pco_cf_node_as_block(pco_cf_node_head(&loop->interlogue));
+      pco_block *epi = pco_cf_node_as_block(pco_cf_node_head(&loop->epilogue));
+      unsigned inter_cndend1 = 0, inter_cndst1 = 0, inter_br_any = 0;
+      pco_foreach_instr_in_block (instr, inter) {
+         if (instr->op == PCO_OP_CNDEND && pco_ref_get_imm(instr->src[1]) == 1U)
+            inter_cndend1++;
+         else if (instr->op == PCO_OP_CNDST && pco_ref_get_imm(instr->src[1]) == 1U)
+            inter_cndst1++;
+         else if (instr->op == PCO_OP_BR &&
+                  pco_instr_get_branch_cnd(instr) == PCO_BRANCH_CND_ANYINST)
+            inter_br_any++;
+      }
+      assert(inter_cndend1 == 1U && inter_cndst1 == 1U && inter_br_any == 1U);
+
+      pco_instr *brk_br = pco_last_instr(brk_blk);
+      assert(brk_br && brk_br->op == PCO_OP_BR &&
+             pco_instr_get_branch_cnd(brk_br) == PCO_BRANCH_CND_ALLINST);
+      assert(brk_br->target_cf_node == &inter->cf_node);
+      assert(brk_br->target_cf_node != &epi->cf_node);
+
+      pco_instr *cont_br = pco_last_instr(cont_blk);
+      assert(cont_br && cont_br->op == PCO_OP_BR &&
+             pco_instr_get_branch_cnd(cont_br) == PCO_BRANCH_CND_ALLINST);
+      assert(cont_br->target_cf_node == &inter->cf_node);
+
+      ralloc_free(shader);
+      ralloc_free(nir.shader);
+   }
+
+   /* 3. Nested loops: outer loop has `continue`, inner loop has only `break`.
+    *    - Outer loop preserves CNDEND 1; CNDST 1 and its break targets interlogue.
+    *    - Inner loop omits CNDEND 1; CNDST 1 and its break targets epilogue.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       pco_ctx_nir_options(volcanic_ctx),
+                                                       "volcanic_nested_outer_cont_inner_brk");
+      pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+
+      pco_loop *outer = pco_loop_create(func);
+      outer->cf_node.parent = &func->cf_node;
+      outer->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&outer->cf_node.link, &func->body);
+
+      pco_if *outer_brk = pco_if_create(func);
+      outer_brk->cf_node.parent = &outer->cf_node;
+      outer_brk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      outer_brk->cond = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      list_addtail(&outer_brk->cf_node.link, &outer->body);
+      pco_block *ob_blk = pco_block_create(func);
+      ob_blk->cf_node.parent = &outer_brk->cf_node;
+      ob_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&ob_blk->cf_node.link, &outer_brk->then_body);
+      pco_builder bob = pco_builder_create(func, pco_cursor_after_block(ob_blk));
+      pco_break(&bob);
+
+      pco_block *op1 = pco_block_create(func);
+      op1->cf_node.parent = &outer->cf_node;
+      op1->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&op1->cf_node.link, &outer->body);
+
+      pco_if *outer_cont = pco_if_create(func);
+      outer_cont->cf_node.parent = &outer->cf_node;
+      outer_cont->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      outer_cont->cond = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      list_addtail(&outer_cont->cf_node.link, &outer->body);
+      pco_block *oc_blk = pco_block_create(func);
+      oc_blk->cf_node.parent = &outer_cont->cf_node;
+      oc_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&oc_blk->cf_node.link, &outer_cont->then_body);
+      pco_builder boc = pco_builder_create(func, pco_cursor_after_block(oc_blk));
+      pco_continue(&boc);
+
+      pco_block *op2 = pco_block_create(func);
+      op2->cf_node.parent = &outer->cf_node;
+      op2->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&op2->cf_node.link, &outer->body);
+
+      pco_loop *inner = pco_loop_create(func);
+      inner->cf_node.parent = &outer->cf_node;
+      inner->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&inner->cf_node.link, &outer->body);
+
+      pco_if *inner_brk = pco_if_create(func);
+      inner_brk->cf_node.parent = &inner->cf_node;
+      inner_brk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      inner_brk->cond = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      list_addtail(&inner_brk->cf_node.link, &inner->body);
+      pco_block *ib_blk = pco_block_create(func);
+      ib_blk->cf_node.parent = &inner_brk->cf_node;
+      ib_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&ib_blk->cf_node.link, &inner_brk->then_body);
+      pco_builder bib = pco_builder_create(func, pco_cursor_after_block(ib_blk));
+      pco_break(&bib);
+
+      pco_block *ip_end = pco_block_create(func);
+      ip_end->cf_node.parent = &inner->cf_node;
+      ip_end->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&ip_end->cf_node.link, &inner->body);
+
+      pco_block *op_end = pco_block_create(func);
+      op_end->cf_node.parent = &outer->cf_node;
+      op_end->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&op_end->cf_node.link, &outer->body);
+
+      pco_block *func_end = pco_block_create(func);
+      func_end->cf_node.parent = &func->cf_node;
+      func_end->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&func_end->cf_node.link, &func->body);
+
+      assert(pco_cf(shader));
+      assert(outer_brk->pred_exec && outer_cont->pred_exec && inner_brk->pred_exec);
+
+      pco_block *o_inter = pco_cf_node_as_block(pco_cf_node_head(&outer->interlogue));
+      pco_block *i_inter = pco_cf_node_as_block(pco_cf_node_head(&inner->interlogue));
+      pco_block *i_epi = pco_cf_node_as_block(pco_cf_node_head(&inner->epilogue));
+
+      assert(list_length(&o_inter->instrs) == 3U); /* CNDEND 1, CNDST 1, BR.ANYINST */
+      assert(list_length(&i_inter->instrs) == 1U); /* BR.ANYINST only */
+      assert(pco_last_instr(ob_blk)->target_cf_node == &o_inter->cf_node);
+      assert(pco_last_instr(ib_blk)->target_cf_node == &i_epi->cf_node);
+
+      ralloc_free(shader);
+      ralloc_free(nir.shader);
+   }
+
+   /* 4. Nested loops: outer loop has NO `continue`, inner loop HAS `continue`.
+    *    - Outer loop omits CNDEND 1; CNDST 1 (inner continue does not leak out)
+    *      and outer break targets outer epilogue.
+    *    - Inner loop preserves CNDEND 1; CNDST 1.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       pco_ctx_nir_options(volcanic_ctx),
+                                                       "volcanic_nested_outer_nocont_inner_cont");
+      pco_shader *shader = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+
+      pco_loop *outer = pco_loop_create(func);
+      outer->cf_node.parent = &func->cf_node;
+      outer->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&outer->cf_node.link, &func->body);
+
+      pco_if *outer_brk = pco_if_create(func);
+      outer_brk->cf_node.parent = &outer->cf_node;
+      outer_brk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      outer_brk->cond = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      list_addtail(&outer_brk->cf_node.link, &outer->body);
+      pco_block *ob_blk = pco_block_create(func);
+      ob_blk->cf_node.parent = &outer_brk->cf_node;
+      ob_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&ob_blk->cf_node.link, &outer_brk->then_body);
+      pco_builder bob = pco_builder_create(func, pco_cursor_after_block(ob_blk));
+      pco_break(&bob);
+
+      pco_block *op1 = pco_block_create(func);
+      op1->cf_node.parent = &outer->cf_node;
+      op1->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&op1->cf_node.link, &outer->body);
+
+      pco_loop *inner = pco_loop_create(func);
+      inner->cf_node.parent = &outer->cf_node;
+      inner->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&inner->cf_node.link, &outer->body);
+
+      pco_if *inner_brk = pco_if_create(func);
+      inner_brk->cf_node.parent = &inner->cf_node;
+      inner_brk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      inner_brk->cond = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      list_addtail(&inner_brk->cf_node.link, &inner->body);
+      pco_block *ib_blk = pco_block_create(func);
+      ib_blk->cf_node.parent = &inner_brk->cf_node;
+      ib_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&ib_blk->cf_node.link, &inner_brk->then_body);
+      pco_builder bib = pco_builder_create(func, pco_cursor_after_block(ib_blk));
+      pco_break(&bib);
+
+      pco_block *ip1 = pco_block_create(func);
+      ip1->cf_node.parent = &inner->cf_node;
+      ip1->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&ip1->cf_node.link, &inner->body);
+
+      pco_if *inner_cont = pco_if_create(func);
+      inner_cont->cf_node.parent = &inner->cf_node;
+      inner_cont->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      inner_cont->cond = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      list_addtail(&inner_cont->cf_node.link, &inner->body);
+      pco_block *ic_blk = pco_block_create(func);
+      ic_blk->cf_node.parent = &inner_cont->cf_node;
+      ic_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&ic_blk->cf_node.link, &inner_cont->then_body);
+      pco_builder bic = pco_builder_create(func, pco_cursor_after_block(ic_blk));
+      pco_continue(&bic);
+
+      pco_block *ip_end = pco_block_create(func);
+      ip_end->cf_node.parent = &inner->cf_node;
+      ip_end->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&ip_end->cf_node.link, &inner->body);
+
+      pco_block *op_end = pco_block_create(func);
+      op_end->cf_node.parent = &outer->cf_node;
+      op_end->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&op_end->cf_node.link, &outer->body);
+
+      pco_block *func_end = pco_block_create(func);
+      func_end->cf_node.parent = &func->cf_node;
+      func_end->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&func_end->cf_node.link, &func->body);
+
+      assert(pco_cf(shader));
+      assert(outer_brk->pred_exec && inner_brk->pred_exec && inner_cont->pred_exec);
+
+      pco_block *o_inter = pco_cf_node_as_block(pco_cf_node_head(&outer->interlogue));
+      pco_block *o_epi = pco_cf_node_as_block(pco_cf_node_head(&outer->epilogue));
+      pco_block *i_inter = pco_cf_node_as_block(pco_cf_node_head(&inner->interlogue));
+
+      assert(list_length(&o_inter->instrs) == 1U); /* BR.ANYINST only */
+      assert(list_length(&i_inter->instrs) == 3U); /* CNDEND 1, CNDST 1, BR.ANYINST */
+      assert(pco_last_instr(ob_blk)->target_cf_node == &o_epi->cf_node);
+      assert(pco_last_instr(ib_blk)->target_cf_node == &i_inter->cf_node);
+
+      ralloc_free(shader);
+      ralloc_free(nir.shader);
+   }
+
+   ralloc_free(mem_ctx);
+   printf("PASS: volcanic_loop_break_pred (no-continue, with-continue, nested outer/inner continue isolation)\n");
 }

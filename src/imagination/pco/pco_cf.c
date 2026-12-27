@@ -93,18 +93,68 @@ static inline bool body_has_non_preds(struct list_head *body)
    return last_instr->op == PCO_OP_BR;
 }
 
+static inline bool is_single_jump_if(pco_if *pif)
+{
+   if (!list_is_empty(&pif->else_body) || list_length(&pif->then_body) != 1)
+      return false;
+
+   pco_cf_node *node = pco_cf_node_head(&pif->then_body);
+   if (node->type != PCO_CF_NODE_TYPE_BLOCK)
+      return false;
+
+   pco_block *block = pco_cf_node_as_block(node);
+   if (list_length(&block->instrs) != 1)
+      return false;
+
+   pco_instr *instr = pco_first_instr(block);
+   return instr->op == PCO_OP_BREAK || instr->op == PCO_OP_CONTINUE;
+}
+
+static bool cf_list_has_continue(struct list_head *cf_nodes)
+{
+   list_for_each_entry (pco_cf_node, cf_node, cf_nodes, link) {
+      switch (cf_node->type) {
+      case PCO_CF_NODE_TYPE_BLOCK: {
+         pco_block *block = pco_cf_node_as_block(cf_node);
+         pco_foreach_instr_in_block (instr, block) {
+            if (instr->op == PCO_OP_CONTINUE)
+               return true;
+         }
+         break;
+      }
+
+      case PCO_CF_NODE_TYPE_IF: {
+         pco_if *pif = pco_cf_node_as_if(cf_node);
+         if (cf_list_has_continue(&pif->then_body) ||
+             cf_list_has_continue(&pif->else_body))
+            return true;
+         break;
+      }
+
+      case PCO_CF_NODE_TYPE_LOOP:
+         /* Continues inside nested loops target the inner loop. */
+         break;
+
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
 static inline bool can_pred_exec(pco_if *pif, const pco_func *func)
 {
    if (PCO_DEBUG(NO_PRED_CF))
       return false;
 
    /* Volcanic backend lowers BCMP/SCMP/BCSEL/CSEL/FMIN/FMAX/ADD64_32/UADD_CARRY
-    * using hardware predicate p0. Always use structured EMC control flow
-    * (CNDST/CNDEF/CNDEND) on Volcanic so inner instructions never clobber an
-    * enclosing predicated CF guard.
+    * using hardware predicate p0. Use predicated execution only for a single
+    * break/continue with an empty else body so no inner instruction can clobber
+    * p0 before CNDSM consumes it.
     */
    if (func->parent_shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
-      return false;
+      return is_single_jump_if(pif);
 
    /* Skip if there is any nesting. */
    if (list_length(&pif->then_body) > 1 || list_length(&pif->else_body) > 1)
@@ -145,12 +195,23 @@ lower_if_pred_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond)
    /* Setup the prologue. */
    pco_builder b = pco_builder_create(func, pco_cursor_after_block(prologue));
 
-   /* TODO: see if the cond producer can set p0 directly. */
-   pco_tstz(&b,
-            pco_ref_null(),
-            pco_ref_pred(PCO_PRED_P0),
-            pif->cond,
-            .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   if (pif->predicate_compare) {
+      pco_instr *cmp = pif->predicate_compare;
+      assert(pco_ref_is_pred(pif->cond) && cmp->op == PCO_OP_BCMP);
+      list_del(&cmp->link);
+      pco_builder_insert_instr(&b, cmp);
+      pif->predicate_compare = NULL;
+
+      /* TSTZ and inverted compares set p0 when the condition is false. */
+      invert_cond ^= pif->predicate_is_cond;
+   } else {
+      /* TODO: see if the cond producer can set p0 directly. */
+      pco_tstz(&b,
+               pco_ref_null(),
+               pco_ref_pred(PCO_PRED_P0),
+               pif->cond,
+               .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+   }
 
    set_body_exec_cnd(&pif->then_body,
                      invert_cond ? PCO_EXEC_CND_E1_Z1 : PCO_EXEC_CND_E1_Z0);
@@ -274,7 +335,7 @@ static inline void lower_if(pco_if *pif, pco_func *func)
    pif->cond = pco_ref_null();
 }
 
-static inline void lower_loop(pco_loop *loop, pco_func *func)
+static inline void lower_loop(pco_loop *loop, pco_func *func, bool has_continue)
 {
    assert(list_is_empty(&loop->prologue));
    assert(list_is_empty(&loop->interlogue));
@@ -312,23 +373,28 @@ static inline void lower_loop(pco_loop *loop, pco_func *func)
    /* Setup the interlogue. */
    b.cursor = pco_cursor_after_block(interlogue);
 
-   pco_cndend(&b,
-              pco_ref_pred(PCO_PRED_PE),
-              emc,
-              emc,
-              pco_ref_imm8(1), /* TODO: make this a define */
-              .exec_cnd = PCO_EXEC_CND_EX_ZX);
+   bool is_volcanic =
+      func->parent_shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
 
-   pco_cndst(&b,
-             pco_ref_pred(PCO_PRED_PE),
-             emc,
-             emc,
-             pco_ref_imm8(1), /* TODO: make this a define */
-             .exec_cnd = PCO_EXEC_CND_EX_ZX,
-             .cnd = PCO_CND_ALWAYS);
+   if (has_continue || !is_volcanic) {
+      pco_cndend(&b,
+                 pco_ref_pred(PCO_PRED_PE),
+                 emc,
+                 emc,
+                 pco_ref_imm8(1), /* TODO: make this a define */
+                 .exec_cnd = PCO_EXEC_CND_EX_ZX);
+
+      pco_cndst(&b,
+                pco_ref_pred(PCO_PRED_PE),
+                emc,
+                emc,
+                pco_ref_imm8(1), /* TODO: make this a define */
+                .exec_cnd = PCO_EXEC_CND_EX_ZX,
+                .cnd = PCO_CND_ALWAYS);
+   }
 
    /* Setup the epilogue. */
-   if (func->parent_shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+   if (is_volcanic) {
       /* Volcanic CTRL.BRLT (op=2) is a counted SLOT-register loop branch
        * (--sl[dst] != 0 && ANYPET), not a CNDLT predicate branch. Emit the
        * loop back-edge via CTRL.BR (op=0, bcc=1 ANYPET) BEFORE restoring EMC
@@ -371,6 +437,7 @@ static inline void lower_break_continue(pco_instr *instr,
                                         pco_if *pif,
                                         pco_loop *loop,
                                         unsigned loop_nestings,
+                                        bool loop_has_continue,
                                         bool is_continue)
 {
    pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
@@ -418,8 +485,14 @@ static inline void lower_break_continue(pco_instr *instr,
     */
    if (loop && !list_is_empty(&loop->interlogue)) {
       if (loop_nestings == 0) {
+         bool to_epilogue =
+            !is_continue && !loop_has_continue &&
+            !list_is_empty(&loop->epilogue) &&
+            func->parent_shader->ctx->dev_info->ident.arch ==
+               PVR_DEVICE_ARCH_VOLCANIC;
          pco_br(&b,
-                pco_cf_node_head(&loop->interlogue),
+                to_epilogue ? pco_cf_node_head(&loop->epilogue)
+                            : pco_cf_node_head(&loop->interlogue),
                 .branch_cnd = PCO_BRANCH_CND_ALLINST);
       } else if (loop_nestings == 1 && pif && !pif->pred_exec &&
                  !list_is_empty(&pif->epilogue)) {
@@ -448,10 +521,12 @@ static inline bool pco_lower_cf(pco_func *func)
    struct util_dynarray loop_nestings_stack;
    struct util_dynarray pif_stack;
    struct util_dynarray loop_stack;
+   struct util_dynarray loop_has_continue_stack;
 
    util_dynarray_init(&loop_nestings_stack, mem_ctx);
    util_dynarray_init(&pif_stack, mem_ctx);
    util_dynarray_init(&loop_stack, mem_ctx);
+   util_dynarray_init(&loop_has_continue_stack, mem_ctx);
 
    pco_foreach_cf_node_in_func_structured (cf_node, cf_node_completed, func) {
       /* Handle the end of an if/loop. */
@@ -474,6 +549,7 @@ static inline bool pco_lower_cf(pco_func *func)
             ASSERTED pco_loop *last_loop =
                util_dynarray_pop(&loop_stack, pco_loop *);
             assert(loop == last_loop);
+            (void)util_dynarray_pop(&loop_has_continue_stack, bool);
 
             assert(loop_nestings == 0);
             loop_nestings = util_dynarray_pop(&loop_nestings_stack, unsigned);
@@ -506,9 +582,11 @@ static inline bool pco_lower_cf(pco_func *func)
          loop_nestings = 0;
 
          pco_loop *loop = pco_cf_node_as_loop(cf_node);
+         bool has_continue = cf_list_has_continue(&loop->body);
          util_dynarray_append(&loop_stack, loop);
+         util_dynarray_append(&loop_has_continue_stack, has_continue);
 
-         lower_loop(loop, func);
+         lower_loop(loop, func, has_continue);
          progress = true;
 
          break;
@@ -532,12 +610,15 @@ static inline bool pco_lower_cf(pco_func *func)
             }
 
             pco_loop *current_loop = util_dynarray_top(&loop_stack, pco_loop *);
+            bool loop_has_continue =
+               util_dynarray_top(&loop_has_continue_stack, bool);
 
             lower_break_continue(instr,
                                  func,
                                  current_pif,
                                  current_loop,
                                  loop_nestings,
+                                 loop_has_continue,
                                  instr->op == PCO_OP_CONTINUE);
 
             progress = true;
@@ -552,6 +633,7 @@ static inline bool pco_lower_cf(pco_func *func)
    }
 
    assert(!util_dynarray_num_elements(&loop_stack, pco_loop *));
+   assert(!util_dynarray_num_elements(&loop_has_continue_stack, bool));
    assert(!util_dynarray_num_elements(&pif_stack, pco_if *));
    assert(!util_dynarray_num_elements(&loop_nestings_stack, unsigned));
    assert(loop_nestings == 0);
