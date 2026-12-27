@@ -2121,6 +2121,136 @@ static void test_volcanic_cross_block_load_merge_gate(pco_ctx *ctx)
       }
       ralloc_free(b.shader);
    }
+
+   /* Mixed dynamic-offset vec4 UBO load (like cb[idx*9+58].{x,y,z,w}):
+    * .x,.y,.z are cross-block while .w is local-only.
+    * - baseline local_only flags has_cross_block_loads & has_mixed_cross_block_loads
+    * - full merge emits one 4-dword load_ssbo_block_pco
+    * - split_cross_block_loads emits one 3-dword load_ssbo_block_pco (.x,.y,.z)
+    *   and keeps .w as a scalar load_ssbo_bounded_pco with exact dword/block limits
+    * Also verify a non-disjoint gap (.x,.z cross-block, .y local) is not flagged.
+    */
+   for (unsigned mode = 0; mode < 4; mode++) {
+      const bool gap_case = mode == 3;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(ctx),
+         "mixed_dyn_ubo_split_%u", mode);
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 16U;
+      b.shader->info.workgroup_size[1] = 16U;
+      b.shader->info.workgroup_size[2] = 1U;
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, 2, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+         .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 3, 32, idx, .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *base = nir_ishl_imm(&b, nir_imul_imm(&b, lid, 9U), 4U);
+      nir_def *c[4];
+      for (unsigned i = 0; i < 4; i++) {
+         nir_def *off = nir_iadd_imm(&b, base, 928U + i * 4U);
+         c[i] = nir_load_ubo(&b, 1, 32, desc, off,
+                             .align_mul = 4, .align_offset = 0,
+                             .range = 65536);
+      }
+      nir_def *pre_sum = nir_iadd(&b, nir_iadd(&b, c[0], c[1]),
+                                  nir_iadd(&b, c[2], c[3]));
+      nir_variable *shv = nir_variable_create(
+         b.shader, nir_var_mem_shared, glsl_uint_type(), "tmp");
+      b.shader->info.shared_size = 4U;
+      nir_store_var(&b, shv, pre_sum, 1);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      pre_sum = nir_load_var(&b, shv);
+      nir_push_if(&b, nir_ine_imm(&b, lid, 0U));
+      nir_def *xuse = gap_case
+                         ? nir_ixor(&b, nir_ishl_imm(&b, c[0], 1U),
+                                    nir_ishl_imm(&b, c[2], 3U))
+                         : nir_ixor(&b, nir_ishl_imm(&b, c[0], 1U),
+                                    nir_ixor(&b, nir_ishl_imm(&b, c[1], 2U),
+                                             nir_ishl_imm(&b, c[2], 3U)));
+      nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, lid, 2), nir_imm_int(&b, 0));
+      nir_store_global_2x32(
+         &b, nir_iadd(&b, pre_sum, xuse),
+         out, .write_mask = 1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      pco_binding_data binding = {
+         .range = { .count = 4, .stride = 4 },
+         .buffer_offset_is_zero = true,
+         .ubo_sh_eligible = true,
+      };
+      pco_data data = {
+         .common.robust_buffer_access = true,
+         .volcanic.merge_cross_block_loads = (mode == 1 || mode == 2),
+         .volcanic.split_cross_block_loads = (mode == 2),
+      };
+      data.common.desc_sets[0] = (pco_descriptor_set_data){
+         .binding_count = 1,
+         .bindings = &binding,
+         .used = true,
+         .range = { .count = 4 },
+      };
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      nir_validate_shader(b.shader, "after mixed dyn UBO split test");
+
+      unsigned block_loads = 0U, block_chans = 0U, bounded_loads = 0U;
+      nir_foreach_function_impl (impl, b.shader) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_ssbo_block_pco) {
+                  block_loads++;
+                  block_chans = intr->def.num_components;
+                  nir_scalar lim = nir_scalar_resolved(intr->src[2].ssa, 0);
+                  nir_scalar blim = nir_scalar_resolved(intr->src[3].ssa, 0);
+                  test_check(nir_scalar_is_alu(lim) &&
+                                nir_scalar_alu_op(lim) == nir_op_iand &&
+                                nir_scalar_is_const(nir_scalar_chase_alu_src(lim, 1)) &&
+                                nir_scalar_as_uint(nir_scalar_chase_alu_src(lim, 1)) == ~3U,
+                             "load_ssbo_block_pco dword limit masks size to 4B");
+                  test_check(nir_scalar_is_alu(blim) &&
+                                nir_scalar_alu_op(blim) == nir_op_iand &&
+                                nir_scalar_is_const(nir_scalar_chase_alu_src(blim, 1)) &&
+                                nir_scalar_as_uint(nir_scalar_chase_alu_src(blim, 1)) == ~15U,
+                             "load_ssbo_block_pco block limit masks size to 16B");
+               } else if (intr->intrinsic == nir_intrinsic_load_ssbo_bounded_pco) {
+                  bounded_loads++;
+               }
+            }
+         }
+      }
+      if (mode == 0) {
+         test_check(data.volcanic.has_cross_block_loads &&
+                       data.volcanic.has_mixed_cross_block_loads,
+                    "local_only flags mixed dynamic UBO cross-block group");
+         test_check(block_loads == 0U && bounded_loads == 4U,
+                    "local_only leaves mixed dynamic UBO loads scalar");
+      } else if (mode == 1) {
+         test_check(block_loads == 1U && block_chans == 4U && bounded_loads == 0U,
+                    "full cross-block merge emits 4-dword dynamic load_ssbo_block_pco");
+      } else if (mode == 2) {
+         test_check(block_loads == 1U && block_chans == 3U && bounded_loads == 1U,
+                    "split_cross_block_loads merges .x,.y,.z into 3u block and keeps .w scalar");
+         pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, b.shader);
+         test_check(sh != NULL, "split_cross_block_loads trans_nir succeeds");
+         pco_process_ir(ctx, sh);
+         pco_encode_ir(ctx, sh);
+         test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                    "split_cross_block_loads encodes cleanly");
+         ralloc_free(sh);
+      } else {
+         test_check(data.volcanic.has_cross_block_loads &&
+                       !data.volcanic.has_mixed_cross_block_loads,
+                    "non-disjoint gap (.x,.z cross-block, .y local) not flagged mixed");
+      }
+      ralloc_free(b.shader);
+   }
 }
 
 static void test_volcanic_dot_tree(pco_ctx *ctx, unsigned width, bool exact)

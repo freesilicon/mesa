@@ -6330,6 +6330,11 @@ static VkResult pvr_volcanic_compile_stage_nir(
       if (alt_nir && data.volcanic.has_cross_block_loads &&
           shader && pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK) {
          const bool debug_print = getenv("PCO_DEBUG_PRINT") != NULL;
+         nir_shader *split_nir =
+            data.volcanic.has_mixed_cross_block_loads
+               ? nir_shader_clone(mem_ctx, alt_nir)
+               : NULL;
+         pco_data split_data = alt_data;
          alt_data.volcanic.merge_cross_block_loads = true;
          alt_data.volcanic.quiet = debug_print;
          pco_lower_nir(ctx, alt_nir, &alt_data);
@@ -6340,6 +6345,7 @@ static VkResult pvr_volcanic_compile_stage_nir(
              pco_shader_encode_status(alt_shader) == PCO_ENCODE_STATUS_OK &&
              pco_volcanic_accept_cross_block_load_merge(pco_shader_data(shader),
                                                         pco_shader_data(alt_shader))) {
+            ralloc_free(split_nir);
             if (debug_print) {
                const struct pvr_device_ident *ident =
                   &device->pdevice->dev_info.ident;
@@ -6362,6 +6368,43 @@ static VkResult pvr_volcanic_compile_stage_nir(
          } else {
             ralloc_free(alt_shader);
             ralloc_free(alt_nir);
+            if (split_nir) {
+               split_data.volcanic.merge_cross_block_loads = true;
+               split_data.volcanic.split_cross_block_loads = true;
+               split_data.volcanic.quiet = debug_print;
+               pco_lower_nir(ctx, split_nir, &split_data);
+               pco_shader *split_shader =
+                  pvr_volcanic_compile_scheduled_compute(device, &split_nir,
+                                                         split_data, layout,
+                                                         mem_ctx);
+               if (split_shader &&
+                   pco_shader_encode_status(split_shader) == PCO_ENCODE_STATUS_OK &&
+                   pco_volcanic_accept_cross_block_load_merge(pco_shader_data(shader),
+                                                              pco_shader_data(split_shader))) {
+                  if (debug_print) {
+                     const struct pvr_device_ident *ident =
+                        &device->pdevice->dev_info.ident;
+                     const bool scheduled =
+                        (ident->device_id == 0x71244812 ||
+                         ident->device_id == 0x70244810) &&
+                        split_data.cs.global_shmem && !split_data.cs.local_shmem &&
+                        split_nir->info.shared_size &&
+                        split_nir->info.shared_size < 8192 &&
+                        debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true);
+                     if (!scheduled) {
+                        pco_print_binary(split_shader, stdout, "after encoding");
+                        pco_print_shader_stats(split_shader, stdout);
+                     }
+                  }
+                  ralloc_free(shader);
+                  ralloc_free(nir);
+                  shader = split_shader;
+                  nir = split_nir;
+               } else {
+                  ralloc_free(split_shader);
+                  ralloc_free(split_nir);
+               }
+            }
          }
       } else {
          ralloc_free(alt_nir);

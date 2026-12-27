@@ -454,6 +454,8 @@ typedef struct _pco_data {
       bool olchk_was_emitted; /**< Output: whether CTRL.OLCHK was emitted. */
       bool merge_cross_block_loads; /**< Allow cross-block load merges on compute. */
       bool has_cross_block_loads; /**< Output: local_only skipped a cross-block merge. */
+      bool split_cross_block_loads; /**< Split local-only channels out of cross-block groups. */
+      bool has_mixed_cross_block_loads; /**< Output: a cross-block group mixes local and cross-block uses. */
       bool disable_sample_schedule; /**< Skip Volcanic sample batching on VS/FS/CS. */
       bool disable_sample_vreg_alias; /**< Keep Volcanic sample batching SSA-only. */
       bool sample_schedule_applied; /**< Output: sample batching reordered IR. */
