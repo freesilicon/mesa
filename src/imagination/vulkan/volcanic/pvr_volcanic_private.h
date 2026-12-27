@@ -1834,6 +1834,7 @@ struct pvr_volcanic_stage_desc_template {
    uint32_t front_face_op;
    uint32_t fs_meta;
    bool xfb_active;
+   bool dyn_patches_sorted_valid;
    VkViewport viewport;
    float blend_consts[4];
    uint32_t dyn_patch_count;

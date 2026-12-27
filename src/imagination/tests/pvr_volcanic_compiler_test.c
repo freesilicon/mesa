@@ -5048,7 +5048,7 @@ static void test_volcanic_flat_local(pco_ctx *ctx)
             drained_store = false;
          } else {
             assert(saw_barrier && mov.mov_mode == PCO_VOLCANIC_MOV_LDMOV &&
-                   mov.sf == 1 && mov.fence_wait == 0 &&
+                   mov.sf == 1 && (mov.fence_wait == 0 || mov.fence_wait == 2) &&
                    mov.src.bank == PCO_VOLCANIC_BANK_TEMP && mov.src.index == 0);
             saw_load = true;
          }
@@ -20453,6 +20453,7 @@ static void test_high_blk_and_loop_chain_remat(pco_ctx *volcanic_ctx);
 static void test_volcanic_gfx_bit_mov_d1_pingpong(pco_ctx *ctx);
 static void test_volcanic_compute_tap_batch(pco_ctx *ctx);
 static void test_volcanic_compute_stmov_wf_pingpong(pco_ctx *ctx);
+static void test_volcanic_compute_ldmov_wf_fold(pco_ctx *ctx);
 static void test_volcanic_smp_narrow_components(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -20636,6 +20637,7 @@ int main(void)
    test_volcanic_smp_vreg_alias(volcanic_ctx);
    test_volcanic_compute_tap_batch(volcanic_ctx);
    test_volcanic_compute_stmov_wf_pingpong(volcanic_ctx);
+   test_volcanic_compute_ldmov_wf_fold(volcanic_ctx);
    test_volcanic_smp_narrow_components(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
@@ -28818,6 +28820,260 @@ test_volcanic_compute_stmov_wf_pingpong(pco_ctx *ctx)
       test_check(unsetenv("PVR_VOLCANIC_WF_MODE") == 0, "restore unset wf mode");
    }
    printf("PASS: volcanic_compute_stmov_wf_pingpong (BIT/FOP/COND->STMOV fw=1/2, 0 NOP; LDMOV/legacy drained)\n");
+}
+
+static void
+test_volcanic_compute_ldmov_wf_fold(pco_ctx *ctx)
+{
+   const char *saved_wf = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved_wf_copy = saved_wf ? strdup(saved_wf) : NULL;
+   test_check(unsetenv("PVR_VOLCANIC_WF_MODE") == 0, "unsetenv wf mode");
+
+   pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+   pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+   pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+   pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+   pco_ref one = pco_ref_imm8(1);
+
+   struct pco_volcanic_bit bit;
+   struct pco_volcanic_fop fop;
+   struct pco_volcanic_cond cond;
+   struct pco_volcanic_mov mov;
+   struct pco_volcanic_ctrl ctrl;
+   struct pco_volcanic_smp smp;
+
+   /* 1. BIT/FOP/COND on W1 (active_wf == 2) fold directly into LDMOV fw=2
+    *    with zero CTRL.NOP, keeping sf=1 and fence_set=1.
+    */
+   for (unsigned kind = 0; kind < 3; kind++) {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_cs_ldmov_fw2");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 16;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      if (kind == 0) {
+         pco_fadd(&b, r1, r4, r5);
+         pco_logical(&b, r0, pco_ref_null(), r4, pco_ref_null(),
+                     pco_ref_imm32(0xffU), .logiop = PCO_LOGIOP_AND);
+      } else if (kind == 1) {
+         pco_fadd(&b, r1, r4, r5);
+         pco_fadd(&b, r0, r1, r5);
+      } else {
+         pco_cndst(&b, pco_ref_null(), pco_ref_null(), pco_p0, one,
+                   .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_ALWAYS);
+      }
+      pco_ld_local(&b, r3, r5, pco_ref_imm8(32U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(ctx, shader), "ldmov fw2 encode OK");
+      test_check(shader->data.volcanic.ctrl_nops == 0U,
+                 "W1->LDMOV emits zero CTRL.NOP");
+
+      const uint32_t *words = shader->binary.data;
+      unsigned rem = shader->binary.size / sizeof(uint32_t);
+      unsigned len = 0U;
+
+      if (kind == 0) {
+         test_check(pco_volcanic_decode_fop(words, rem, &fop, &len), "decode bit seed");
+         test_check(fop.sf == PCO_VOLCANIC_SF_0 && fop.fence_wait == 0U, "bit seed W0");
+         words += len; rem -= len;
+         test_check(pco_volcanic_decode_bit(words, rem, &bit, &len), "decode bit");
+         test_check(bit.sf == PCO_VOLCANIC_SF_ALT && bit.fence_wait == 1U, "bit W1");
+      } else if (kind == 1) {
+         test_check(pco_volcanic_decode_fop(words, rem, &fop, &len), "decode fop seed");
+         test_check(fop.sf == PCO_VOLCANIC_SF_0 && fop.fence_wait == 0U, "fop seed W0");
+         words += len; rem -= len;
+         test_check(pco_volcanic_decode_fop(words, rem, &fop, &len), "decode fop");
+         test_check(fop.sf == PCO_VOLCANIC_SF_ALT && fop.fence_wait == 1U, "fop W1");
+      } else {
+         /* pco_cndst emits compute prologue COND on W0, so cndst sets W1. */
+         test_check(pco_volcanic_decode_cond(words, rem, &cond, &len), "decode prol");
+         test_check(cond.sf == 4U && cond.fence_wait == 0U, "prol sf/fw");
+         words += len; rem -= len;
+         test_check(pco_volcanic_decode_cond(words, rem, &cond, &len), "decode cond");
+         test_check(cond.sf == 5U && cond.fence_wait == 1U, "cond W1");
+      }
+      words += len; rem -= len;
+
+      test_check(pco_volcanic_decode_mov(words, rem, &mov, &len), "decode ldmov");
+      test_check(mov.mov_mode == PCO_VOLCANIC_MOV_LDMOV && mov.cs_mem_en &&
+                 mov.sf == 1U && mov.fence_set == 1U && mov.fence_wait == 2U,
+                 "ldmov sf=1 fs=1 fw=2");
+      words += len; rem -= len;
+
+      test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode end");
+      test_check(ctrl.op == PCO_VOLCANIC_CTRL_END && ctrl.fence_wait == 1U, "end fw=1");
+      test_check(rem == len, "stream consumed fw2");
+      ralloc_free(nir.shader);
+   }
+
+   /* 2. W0-active (active_wf == 1) still drains via CTRL.NOP(fw=1) and emits
+    *    LDMOV(sf=1, fs=1, fw=0) — never self-wait fw=1.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_cs_ldmov_w0_drain");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 16;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_fadd(&b, r0, r4, r5);
+      pco_ld_local(&b, r3, r5, pco_ref_imm8(32U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(ctx, shader), "ldmov w0 encode OK");
+      test_check(shader->data.volcanic.ctrl_nops == 1U,
+                 "W0->LDMOV still drains via CTRL.NOP");
+
+      const uint32_t *words = shader->binary.data;
+      unsigned rem = shader->binary.size / sizeof(uint32_t);
+      unsigned len = 0U;
+      test_check(pco_volcanic_decode_fop(words, rem, &fop, &len), "decode w0 fop0");
+      test_check(fop.sf == PCO_VOLCANIC_SF_0, "w0 fop0 sets W0");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode w0 nop");
+      test_check(ctrl.op == PCO_VOLCANIC_CTRL_NOP && ctrl.fence_wait == 1U, "w0 nop fw=1");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_mov(words, rem, &mov, &len), "decode w0 ldmov");
+      test_check(mov.mov_mode == PCO_VOLCANIC_MOV_LDMOV && mov.cs_mem_en &&
+                 mov.sf == 1U && mov.fence_set == 1U && mov.fence_wait == 0U,
+                 "w0 ldmov sf=1 fs=1 fw=0");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode w0 end");
+      test_check(ctrl.op == PCO_VOLCANIC_CTRL_END && ctrl.fence_wait == 1U, "w0 end fw=1");
+      test_check(rem == len, "stream consumed w0");
+      ralloc_free(nir.shader);
+   }
+
+   /* 3. Pending async SMP/D0 + W1 keeps the CTRL.NOP(fw=2) drain and emits
+    *    LDMOV(sf=1, fs=1, fw=0).
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_cs_ldmov_d0_guard");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 16;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref drc = pco_ref_drc(PCO_DRC_0);
+      pco_smp(&b, pco_ref_hwreg_vec(8, PCO_REG_CLASS_TEMP, 4), drc,
+              pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4),
+              pco_ref_hwreg_vec(4, PCO_REG_CLASS_TEMP, 3),
+              pco_ref_hwreg_vec(8, PCO_REG_CLASS_SHARED, 4),
+              pco_ref_null(), pco_ref_imm8(4), .dim = PCO_DIM_2D,
+              .fcnorm = true, .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
+      pco_fadd(&b, r1, r2, r3);
+      pco_fadd(&b, r0, r1, r3);
+      pco_ld_local(&b, r2, r5, pco_ref_imm8(32U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(ctx, shader), "ldmov d0 encode OK");
+      const uint32_t *words = shader->binary.data;
+      unsigned rem = shader->binary.size / sizeof(uint32_t);
+      unsigned len = 0U;
+      test_check(pco_volcanic_decode_smp(words, rem, &smp, &len), "decode d0 smp");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_fop(words, rem, &fop, &len), "decode d0 fop0");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_fop(words, rem, &fop, &len), "decode d0 fop1");
+      test_check(fop.sf == PCO_VOLCANIC_SF_ALT, "d0 fop1 sets W1");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode d0 nop");
+      test_check(ctrl.op == PCO_VOLCANIC_CTRL_NOP && ctrl.fence_wait == 2U, "d0 nop fw=2");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_mov(words, rem, &mov, &len), "decode d0 ldmov");
+      test_check(mov.mov_mode == PCO_VOLCANIC_MOV_LDMOV && mov.cs_mem_en &&
+                 mov.sf == 1U && mov.fence_set == 1U && mov.fence_wait == 0U,
+                 "d0 ldmov sf=1 fs=1 fw=0");
+      words += len; rem -= len;
+      /* Trailing D0 drain (if pending SMP isn't implicitly waited) + END. */
+      test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode d0 tail");
+      if (ctrl.op == PCO_VOLCANIC_CTRL_NOP) {
+         test_check(ctrl.fence_set == 1U && shader->data.volcanic.ctrl_nops == 2U,
+                    "d0 tail nop fs=1");
+         words += len; rem -= len;
+         test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode d0 end");
+      } else {
+         test_check(shader->data.volcanic.ctrl_nops == 1U, "d0 single nop");
+      }
+      test_check(ctrl.op == PCO_VOLCANIC_CTRL_END && ctrl.fence_wait == 1U, "d0 end fw=1");
+      test_check(rem == len, "stream consumed d0");
+      ralloc_free(nir.shader);
+   }
+
+   /* 4. Legacy mode (wf_batch_limit == 0): LDMOV still drains via CTRL.NOP
+    *    and emits with fence_wait == 0, sf == 1.
+    */
+   test_check(setenv("PVR_VOLCANIC_WF_MODE", "legacy", 1) == 0, "setenv legacy");
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_cs_ldmov_legacy");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 16;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_logical(&b, r0, pco_ref_null(), r4, pco_ref_null(),
+                  pco_ref_imm32(0xffU), .logiop = PCO_LOGIOP_AND);
+      pco_ld_local(&b, r3, r5, pco_ref_imm8(32U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(ctx, shader), "ldmov legacy encode OK");
+      test_check(shader->data.volcanic.ctrl_nops == 1U,
+                 "legacy LDMOV still drains via CTRL.NOP");
+
+      const uint32_t *words = shader->binary.data;
+      unsigned rem = shader->binary.size / sizeof(uint32_t);
+      unsigned len = 0U;
+      test_check(pco_volcanic_decode_bit(words, rem, &bit, &len), "decode leg bit");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode leg nop");
+      test_check(ctrl.op == PCO_VOLCANIC_CTRL_NOP, "leg nop");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_mov(words, rem, &mov, &len), "decode leg ldmov");
+      test_check(mov.mov_mode == PCO_VOLCANIC_MOV_LDMOV && mov.cs_mem_en &&
+                 mov.sf == 1U && mov.fence_set == 1U && mov.fence_wait == 0U,
+                 "leg ldmov sf=1 fs=1 fw=0");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode leg end");
+      test_check(ctrl.op == PCO_VOLCANIC_CTRL_END, "leg end");
+      test_check(rem == len, "stream consumed leg");
+      ralloc_free(nir.shader);
+   }
+
+   if (saved_wf_copy) {
+      test_check(setenv("PVR_VOLCANIC_WF_MODE", saved_wf_copy, 1) == 0, "restore wf mode");
+      free(saved_wf_copy);
+   } else {
+      test_check(unsetenv("PVR_VOLCANIC_WF_MODE") == 0, "restore unset wf mode");
+   }
+   printf("PASS: volcanic_compute_ldmov_wf_fold (BIT/FOP/COND W1->LDMOV fw=2 0 NOP; W0/D0/legacy drained)\n");
 }
 
 static unsigned
