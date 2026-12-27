@@ -4414,8 +4414,28 @@ static bool vemit_rename_wf_chain(struct vemit_ctx *vc, bool rewrite)
             if (mov_sf < 4U) {
                if (vc->shader->stage != MESA_SHADER_COMPUTE &&
                    len > mov_fset_bits[0].word &&
-                   (vbits_get(packet, mov_fset_bits, 3) & 3U))
-                  return false;
+                   (vbits_get(packet, mov_fset_bits, 3) & 3U)) {
+                  struct pco_volcanic_mov m;
+                  if (len <= 1U || vc->uvsw_d0_pending ||
+                      !pco_volcanic_decode_mov(packet, len, &m, NULL) ||
+                      m.mov_mode != PCO_VOLCANIC_MOV_NORMAL ||
+                      (m.sf != 1U && m.sf != 2U) || m.sf != m.fence_set ||
+                      m.idx_addr.bank != PCO_VOLCANIC_BANK_IMM ||
+                      m.idx_addr.index == 0U)
+                     return false;
+                  unsigned wait = vbits_get(packet, fw, 2);
+                  if ((wait && wait != live) || live != wait || (mov_sf & wait))
+                     return false;
+                  if (rewrite) {
+                     vbits_put(packet, sf, sf_count, mov_sf ^ 3U);
+                     vbits_put(packet, mov_fset_bits, 3, mov_sf ^ 3U);
+                     if (wait)
+                        vbits_put(packet, fw, 2, wait ^ 3U);
+                  }
+                  live = mov_sf;
+                  pos += len;
+                  continue;
+               }
                unsigned wait = vbits_get(packet, fw, 2);
                if (wait && wait != live)
                   return false;
