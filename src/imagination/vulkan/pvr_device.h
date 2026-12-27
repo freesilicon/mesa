@@ -457,6 +457,7 @@ struct pvr_device {
    struct {
       struct pvr_bo *zero_bo;
       struct pvr_bo *null_bo;
+      struct pvr_image_descriptor null_image;
    } null_state;
 
    struct pvr_border_color_table *border_color_table;
