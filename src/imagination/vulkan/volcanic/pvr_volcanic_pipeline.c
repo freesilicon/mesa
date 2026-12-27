@@ -7745,6 +7745,7 @@ pvr_volcanic_compile_sample_gated(pco_ctx *ctx,
 {
    pco_data batched_data = *data;
    batched_data.volcanic.disable_sample_schedule = false;
+   batched_data.volcanic.disable_sample_vreg_alias = false;
    batched_data.volcanic.sample_schedule_applied = false;
    pco_shader *shader =
       pvr_volcanic_compile_smp_war_gated(ctx, nir, &batched_data, mem_ctx);
@@ -7759,6 +7760,7 @@ pvr_volcanic_compile_sample_gated(pco_ctx *ctx,
       pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK;
    pco_data unbatched_data = *data;
    unbatched_data.volcanic.disable_sample_schedule = true;
+   unbatched_data.volcanic.disable_sample_vreg_alias = false;
    unbatched_data.volcanic.sample_schedule_applied = false;
    pco_shader *unbatched =
       pvr_volcanic_compile_smp_war_gated(ctx, nir, &unbatched_data, mem_ctx);
@@ -7775,6 +7777,36 @@ pvr_volcanic_compile_sample_gated(pco_ctx *ctx,
       ralloc_free(unbatched);
       return shader;
    }
+
+   /* Tier 2: retry SSA-only sample batching before falling back to unbatched.
+    * When unbatched sits inside a tighter >=40-temp occupancy bucket, pass that
+    * bucket ceiling as temp_limit so RA can hold the tighter bucket instead of
+    * forcing an early fallback before the outer retry pass runs.
+    */
+   pco_data ssa_data = *data;
+   ssa_data.volcanic.disable_sample_schedule = false;
+   ssa_data.volcanic.disable_sample_vreg_alias = true;
+   ssa_data.volcanic.sample_schedule_applied = false;
+   if (!ssa_data.volcanic.temp_limit) {
+      const unsigned tgt =
+         pco_volcanic_next_occ_cliff_limit(pco_shader_data(shader)->common.temps);
+      if (tgt >= 40U && pco_shader_data(unbatched)->common.temps <= tgt)
+         ssa_data.volcanic.temp_limit = tgt;
+   }
+   pco_shader *ssa_only =
+      pvr_volcanic_compile_smp_war_gated(ctx, nir, &ssa_data, mem_ctx);
+   if (ssa_only) {
+      if (pco_shader_encode_status(ssa_only) == PCO_ENCODE_STATUS_OK &&
+          pco_shader_data(ssa_only)->volcanic.sample_schedule_applied &&
+          pco_volcanic_accept_vs_sample_schedule(pco_shader_data(unbatched),
+                                                 pco_shader_data(ssa_only))) {
+         ralloc_free(shader);
+         ralloc_free(unbatched);
+         return ssa_only;
+      }
+      ralloc_free(ssa_only);
+   }
+
    ralloc_free(shader);
    return unbatched;
 }
