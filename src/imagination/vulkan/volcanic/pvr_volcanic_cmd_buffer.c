@@ -1896,7 +1896,6 @@ static void pvr_volcanic_try_clip_load_tiles(
        sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT ||
        sub_cmd->layers > 1U ||
        sub_cmd->has_resolve_attachment ||
-       (sub_cmd->color_store_mask & ~1U) != 0U ||
        sub_cmd->color_clear_mask != 0U ||
        sub_cmd->depth_clear ||
        sub_cmd->stencil_clear ||
@@ -1957,7 +1956,7 @@ static void pvr_volcanic_try_clip_load_tiles(
       ny1[i] = (t_bottom == full_b) ? prw1.maxclip_y
                                     : MIN2(prw1.maxclip_y, px_max_y);
       if (nx0[i] > nx1[i] || ny0[i] > ny1[i])
-         continue;
+         return;
       update_pbe[i] = true;
    }
 

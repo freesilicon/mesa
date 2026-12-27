@@ -8395,8 +8395,405 @@ static void check_load_tile_clip_cases(
    assert(zw1_b2.max_x_m1 == 271U && zw1_b2.max_y_m1 == 271U);
    assert(sub->pr_zls_words[1] == sub->zls_words[1]);
    if (ltc_on) {
-      assert(prw1_b2.minclip_x == 192U && prw1_b2.minclip_y == 192U);
+      assert(prw1_b2.minclip_x == 192U && prw1_b2.maxclip_x == 271U);
+      assert(prw1_b2.minclip_y == 192U && prw1_b2.maxclip_y == 271U);
       assert(zw1_b2.min_x == 192U && zw1_b2.min_y == 192U);
+   }
+
+   /* Case M1-M4: MRT load-tile clipping (color_store_mask = 0x3 / 0x2). */
+   {
+      VkImage c1_img = VK_NULL_HANDLE, r8_img = VK_NULL_HANDLE;
+      VkDeviceMemory c1_mem = VK_NULL_HANDLE, r8_mem = VK_NULL_HANDLE;
+      VkImageView c1_view = VK_NULL_HANDLE, r8_view = VK_NULL_HANDLE;
+      create_test_img_view(p_vkGetDeviceProcAddr, device, 256U, 256U, 1U,
+                           VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R8G8B8A8_UNORM,
+                           VK_IMAGE_TILING_OPTIMAL,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, mem_type_idx,
+                           &c1_img, &c1_mem, &c1_view);
+      create_test_img_view(p_vkGetDeviceProcAddr, device, 256U, 256U, 1U,
+                           VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R8_UNORM,
+                           VK_IMAGE_TILING_OPTIMAL,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, mem_type_idx,
+                           &r8_img, &r8_mem, &r8_view);
+
+      const VkAttachmentDescription mrt_atts[3] = {
+         load_ds_atts[0], load_ds_atts[0], load_ds_atts[1],
+      };
+      const VkAttachmentReference mrt_crefs[2] = {
+         { 0U, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+         { 1U, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+      };
+      const VkAttachmentReference mrt_dref = {
+         2U, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      };
+      const VkSubpassDescription sp_mrt = {
+         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+         .colorAttachmentCount = 2U, .pColorAttachments = mrt_crefs,
+         .pDepthStencilAttachment = &mrt_dref,
+      };
+      VkRenderPass rp_mrt = VK_NULL_HANDLE, rp_mrt_mixclr = VK_NULL_HANDLE;
+      assert(p_vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+         .attachmentCount = 3U, .pAttachments = mrt_atts,
+         .subpassCount = 1U, .pSubpasses = &sp_mrt,
+      }, NULL, &rp_mrt) == VK_SUCCESS);
+
+      VkAttachmentDescription mrt_mix_atts[3] = {
+         load_ds_atts[0], load_ds_atts[0], load_ds_atts[1],
+      };
+      mrt_mix_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      assert(p_vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+         .attachmentCount = 3U, .pAttachments = mrt_mix_atts,
+         .subpassCount = 1U, .pSubpasses = &sp_mrt,
+      }, NULL, &rp_mrt_mixclr) == VK_SUCCESS);
+
+      VkAttachmentDescription mrt_r8_atts[3] = {
+         load_ds_atts[0], load_ds_atts[0], load_ds_atts[1],
+      };
+      mrt_r8_atts[1].format = VK_FORMAT_R8_UNORM;
+      VkRenderPass rp_mrt_r8 = VK_NULL_HANDLE;
+      assert(p_vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+         .attachmentCount = 3U, .pAttachments = mrt_r8_atts,
+         .subpassCount = 1U, .pSubpasses = &sp_mrt,
+      }, NULL, &rp_mrt_r8) == VK_SUCCESS);
+
+      VkFramebuffer fb_mrt = VK_NULL_HANDLE, fb_mrt_mix = VK_NULL_HANDLE;
+      VkFramebuffer fb_mrt_r8 = VK_NULL_HANDLE;
+      assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_mrt, .attachmentCount = 3U,
+         .pAttachments = (VkImageView[]){ c_view, c1_view, d_view },
+         .width = 256U, .height = 256U, .layers = 1U,
+      }, NULL, &fb_mrt) == VK_SUCCESS);
+      assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_mrt_mixclr, .attachmentCount = 3U,
+         .pAttachments = (VkImageView[]){ c_view, c1_view, d_view },
+         .width = 256U, .height = 256U, .layers = 1U,
+      }, NULL, &fb_mrt_mix) == VK_SUCCESS);
+      assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+         .renderPass = rp_mrt_r8, .attachmentCount = 3U,
+         .pAttachments = (VkImageView[]){ c_view, r8_view, d_view },
+         .width = 256U, .height = 256U, .layers = 1U,
+      }, NULL, &fb_mrt_r8) == VK_SUCCESS);
+
+      const VkPipelineColorBlendAttachmentState cb_att2[2] = {
+         { .colorWriteMask = 0xfU }, { .colorWriteMask = 0xfU },
+      };
+      const VkPipelineColorBlendStateCreateInfo cb2_ci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 2U, .pAttachments = cb_att2,
+      };
+      VkGraphicsPipelineCreateInfo mrt_gp = clip_gp;
+      mrt_gp.pDepthStencilState = &ds_ci;
+      mrt_gp.pMultisampleState = &ms1_ci;
+      mrt_gp.pColorBlendState = &cb2_ci;
+      mrt_gp.renderPass = rp_mrt;
+      VkPipeline pipe_mrt = VK_NULL_HANDLE, pipe_mrt_r8 = VK_NULL_HANDLE;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &mrt_gp,
+                                         NULL, &pipe_mrt) == VK_SUCCESS);
+      mrt_gp.renderPass = rp_mrt_r8;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &mrt_gp,
+                                         NULL, &pipe_mrt_r8) == VK_SUCCESS);
+
+      const VkClearValue mrt_clr[3] = {
+         clr_vals[0], clr_vals[0], clr_vals[1],
+      };
+
+      /* M1: 256x256 MRT (linear RT0 + optimal RT1 + D32), draw in tile (1, 1). */
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &cbi) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_mrt, .framebuffer = fb_mrt,
+         .renderArea = { { 0, 0 }, { 256, 256 } },
+         .clearValueCount = 3U, .pClearValues = mrt_clr,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_mrt);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp256);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc40);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRenderPass(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(sub->color_store_mask == 0x3U);
+      inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
+      const struct VOLCANIC_PBESTATE_REG_WORD1 mrt0 =
+         pvr_csb_unpack(&sub->pbe_reg_words[0][1], PBESTATE_REG_WORD1);
+      const struct VOLCANIC_PBESTATE_REG_WORD1 mrt1 =
+         pvr_csb_unpack(&sub->pbe_reg_words[1][1], PBESTATE_REG_WORD1);
+      const struct VOLCANIC_CR_ZLS_WORD1 mzw =
+         pvr_csb_unpack(&sub->zls_words[1], CR_ZLS_WORD1);
+      assert(sub->pr_zls_words[1] == sub->zls_words[1]);
+      if (ltc_on) {
+         assert(tl == 1U && tr == 1U && tb == 1U);
+         assert(mrt0.minclip_x == 32U && mrt0.maxclip_x == 63U);
+         assert(mrt0.minclip_y == 32U && mrt0.maxclip_y == 63U);
+         assert(mrt1.minclip_x == 32U && mrt1.maxclip_x == 63U);
+         assert(mrt1.minclip_y == 32U && mrt1.maxclip_y == 63U);
+         assert(mzw.min_x == 32U && mzw.max_x_m1 == 63U);
+         assert(mzw.min_y == 32U && mzw.max_y_m1 == 63U);
+      } else {
+         assert(tl == 0U && tr == 7U && tb == 7U);
+         assert(mrt0.minclip_x == 0U && mrt0.maxclip_x == 255U);
+         assert(mrt1.minclip_x == 0U && mrt1.maxclip_x == 255U);
+         assert(mzw.min_x == 0U && mzw.max_x_m1 == 255U);
+      }
+
+      /* M2: Mixed format MRT (linear RGBA8 + optimal R8) with 64-px align_x. */
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &cbi) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_mrt_r8, .framebuffer = fb_mrt_r8,
+         .renderArea = { { 0, 0 }, { 256, 256 } },
+         .clearValueCount = 3U, .pClearValues = mrt_clr,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      drv_cb->current_sub_cmd->load_tile_clip_align_x = 64U;
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_mrt_r8);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp256);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc40);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRenderPass(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(sub->color_store_mask == 0x3U);
+      inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
+      const struct VOLCANIC_PBESTATE_REG_WORD1 ma0 =
+         pvr_csb_unpack(&sub->pbe_reg_words[0][1], PBESTATE_REG_WORD1);
+      const struct VOLCANIC_PBESTATE_REG_WORD1 ma1 =
+         pvr_csb_unpack(&sub->pbe_reg_words[1][1], PBESTATE_REG_WORD1);
+      const struct VOLCANIC_CR_ZLS_WORD1 maz =
+         pvr_csb_unpack(&sub->zls_words[1], CR_ZLS_WORD1);
+      assert(sub->pr_zls_words[1] == sub->zls_words[1]);
+      if (ltc_on) {
+         assert(tl == 0U && tr == 1U && tb == 1U);
+         assert(ma0.minclip_x == 0U && ma0.maxclip_x == 63U);
+         assert(ma0.minclip_y == 32U && ma0.maxclip_y == 63U);
+         assert(ma1.minclip_x == 0U && ma1.maxclip_x == 63U);
+         assert(ma1.minclip_y == 32U && ma1.maxclip_y == 63U);
+         assert(maz.min_x == 0U && maz.max_x_m1 == 63U);
+      } else {
+         assert(tl == 0U && tr == 7U && tb == 7U);
+         assert(ma0.minclip_x == 0U && ma0.maxclip_x == 255U);
+         assert(ma1.minclip_x == 0U && ma1.maxclip_x == 255U);
+      }
+
+      /* M3: Distinct FBCDC pad_w/pad_h preserved on right/bottom edge draw. */
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &cbi) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_mrt_r8, .framebuffer = fb_mrt_r8,
+         .renderArea = { { 0, 0 }, { 256, 256 } },
+         .clearValueCount = 3U, .pClearValues = mrt_clr,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      pvr_csb_pack (&drv_cb->current_sub_cmd->pbe_reg_words[0][1],
+                    PBESTATE_REG_WORD1, r1) {
+         r1.minclip_x = 0U; r1.maxclip_x = 271U;
+         r1.minclip_y = 0U; r1.maxclip_y = 271U;
+      }
+      pvr_csb_pack (&drv_cb->current_sub_cmd->pbe_reg_words[1][1],
+                    PBESTATE_REG_WORD1, r1) {
+         r1.minclip_x = 0U; r1.maxclip_x = 287U;
+         r1.minclip_y = 0U; r1.maxclip_y = 287U;
+      }
+      pvr_csb_pack (&drv_cb->current_sub_cmd->zls_words[1], CR_ZLS_WORD1, w1) {
+         w1.min_x = 0U; w1.max_x_m1 = 271U;
+         w1.min_y = 0U; w1.max_y_m1 = 271U;
+      }
+      pvr_csb_pack (&drv_cb->current_sub_cmd->pr_zls_words[1], CR_ZLS_WORD1, w1) {
+         w1.min_x = 0U; w1.max_x_m1 = 271U;
+         w1.min_y = 0U; w1.max_y_m1 = 271U;
+      }
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_mrt_r8);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp256);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc_edge);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRenderPass(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      const struct VOLCANIC_PBESTATE_REG_WORD1 me0 =
+         pvr_csb_unpack(&sub->pbe_reg_words[0][1], PBESTATE_REG_WORD1);
+      const struct VOLCANIC_PBESTATE_REG_WORD1 me1 =
+         pvr_csb_unpack(&sub->pbe_reg_words[1][1], PBESTATE_REG_WORD1);
+      const struct VOLCANIC_CR_ZLS_WORD1 mez =
+         pvr_csb_unpack(&sub->zls_words[1], CR_ZLS_WORD1);
+      assert(me0.maxclip_x == 271U && me0.maxclip_y == 271U);
+      assert(me1.maxclip_x == 287U && me1.maxclip_y == 287U);
+      assert(mez.max_x_m1 == 271U && mez.max_y_m1 == 271U);
+      assert(sub->pr_zls_words[1] == sub->zls_words[1]);
+      if (ltc_on) {
+         assert(me0.minclip_x == 192U && me0.minclip_y == 192U);
+         assert(me1.minclip_x == 192U && me1.minclip_y == 192U);
+         assert(mez.min_x == 192U && mez.min_y == 192U);
+      }
+
+      /* M4a: Mixed CLEAR (RT0) + LOAD (RT1) must fall back to full tiles. */
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &cbi) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_mrt_mixclr, .framebuffer = fb_mrt_mix,
+         .renderArea = { { 0, 0 }, { 256, 256 } },
+         .clearValueCount = 3U, .pClearValues = mrt_clr,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_mrt);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp256);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc40);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRenderPass(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
+      assert(tl == 0U && tr == 7U && tb == 7U);
+
+      /* M4b: Non-power-of-two alignment must fall back to full tiles. */
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &cbi) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_mrt, .framebuffer = fb_mrt,
+         .renderArea = { { 0, 0 }, { 256, 256 } },
+         .clearValueCount = 3U, .pClearValues = mrt_clr,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      drv_cb->current_sub_cmd->load_tile_clip_align_x = 48U;
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_mrt);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp256);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc40);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRenderPass(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
+      const struct VOLCANIC_PBESTATE_REG_WORD1 npot0 =
+         pvr_csb_unpack(&sub->pbe_reg_words[0][1], PBESTATE_REG_WORD1);
+      const struct VOLCANIC_PBESTATE_REG_WORD1 npot1 =
+         pvr_csb_unpack(&sub->pbe_reg_words[1][1], PBESTATE_REG_WORD1);
+      assert(tl == 0U && tr == 7U && tb == 7U);
+      assert(npot0.minclip_x == 0U && npot0.maxclip_x == 255U);
+      assert(npot1.minclip_x == 0U && npot1.maxclip_x == 255U);
+
+      /* M4c: Disjoint RT1 clip rect must fail closed atomically. */
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &cbi) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_mrt, .framebuffer = fb_mrt,
+         .renderArea = { { 0, 0 }, { 256, 256 } },
+         .clearValueCount = 3U, .pClearValues = mrt_clr,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      pvr_csb_pack (&drv_cb->current_sub_cmd->pbe_reg_words[1][1],
+                    PBESTATE_REG_WORD1, r1) {
+         r1.minclip_x = 0U; r1.maxclip_x = 31U;
+         r1.minclip_y = 0U; r1.maxclip_y = 31U;
+      }
+      const VkRect2D sc64 = { { 64, 64 }, { 20, 20 } };
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_mrt);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp256);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc64);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRenderPass(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
+      const struct VOLCANIC_PBESTATE_REG_WORD1 dj0 =
+         pvr_csb_unpack(&sub->pbe_reg_words[0][1], PBESTATE_REG_WORD1);
+      const struct VOLCANIC_PBESTATE_REG_WORD1 dj1 =
+         pvr_csb_unpack(&sub->pbe_reg_words[1][1], PBESTATE_REG_WORD1);
+      const struct VOLCANIC_CR_ZLS_WORD1 djz =
+         pvr_csb_unpack(&sub->zls_words[1], CR_ZLS_WORD1);
+      assert(tl == 0U && tr == 7U && tb == 7U);
+      assert(dj0.minclip_x == 0U && dj0.maxclip_x == 255U);
+      assert(dj1.minclip_x == 0U && dj1.maxclip_x == 31U);
+      assert(djz.min_x == 0U && djz.max_x_m1 == 255U);
+      assert(sub->pr_zls_words[1] == sub->zls_words[1]);
+
+      /* M4d: load_tile_clip_uncertain must fall back to full tiles. */
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &cbi) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb, &(VkRenderPassBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = rp_mrt, .framebuffer = fb_mrt,
+         .renderArea = { { 0, 0 }, { 256, 256 } },
+         .clearValueCount = 3U, .pClearValues = mrt_clr,
+      }, VK_SUBPASS_CONTENTS_INLINE);
+      drv_cb->current_sub_cmd->load_tile_clip_uncertain = true;
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_mrt);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp256);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc40);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRenderPass(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
+      assert(tl == 0U && tr == 7U && tb == 7U);
+
+      /* M4e: Sparse MRT via dynamic rendering (color_store_mask = 0x2). */
+      const VkRenderingAttachmentInfo sp_atts[2] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = c_view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = c1_view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &cbi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 0, 0 }, { 256, 256 } },
+         .layerCount = 1U,
+         .colorAttachmentCount = 2U, .pColorAttachments = sp_atts,
+      });
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_mrt);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp256);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc40);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      sub = list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(sub->color_store_mask == 0x2U);
+      inspect_ppp_terminate_words(drv_cb, sub, &tl, &tr, &tb);
+      const struct VOLCANIC_PBESTATE_REG_WORD1 sp1 =
+         pvr_csb_unpack(&sub->pbe_reg_words[1][1], PBESTATE_REG_WORD1);
+      assert(sub->pbe_reg_words[0][1] == 0ULL);
+      if (ltc_on) {
+         assert(tl == 1U && tr == 1U && tb == 1U);
+         assert(sp1.minclip_x == 32U && sp1.maxclip_x == 63U);
+         assert(sp1.minclip_y == 32U && sp1.maxclip_y == 63U);
+      } else {
+         assert(tl == 0U && tr == 7U && tb == 7U);
+         assert(sp1.minclip_x == 0U && sp1.maxclip_x == 255U);
+      }
+
+      p_vkDestroyPipeline(device, pipe_mrt_r8, NULL);
+      p_vkDestroyPipeline(device, pipe_mrt, NULL);
+      p_vkDestroyFramebuffer(device, fb_mrt_r8, NULL);
+      p_vkDestroyFramebuffer(device, fb_mrt_mix, NULL);
+      p_vkDestroyFramebuffer(device, fb_mrt, NULL);
+      p_vkDestroyRenderPass(device, rp_mrt_r8, NULL);
+      p_vkDestroyRenderPass(device, rp_mrt_mixclr, NULL);
+      p_vkDestroyRenderPass(device, rp_mrt, NULL);
+      p_vkDestroyImageView(device, r8_view, NULL);
+      p_vkDestroyImage(device, r8_img, NULL);
+      p_vkFreeMemory(device, r8_mem, NULL);
+      p_vkDestroyImageView(device, c1_view, NULL);
+      p_vkDestroyImage(device, c1_img, NULL);
+      p_vkFreeMemory(device, c1_mem, NULL);
    }
 
    /* With no geometry shader, DCE must skip the adjacent vertices rather
