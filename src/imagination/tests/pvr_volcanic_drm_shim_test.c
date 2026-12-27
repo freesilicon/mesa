@@ -61449,6 +61449,509 @@ run_per_stage_push_and_dyn_set_gen_child(void)
    return 0;
 }
 
+static uint32_t
+build_passthrough_fs_spv(uint32_t *out, size_t cap)
+{
+   struct sh_spv_buf b = { .w = out, .cap = cap };
+   uint32_t next_id = 1U;
+   const uint32_t id_void = next_id++;
+   const uint32_t id_fn_ty = next_id++;
+   const uint32_t id_f32 = next_id++;
+   const uint32_t id_v4f = next_id++;
+   const uint32_t id_ptr_in_v4f = next_id++;
+   const uint32_t id_ptr_out_v4f = next_id++;
+   const uint32_t id_in = next_id++;
+   const uint32_t id_out = next_id++;
+   const uint32_t id_main = next_id++;
+   const uint32_t id_entry = next_id++;
+   const uint32_t id_ld = next_id++;
+
+   sh_spv_push(&b, 0x07230203U);
+   sh_spv_push(&b, 0x00010000U);
+   sh_spv_push(&b, 0U);
+   sh_spv_push(&b, next_id);
+   sh_spv_push(&b, 0U);
+
+   sh_spv_op(&b, 17, 2, (uint32_t[]){ 1 /*Shader*/ });
+   sh_spv_op(&b, 14, 3, (uint32_t[]){ 0 /*Logical*/, 1 /*GLSL450*/ });
+   sh_spv_op(&b, 15, 7, (uint32_t[]){ 4 /*Fragment*/, id_main, 0x6e69616dU, 0U, id_in, id_out });
+   sh_spv_op(&b, 16, 3, (uint32_t[]){ id_main, 7 /*OriginUpperLeft*/ });
+
+   sh_spv_op(&b, 71, 4, (uint32_t[]){ id_in, 30 /*Location*/, 0U });
+   sh_spv_op(&b, 71, 4, (uint32_t[]){ id_out, 30 /*Location*/, 0U });
+
+   sh_spv_op(&b, 19, 2, (uint32_t[]){ id_void });
+   sh_spv_op(&b, 33, 3, (uint32_t[]){ id_fn_ty, id_void });
+   sh_spv_op(&b, 22, 3, (uint32_t[]){ id_f32, 32 });
+   sh_spv_op(&b, 23, 4, (uint32_t[]){ id_v4f, id_f32, 4 });
+   sh_spv_op(&b, 32, 4, (uint32_t[]){ id_ptr_in_v4f, 1 /*Input*/, id_v4f });
+   sh_spv_op(&b, 32, 4, (uint32_t[]){ id_ptr_out_v4f, 3 /*Output*/, id_v4f });
+   sh_spv_op(&b, 59, 4, (uint32_t[]){ id_ptr_in_v4f, id_in, 1 });
+   sh_spv_op(&b, 59, 4, (uint32_t[]){ id_ptr_out_v4f, id_out, 3 });
+
+   sh_spv_op(&b, 54, 5, (uint32_t[]){ id_void, id_main, 0, id_fn_ty });
+   sh_spv_op(&b, 248, 2, (uint32_t[]){ id_entry });
+   sh_spv_op(&b, 61, 4, (uint32_t[]){ id_v4f, id_ld, id_in });
+   sh_spv_op(&b, 62, 3, (uint32_t[]){ id_out, id_ld });
+   sh_spv_op(&b, 253, 1, NULL);
+   sh_spv_op(&b, 56, 1, NULL);
+   return (uint32_t)(b.len * sizeof(uint32_t));
+}
+
+/* Generates a SPIR-V 1.0 shader (VS or FS) that keeps 80 vec4 SSBO loads
+ * simultaneously live across a swizzled reduction, forcing RA spilling on
+ * Volcanic (>= 300 live temps > 255). */
+static uint32_t
+build_spill_gfx_spv(uint32_t *out, size_t cap, bool is_fs)
+{
+   enum { N = 80 };
+   struct sh_spv_buf b = { .w = out, .cap = cap };
+   uint32_t next_id = 1U;
+   const uint32_t id_void = next_id++;
+   const uint32_t id_fn_ty = next_id++;
+   const uint32_t id_f32 = next_id++;
+   const uint32_t id_u32 = next_id++;
+   const uint32_t id_i32 = next_id++;
+   const uint32_t id_v4f = next_id++;
+   const uint32_t id_rta = next_id++;
+   const uint32_t id_ssbo_struct = next_id++;
+   const uint32_t id_ptr_ssbo = next_id++;
+   const uint32_t id_ptr_ssbo_v4f = next_id++;
+   const uint32_t id_ptr_out_v4f = next_id++;
+   const uint32_t id_ptr_in_v4f = is_fs ? next_id++ : 0U;
+   const uint32_t id_ptr_in_i32 = !is_fs ? next_id++ : 0U;
+   const uint32_t id_ssbo = next_id++;
+   const uint32_t id_out = next_id++;
+   const uint32_t id_in = next_id++; /* FragCoord (FS) or VertexIndex (VS) */
+   const uint32_t id_pos = !is_fs ? next_id++ : 0U;
+   const uint32_t id_main = next_id++;
+   const uint32_t id_entry = next_id++;
+   const uint32_t id_i0 = next_id++;
+   const uint32_t id_u_mask = next_id++;
+   const uint32_t id_f0 = next_id++;
+   const uint32_t id_f1 = next_id++;
+   const uint32_t id_f2 = next_id++;
+   const uint32_t id_fm1 = next_id++;
+   const uint32_t id_c1 = !is_fs ? next_id++ : 0U;
+   const uint32_t id_c2 = !is_fs ? next_id++ : 0U;
+   uint32_t off_ids[N];
+   uint32_t ac_ids[N];
+   uint32_t idx_ids[N];
+   uint32_t ld_ids[N];
+   uint32_t swz_ids[N];
+   uint32_t add1_ids[N];
+   uint32_t add2_ids[N];
+   for (unsigned i = 0; i < N; i++)
+      off_ids[i] = next_id++;
+   const uint32_t id_ld_in = next_id++;
+   const uint32_t id_in_u = next_id++;
+   const uint32_t id_base = next_id++;
+   const uint32_t id_shl = !is_fs ? next_id++ : 0U;
+   const uint32_t id_ax = !is_fs ? next_id++ : 0U;
+   const uint32_t id_ay = !is_fs ? next_id++ : 0U;
+   const uint32_t id_fx = !is_fs ? next_id++ : 0U;
+   const uint32_t id_fy = !is_fs ? next_id++ : 0U;
+   const uint32_t id_mx = !is_fs ? next_id++ : 0U;
+   const uint32_t id_my = !is_fs ? next_id++ : 0U;
+   const uint32_t id_px = !is_fs ? next_id++ : 0U;
+   const uint32_t id_py = !is_fs ? next_id++ : 0U;
+   const uint32_t id_posv = !is_fs ? next_id++ : 0U;
+   const uint32_t id_fc_x = is_fs ? next_id++ : 0U;
+   const uint32_t id_acc0 = next_id++;
+   for (unsigned i = 0; i < N; i++) {
+      idx_ids[i] = next_id++;
+      ac_ids[i] = next_id++;
+      ld_ids[i] = next_id++;
+   }
+   for (unsigned i = 0; i < N; i++) {
+      swz_ids[i] = next_id++;
+      add1_ids[i] = next_id++;
+      add2_ids[i] = next_id++;
+   }
+
+   sh_spv_push(&b, 0x07230203U);
+   sh_spv_push(&b, 0x00010000U);
+   sh_spv_push(&b, 0U);
+   sh_spv_push(&b, next_id);
+   sh_spv_push(&b, 0U);
+
+   sh_spv_op(&b, 17, 2, (uint32_t[]){ 1 /*Shader*/ });
+   sh_spv_op(&b, 14, 3, (uint32_t[]){ 0 /*Logical*/, 1 /*GLSL450*/ });
+   if (is_fs) {
+      sh_spv_op(&b, 15, 7, (uint32_t[]){ 4 /*Fragment*/, id_main, 0x6e69616dU, 0U, id_in, id_out });
+      sh_spv_op(&b, 16, 3, (uint32_t[]){ id_main, 7 /*OriginUpperLeft*/ });
+      sh_spv_op(&b, 71, 4, (uint32_t[]){ id_in, 11 /*BuiltIn*/, 15 /*FragCoord*/ });
+   } else {
+      sh_spv_op(&b, 15, 8, (uint32_t[]){ 0 /*Vertex*/, id_main, 0x6e69616dU, 0U, id_pos, id_in, id_out });
+      sh_spv_op(&b, 71, 4, (uint32_t[]){ id_pos, 11 /*BuiltIn*/, 0 /*Position*/ });
+      sh_spv_op(&b, 71, 4, (uint32_t[]){ id_in, 11 /*BuiltIn*/, 42 /*VertexIndex*/ });
+   }
+   sh_spv_op(&b, 71, 4, (uint32_t[]){ id_out, 30 /*Location*/, 0U });
+   sh_spv_op(&b, 71, 4, (uint32_t[]){ id_rta, 6 /*ArrayStride*/, 16U });
+   sh_spv_op(&b, 71, 3, (uint32_t[]){ id_ssbo_struct, 3 /*BufferBlock*/ });
+   sh_spv_op(&b, 72, 5, (uint32_t[]){ id_ssbo_struct, 0U, 35 /*Offset*/, 0U });
+   sh_spv_op(&b, 71, 4, (uint32_t[]){ id_ssbo, 34 /*DescriptorSet*/, 0U });
+   sh_spv_op(&b, 71, 4, (uint32_t[]){ id_ssbo, 33 /*Binding*/, 0U });
+
+   sh_spv_op(&b, 19, 2, (uint32_t[]){ id_void });
+   sh_spv_op(&b, 33, 3, (uint32_t[]){ id_fn_ty, id_void });
+   sh_spv_op(&b, 22, 3, (uint32_t[]){ id_f32, 32 });
+   sh_spv_op(&b, 21, 4, (uint32_t[]){ id_u32, 32, 0 });
+   sh_spv_op(&b, 21, 4, (uint32_t[]){ id_i32, 32, 1 });
+   sh_spv_op(&b, 23, 4, (uint32_t[]){ id_v4f, id_f32, 4 });
+   sh_spv_op(&b, 29 /*OpTypeRuntimeArray*/, 3, (uint32_t[]){ id_rta, id_v4f });
+   sh_spv_op(&b, 30 /*OpTypeStruct*/, 3, (uint32_t[]){ id_ssbo_struct, id_rta });
+   sh_spv_op(&b, 32, 4, (uint32_t[]){ id_ptr_ssbo, 2 /*Uniform*/, id_ssbo_struct });
+   sh_spv_op(&b, 32, 4, (uint32_t[]){ id_ptr_ssbo_v4f, 2 /*Uniform*/, id_v4f });
+   sh_spv_op(&b, 32, 4, (uint32_t[]){ id_ptr_out_v4f, 3 /*Output*/, id_v4f });
+   if (is_fs)
+      sh_spv_op(&b, 32, 4, (uint32_t[]){ id_ptr_in_v4f, 1 /*Input*/, id_v4f });
+   else
+      sh_spv_op(&b, 32, 4, (uint32_t[]){ id_ptr_in_i32, 1 /*Input*/, id_i32 });
+
+   sh_spv_op(&b, 43, 4, (uint32_t[]){ id_i32, id_i0, 0U });
+   sh_spv_op(&b, 43, 4, (uint32_t[]){ id_u32, id_u_mask, is_fs ? 15U : 3U });
+   sh_spv_op(&b, 43, 4, (uint32_t[]){ id_f32, id_f0, 0x00000000U });
+   sh_spv_op(&b, 43, 4, (uint32_t[]){ id_f32, id_f1, 0x3f800000U });
+   sh_spv_op(&b, 43, 4, (uint32_t[]){ id_f32, id_f2, 0x40000000U });
+   sh_spv_op(&b, 43, 4, (uint32_t[]){ id_f32, id_fm1, 0xbf800000U });
+   if (!is_fs) {
+      sh_spv_op(&b, 43, 4, (uint32_t[]){ id_i32, id_c1, 1U });
+      sh_spv_op(&b, 43, 4, (uint32_t[]){ id_i32, id_c2, 2U });
+   }
+   for (unsigned i = 0; i < N; i++)
+      sh_spv_op(&b, 43, 4, (uint32_t[]){ id_u32, off_ids[i], i * 16U });
+   sh_spv_op(&b, 44 /*OpConstantComposite*/, 7, (uint32_t[]){ id_v4f, id_acc0, id_f0, id_f0, id_f0, id_f0 });
+
+   sh_spv_op(&b, 59, 4, (uint32_t[]){ id_ptr_ssbo, id_ssbo, 2 });
+   sh_spv_op(&b, 59, 4, (uint32_t[]){ id_ptr_out_v4f, id_out, 3 });
+   if (is_fs) {
+      sh_spv_op(&b, 59, 4, (uint32_t[]){ id_ptr_in_v4f, id_in, 1 });
+   } else {
+      sh_spv_op(&b, 59, 4, (uint32_t[]){ id_ptr_out_v4f, id_pos, 3 });
+      sh_spv_op(&b, 59, 4, (uint32_t[]){ id_ptr_in_i32, id_in, 1 });
+   }
+
+   sh_spv_op(&b, 54, 5, (uint32_t[]){ id_void, id_main, 0, id_fn_ty });
+   sh_spv_op(&b, 248, 2, (uint32_t[]){ id_entry });
+
+   if (is_fs) {
+      sh_spv_op(&b, 61, 4, (uint32_t[]){ id_v4f, id_ld_in, id_in });
+      sh_spv_op(&b, 81, 5, (uint32_t[]){ id_f32, id_fc_x, id_ld_in, 0U });
+      sh_spv_op(&b, 109 /*OpConvertFToU*/, 4, (uint32_t[]){ id_u32, id_in_u, id_fc_x });
+      sh_spv_op(&b, 199, 5, (uint32_t[]){ id_u32, id_base, id_in_u, id_u_mask });
+   } else {
+      sh_spv_op(&b, 61, 4, (uint32_t[]){ id_i32, id_ld_in, id_in });
+      sh_spv_op(&b, 196, 5, (uint32_t[]){ id_i32, id_shl, id_ld_in, id_c1 });
+      sh_spv_op(&b, 199, 5, (uint32_t[]){ id_i32, id_ax, id_shl, id_c2 });
+      sh_spv_op(&b, 199, 5, (uint32_t[]){ id_i32, id_ay, id_ld_in, id_c2 });
+      sh_spv_op(&b, 111, 4, (uint32_t[]){ id_f32, id_fx, id_ax });
+      sh_spv_op(&b, 111, 4, (uint32_t[]){ id_f32, id_fy, id_ay });
+      sh_spv_op(&b, 132, 5, (uint32_t[]){ id_f32, id_mx, id_fx, id_f2 });
+      sh_spv_op(&b, 132, 5, (uint32_t[]){ id_f32, id_my, id_fy, id_f2 });
+      sh_spv_op(&b, 129, 5, (uint32_t[]){ id_f32, id_px, id_mx, id_fm1 });
+      sh_spv_op(&b, 129, 5, (uint32_t[]){ id_f32, id_py, id_my, id_fm1 });
+      sh_spv_op(&b, 80, 7, (uint32_t[]){ id_v4f, id_posv, id_px, id_py, id_f0, id_f1 });
+      sh_spv_op(&b, 62, 3, (uint32_t[]){ id_pos, id_posv });
+      sh_spv_op(&b, 124 /*OpBitcast*/, 4, (uint32_t[]){ id_u32, id_in_u, id_ld_in });
+      sh_spv_op(&b, 199, 5, (uint32_t[]){ id_u32, id_base, id_in_u, id_u_mask });
+   }
+
+   for (unsigned i = 0; i < N; i++) {
+      sh_spv_op(&b, 128 /*OpIAdd*/, 5, (uint32_t[]){ id_u32, idx_ids[i], id_base, off_ids[i] });
+      sh_spv_op(&b, 65, 6, (uint32_t[]){ id_ptr_ssbo_v4f, ac_ids[i], id_ssbo, id_i0, idx_ids[i] });
+      sh_spv_op(&b, 61, 4, (uint32_t[]){ id_v4f, ld_ids[i], ac_ids[i] });
+   }
+   uint32_t acc = id_acc0;
+   for (unsigned i = 0; i < N; i++) {
+      sh_spv_op(&b, 79 /*OpVectorShuffle*/, 9,
+                (uint32_t[]){ id_v4f, swz_ids[i], ld_ids[i], ld_ids[i], 3U, 2U, 1U, 0U });
+      sh_spv_op(&b, 129 /*OpFAdd*/, 5, (uint32_t[]){ id_v4f, add1_ids[i], acc, swz_ids[i] });
+      sh_spv_op(&b, 129 /*OpFAdd*/, 5, (uint32_t[]){ id_v4f, add2_ids[i], add1_ids[i], ld_ids[N - 1U - i] });
+      acc = add2_ids[i];
+   }
+   sh_spv_op(&b, 62, 3, (uint32_t[]){ id_out, acc });
+   sh_spv_op(&b, 253, 1, NULL);
+   sh_spv_op(&b, 56, 1, NULL);
+   return (uint32_t)(b.len * sizeof(uint32_t));
+}
+
+static int
+run_lazy_gfx_spill_info_child(void)
+{
+   const char *bvnc = getenv("PVR_SHIM_DEVICE_BVNC");
+   assert(bvnc != NULL);
+   assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
+
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(NULL, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, &pdev) == VK_SUCCESS);
+   VkPhysicalDeviceVulkan13Features vk13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .dynamicRendering = VK_TRUE,
+   };
+   const float qprio = 1.0f;
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &vk13,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueCount = 1U,
+         .pQueuePriorities = &qprio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkCreatePipelineCache);
+   LOAD_DEV(vkDestroyPipelineCache);
+   LOAD_DEV(vkGetPipelineCacheData);
+
+   uint32_t spv_buf[8192];
+   VkShaderModule vs_plain = VK_NULL_HANDLE, fs_pass = VK_NULL_HANDLE;
+   VkShaderModule vs_pc = VK_NULL_HANDLE;
+   VkShaderModule fs_spill = VK_NULL_HANDLE, vs_spill = VK_NULL_HANDLE;
+   uint32_t sz = build_sh_cache_test_vs_spv(spv_buf, ARRAY_SIZE(spv_buf));
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
+   }, NULL, &vs_plain) == VK_SUCCESS);
+   sz = build_passthrough_fs_spv(spv_buf, ARRAY_SIZE(spv_buf));
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
+   }, NULL, &fs_pass) == VK_SUCCESS);
+   sz = build_pc_vs_spv(spv_buf, ARRAY_SIZE(spv_buf));
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
+   }, NULL, &vs_pc) == VK_SUCCESS);
+   sz = build_spill_gfx_spv(spv_buf, ARRAY_SIZE(spv_buf), true);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
+   }, NULL, &fs_spill) == VK_SUCCESS);
+   sz = build_spill_gfx_spv(spv_buf, ARRAY_SIZE(spv_buf), false);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
+   }, NULL, &vs_spill) == VK_SUCCESS);
+
+   VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+   assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1U,
+      .pBindings = &(VkDescriptorSetLayoutBinding){
+         .binding = 0U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1U,
+         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      },
+   }, NULL, &dsl) == VK_SUCCESS);
+
+   VkPipelineLayout pl_empty = VK_NULL_HANDLE, pl_pc = VK_NULL_HANDLE, pl_ssbo = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+   }, NULL, &pl_empty) == VK_SUCCESS);
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1U,
+      .pPushConstantRanges = &(VkPushConstantRange){
+         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT, .offset = 0U, .size = 16U,
+      },
+   }, NULL, &pl_pc) == VK_SUCCESS);
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1U, .pSetLayouts = &dsl,
+   }, NULL, &pl_ssbo) == VK_SUCCESS);
+
+   const VkFormat rt_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+   const VkPipelineColorBlendAttachmentState cb_att = { .colorWriteMask = 0xfU };
+   const VkViewport vp = { 0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f };
+   const VkRect2D sc = { { 0, 0 }, { 16U, 16U } };
+   const struct {
+      VkShaderModule vs, fs;
+      VkPipelineLayout pl;
+      bool expect_vs_spill, expect_fs_spill;
+      bool exact_vs_shareds;
+      uint32_t vs_shareds_want;
+   } cases[4] = {
+      { vs_plain, fs_pass, pl_empty, false, false, true, 0U },
+      { vs_pc,    fs_pass, pl_pc,    false, false, true, 1U },
+      { vs_plain, fs_spill, pl_ssbo, false, true,  true, 0U },
+      { vs_spill, fs_pass, pl_ssbo,  true,  false, false, 0U },
+   };
+
+   for (unsigned c = 0U; c < ARRAY_SIZE(cases); c++) {
+      VkPipelineCache pcache = VK_NULL_HANDLE;
+      assert(p_vkCreatePipelineCache(device, &(VkPipelineCacheCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      }, NULL, &pcache) == VK_SUCCESS);
+
+      VkGraphicsPipelineCreateInfo pci = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &(VkPipelineRenderingCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            .colorAttachmentCount = 1U, .pColorAttachmentFormats = &rt_fmt,
+         },
+         .stageCount = 2U,
+         .pStages = (VkPipelineShaderStageCreateInfo[]){
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = cases[c].vs, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = cases[c].fs, .pName = "main" },
+         },
+         .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         },
+         .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         },
+         .pViewportState = &(VkPipelineViewportStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1U, .pViewports = &vp,
+            .scissorCount = 1U, .pScissors = &sc,
+         },
+         .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1.0f,
+         },
+         .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+         },
+         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1U, .pAttachments = &cb_att,
+         },
+         .layout = cases[c].pl,
+      };
+
+      VkPipeline pipe = VK_NULL_HANDLE;
+      assert(p_vkCreateGraphicsPipelines(device, pcache, 1U, &pci, NULL, &pipe) == VK_SUCCESS);
+      const struct pvr_volcanic_pipeline *p = pvr_volcanic_pipeline_from_handle(pipe);
+      fprintf(stderr,
+              "  lazy_gfx_spill[%u] (%s): vs_sh=%u vs_cp=%u vs_pc=%u vs_spill=(%u,%u,%u) fs_sh=%u fs_cp=%u fs_spill=(%u,%u,%u)\n",
+              c, bvnc,
+              p->graphics.vs_usc_shareds, p->graphics.vs_const_pool_count,
+              p->graphics.vs_push_const_count,
+              p->graphics.vs_spill_size, p->graphics.vs_spill_start, p->graphics.vs_spill_count,
+              p->graphics.fs_usc_shareds, p->graphics.fs_const_pool_count,
+              p->graphics.fs_spill_size, p->graphics.fs_spill_start, p->graphics.fs_spill_count);
+      if (cases[c].exact_vs_shareds) {
+         assert(p->graphics.vs_usc_shareds ==
+                cases[c].vs_shareds_want + p->graphics.vs_const_pool_count);
+      }
+      if (cases[c].expect_vs_spill) {
+         assert(p->graphics.vs_spill_size > 0U);
+         assert(p->graphics.vs_spill_count == 3U);
+         assert((p->graphics.vs_spill_start & 1U) == 0U);
+         assert(p->graphics.vs_spill_start + 3U <= p->graphics.vs_usc_shareds);
+      } else {
+         assert(p->graphics.vs_spill_size == 0U);
+         assert(p->graphics.vs_spill_count == 0U);
+      }
+      if (cases[c].expect_fs_spill) {
+         assert(p->graphics.fs_spill_size > 0U);
+         assert(p->graphics.fs_spill_count == 3U);
+         assert((p->graphics.fs_spill_start & 1U) == 0U);
+         assert(p->graphics.fs_spill_start + 3U <= p->graphics.fs_usc_shareds);
+      } else {
+         assert(p->graphics.fs_spill_size == 0U);
+         assert(p->graphics.fs_spill_count == 0U);
+      }
+
+      /* Verify VkPipelineCache round-trip preserves spill_info and shareds. */
+      size_t cache_sz = 0U;
+      assert(p_vkGetPipelineCacheData(device, pcache, &cache_sz, NULL) == VK_SUCCESS);
+      assert(cache_sz > 0U);
+      void *cache_buf = malloc(cache_sz);
+      assert(cache_buf != NULL);
+      assert(p_vkGetPipelineCacheData(device, pcache, &cache_sz, cache_buf) == VK_SUCCESS);
+      VkPipelineCache pcache2 = VK_NULL_HANDLE;
+      assert(p_vkCreatePipelineCache(device, &(VkPipelineCacheCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+         .initialDataSize = cache_sz, .pInitialData = cache_buf,
+      }, NULL, &pcache2) == VK_SUCCESS);
+      VkPipeline pipe2 = VK_NULL_HANDLE;
+      assert(p_vkCreateGraphicsPipelines(device, pcache2, 1U, &pci, NULL, &pipe2) == VK_SUCCESS);
+      const struct pvr_volcanic_pipeline *p2 = pvr_volcanic_pipeline_from_handle(pipe2);
+      assert(p2->graphics.vs_usc_shareds == p->graphics.vs_usc_shareds);
+      assert(p2->graphics.vs_spill_size == p->graphics.vs_spill_size);
+      assert(p2->graphics.vs_spill_start == p->graphics.vs_spill_start);
+      assert(p2->graphics.vs_spill_count == p->graphics.vs_spill_count);
+      assert(p2->graphics.fs_usc_shareds == p->graphics.fs_usc_shareds);
+      assert(p2->graphics.fs_spill_size == p->graphics.fs_spill_size);
+      assert(p2->graphics.fs_spill_start == p->graphics.fs_spill_start);
+      assert(p2->graphics.fs_spill_count == p->graphics.fs_spill_count);
+
+      p_vkDestroyPipeline(device, pipe2, NULL);
+      p_vkDestroyPipelineCache(device, pcache2, NULL);
+      free(cache_buf);
+      p_vkDestroyPipeline(device, pipe, NULL);
+      p_vkDestroyPipelineCache(device, pcache, NULL);
+   }
+
+   p_vkDestroyPipelineLayout(device, pl_ssbo, NULL);
+   p_vkDestroyPipelineLayout(device, pl_pc, NULL);
+   p_vkDestroyPipelineLayout(device, pl_empty, NULL);
+   p_vkDestroyDescriptorSetLayout(device, dsl, NULL);
+   p_vkDestroyShaderModule(device, vs_spill, NULL);
+   p_vkDestroyShaderModule(device, fs_spill, NULL);
+   p_vkDestroyShaderModule(device, vs_pc, NULL);
+   p_vkDestroyShaderModule(device, fs_pass, NULL);
+   p_vkDestroyShaderModule(device, vs_plain, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   fprintf(stderr, "PASS: lazy gfx spill_info reservation & retry (%s)\n", bvnc);
+   return 0;
+}
+
+static void
+check_lazy_gfx_spill_info(const char *bvnc)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
+      assert(setenv("PVR_TEST_LAZY_GFX_SPILL_CHILD", "1", 1) == 0);
+      execv("/proc/self/exe", (char *[]){ "/proc/self/exe", NULL });
+      _exit(127);
+   }
+   int status = 0;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static void
 check_per_stage_push_and_dyn_set_gen(const char *bvnc)
 {
@@ -61475,6 +61978,8 @@ int main(void)
 
    if (getenv("PVR_TEST_PER_STAGE_GEN_CHILD"))
       return run_per_stage_push_and_dyn_set_gen_child();
+   if (getenv("PVR_TEST_LAZY_GFX_SPILL_CHILD"))
+      return run_lazy_gfx_spill_info_child();
    if (getenv("PVR_TEST_VTX_BASE_BINDING_MAP_CHILD"))
       return run_vtx_base_binding_map_child();
    if (getenv("PVR_TEST_DYN_PATCHES_PRESORT_CHILD"))
@@ -61680,5 +62185,7 @@ int main(void)
    check_vtx_base_binding_map("71.2.2448.1212");
    check_per_stage_push_and_dyn_set_gen("70.3.2448.1042");
    check_per_stage_push_and_dyn_set_gen("71.2.2448.1212");
+   check_lazy_gfx_spill_info("70.3.2448.1042");
+   check_lazy_gfx_spill_info("71.2.2448.1212");
    return 0;
 }
