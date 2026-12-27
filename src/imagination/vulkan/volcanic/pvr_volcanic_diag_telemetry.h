@@ -232,6 +232,25 @@ enum pvr_kick_origin {
 };
 #define PVR_KICK_ORIGIN_COUNT 7U
 
+/* Internal compute/transfer tags logged by FreePVRKickProf (first=/last=). */
+#define PVR_KICK_HASH_COPY_1D_1B        0xc0910101U
+#define PVR_KICK_HASH_COPY_1D_4B        0xc0910104U
+#define PVR_KICK_HASH_COPY_1D_16B       0xc0910110U
+#define PVR_KICK_HASH_COPY_1D_128B      0xc0910180U
+#define PVR_KICK_HASH_COPY_3D_1B        0xc0910301U
+#define PVR_KICK_HASH_COPY_3D_4B        0xc0910304U
+#define PVR_KICK_HASH_COPY_3D_16B       0xc0910310U
+#define PVR_KICK_HASH_COPY_3D_128B      0xc0910380U
+#define PVR_KICK_HASH_FILL_1D_4B        0xc0910f04U
+#define PVR_KICK_HASH_COPY_OCC_32       0xc0910c32U
+#define PVR_KICK_HASH_COPY_OCC_64       0xc0910c64U
+#define PVR_KICK_HASH_COPY_OCC_32_AVAIL 0xc091ca32U
+#define PVR_KICK_HASH_COPY_OCC_64_AVAIL 0xc091ca64U
+#define PVR_KICK_HASH_PACK_IDX_IND      0xc091d1d0U
+#define PVR_KICK_HASH_TWIDDLE_COPY      0xc0917201U
+#define PVR_KICK_HASH_SUBDWORD_TWIDDLE  0xc0917202U
+#define PVR_KICK_HASH_FBCDC_RAW_I2I     0xc091fb01U
+
 /* Attachments, after one bit for each color attachment. */
 #define PVR_KICK_ATT_COLORS  0xffU
 #define PVR_KICK_ATT_DEPTH   (1U << 8)

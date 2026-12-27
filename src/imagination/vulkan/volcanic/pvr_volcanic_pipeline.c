@@ -59,7 +59,7 @@
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          49U
+#define PVR_VOLCANIC_CACHE_VERSION          50U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -2490,7 +2490,7 @@ static unsigned
 pvr_volcanic_desc_sh_dwords(const struct pvr_descriptor_set_layout_binding *lb)
 {
    const unsigned sampler_dw =
-      ROGUE_NUM_TEXSTATE_DWORDS + PCO_SAMPLER_META_COUNT + 1U;
+      ROGUE_NUM_TEXSTATE_DWORDS + PCO_VOLCANIC_SAMPLER_SH_META_COUNT + 1U;
 
    if (lb->type == VK_DESCRIPTOR_TYPE_SAMPLER)
       return sampler_dw;

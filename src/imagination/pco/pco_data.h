@@ -265,6 +265,11 @@ enum pco_sampler_meta {
    PCO_SAMPLER_META_COUNT,
 };
 
+/* Volcanic draw shared registers carry only metadata read by shaders
+ * (COMPARE_OP). RSVD0..2 stay in the CPU/backing descriptor only.
+ */
+#define PCO_VOLCANIC_SAMPLER_SH_META_COUNT 1U
+
 #define PCO_SMP_STATE_FLAG_GATHER       (1U << 0)
 #define PCO_SMP_STATE_FLAG_BARE_SAMPLER (1U << 1)
 #define PCO_SMP_STATE_FLAG_COMBINED     (1U << 2)
