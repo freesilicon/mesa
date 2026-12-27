@@ -7080,8 +7080,9 @@ struct fbcdc_raw_copy_constants {
    uint32_t hdr_tiles;
    uint32_t occ_tx;
    uint32_t occ_ty;
-   uint32_t tw_tx;
-   uint32_t tw_ty;
+   uint32_t sq_mask;
+   uint32_t min_bits;
+   uint32_t hi_shift;
 };
 
 static nir_def *fbcdc_raw_pc(nir_builder *b, unsigned offset, unsigned components)
@@ -7090,16 +7091,31 @@ static nir_def *fbcdc_raw_pc(nir_builder *b, unsigned offset, unsigned component
                                  .range = sizeof(struct fbcdc_raw_copy_constants));
 }
 
-/* Non-coherent cached 256B-coalesced raw FBCDC copy (16 lanes x 16B per tile).
- * Rows [0, occ_ty) copy only occupied Morton tiles; trailing rows copy the full
- * header linearly so header indexing stays architecture-independent.
+/* Spread two 8-bit tile coordinates in parallel (x in [0..7], y in [16..23]).
+ * Exact whenever min(tw_tx, tw_ty) <= 256 (sq_mask <= 0xff), covering up to
+ * 2048x2048 32bpp or 4096x4096 8bpp.
  */
-static nir_shader *build_fbcdc_raw_tile_copy_cs(void)
+static nir_def *fbcdc_morton_low_8(nir_builder *b, nir_def *x, nir_def *y)
 {
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
-                                                  "pvr_fbcdc_raw_tile_copy");
+   nir_def *xy = nir_ior(b, x, nir_ishl_imm(b, y, 16));
+   xy = nir_iand_imm(b, nir_ior(b, xy, nir_ishl_imm(b, xy, 4)), 0x0f0f0f0fU);
+   xy = nir_iand_imm(b, nir_ior(b, xy, nir_ishl_imm(b, xy, 2)), 0x33333333U);
+   xy = nir_iand_imm(b, nir_ior(b, xy, nir_ishl_imm(b, xy, 1)), 0x55555555U);
+   return nir_ior(b, nir_iand_imm(b, xy, 0xffffU), nir_ushr_imm(b, xy, 15));
+}
+
+/* Non-coherent cached 256B-coalesced raw FBCDC copy (16 lanes x 16B per tile,
+ * 16x16 threads = 16 tiles per workgroup). Rows [0, occ_ty) copy only occupied
+ * Morton tiles; trailing rows copy the full header linearly so header indexing
+ * stays architecture-independent.
+ */
+static nir_shader *build_fbcdc_raw_tile_copy_cs(bool wide_morton)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL,
+      wide_morton ? "pvr_fbcdc_raw_tile_copy_16" : "pvr_fbcdc_raw_tile_copy");
    b.shader->info.workgroup_size[0] = 16;
-   b.shader->info.workgroup_size[1] = 4;
+   b.shader->info.workgroup_size[1] = 16;
    b.shader->info.workgroup_size[2] = 1;
 
    nir_def *src_va = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, src_va), 2);
@@ -7108,27 +7124,29 @@ static nir_shader *build_fbcdc_raw_tile_copy_cs(void)
    nir_def *hdr_tiles = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, hdr_tiles), 1);
    nir_def *occ_tx = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, occ_tx), 1);
    nir_def *occ_ty = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, occ_ty), 1);
-   nir_def *tw_tx = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, tw_tx), 1);
-   nir_def *tw_ty = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, tw_ty), 1);
+   nir_def *sq_mask = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, sq_mask), 1);
+   nir_def *min_bits = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, min_bits), 1);
+   nir_def *hi_shift = fbcdc_raw_pc(&b, offsetof(struct fbcdc_raw_copy_constants, hi_shift), 1);
 
    nir_def *lid = nir_load_local_invocation_id(&b);
    nir_def *wg = nir_load_workgroup_id(&b);
    nir_def *lane = nir_channel(&b, lid, 0);
    nir_def *tx = nir_channel(&b, wg, 0);
-   nir_def *ty = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, wg, 1), 2),
+   nir_def *ty = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, wg, 1), 4),
                           nir_channel(&b, lid, 1));
    nir_def *lane_off = nir_ishl_imm(&b, lane, 4);
 
    nir_push_if(&b, nir_ult(&b, ty, occ_ty));
    {
-      nir_def *min_dim = nir_umin(&b, tw_tx, tw_ty);
-      nir_def *min_bits = nir_find_lsb(&b, min_dim);
-      nir_def *sq_mask = nir_iadd_imm(&b, min_dim, -1);
-      nir_def *low = nir_ior(&b,
-                             twiddle_morton_spread_16(&b, nir_iand(&b, tx, sq_mask)),
-                             nir_ishl_imm(&b, twiddle_morton_spread_16(&b, nir_iand(&b, ty, sq_mask)), 1));
+      nir_def *xm = nir_iand(&b, tx, sq_mask);
+      nir_def *ym = nir_iand(&b, ty, sq_mask);
+      nir_def *low = wide_morton
+         ? nir_ior(&b,
+                   twiddle_morton_spread_16(&b, xm),
+                   nir_ishl_imm(&b, twiddle_morton_spread_16(&b, ym), 1))
+         : fbcdc_morton_low_8(&b, xm, ym);
       nir_def *hi = nir_ior(&b, nir_ushr(&b, tx, min_bits), nir_ushr(&b, ty, min_bits));
-      nir_def *tile_idx = nir_ior(&b, low, nir_ishl(&b, hi, nir_ishl_imm(&b, min_bits, 1)));
+      nir_def *tile_idx = nir_ior(&b, low, nir_ishl(&b, hi, hi_shift));
       nir_def *off = nir_iadd(&b, header_size,
                               nir_iadd(&b, nir_ishl_imm(&b, tile_idx, 8), lane_off));
       nir_def *sa = nir_build_addr_iadd(&b, src_va, nir_address_format_2x32bit_global,
@@ -7160,12 +7178,14 @@ static nir_shader *build_fbcdc_raw_tile_copy_cs(void)
 }
 
 static bool pvr_volcanic_ensure_fbcdc_raw_copy(struct pvr_device *device,
+                                               bool wide_morton,
                                                VkPipelineLayout *pl_out,
                                                VkPipeline *pipe_out)
 {
    VkPipelineLayout *pl_slot = NULL;
    VkPipeline *pipe_slot = NULL;
-   if (!pvr_volcanic_fbcdc_raw_copy_cache_get(device, &pl_slot, &pipe_slot))
+   if (!pvr_volcanic_fbcdc_raw_copy_cache_get(device, wide_morton,
+                                              &pl_slot, &pipe_slot))
       return false;
 
    simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
@@ -7196,7 +7216,7 @@ static bool pvr_volcanic_ensure_fbcdc_raw_copy(struct pvr_device *device,
 
    const VkPipelineShaderStageNirCreateInfoMESA stage = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
-      .nir = build_fbcdc_raw_tile_copy_cs(),
+      .nir = build_fbcdc_raw_tile_copy_cs(wide_morton),
    };
    const VkComputePipelineCreateInfo cpci = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -7324,7 +7344,7 @@ static bool pvr_volcanic_try_gpu_fbcdc_raw_i2i(
    const uint32_t hdr_tiles = header_size / 256U;
    const uint32_t hdr_rows = hdr_tiles ? DIV_ROUND_UP(hdr_tiles, occ_tx) : 0U;
    const uint32_t total_rows = occ_ty + hdr_rows;
-   const uint32_t gy = DIV_ROUND_UP(total_rows, 4U);
+   const uint32_t gy = DIV_ROUND_UP(total_rows, 16U);
    if (occ_tx == 0U || occ_tx > 65535U || gy == 0U || gy > 65535U)
       return false;
 
@@ -7350,9 +7370,13 @@ static bool pvr_volcanic_try_gpu_fbcdc_raw_i2i(
    if (((src_va | dst_va) & 15ULL) != 0ULL)
       return false;
 
+   const uint32_t min_dim = MIN2(tw_tx, tw_ty);
+   const uint32_t min_bits = util_logbase2(min_dim);
+   const bool wide_morton = min_dim > 256U;
+
    VkPipelineLayout pl = VK_NULL_HANDLE;
    VkPipeline pipe = VK_NULL_HANDLE;
-   if (!pvr_volcanic_ensure_fbcdc_raw_copy(device, &pl, &pipe))
+   if (!pvr_volcanic_ensure_fbcdc_raw_copy(device, wide_morton, &pl, &pipe))
       return false;
 
    const struct fbcdc_raw_copy_constants pc = {
@@ -7362,8 +7386,9 @@ static bool pvr_volcanic_try_gpu_fbcdc_raw_i2i(
       .hdr_tiles = hdr_tiles,
       .occ_tx = occ_tx,
       .occ_ty = occ_ty,
-      .tw_tx = tw_tx,
-      .tw_ty = tw_ty,
+      .sq_mask = min_dim - 1U,
+      .min_bits = min_bits,
+      .hi_shift = min_bits << 1,
    };
    pvr_volcanic_dispatch_internal_compute(
       cmd_buffer, pipe, pl, &pc, sizeof(pc), occ_tx, gy, 1U);
