@@ -277,6 +277,7 @@ struct pvr_device {
       struct pvr_volcanic_pipeline *tess_prefix_block_pipeline;
       struct pvr_volcanic_pipeline *tess_prefix_scan_blocks_pipeline;
       struct pvr_volcanic_pipeline *tess_prefix_add_pipeline;
+      struct pvr_volcanic_pipeline *tess_pass_abort_pipeline;
       /* Device-shared direct-GS GPU compaction pipelines guarded by
        * tess_gen_mtx: 2-level parallel exclusive prefix sum (block scan,
        * block-total scan, block-offset add) + dense 32-bit index buffer fill,

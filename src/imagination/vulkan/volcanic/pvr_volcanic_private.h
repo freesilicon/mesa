@@ -1431,6 +1431,7 @@ struct pvr_volcanic_sub_cmd {
    bool has_mid_rp_barrier;
    bool serial_indirect;
    bool spec_tess_hw_ind;
+   bool spec_tess_pass_abort_guarded;
    uint8_t spec_load_replay_mode;
    uint8_t spec_stencil_write_mask;
    uint8_t spec_stencil_read_mask;
@@ -2735,6 +2736,19 @@ struct pvr_volcanic_tess_params {
    uint64_t prefix_blocks_va;
 };
 
+struct pvr_volcanic_tess_pass_abort_entry {
+   uint64_t draw_cmd_va;
+   uint32_t hw_cnt_offset;
+   uint32_t pad;
+};
+
+struct pvr_volcanic_tess_pass_abort_params {
+   uint32_t draw_count;
+   uint32_t pad0;
+   uint64_t pad1;
+   /* Followed immediately at offset 16 by draw_count entries. */
+};
+
 struct pvr_gs_vs_rewrite_ctx {
    const struct pvr_volcanic_pipeline *pipeline;
    const struct pvr_gs_slot_table *vs_to_gs;
@@ -2907,6 +2921,9 @@ VkResult pvr_volcanic_get_tess_prefix_parallel_pipelines(
    struct pvr_volcanic_pipeline **block_out,
    struct pvr_volcanic_pipeline **scan_blocks_out,
    struct pvr_volcanic_pipeline **add_out);
+VkResult pvr_volcanic_get_tess_pass_abort_pipeline(
+   struct pvr_device *device,
+   struct pvr_volcanic_pipeline **pipeline_out);
 
 VkResult pvr_volcanic_build_tess_shaders(
    struct pvr_device *device,

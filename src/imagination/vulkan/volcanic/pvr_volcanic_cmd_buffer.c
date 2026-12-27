@@ -2196,6 +2196,11 @@ static void note_graphics_pass_end(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       pvr_volcanic_record_pass_frag_writes(cmd_buffer, sub_cmd);
 }
 
+static void
+pvr_volcanic_emit_spec_tess_pass_abort(struct pvr_volcanic_cmd_buffer *cmd,
+                                       struct pvr_volcanic_sub_cmd *sub_cmd,
+                                       struct pvr_volcanic_sub_cmd *gs_sub);
+
 static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                struct pvr_volcanic_sub_cmd *sub_cmd)
 {
@@ -2214,6 +2219,8 @@ static VkResult finish_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       if (gs_sub->gs_compact_ops.size > 0U && cmd_buffer->status == VK_SUCCESS)
          pvr_volcanic_flush_gs_compact_batch(cmd_buffer, gs_sub);
       util_dynarray_clear(&gs_sub->gs_compact_ops);
+      if (cmd_buffer->status == VK_SUCCESS)
+         pvr_volcanic_emit_spec_tess_pass_abort(cmd_buffer, sub_cmd, gs_sub);
       const bool legacy = cmd_buffer->device->volcanic.cdm_fence_mode ==
                           PVR_VOLCANIC_CDM_FENCE_LEGACY;
       if (legacy && gs_sub->barrier_pending)
@@ -20332,6 +20339,121 @@ pvr_volcanic_sub_cmd_spec_load_idempotent(
    return false;
 }
 
+static bool
+pvr_volcanic_sub_cmd_spec_loaded_readonly_or_clear(
+   const struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   return sub_cmd->color_load_mask == 0U &&
+          (!sub_cmd->depth_load || !sub_cmd->any_draw_writes_depth) &&
+          (!sub_cmd->stencil_load || !sub_cmd->any_draw_writes_stencil);
+}
+
+static bool
+pvr_volcanic_sub_cmd_can_emit_spec_pass_abort(
+   const struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   if (!sub_cmd || sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
+       !sub_cmd->spec_tess_hw_ind ||
+       !pvr_volcanic_sub_cmd_spec_meta_ok(sub_cmd))
+      return false;
+
+   const struct pvr_volcanic_sub_cmd *gs_sub = sub_cmd->gs_pre_compute_sub_cmd;
+   if (!gs_sub || gs_sub->cdm_terminated ||
+       pvr_csb_is_empty(&gs_sub->control_stream) ||
+       gs_sub->has_xfb_writes || gs_sub->has_mem_write ||
+       gs_sub->has_storage_image_write || gs_sub->writes_external_bo ||
+       gs_sub->writes_imported_bo)
+      return false;
+
+   if (pvr_volcanic_sub_cmd_spec_loaded_readonly_or_clear(sub_cmd) ||
+       pvr_volcanic_sub_cmd_spec_load_idempotent(sub_cmd))
+      return false;
+
+   const size_t n_draws =
+      sub_cmd->indirect_draws.size / sizeof(struct pvr_volcanic_indirect_draw);
+   if (n_draws < 2U || sub_cmd->draw_count != n_draws)
+      return false;
+
+   util_dynarray_foreach (&sub_cmd->indirect_draws,
+                          const struct pvr_volcanic_indirect_draw,
+                          draw) {
+      if (draw->op != PVR_VOLCANIC_DRAW_TESS || draw->xfb_active ||
+          !draw->spec_hw_ind || !draw->tess_draw_cmd_map ||
+          !draw->tess_params_map || draw->tess_params_map->draw_cmd_va == 0ULL ||
+          draw->spec_end_offset < draw->stream_offset)
+         return false;
+   }
+
+   return true;
+}
+
+static void
+pvr_volcanic_emit_spec_tess_pass_abort(struct pvr_volcanic_cmd_buffer *cmd,
+                                       struct pvr_volcanic_sub_cmd *sub_cmd,
+                                       struct pvr_volcanic_sub_cmd *gs_sub)
+{
+   if (cmd->status != VK_SUCCESS ||
+       !pvr_volcanic_sub_cmd_can_emit_spec_pass_abort(sub_cmd))
+      return;
+
+   struct pvr_volcanic_pipeline *abort_pipe = NULL;
+   VkResult res = pvr_volcanic_get_tess_pass_abort_pipeline(cmd->device,
+                                                            &abort_pipe);
+   if (res != VK_SUCCESS || !abort_pipe)
+      return;
+
+   const uint32_t n_draws =
+      (uint32_t)(sub_cmd->indirect_draws.size /
+                 sizeof(struct pvr_volcanic_indirect_draw));
+   size_t entries_bytes = 0U;
+   size_t total_bytes = 0U;
+   if (__builtin_mul_overflow((size_t)n_draws,
+                              sizeof(struct pvr_volcanic_tess_pass_abort_entry),
+                              &entries_bytes) ||
+       __builtin_add_overflow(sizeof(struct pvr_volcanic_tess_pass_abort_params),
+                              entries_bytes,
+                              &total_bytes))
+      return;
+
+   pvr_dev_addr_t params_addr = PVR_DEV_ADDR_INVALID;
+   uint8_t *raw = pvr_volcanic_cmd_upload(cmd, total_bytes, 16U, NULL,
+                                          &params_addr);
+   if (!raw)
+      return;
+
+   struct pvr_volcanic_tess_pass_abort_params hdr = {
+      .draw_count = n_draws,
+   };
+   memcpy(raw, &hdr, sizeof(hdr));
+   struct pvr_volcanic_tess_pass_abort_entry *entries =
+      (struct pvr_volcanic_tess_pass_abort_entry *)(raw + sizeof(hdr));
+   uint32_t idx = 0U;
+   util_dynarray_foreach (&sub_cmd->indirect_draws,
+                          const struct pvr_volcanic_indirect_draw,
+                          draw) {
+      const bool point_mode =
+         (draw->tess_params_map->tess_flags &
+          PVR_VOLCANIC_TESS_POINT_MODE_BIT) != 0U;
+      entries[idx++] = (struct pvr_volcanic_tess_pass_abort_entry){
+         .draw_cmd_va = draw->tess_params_map->draw_cmd_va,
+         .hw_cnt_offset = point_mode
+            ? (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd,
+                                 hw_draw.ni.vertex_count)
+            : (uint32_t)offsetof(struct pvr_volcanic_tess_draw_cmd,
+                                 hw_draw.idx.index_count),
+      };
+   }
+
+   if (!gs_sub->last_was_fence)
+      pvr_volcanic_emit_cdm_fence(cmd, gs_sub);
+   if (cmd->status != VK_SUCCESS)
+      return;
+   pvr_volcanic_emit_compute_dispatch(cmd, gs_sub, abort_pipe,
+                                      1U, 1U, 1U, false, params_addr.addr);
+   if (cmd->status == VK_SUCCESS)
+      sub_cmd->spec_tess_pass_abort_guarded = true;
+}
+
 bool
 pvr_volcanic_sub_cmd_can_speculate_tess(
    const struct pvr_volcanic_sub_cmd *sub_cmd)
@@ -20354,21 +20476,23 @@ pvr_volcanic_sub_cmd_can_speculate_tess(
    /* Replay idempotency: allow
     * - clear/dont-care color with unloaded or read-only loaded depth/stencil,
     * - a single speculative draw (a hardware 0-vertex no-op if overflow == 1),
-    *   even when cleared and loaded attachments are mixed, or
+    *   even when cleared and loaded attachments are mixed,
+    * - a pass whose draws are all speculative tess draws guarded by the
+    *   pass-abort compute dispatch (zeroing every draw if any overflows), or
     * - passes where every draw is idempotent under replay (depth-only min/max
     *   without stencil writes, or opaque full-mask LEQUAL/GEQUAL/ALWAYS with
     *   either no stencil writes or disjoint overwrite-only REPLACE stencil).
     */
    const bool loaded_readonly_or_clear =
-      sub_cmd->color_load_mask == 0U &&
-      (!sub_cmd->depth_load || !sub_cmd->any_draw_writes_depth) &&
-      (!sub_cmd->stencil_load || !sub_cmd->any_draw_writes_stencil);
+      pvr_volcanic_sub_cmd_spec_loaded_readonly_or_clear(sub_cmd);
    const bool single_spec_draw =
       sub_cmd->draw_count == 1U &&
       sub_cmd->indirect_draws.size == sizeof(struct pvr_volcanic_indirect_draw);
+   const bool abort_guarded_pass =
+      single_spec_draw || sub_cmd->spec_tess_pass_abort_guarded;
    const bool idempotent_load =
       pvr_volcanic_sub_cmd_spec_load_idempotent(sub_cmd);
-   if (!loaded_readonly_or_clear && !single_spec_draw && !idempotent_load)
+   if (!loaded_readonly_or_clear && !abort_guarded_pass && !idempotent_load)
       return false;
 
    util_dynarray_foreach (&sub_cmd->indirect_draws,
@@ -20451,15 +20575,15 @@ pvr_volcanic_sub_cmd_spec_reject_mask(
    }
 
    const bool loaded_readonly_or_clear =
-      sub_cmd->color_load_mask == 0U &&
-      (!sub_cmd->depth_load || !sub_cmd->any_draw_writes_depth) &&
-      (!sub_cmd->stencil_load || !sub_cmd->any_draw_writes_stencil);
+      pvr_volcanic_sub_cmd_spec_loaded_readonly_or_clear(sub_cmd);
    const bool single_spec_draw =
       sub_cmd->draw_count == 1U &&
       sub_cmd->indirect_draws.size == sizeof(struct pvr_volcanic_indirect_draw);
+   const bool abort_guarded_pass =
+      single_spec_draw || sub_cmd->spec_tess_pass_abort_guarded;
    const bool idempotent_load =
       pvr_volcanic_sub_cmd_spec_load_idempotent(sub_cmd);
-   if (!loaded_readonly_or_clear && !single_spec_draw && !idempotent_load) {
+   if (!loaded_readonly_or_clear && !abort_guarded_pass && !idempotent_load) {
       if (sub_cmd->any_draw_writes_stencil)
          mask |= PVR_DIAG_SPEC_REJ_STENCIL_WRITE;
       if (sub_cmd->color_load_mask != 0U)
@@ -20529,6 +20653,7 @@ VkResult pvr_volcanic_expand_indirect_draws(
    const struct list_head link = sub->link;
    const struct pvr_csb stream = sub->control_stream;
    *sub = *source;
+   sub->spec_tess_pass_abort_guarded = false;
    sub->check_geom_hazard = false;
    sub->next_view = NULL;
    sub->link = link;
