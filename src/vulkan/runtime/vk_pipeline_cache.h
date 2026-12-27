@@ -265,6 +265,19 @@ struct vk_pipeline_cache_object * MUST_CHECK
 vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
                              struct vk_pipeline_cache_object *object);
 
+/** Evicts an object from the pipeline cache and backing disk cache
+ *
+ * Removes @object from @cache only if @object is still the exact pointer
+ * stored under its key, so a concurrent replacement is never dropped.
+ * On removal, also drops the entry from the backing disk cache (if enabled)
+ * so a subsequent lookup or insertion can replace corrupt data.
+ *
+ * The caller must still hold its own reference to @object across this call.
+ */
+void
+vk_pipeline_cache_evict_object(struct vk_pipeline_cache *cache,
+                               struct vk_pipeline_cache_object *object);
+
 /** Creates and inserts an object into the pipeline cache
  *
  * This function takes serialized data and emplaces the deserialized object

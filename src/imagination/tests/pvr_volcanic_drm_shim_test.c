@@ -175,6 +175,242 @@ test_cache_expect_gfx_miss(VkDevice device,
    p_destroy_cache(device, bad_cache, NULL);
 }
 
+static size_t
+test_cache_build_truncated_entries(const uint8_t *blob, size_t blob_sz,
+                                   uint32_t magic, uint32_t trunc_sz,
+                                   uint8_t **out_buf)
+{
+   uint8_t *buf = malloc(blob_sz);
+   assert(buf != NULL);
+   assert(blob_sz >= 36U);
+   memcpy(buf, blob, 32U);
+   uint32_t src_count = 0U, out_count = 0U;
+   memcpy(&src_count, blob + 32U, sizeof(src_count));
+   size_t in_off = 36U, out_off = 36U;
+   for (uint32_t i = 0U; i < src_count && in_off + 12U <= blob_sz; i++) {
+      uint32_t type = 0U, key_sz = 0U, data_sz = 0U;
+      memcpy(&type, blob + in_off, sizeof(type));
+      memcpy(&key_sz, blob + in_off + 4U, sizeof(key_sz));
+      memcpy(&data_sz, blob + in_off + 8U, sizeof(data_sz));
+      const size_t key_off = in_off + 12U;
+      if (key_sz > blob_sz - key_off)
+         break;
+      const size_t data_off = ALIGN_POT(key_off + key_sz, 8U);
+      if (data_sz > blob_sz - data_off)
+         break;
+      if (data_sz >= 8U) {
+         uint32_t w0 = 0U, w1 = 0U;
+         memcpy(&w0, blob + data_off, sizeof(w0));
+         memcpy(&w1, blob + data_off + 4U, sizeof(w1));
+         if (w0 == magic && w1 == 51U) {
+            const uint32_t new_sz = data_sz > trunc_sz ? trunc_sz : data_sz / 2U;
+            memcpy(buf + out_off, &type, sizeof(type));
+            memcpy(buf + out_off + 4U, &key_sz, sizeof(key_sz));
+            memcpy(buf + out_off + 8U, &new_sz, sizeof(new_sz));
+            memcpy(buf + out_off + 12U, blob + key_off, key_sz);
+            out_off += 12U + key_sz;
+            size_t aligned = ALIGN_POT(out_off, 8U);
+            if (aligned > out_off)
+               memset(buf + out_off, 0, aligned - out_off);
+            out_off = aligned;
+            memcpy(buf + out_off, blob + data_off, new_sz);
+            out_off += new_sz;
+            out_count++;
+         }
+      }
+      in_off = ALIGN_POT(data_off + data_sz, 4U);
+   }
+   assert(out_count > 0U);
+   memcpy(buf + 32U, &out_count, sizeof(out_count));
+   *out_buf = buf;
+   return out_off;
+}
+
+static void
+test_cache_evict_and_heal_gfx(VkDevice device,
+                             PFN_vkCreatePipelineCache p_create_cache,
+                             PFN_vkDestroyPipelineCache p_destroy_cache,
+                             PFN_vkGetPipelineCacheData p_get_cache_data,
+                             PFN_vkCreateGraphicsPipelines p_create_gfx,
+                             PFN_vkDestroyPipeline p_destroy_pipe,
+                             const VkGraphicsPipelineCreateInfo *gp_ci,
+                             const uint8_t *valid_blob,
+                             const struct test_cache_entry *orig_pvg,
+                             const uint8_t *corrupt_blob, size_t corrupt_sz)
+{
+   const VkPipelineCacheCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      .initialDataSize = corrupt_sz,
+      .pInitialData = corrupt_blob,
+   };
+   VkPipelineCache heal_cache = VK_NULL_HANDLE;
+   assert(p_create_cache(device, &ci, NULL, &heal_cache) == VK_SUCCESS);
+
+   VkPipelineCreationFeedback pipe_fb = { 0 };
+   VkPipelineCreationFeedback stage_fb[2] = { { 0 }, { 0 } };
+   const VkPipelineCreationFeedbackCreateInfo fb_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+      .pPipelineCreationFeedback = &pipe_fb,
+      .pipelineStageCreationFeedbackCount = 2,
+      .pPipelineStageCreationFeedbacks = stage_fb,
+   };
+
+   /* First call rejects the corrupt entry, evicts it, recompiles, and heals. */
+   VkGraphicsPipelineCreateInfo ci1 = *gp_ci;
+   ci1.pNext = &fb_ci;
+   VkPipeline p1 = VK_NULL_HANDLE;
+   assert(p_create_gfx(device, heal_cache, 1, &ci1, NULL, &p1) == VK_SUCCESS);
+   assert(p1 != VK_NULL_HANDLE);
+   assert((pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0U);
+   assert((pipe_fb.flags &
+           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) == 0U);
+   p_destroy_pipe(device, p1, NULL);
+
+   size_t healed_sz = 0U;
+   assert(p_get_cache_data(device, heal_cache, &healed_sz, NULL) == VK_SUCCESS);
+   assert(healed_sz > 36U);
+   uint8_t *healed_blob = malloc(healed_sz);
+   assert(healed_blob != NULL);
+   assert(p_get_cache_data(device, heal_cache, &healed_sz, healed_blob) == VK_SUCCESS);
+
+   struct test_cache_entry healed_pvg[4] = { { 0 } };
+   const size_t n_healed =
+      test_cache_find_all_magic(healed_blob, healed_sz, 0x50564731U, healed_pvg, 4U);
+   bool found_exact = false;
+   for (size_t i = 0U; i < n_healed; i++) {
+      if (healed_pvg[i].data_size == orig_pvg->data_size &&
+          memcmp(healed_blob + healed_pvg[i].data_off,
+                 valid_blob + orig_pvg->data_off,
+                 orig_pvg->data_size) == 0) {
+         found_exact = true;
+         break;
+      }
+   }
+   assert(found_exact);
+
+   /* Second call hits the healed entry without recompiling. */
+   memset(&pipe_fb, 0, sizeof(pipe_fb));
+   memset(stage_fb, 0, sizeof(stage_fb));
+   VkGraphicsPipelineCreateInfo ci2 = *gp_ci;
+   ci2.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+   ci2.pNext = &fb_ci;
+   VkPipeline p2 = VK_NULL_HANDLE;
+   assert(p_create_gfx(device, heal_cache, 1, &ci2, NULL, &p2) == VK_SUCCESS);
+   assert(p2 != VK_NULL_HANDLE);
+   assert((pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0U);
+   assert((pipe_fb.flags &
+           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0U);
+   p_destroy_pipe(device, p2, NULL);
+   p_destroy_cache(device, heal_cache, NULL);
+
+   /* Reloading the re-exported cache data must also hit without recompiling. */
+   const VkPipelineCacheCreateInfo reload_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      .initialDataSize = healed_sz,
+      .pInitialData = healed_blob,
+   };
+   VkPipelineCache reloaded = VK_NULL_HANDLE;
+   assert(p_create_cache(device, &reload_ci, NULL, &reloaded) == VK_SUCCESS);
+   memset(&pipe_fb, 0, sizeof(pipe_fb));
+   memset(stage_fb, 0, sizeof(stage_fb));
+   VkPipeline p3 = VK_NULL_HANDLE;
+   assert(p_create_gfx(device, reloaded, 1, &ci2, NULL, &p3) == VK_SUCCESS);
+   assert(p3 != VK_NULL_HANDLE);
+   assert((pipe_fb.flags &
+           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0U);
+   p_destroy_pipe(device, p3, NULL);
+   p_destroy_cache(device, reloaded, NULL);
+
+   free(healed_blob);
+}
+
+static void
+test_cache_evict_and_heal_cs(VkDevice device,
+                            PFN_vkCreatePipelineCache p_create_cache,
+                            PFN_vkDestroyPipelineCache p_destroy_cache,
+                            PFN_vkGetPipelineCacheData p_get_cache_data,
+                            PFN_vkCreateComputePipelines p_create_cs,
+                            PFN_vkDestroyPipeline p_destroy_pipe,
+                            const VkComputePipelineCreateInfo *cp_ci,
+                            const uint8_t *valid_blob,
+                            const struct test_cache_entry *orig_pvc,
+                            const uint8_t *corrupt_blob, size_t corrupt_sz)
+{
+   const VkPipelineCacheCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      .initialDataSize = corrupt_sz,
+      .pInitialData = corrupt_blob,
+   };
+   VkPipelineCache heal_cache = VK_NULL_HANDLE;
+   assert(p_create_cache(device, &ci, NULL, &heal_cache) == VK_SUCCESS);
+
+   VkPipelineCreationFeedback pipe_fb = { 0 };
+   VkPipelineCreationFeedback stage_fb = { 0 };
+   const VkPipelineCreationFeedbackCreateInfo fb_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+      .pPipelineCreationFeedback = &pipe_fb,
+      .pipelineStageCreationFeedbackCount = 1,
+      .pPipelineStageCreationFeedbacks = &stage_fb,
+   };
+
+   VkComputePipelineCreateInfo ci1 = *cp_ci;
+   ci1.pNext = &fb_ci;
+   VkPipeline p1 = VK_NULL_HANDLE;
+   assert(p_create_cs(device, heal_cache, 1, &ci1, NULL, &p1) == VK_SUCCESS);
+   assert(p1 != VK_NULL_HANDLE);
+   assert((pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0U);
+   assert((pipe_fb.flags &
+           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) == 0U);
+   p_destroy_pipe(device, p1, NULL);
+
+   size_t healed_sz = 0U;
+   assert(p_get_cache_data(device, heal_cache, &healed_sz, NULL) == VK_SUCCESS);
+   assert(healed_sz > 36U);
+   uint8_t *healed_blob = malloc(healed_sz);
+   assert(healed_blob != NULL);
+   assert(p_get_cache_data(device, heal_cache, &healed_sz, healed_blob) == VK_SUCCESS);
+
+   struct test_cache_entry healed_pvc = { 0 };
+   assert(test_cache_find_magic(healed_blob, healed_sz, 0x50564331U, &healed_pvc));
+   assert(healed_pvc.data_size == orig_pvc->data_size);
+   assert(memcmp(healed_blob + healed_pvc.data_off,
+                 valid_blob + orig_pvc->data_off,
+                 orig_pvc->data_size) == 0);
+
+   memset(&pipe_fb, 0, sizeof(pipe_fb));
+   memset(&stage_fb, 0, sizeof(stage_fb));
+   VkComputePipelineCreateInfo ci2 = *cp_ci;
+   ci2.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+   ci2.pNext = &fb_ci;
+   VkPipeline p2 = VK_NULL_HANDLE;
+   assert(p_create_cs(device, heal_cache, 1, &ci2, NULL, &p2) == VK_SUCCESS);
+   assert(p2 != VK_NULL_HANDLE);
+   assert((pipe_fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0U);
+   assert((pipe_fb.flags &
+           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0U);
+   p_destroy_pipe(device, p2, NULL);
+   p_destroy_cache(device, heal_cache, NULL);
+
+   const VkPipelineCacheCreateInfo reload_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+      .initialDataSize = healed_sz,
+      .pInitialData = healed_blob,
+   };
+   VkPipelineCache reloaded = VK_NULL_HANDLE;
+   assert(p_create_cache(device, &reload_ci, NULL, &reloaded) == VK_SUCCESS);
+   memset(&pipe_fb, 0, sizeof(pipe_fb));
+   memset(&stage_fb, 0, sizeof(stage_fb));
+   VkPipeline p3 = VK_NULL_HANDLE;
+   assert(p_create_cs(device, reloaded, 1, &ci2, NULL, &p3) == VK_SUCCESS);
+   assert(p3 != VK_NULL_HANDLE);
+   assert((pipe_fb.flags &
+           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0U);
+   p_destroy_pipe(device, p3, NULL);
+   p_destroy_cache(device, reloaded, NULL);
+
+   free(healed_blob);
+}
+
 /*
  * spirv-val verified GLSL 450 compute shader:
  *   layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -13026,6 +13262,46 @@ static int run_shim_test_cache(enum fence_mode mode,
                                    p_vkDestroyPipelineCache,
                                    p_vkCreateComputePipelines,
                                    &cp_ci, mut, pvc_off + bad_cs_len);
+
+         /* Corrupt raw entries must be evicted on rejection so recompile heals
+          * both the in-memory cache and re-exported cache data. */
+         memcpy(mut, blob, blob_sz);
+         const uint32_t bad_magic = 0xDEADBEEFU;
+         for (size_t k = 0U; k < n_pvg; k++)
+            memcpy(mut + pvg_entries[k].data_off, &bad_magic, 4U);
+         test_cache_evict_and_heal_gfx(device, p_vkCreatePipelineCache,
+                                       p_vkDestroyPipelineCache,
+                                       p_vkGetPipelineCacheData,
+                                       p_vkCreateGraphicsPipelines,
+                                       p_vkDestroyPipeline,
+                                       &gp_ci, blob, &pvg_e,
+                                       mut, blob_sz);
+
+         uint8_t *trunc_gfx = NULL;
+         const size_t trunc_gfx_sz =
+            test_cache_build_truncated_entries(blob, blob_sz, 0x50564731U,
+                                               48U, &trunc_gfx);
+         test_cache_evict_and_heal_gfx(device, p_vkCreatePipelineCache,
+                                       p_vkDestroyPipelineCache,
+                                       p_vkGetPipelineCacheData,
+                                       p_vkCreateGraphicsPipelines,
+                                       p_vkDestroyPipeline,
+                                       &gp_ci, blob, &pvg_e,
+                                       trunc_gfx, trunc_gfx_sz);
+         free(trunc_gfx);
+
+         uint8_t *trunc_cs = NULL;
+         const size_t trunc_cs_sz =
+            test_cache_build_truncated_entries(blob, blob_sz, 0x50564331U,
+                                               bad_cs_len, &trunc_cs);
+         test_cache_evict_and_heal_cs(device, p_vkCreatePipelineCache,
+                                      p_vkDestroyPipelineCache,
+                                      p_vkGetPipelineCacheData,
+                                      p_vkCreateComputePipelines,
+                                      p_vkDestroyPipeline,
+                                      &cp_ci, blob, &pvc_e,
+                                      trunc_cs, trunc_cs_sz);
+         free(trunc_cs);
 
          free(mut);
       }
