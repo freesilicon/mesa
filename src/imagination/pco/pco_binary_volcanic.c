@@ -3518,19 +3518,15 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
          wait |= vc->slot_ctrl_fence[VSLOT_EXEC_MASK];
          if (vc->limm_drain_wf1 && vc->active_wf == 2U)
             wait |= 2U;
+         wait |= c.fence_wait;
          if (wait) {
-            if (vc->shader->stage == MESA_SHADER_COMPUTE) {
-               if (!vemit_wf_nop(vc, wait))
+            if (wait == 3U) {
+               if (!vemit_wf_nop(vc, 1U))
                   return false;
-            } else {
-               if (wait == 3U) {
-                  if (!vemit_wf_nop(vc, 1U))
-                     return false;
-                  wait = 2U;
-               }
-               c.fence_wait |= wait;
-               vemit_clear_wait(vc, wait);
+               wait = 2U;
             }
+            c.fence_wait = wait;
+            vemit_clear_wait(vc, wait);
          }
       }
    } else if (c.op != PCO_VOLCANIC_CTRL_OLCHK) {
@@ -4578,16 +4574,18 @@ static bool vemit_dma(struct vemit_ctx *vc, struct pco_volcanic_dma d)
 {
    const bool batch = vemit_can_batch_load(vc, &d);
    const bool atomic_d0 = d.op == PCO_VOLCANIC_DMA_ATOM32 && d.sf == 1U;
-   if ((batch || atomic_d0) && vc->optimize_waits && !d.fence_wait) {
-      /* Let D0 wait on the producer chain via W1 instead of a W0 CTRL.NOP.
+   const bool is_wf = (d.sf == 4U || d.sf == 5U);
+   if (!is_wf && d.sf == 1U) {
+      const bool can_rename =
+         (batch || atomic_d0) && vc->optimize_waits && !d.fence_wait;
+      /* Let D0 wait on the producer chain via W1 instead of a W0 CTRL.NOP,
+       * or coalesce a pending W0 + async D0 drain into one CTRL.NOP.
        * This only changes the incoming dependency: ATOM32 still self-waits
        * on D0 and never participates in load batching.
        */
-      vemit_try_rename_w0_to_w1(vc);
+      if (!vemit_prepare_desched_d0(vc, true, can_rename))
+         return false;
    }
-   bool is_wf = (d.sf == 4U || d.sf == 5U);
-   if (!is_wf && d.sf == 1U && vc->uvsw_d0_pending && !vemit_drain_uvsw_d0(vc))
-      return false;
    if (!vc->wf_batch_limit && batch && vc->active_wf == 1U) {
       /* A W0-only wait orders the offset producer without touching D0. */
       uint32_t w[4];
@@ -4831,15 +4829,13 @@ static bool vemit_tap(struct vemit_ctx *vc, struct pco_volcanic_tap t,
       .dst = { { t.dst, 2U } },
       .async_d0 = true,
    };
-   if (vc->uvsw_d0_pending &&
-       (vc->d0_has_uvsw || vc->d0_inflight_count >= 6U ||
-        vemit_uvsw_d0_conflict(vc, &access)) &&
-       !vemit_drain_uvsw_d0(vc)) {
-      mesa_loge("pco-volcanic: vemit_tap failed to drain D0");
+   const bool drain_d0 = vc->uvsw_d0_pending &&
+                         (vc->d0_has_uvsw || vc->d0_inflight_count >= 6U ||
+                          vemit_uvsw_d0_conflict(vc, &access));
+   if (!vemit_prepare_desched_d0(vc, drain_d0, !t.fence_wait)) {
+      mesa_loge("pco-volcanic: vemit_tap failed to prepare D0");
       return false;
    }
-   if (!t.fence_wait)
-      vemit_try_rename_w0_to_w1(vc);
    if (!vc->wf_batch_limit && !vemit_drain_desched_conflict(vc, 1U)) {
       mesa_loge("pco-volcanic: vemit_tap failed to drain desched conflict");
       return false;
@@ -4892,15 +4888,13 @@ static bool vemit_smp(struct vemit_ctx *vc, struct pco_volcanic_smp s,
       .dst = { { s.wrt ? pco_vreg_none() : s.dst, total_dst_chans } },
       .async_d0 = true,
    };
-   if (vc->uvsw_d0_pending &&
-       (vc->d0_has_uvsw || vc->d0_inflight_count >= 6U ||
-        vemit_uvsw_d0_conflict(vc, &access)) &&
-       !vemit_drain_uvsw_d0(vc)) {
-      mesa_loge("pco-volcanic: vemit_smp failed to drain D0");
+   const bool drain_d0 = vc->uvsw_d0_pending &&
+                         (vc->d0_has_uvsw || vc->d0_inflight_count >= 6U ||
+                          vemit_uvsw_d0_conflict(vc, &access));
+   if (!vemit_prepare_desched_d0(vc, drain_d0, !s.fence_wait)) {
+      mesa_loge("pco-volcanic: vemit_smp failed to prepare D0");
       return false;
    }
-   if (!s.fence_wait)
-      vemit_try_rename_w0_to_w1(vc);
    if (!vc->wf_batch_limit && !vemit_drain_desched_conflict(vc, 1U)) {
       mesa_loge("pco-volcanic: vemit_smp failed to drain desched conflict");
       return false;

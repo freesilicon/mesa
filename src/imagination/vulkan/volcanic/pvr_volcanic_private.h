@@ -1910,9 +1910,10 @@ struct pvr_volcanic_stage_sh_cache {
    uint64_t hash;
    uint32_t *words;
    uint32_t words_cap;
+   uint32_t data_dw;
+   uint64_t tmpl_static_gen;
    pvr_dev_addr_t code_off;
    pvr_dev_addr_t data_off;
-   uint32_t data_dw;
 };
 
 struct pvr_volcanic_dyn_sh_patch {
@@ -1948,6 +1949,7 @@ struct pvr_volcanic_stage_desc_template {
    uint8_t dyn_set_mask;
    bool xfb_active : 1;
    bool dyn_patches_sorted_valid : 1;
+   uint64_t static_gen;
 };
 
 static_assert(PVR_MAX_DESCRIPTOR_SETS <= 8U,
@@ -2058,6 +2060,7 @@ struct pvr_volcanic_cmd_draw_caches {
    struct pvr_volcanic_stage_desc_template *last_vs_desc_tmpl;
    uint32_t fs_desc_tmpl_next;
    uint32_t vs_desc_tmpl_next;
+   uint64_t sh_tmpl_static_gen_next;
    struct pvr_volcanic_bgnd_load_pds_cache_entry
       bgnd_load_pds_cache[PVR_VOLCANIC_BGND_LOAD_PDS_CACHE_SIZE];
    uint32_t bgnd_load_pds_cache_next;

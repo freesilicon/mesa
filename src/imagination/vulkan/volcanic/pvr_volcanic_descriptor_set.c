@@ -49,7 +49,7 @@ pvr_volcanic_publish_desc(struct pvr_descriptor_set *set,
                           uint32_t elem,
                           uint32_t count)
 {
-   if (!set->pool_mapping || binding->offset == ~0U)
+   if (!set->pool_mapping || binding->offset == ~0U || !binding->stride || !count)
       return;
 
    const size_t off = binding->offset + (size_t)elem * binding->stride;
@@ -58,6 +58,42 @@ pvr_volcanic_publish_desc(struct pvr_descriptor_set *set,
    memcpy((uint8_t *)set->pool_mapping + off,
           (const uint8_t *)set->mapping + off,
           size);
+}
+
+struct pvr_volcanic_publish_run {
+   struct pvr_descriptor_set *set;
+   const struct pvr_descriptor_set_layout_binding *binding;
+   uint32_t start;
+   uint32_t len;
+};
+
+static inline void
+pvr_volcanic_publish_run_flush(struct pvr_volcanic_publish_run *run)
+{
+   if (run->len) {
+      pvr_volcanic_publish_desc(run->set, run->binding, run->start, run->len);
+      run->len = 0;
+   }
+}
+
+static inline void
+pvr_volcanic_publish_run_add(struct pvr_volcanic_publish_run *run,
+                             const struct pvr_descriptor_set_layout_binding *binding,
+                             uint32_t elem)
+{
+   if (!run->set->pool_mapping || binding->offset == ~0U || !binding->stride)
+      return;
+
+   if (run->len && run->binding == binding &&
+       elem > run->start && elem - run->start == run->len) {
+      run->len++;
+      return;
+   }
+
+   pvr_volcanic_publish_run_flush(run);
+   run->binding = binding;
+   run->start = elem;
+   run->len = 1;
 }
 
 static uint8_t *
@@ -857,8 +893,9 @@ void PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(
                                     VK_FORMAT_UNDEFINED,
                                     binding->type,
                                     false);
-         pvr_volcanic_publish_desc(set, binding, i, 1);
       }
+      if (elem_count)
+         pvr_volcanic_publish_desc(set, binding, 0, elem_count);
    }
 }
 
@@ -927,6 +964,7 @@ void pvr_volcanic_write_descriptor_set(struct pvr_device *device,
       return;
    }
 
+   struct pvr_volcanic_publish_run run = { .set = set };
    uint32_t elem = write->dstArrayElement;
    for (uint32_t j = 0; j < write->descriptorCount; j++, elem++) {
       if (!pvr_volcanic_descriptor_element(set, &binding, &elem))
@@ -989,8 +1027,9 @@ void pvr_volcanic_write_descriptor_set(struct pvr_device *device,
       default:
          break;
       }
-      pvr_volcanic_publish_desc(set, binding, elem, 1);
+      pvr_volcanic_publish_run_add(&run, binding, elem);
    }
+   pvr_volcanic_publish_run_flush(&run);
 }
 
 void PVR_PER_ARCH(UpdateDescriptorSets)(
@@ -1025,6 +1064,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
       const struct pvr_descriptor_set_layout_binding *db =
          &dst->layout->bindings[copy->dstBinding];
 
+      struct pvr_volcanic_publish_run run = { .set = dst };
       uint32_t si = copy->srcArrayElement, di = copy->dstArrayElement;
       for (unsigned j = 0; j < copy->descriptorCount; j++, si++, di++) {
          if (!pvr_volcanic_descriptor_element(src, &sb, &si) ||
@@ -1159,9 +1199,10 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                (!src_unset && src_ref_slot < src->fbcdc_storage_ref_count)
                   ? src->fbcdc_storage_refs[src_ref_slot]
                   : 0U);
-            pvr_volcanic_publish_desc(dst, db, di, 1);
+            pvr_volcanic_publish_run_add(&run, db, di);
          }
       }
+      pvr_volcanic_publish_run_flush(&run);
    }
 
    if (descriptorWriteCount > 0U || descriptorCopyCount > 0U)
@@ -1178,6 +1219,8 @@ void pvr_volcanic_update_descriptor_set_with_template(
       return;
    set->update_gen++;
 
+   struct pvr_volcanic_publish_run run = { .set = set };
+
    for (uint32_t i = 0; i < templ->entry_count; i++) {
       const struct vk_descriptor_template_entry *entry = &templ->entries[i];
       if (entry->binding >= set->layout->binding_count)
@@ -1187,6 +1230,7 @@ void pvr_volcanic_update_descriptor_set_with_template(
       const uint8_t *data = (const uint8_t *)pData + entry->offset;
 
       if (entry->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         pvr_volcanic_publish_run_flush(&run);
          pvr_volcanic_write_inline_block(set, binding, entry->array_element,
                                          data, entry->array_count);
          continue;
@@ -1263,10 +1307,11 @@ void pvr_volcanic_update_descriptor_set_with_template(
          default:
             break;
          }
-         pvr_volcanic_publish_desc(set, binding, elem, 1);
+         pvr_volcanic_publish_run_add(&run, binding, elem);
       }
    }
 
+   pvr_volcanic_publish_run_flush(&run);
    pvr_volcanic_desc_write_barrier();
 }
 
