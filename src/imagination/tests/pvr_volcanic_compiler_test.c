@@ -16499,7 +16499,9 @@ static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
                  "smp_vreg_vs_ssa_only stops at mutable vreg");
       ralloc_free(sh->nir);
    }
-   /* 12. Compute stage runs SSA-only sample batching capped at 2 samples. */
+   /* 12. Compute stage runs SSA+vreg sample batching capped at 2 samples,
+    * with Tier 2 SSA-only and Tier 3 disabled modes matching graphics.
+    */
    {
       pco_builder b = volcanic_schedule_test_builder(ctx, "smp_cs_ssa_batch_cap2");
       pco_shader *sh = b.func->parent_shader;
@@ -16527,9 +16529,43 @@ static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
       ralloc_free(sh->nir);
    }
    {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_cs_vreg_batch_cap2");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_COMPUTE;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s2 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref v2 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+      pco_ref r2 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+      pco_instr *i_m1 = pco_mbyp(&b, v1, r1);
+      pco_instr *i_s2 = emit_test_smp(&b, s2, uv);
+      pco_instr *i_c2 = pco_comp(&b, r2, s2, pco_ref_val16(0));
+      pco_mbyp(&b, v2, r2);
+
+      test_check(pco_schedule(sh), "smp_cs_vreg_batch_cap2 schedules");
+      test_check(sh->data.volcanic.sample_schedule_applied &&
+                    instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_m0) && instr_precedes(i_m0, i_c1) &&
+                    instr_precedes(i_c1, i_m1) && instr_precedes(i_m1, i_s2) &&
+                    instr_precedes(i_s2, i_c2),
+                 "smp_cs_vreg_batch_cap2 batches S0+S1 across vreg and caps before S2");
+      ralloc_free(sh->nir);
+   }
+   {
       pco_builder b = volcanic_schedule_test_builder(ctx, "smp_cs_ssa_only_vreg_block");
       pco_shader *sh = b.func->parent_shader;
       sh->stage = MESA_SHADER_COMPUTE;
+      sh->data.volcanic.disable_sample_vreg_alias = true;
       pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
       pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
       pco_ref v0 = pco_ref_new_vreg(b.func);
@@ -16548,7 +16584,76 @@ static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
       test_check(!sh->data.volcanic.sample_schedule_applied &&
                     instr_precedes(i_s0, i_c0) && instr_precedes(i_c0, i_m0) &&
                     instr_precedes(i_m0, i_s1) && instr_precedes(i_s1, i_c1),
-                 "smp_cs_ssa_only_vreg_block keeps compute SSA-only");
+                 "smp_cs_ssa_only_vreg_block stops at mutable vreg in Tier 2");
+      ralloc_free(sh->nir);
+   }
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_cs_ssa_only_keep");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_COMPUTE;
+      sh->data.volcanic.disable_sample_vreg_alias = true;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s2 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+      pco_ref r2 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+      pco_instr *i_s2 = emit_test_smp(&b, s2, uv);
+      pco_instr *i_c2 = pco_comp(&b, r2, s2, pco_ref_val16(0));
+
+      test_check(pco_schedule(sh), "smp_cs_ssa_only_keep schedules");
+      test_check(sh->data.volcanic.sample_schedule_applied &&
+                    instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_c1) && instr_precedes(i_c1, i_s2) &&
+                    instr_precedes(i_s2, i_c2),
+                 "smp_cs_ssa_only_keep retains SSA-only cap-2 batching in Tier 2");
+      ralloc_free(sh->nir);
+   }
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_cs_3tier_fallback");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_COMPUTE;
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+
+      pco_instr *i_s0 = emit_test_smp(&b, s0, uv);
+      pco_instr *i_c0 = pco_comp(&b, r0, s0, pco_ref_val16(0));
+      pco_instr *i_m0 = pco_mbyp(&b, v0, r0);
+      pco_instr *i_s1 = emit_test_smp(&b, s1, uv);
+      pco_instr *i_c1 = pco_comp(&b, r1, s1, pco_ref_val16(0));
+      pco_mbyp(&b, v1, r1);
+
+      /* Check 3-tier gate policy: Tier 1 (T=49 -> cliff 48) fails occ check
+       * against unbatched (T=48), Tier 2 (T=48) passes, Tier 3 disables.
+       */
+      pco_data tier1 = { 0 }, tier2 = { 0 }, unbatched = { 0 };
+      unbatched.common.temps = 48U;
+      unbatched.common.vtxins = 1U;
+      tier1.common.temps = 49U;
+      tier1.common.vtxins = 1U;
+      tier2.common.temps = 48U;
+      tier2.common.vtxins = 1U;
+      tier2.volcanic.sample_schedule_applied = true;
+      const unsigned tgt = pco_volcanic_next_occ_cliff_limit(tier1.common.temps);
+      test_check(tgt == 48U && tgt >= 40U && unbatched.common.temps <= tgt,
+                 "smp_cs_3tier_fallback computes Tier 2 cliff limit");
+      test_check(!pco_volcanic_accept_vs_sample_schedule(&unbatched, &tier1) &&
+                    pco_volcanic_accept_vs_sample_schedule(&unbatched, &tier2),
+                 "smp_cs_3tier_fallback rejects Tier 1 occ cliff and accepts Tier 2");
+      /* Confirm Tier 1 actually batches the compute vreg sequence. */
+      test_check(pco_schedule(sh) && sh->data.volcanic.sample_schedule_applied &&
+                    instr_precedes(i_s0, i_s1) && instr_precedes(i_s1, i_c0) &&
+                    instr_precedes(i_c0, i_m0) && instr_precedes(i_m0, i_c1),
+                 "smp_cs_3tier_fallback Tier 1 batches compute across mutable vreg");
       ralloc_free(sh->nir);
    }
    {
