@@ -1492,6 +1492,8 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
          for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
             caches->fs_sh_cache[i].valid_gen = 0U;
             caches->vs_sh_cache[i].valid_gen = 0U;
+            caches->fs_sh_cache[i].tmpl_static_gen = 0ULL;
+            caches->vs_sh_cache[i].tmpl_static_gen = 0ULL;
             if (release_resources) {
                vk_free(&cmd_buffer->vk.pool->alloc, caches->fs_sh_cache[i].words);
                vk_free(&cmd_buffer->vk.pool->alloc, caches->vs_sh_cache[i].words);
@@ -1504,6 +1506,8 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
          for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE; i++) {
             caches->fs_desc_tmpl[i].valid_gen = 0U;
             caches->vs_desc_tmpl[i].valid_gen = 0U;
+            caches->fs_desc_tmpl[i].static_gen = 0ULL;
+            caches->vs_desc_tmpl[i].static_gen = 0ULL;
             if (release_resources) {
                vk_free(&cmd_buffer->vk.pool->alloc, caches->fs_desc_tmpl[i].words);
                vk_free(&cmd_buffer->vk.pool->alloc, caches->vs_desc_tmpl[i].words);
@@ -12044,6 +12048,25 @@ pvr_volcanic_sort_and_validate_dyn_patches(
    return true;
 }
 
+static inline uint64_t
+pvr_volcanic_next_tmpl_static_gen(struct pvr_volcanic_cmd_draw_caches *caches)
+{
+   uint64_t next = ++caches->sh_tmpl_static_gen_next;
+   if (unlikely(next == 0ULL)) {
+      for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
+         caches->fs_sh_cache[i].tmpl_static_gen = 0ULL;
+         caches->vs_sh_cache[i].tmpl_static_gen = 0ULL;
+      }
+      for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE; i++) {
+         caches->fs_desc_tmpl[i].static_gen = 0ULL;
+         caches->vs_desc_tmpl[i].static_gen = 0ULL;
+      }
+      next = 1ULL;
+      caches->sh_tmpl_static_gen_next = 1ULL;
+   }
+   return next;
+}
+
 static bool
 pvr_volcanic_sh_cache_lookup_pc_only(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
@@ -12116,8 +12139,29 @@ pvr_volcanic_sh_cache_lookup_pc_only(
           !sc->words)
          continue;
 
+      const bool skip_static =
+         tmpl->static_gen != 0ULL && sc->tmpl_static_gen == tmpl->static_gen;
       bool match = true;
-      if (active_dyn == 0U) {
+      if (skip_static) {
+         if (pc_bytes > 0U &&
+             memcmp((const uint8_t *)sc->words + pc_off_bytes,
+                    cmd_buffer->draw.push_constants, pc_bytes) != 0) {
+            match = false;
+         } else if (active_dyn > 0U) {
+            uint32_t d = 0U;
+            for (uint32_t p = 0U; p < tmpl->dyn_patch_count; p++) {
+               const struct pvr_volcanic_dyn_sh_patch *dp = &tmpl->dyn_patches[p];
+               if (!dp->active)
+                  continue;
+               const size_t s_off = (size_t)dp->dst_dw * sizeof(uint32_t);
+               if (memcmp((const uint8_t *)sc->words + s_off,
+                          dyn_words[d++], 4U * sizeof(uint32_t)) != 0) {
+                  match = false;
+                  break;
+               }
+            }
+         }
+      } else if (active_dyn == 0U) {
          match =
             (pc_off_bytes == 0U ||
              memcmp(sc->words, tmpl->words, pc_off_bytes) == 0) &&
@@ -12180,6 +12224,8 @@ pvr_volcanic_sh_cache_lookup_pc_only(
       }
       if (!match)
          continue;
+      if (!skip_static && tmpl->static_gen != 0ULL)
+         sc->tmpl_static_gen = tmpl->static_gen;
 
       if (prog_out) {
          prog_out->data_size_dw = sc->data_dw;
@@ -12586,10 +12632,12 @@ pvr_volcanic_build_stage_sh_pds_slow(
                                            &tmpl->words_cap,
                                            total_sh_dw)) {
          tmpl->valid_gen = 0U;
+         tmpl->static_gen = 0ULL;
          cmd_buffer->status = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
          return false;
       }
       tmpl->valid_gen = 0U;
+      tmpl->static_gen = 0ULL;
       tmpl->pipe = pipe;
       tmpl->total_dw = total_sh_dw;
       tmpl->used_mask = (uint8_t)used_mask;
@@ -12661,6 +12709,7 @@ pvr_volcanic_build_stage_sh_pds_slow(
          tmpl->dyn_patches_sorted_valid = true;
       }
       memcpy(tmpl->words, sh_buf, total_sh_dw * sizeof(uint32_t));
+      tmpl->static_gen = pvr_volcanic_next_tmpl_static_gen(caches);
    }
 
 upload_image:
@@ -12713,6 +12762,9 @@ upload_image:
              sc->hash == sh_hash &&
              sc->words &&
              memcmp(sc->words, sh_buf, total_sh_dw * sizeof(uint32_t)) == 0) {
+            if (tmpl && tmpl->dyn_patches_sorted_valid &&
+                tmpl->static_gen != 0ULL)
+               sc->tmpl_static_gen = tmpl->static_gen;
             out_prog->data_size_dw = sc->data_dw;
             out_prog->code_size_dw = sc->data_dw / 4U;
             sh_code_offset = sc->code_off.addr;
@@ -12752,6 +12804,7 @@ upload_image:
                                         &stage_cache->words_cap,
                                         total_sh_dw)) {
       stage_cache->valid_gen = 0U;
+      stage_cache->tmpl_static_gen = 0ULL;
       goto done;
    }
    memcpy(stage_cache->words, sh_buf, total_sh_dw * sizeof(uint32_t));
@@ -12759,6 +12812,8 @@ upload_image:
    stage_cache->ubo_sh = ubo_sh;
    stage_cache->total_dw = total_sh_dw;
    stage_cache->hash = sh_hash;
+   stage_cache->tmpl_static_gen =
+      (tmpl && tmpl->dyn_patches_sorted_valid) ? tmpl->static_gen : 0ULL;
    stage_cache->code_off = PVR_DEV_ADDR(sh_code_offset);
    stage_cache->data_off = PVR_DEV_ADDR(sh_data_offset);
    stage_cache->data_dw = out_prog->data_size_dw;
@@ -12981,11 +13036,13 @@ static bool pvr_volcanic_build_stage_sh_pds(
                sc->ubo_sh = ubo_sh;
                sc->total_dw = total_sh_dw;
                sc->hash = sh_hash;
+               sc->tmpl_static_gen = 0ULL;
                sc->code_off = PVR_DEV_ADDR(push->code_offset);
                sc->data_off = PVR_DEV_ADDR(push->data_offset);
                sc->data_dw = out_prog->data_size_dw;
             } else {
                sc->valid_gen = 0U;
+               sc->tmpl_static_gen = 0ULL;
             }
          }
          push->push_dw = push_const_count;
