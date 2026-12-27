@@ -2888,6 +2888,7 @@ struct vemit_ctx {
    unsigned live_temps;
    uint64_t live_temps_mask[2];
    uint64_t scratch_used_mask[2];
+   uint64_t pinned_temps_mask[2];
    uint16_t scratch_temp_base;
    uint16_t scratch_temp_slots[4];
    uint16_t even_temp_scratch; /* Quad-aligned TEMP pair, if used. */
@@ -5073,6 +5074,10 @@ static unsigned vemit_scratch_temp_base(struct vemit_ctx *vc)
             if (vc->ssbo_addr[i].valid)
                temps = MAX2(temps, vc->ssbo_addr[i].off_reg + 1U);
       }
+      if (vc->pinned_temps_mask[0])
+         temps = MAX2(temps, (unsigned)util_last_bit64(vc->pinned_temps_mask[0]));
+      if (vc->pinned_temps_mask[1])
+         temps = MAX2(temps, 64U + (unsigned)util_last_bit64(vc->pinned_temps_mask[1]));
       vc->scratch_temp_base = temps;
    }
    return vc->scratch_temp_base;
@@ -5094,12 +5099,8 @@ static inline void vemit_mark_vreg_busy(uint64_t busy[2],
       vemit_mark_temp_busy(busy, reg.index + i);
 }
 
-static void vemit_build_scratch_busy_mask(struct vemit_ctx *vc,
-                                          uint64_t busy[2])
+static void vemit_mark_persistent_busy(struct vemit_ctx *vc, uint64_t busy[2])
 {
-   busy[0] = vc->live_temps_mask[0] | vc->scratch_used_mask[0];
-   busy[1] = vc->live_temps_mask[1] | vc->scratch_used_mask[1];
-
    unsigned reserved = vc->shader->data.volcanic.reserved_temps;
    for (unsigned i = 0; i < MIN2(reserved, 128U); i++)
       vemit_mark_temp_busy(busy, i);
@@ -5136,6 +5137,16 @@ static void vemit_build_scratch_busy_mask(struct vemit_ctx *vc,
             vemit_mark_temp_busy(busy, i);
       }
    }
+}
+
+static void vemit_build_scratch_busy_mask(struct vemit_ctx *vc,
+                                          uint64_t busy[2])
+{
+   busy[0] = vc->live_temps_mask[0] | vc->scratch_used_mask[0] |
+             vc->pinned_temps_mask[0];
+   busy[1] = vc->live_temps_mask[1] | vc->scratch_used_mask[1] |
+             vc->pinned_temps_mask[1];
+   vemit_mark_persistent_busy(vc, busy);
 }
 
 /* Scalar staging starts at the first free TEMP. Reserve a quad-aligned pair
@@ -7551,10 +7562,12 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       }
    }
 
-   /* Local loads use D0 and local stores use W0. Drain pending wait fences so
-    * LDMOV/STMOV never carries a wait of its own (fence_wait == 0).
+   /* Local loads use D0 and emit directly with fence_wait == 0; drain pending
+    * wait fences for LDMOV and legacy mode. Under scoreboard wait fences,
+    * STMOV delegates to vemit_mov() -> vemit_wf_issue() to carry fence_wait
+    * and ping-pong W0/W1.
     */
-   if (vc->active_wf) {
+   if ((load || !vc->wf_batch_limit) && vc->active_wf) {
       if (vc->wf_batch_limit) {
          if (!vemit_wf_nop(vc, vc->active_wf))
             return false;
@@ -9398,6 +9411,597 @@ static bool vnext_is_csf5_wgbarrier(const struct vemit_ctx *vc,
           !(pco_instr_has_end(next) && pco_instr_get_end(next)) &&
           pco_ref_get_imm(next->src[0]) == PCO_MUTEX_ID_BARRIER &&
           pco_instr_get_mutex_op(next) == PCO_MUTEX_OP_RELEASE_WAKEUP;
+}
+
+static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr);
+
+static unsigned vtap_occ_bucket(unsigned temps)
+{
+   unsigned t = MAX2(temps, 1U);
+   unsigned al = ALIGN_POT(t, 8U);
+   return 480U / al;
+}
+
+static bool vtap_reg_overlaps(struct pco_volcanic_reg a, unsigned ac,
+                              struct pco_volcanic_reg b, unsigned bc)
+{
+   if (a.bank != b.bank || ac == 0U || bc == 0U)
+      return false;
+   return a.index < b.index + bc && b.index < a.index + ac;
+}
+
+static bool vtap_instr_writes_reg(pco_instr *instr,
+                                  struct pco_volcanic_reg r)
+{
+   pco_foreach_instr_dest (pdest, instr) {
+      if (!pco_ref_is_reg(*pdest))
+         continue;
+      enum pco_reg_class cls = pco_ref_get_reg_class(*pdest);
+      struct pco_volcanic_reg dr = {
+         .bank = (cls == PCO_REG_CLASS_TEMP) ? PCO_VOLCANIC_BANK_TEMP
+               : (cls == PCO_REG_CLASS_VTXIN) ? PCO_VOLCANIC_BANK_VI
+               : (cls == PCO_REG_CLASS_SHARED) ? PCO_VOLCANIC_BANK_SH
+               : (cls == PCO_REG_CLASS_SLOT) ? PCO_VOLCANIC_BANK_SLOT
+               : (cls == PCO_REG_CLASS_INTERN) ? PCO_VOLCANIC_BANK_INTERNAL
+               : PCO_VOLCANIC_BANK_NONE,
+         .index = pdest->val,
+      };
+      if (dr.bank == PCO_VOLCANIC_BANK_NONE)
+         continue;
+      unsigned dc = MAX2(pco_ref_get_chans(*pdest), 1U);
+      if (vtap_reg_overlaps(dr, dc, r, 1U))
+         return true;
+   }
+   return false;
+}
+
+static bool vtap_instr_is_safe_mid(pco_instr *m)
+{
+   if (!vop_preserves_mcu_drained(m))
+      return false;
+   /* Exclude ops that depend on an incoming p0 predicate from before the batch
+    * or emit multi-instruction control/side effects. PCO_OP_BCSEL computes and
+    * consumes p0 internally, so it is safe to leave after the single D0 drain.
+    */
+   if (pco_instr_has_exec_cnd(m)) {
+      enum pco_volcanic_cc mcc = vmap_exec_cnd(pco_instr_get_exec_cnd(m));
+      if (mcc != PCO_VOLCANIC_CC_ALWAYS && mcc != PCO_VOLCANIC_CC_EXEC_MASK)
+         return false;
+   }
+   if (m->op == PCO_OP_PSEL || m->op == PCO_OP_PSEL_TRIG)
+      return false;
+   pco_foreach_instr_src (psrc, m) {
+      if (pco_ref_is_pred(*psrc))
+         return false;
+   }
+   return true;
+}
+
+static bool vtap_is_plain_reg_copy(const pco_instr *m,
+                                   struct pco_volcanic_reg dst,
+                                   struct pco_volcanic_reg *src_out)
+{
+   if (m->op != PCO_OP_MBYP && m->op != PCO_OP_MOV)
+      return false;
+   if (pco_instr_has_rpt(m) && pco_instr_get_rpt(m) > 1U)
+      return false;
+   if (m->num_dests != 1U || m->num_srcs < 1U)
+      return false;
+   if (!pco_ref_is_reg(m->dest[0]) || !pco_ref_is_reg(m->src[0]))
+      return false;
+   if (pco_ref_has_mods_set(m->src[0]) || pco_ref_has_mods_set(m->dest[0]))
+      return false;
+   if (pco_instr_has_exec_cnd(m)) {
+      enum pco_volcanic_cc mcc = vmap_exec_cnd(pco_instr_get_exec_cnd(m));
+      if (mcc != PCO_VOLCANIC_CC_ALWAYS && mcc != PCO_VOLCANIC_CC_EXEC_MASK)
+         return false;
+   }
+   if (pco_ref_get_reg_class(m->dest[0]) !=
+          (dst.bank == PCO_VOLCANIC_BANK_TEMP ? PCO_REG_CLASS_TEMP : PCO_REG_CLASS_VTXIN) ||
+       m->dest[0].val != dst.index ||
+       MAX2(pco_ref_get_chans(m->dest[0]), 1U) != 1U)
+      return false;
+
+   enum pco_reg_class scls = pco_ref_get_reg_class(m->src[0]);
+   if (scls != PCO_REG_CLASS_TEMP && scls != PCO_REG_CLASS_VTXIN)
+      return false;
+   src_out->bank = (scls == PCO_REG_CLASS_TEMP) ? PCO_VOLCANIC_BANK_TEMP
+                                                : PCO_VOLCANIC_BANK_VI;
+   src_out->index = m->src[0].val;
+   return true;
+}
+
+struct vtap_batch_item {
+   pco_instr *instr;
+   struct pco_volcanic_reg img;
+   struct pco_volcanic_reg coord;
+   struct pco_volcanic_reg data_reg;
+   struct pco_volcanic_reg src_orig[3];
+   struct pco_volcanic_reg tap_coord;
+   struct pco_volcanic_reg tap_addr;
+   unsigned tap_coord_count;
+   unsigned write_bytes;
+   unsigned data_dwords;
+   uint8_t dim_flags;
+   bool needs_coord_copy;
+};
+
+static bool vparse_compute_smp_wrt(struct vemit_ctx *vc, pco_instr *instr,
+                                   struct vtap_batch_item *out)
+{
+   enum pco_volcanic_cc cc = PCO_VOLCANIC_CC_EXEC_MASK;
+   if (pco_instr_has_exec_cnd(instr))
+      cc = vmap_exec_cnd(pco_instr_get_exec_cnd(instr));
+   if (cc != PCO_VOLCANIC_CC_ALWAYS && cc != PCO_VOLCANIC_CC_EXEC_MASK)
+      return false;
+   if (pco_instr_has_end(instr) && pco_instr_get_end(instr))
+      return false;
+
+   const enum pco_dim dim = pco_instr_get_dim(instr);
+   const bool is_array = pco_instr_get_array(instr);
+   unsigned base_coords = 0U;
+   switch (dim) {
+   case PCO_DIM_1D:
+      base_coords = 1U;
+      break;
+   case PCO_DIM_2D:
+      base_coords = 2U;
+      break;
+   case PCO_DIM_3D:
+      base_coords = 3U;
+      break;
+   default:
+      return false;
+   }
+   if (dim == PCO_DIM_3D && is_array)
+      return false;
+
+   struct pco_volcanic_reg img, coord;
+   if (!vmap_ref(vc, instr->src[1], &img) ||
+       !vmap_ref(vc, instr->src[2], &coord))
+      return false;
+   /* Only direct immutable SH descriptors are batched. */
+   if (img.bank != PCO_VOLCANIC_BANK_SH ||
+       (coord.bank != PCO_VOLCANIC_BANK_TEMP &&
+        coord.bank != PCO_VOLCANIC_BANK_VI))
+      return false;
+
+   unsigned raw_chans = 4U;
+   if (instr->num_srcs > 5 && pco_ref_is_imm(instr->src[5]))
+      raw_chans = pco_ref_get_imm(instr->src[5]);
+   unsigned write_bytes =
+      (raw_chans & 0x80U) ? (raw_chans & 0x7fU) : (raw_chans * 4U);
+   if (write_bytes != 1U && write_bytes != 2U && write_bytes != 4U &&
+       write_bytes != 8U && write_bytes != 16U)
+      return false;
+
+   unsigned tap_coord_count = base_coords + (is_array ? 1U : 0U);
+   unsigned data_off = base_coords;
+   if (pco_instr_get_proj(instr))
+      data_off++;
+   if (is_array)
+      data_off++;
+   if (pco_instr_get_pplod(instr))
+      data_off++;
+   if (pco_instr_get_tao(instr))
+      data_off += 2U;
+   if (pco_instr_get_soo(instr) || pco_instr_get_sno(instr))
+      data_off++;
+
+   *out = (struct vtap_batch_item){
+      .instr = instr,
+      .img = img,
+      .coord = coord,
+      .data_reg = pco_vreg(coord.bank, (uint16_t)(coord.index + data_off)),
+      .tap_coord_count = tap_coord_count,
+      .write_bytes = write_bytes,
+      .data_dwords = DIV_ROUND_UP(write_bytes, 4U),
+      .dim_flags = (uint8_t)(((dim == PCO_DIM_1D) ? 4U : 0U) | 2U |
+                             ((dim == PCO_DIM_3D || is_array) ? 1U : 0U)),
+   };
+   return true;
+}
+
+static bool vtap_resolve_coord_sources(pco_instr *first,
+                                       struct vtap_batch_item *item)
+{
+   for (unsigned c = 0U; c < item->tap_coord_count; c++) {
+      struct pco_volcanic_reg creg =
+         pco_vreg(item->coord.bank, (uint16_t)(item->coord.index + c));
+      pco_instr *last_writer = NULL;
+      for (pco_instr *m = first; m && m != item->instr; m = pco_next_instr(m)) {
+         if (m->op == PCO_OP_SMP_WRT)
+            continue;
+         if (vtap_instr_writes_reg(m, creg))
+            last_writer = m;
+      }
+      if (!last_writer) {
+         item->src_orig[c] = creg;
+         continue;
+      }
+      struct pco_volcanic_reg orig;
+      if (!vtap_is_plain_reg_copy(last_writer, creg, &orig))
+         return false;
+      /* Ensure orig is never written anywhere in [first, item->instr). */
+      for (pco_instr *m = first; m && m != item->instr; m = pco_next_instr(m)) {
+         if (m->op == PCO_OP_SMP_WRT)
+            continue;
+         if (vtap_instr_writes_reg(m, orig))
+            return false;
+      }
+      item->src_orig[c] = orig;
+   }
+
+   bool contiguous = true;
+   for (unsigned c = 1U; c < item->tap_coord_count; c++) {
+      if (item->src_orig[c].bank != item->src_orig[0].bank ||
+          item->src_orig[c].index != item->src_orig[0].index + c) {
+         contiguous = false;
+         break;
+      }
+   }
+   item->needs_coord_copy = !contiguous;
+   item->tap_coord = item->src_orig[0];
+   return true;
+}
+
+static bool vtap_is_free_range(const uint64_t busy[2], unsigned base,
+                               unsigned count)
+{
+   if (base + count > 128U)
+      return false;
+   for (unsigned i = 0U; i < count; i++) {
+      unsigned r = base + i;
+      if ((busy[r >> 6] >> (r & 63U)) & 1ULL)
+         return false;
+   }
+   return true;
+}
+
+static void vtap_mark_range_busy(uint64_t busy[2], unsigned base,
+                                 unsigned count)
+{
+   for (unsigned i = 0U; i < count; i++)
+      vemit_mark_temp_busy(busy, base + i);
+}
+
+static bool vtap_alloc_temp_range(const uint64_t busy_in[2], unsigned align,
+                                  unsigned count, unsigned max_temp_excl,
+                                  unsigned *out)
+{
+   for (unsigned r = 0U; r + count <= max_temp_excl; r += align) {
+      if (vtap_is_free_range(busy_in, r, count)) {
+         *out = r;
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool vtry_emit_compute_tap_batch(struct vemit_ctx *vc,
+                                        pco_instr *first,
+                                        pco_instr **skip_to_out,
+                                        bool *fatal_out)
+{
+   *fatal_out = false;
+   if (vc->shader->stage != MESA_SHADER_COMPUTE)
+      return false;
+   if (!vc->skip_st_idf && vc->shader->data.cs.global_shmem)
+      return false;
+   if (vc->mcu_d0_pending || vc->mcu_idf_deferred)
+      return false;
+   const pco_instr *prev = pco_prev_instr(first);
+   if (prev && prev->parent_block == first->parent_block &&
+       prev->op == PCO_OP_BR_SKIP_NEXT)
+      return false;
+
+   enum { MAX_TAP_BATCH = 4 };
+   struct vtap_batch_item items[MAX_TAP_BATCH];
+   unsigned count = 0U;
+   if (!vparse_compute_smp_wrt(vc, first, &items[0]))
+      return false;
+   if (!vtap_resolve_coord_sources(first, &items[0]))
+      return false;
+   count = 1U;
+
+   pco_block *blk = first->parent_block;
+   pco_instr *scan = pco_next_instr(first);
+   while (scan && scan->parent_block == blk && count < MAX_TAP_BATCH) {
+      if (scan->op == PCO_OP_SMP_WRT) {
+         struct vtap_batch_item cand;
+         if (!vparse_compute_smp_wrt(vc, scan, &cand))
+            break;
+         /* Require identical SH descriptor base so no cross-image aliasing. */
+         if (cand.img.bank != items[0].img.bank ||
+             cand.img.index != items[0].img.index)
+            break;
+         if (!vtap_resolve_coord_sources(first, &cand))
+            break;
+         items[count++] = cand;
+         scan = pco_next_instr(scan);
+         continue;
+      }
+      if (!vtap_instr_is_safe_mid(scan))
+         break;
+      scan = pco_next_instr(scan);
+   }
+
+   if (count < 2U)
+      return false;
+
+   const unsigned cur_temps = vc->shader->data.common.temps;
+   const unsigned vtxins = vc->shader->data.common.vtxins;
+   const unsigned occ_t = vtap_occ_bucket(cur_temps);
+   const unsigned occ_tv = vtap_occ_bucket(cur_temps + vtxins);
+   unsigned max_temp_excl = MIN2(128U, ALIGN_POT(MAX2(cur_temps, 1U), 8U));
+   while (max_temp_excl > cur_temps &&
+          (vtap_occ_bucket(max_temp_excl) < occ_t ||
+           vtap_occ_bucket(max_temp_excl + vtxins) < occ_tv)) {
+      max_temp_excl--;
+   }
+
+   uint64_t base_busy[2] = { vc->scratch_used_mask[0] | vc->pinned_temps_mask[0],
+                             vc->scratch_used_mask[1] | vc->pinned_temps_mask[1] };
+   vemit_mark_persistent_busy(vc, base_busy);
+
+   /* Shrink batch size from count down to 2 until all temporaries fit without
+    * raising register count past the current occupancy bucket ceiling.
+    */
+   unsigned chosen = 0U;
+   unsigned oob_tmp_idx = UINT16_MAX;
+   unsigned max_alloc = 0U;
+   for (unsigned n = count; n >= 2U; n--) {
+      uint64_t busy[2] = { base_busy[0], base_busy[1] };
+
+      /* Union live_temps_mask + all touched TEMP regs over [first, items[n-1]]. */
+      pco_instr *end_i = items[n - 1U].instr;
+      for (pco_instr *m = first; m; m = pco_next_instr(m)) {
+         if (m->live_temps) {
+            busy[0] |= m->live_temps_mask[0];
+            busy[1] |= m->live_temps_mask[1];
+         } else {
+            for (unsigned i = 0U; i < MIN2(vc->ra_temps, 128U); i++)
+               vemit_mark_temp_busy(busy, i);
+         }
+         pco_foreach_instr_dest (pdest, m) {
+            if (pco_ref_is_temp(*pdest)) {
+               unsigned c = MAX2(pco_ref_get_chans(*pdest), 1U);
+               for (unsigned k = 0U; k < c; k++)
+                  vemit_mark_temp_busy(busy, pdest->val + k);
+            }
+         }
+         pco_foreach_instr_src (psrc, m) {
+            if (pco_ref_is_temp(*psrc)) {
+               unsigned c = MAX2(pco_ref_get_chans(*psrc), 1U);
+               for (unsigned k = 0U; k < c; k++)
+                  vemit_mark_temp_busy(busy, psrc->val + k);
+            }
+         }
+         if (m == end_i)
+            break;
+      }
+
+      for (unsigned k = 0U; k < n; k++) {
+         vemit_mark_vreg_busy(busy, items[k].data_reg, items[k].data_dwords);
+         vemit_mark_vreg_busy(busy, items[k].coord, items[k].tap_coord_count);
+         for (unsigned c = 0U; c < items[k].tap_coord_count; c++)
+            vemit_mark_vreg_busy(busy, items[k].src_orig[c], 1U);
+      }
+
+      bool alloc_ok = true;
+      unsigned cur_max = 0U;
+      for (unsigned k = 0U; k < n; k++) {
+         unsigned pair = 0U;
+         if (!vtap_alloc_temp_range(busy, 4U, 2U, max_temp_excl, &pair) &&
+             !vtap_alloc_temp_range(busy, 2U, 2U, max_temp_excl, &pair)) {
+            alloc_ok = false;
+            break;
+         }
+         items[k].tap_addr = pco_vreg(PCO_VOLCANIC_BANK_TEMP, (uint16_t)pair);
+         vtap_mark_range_busy(busy, pair, 2U);
+         cur_max = MAX2(cur_max, pair + 2U);
+      }
+      if (!alloc_ok)
+         continue;
+
+      unsigned oob_idx = 0U;
+      if (!vtap_alloc_temp_range(busy, 1U, 1U, max_temp_excl, &oob_idx))
+         continue;
+      vtap_mark_range_busy(busy, oob_idx, 1U);
+      cur_max = MAX2(cur_max, oob_idx + 1U);
+
+      for (unsigned k = 0U; k < n; k++) {
+         if (!items[k].needs_coord_copy)
+            continue;
+         unsigned cbase = 0U;
+         if (!vtap_alloc_temp_range(busy, 1U, items[k].tap_coord_count,
+                                    max_temp_excl, &cbase)) {
+            alloc_ok = false;
+            break;
+         }
+         items[k].tap_coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, (uint16_t)cbase);
+         vtap_mark_range_busy(busy, cbase, items[k].tap_coord_count);
+         cur_max = MAX2(cur_max, cbase + items[k].tap_coord_count);
+      }
+      if (!alloc_ok)
+         continue;
+
+      chosen = n;
+      oob_tmp_idx = oob_idx;
+      max_alloc = cur_max;
+      break;
+   }
+
+   if (chosen < 2U)
+      return false;
+
+   /* Reset per-instruction scratch state matching vemit_pco_instr(). */
+   vc->live_temps = first->live_temps;
+   vc->live_temps_mask[0] = first->live_temps_mask[0];
+   vc->live_temps_mask[1] = first->live_temps_mask[1];
+   vc->scratch_used_mask[0] = 0ULL;
+   vc->scratch_used_mask[1] = 0ULL;
+   vc->scratch_temp_base = UINT16_MAX;
+   vc->scratch_temp_slots[0] = UINT16_MAX;
+   vc->scratch_temp_slots[1] = UINT16_MAX;
+   vc->scratch_temp_slots[2] = UINT16_MAX;
+   vc->scratch_temp_slots[3] = UINT16_MAX;
+   vc->even_temp_scratch = UINT16_MAX;
+   vc->mul64_temp_scratch = UINT16_MAX;
+   vc->next_scratch_slot = 0U;
+   vc->scratch_slot_mask = 0U;
+   vc->next_scratch_int = 0U;
+   vc->next_scratch_temp = 0U;
+
+   vc->shader->data.common.temps = MAX2(cur_temps, max_alloc);
+
+   uint64_t saved_pin[2] = { vc->pinned_temps_mask[0], vc->pinned_temps_mask[1] };
+   for (unsigned k = 0U; k < chosen; k++) {
+      vtap_mark_range_busy(vc->pinned_temps_mask, items[k].tap_addr.index, 2U);
+      if (items[k].needs_coord_copy)
+         vtap_mark_range_busy(vc->pinned_temps_mask, items[k].tap_coord.index,
+                              items[k].tap_coord_count);
+   }
+   vtap_mark_range_busy(vc->pinned_temps_mask, oob_tmp_idx, 1U);
+
+   /* Record instruction offset for first. */
+   struct vnode_offset ioff = { .ptr = first, .dword_offset = vemit_cur_dword(vc) };
+   util_dynarray_append(&vc->instr_offsets, ioff);
+
+   /* Ensure strictly fewer than 6 async D0 ops in flight. */
+   if (vc->uvsw_d0_pending &&
+       (vc->d0_has_uvsw || vc->d0_inflight_count + chosen >= 6U) &&
+       !vemit_drain_uvsw_d0(vc)) {
+      vc->pinned_temps_mask[0] = saved_pin[0];
+      vc->pinned_temps_mask[1] = saved_pin[1];
+      *fatal_out = true;
+      return false;
+   }
+
+   bool ok = true;
+   /* Stage any non-contiguous coordinate tuples before issuing TAPs. */
+   for (unsigned k = 0U; ok && k < chosen; k++) {
+      if (!items[k].needs_coord_copy)
+         continue;
+      for (unsigned c = 0U; ok && c < items[k].tap_coord_count; c++) {
+         struct pco_volcanic_reg dst =
+            pco_vreg(items[k].tap_coord.bank,
+                     (uint16_t)(items[k].tap_coord.index + c));
+         ok = vemit_bit_mov(vc, PCO_VOLCANIC_CC_EXEC_MASK, dst,
+                            items[k].src_orig[c]);
+      }
+   }
+
+   /* Issue all TAP lookups back-to-back on D0. Per-TAP OOB status is read from
+    * hardware result bit 49 (bit 17 of tap_hi, mask 0x00020000) after the
+    * single D0 drain because p0 is updated asynchronously when D0 retires.
+    */
+   for (unsigned k = 0U; ok && k < chosen; k++) {
+      struct pco_volcanic_tap tap = {
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_1,
+         .oob_pred_en = false,
+         .dim_flags = items[k].dim_flags,
+         .dst = items[k].tap_addr,
+         .img_base = items[k].img,
+         .img_off = pco_vreg(PCO_VOLCANIC_BANK_IMM, 0U),
+         .coord = items[k].tap_coord,
+      };
+      ok = vemit_tap(vc, tap, items[k].tap_coord_count);
+   }
+
+   /* Wait D0 once for the entire batch. */
+   if (ok)
+      ok = vemit_drain_uvsw_d0(vc);
+
+   /* Release temporary coordinate copy pins now that D0 has retired. */
+   vc->pinned_temps_mask[0] = saved_pin[0];
+   vc->pinned_temps_mask[1] = saved_pin[1];
+   for (unsigned k = 0U; k < chosen; k++)
+      vtap_mark_range_busy(vc->pinned_temps_mask, items[k].tap_addr.index, 2U);
+   vtap_mark_range_busy(vc->pinned_temps_mask, oob_tmp_idx, 1U);
+
+   const struct pco_volcanic_reg sc0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U);
+   const struct pco_volcanic_reg sc_two = pco_vreg(PCO_VOLCANIC_BANK_SC, 45U);
+   const struct pco_volcanic_reg oob_tmp =
+      pco_vreg(PCO_VOLCANIC_BANK_TEMP, (uint16_t)oob_tmp_idx);
+
+   for (unsigned k = 0U; ok && k < chosen; k++) {
+      struct pco_volcanic_reg tap_hi =
+         pco_vreg(items[k].tap_addr.bank,
+                  (uint16_t)(items[k].tap_addr.index + 1U));
+
+      /* Seed p0 = 1 (skip) across all lanes so EM=0 lanes stay masked off. */
+      ok = vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_ALWAYS,
+                               PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_EQUAL,
+                               sc0, false, false, sc0, false, false) &&
+           vemit_u16_hi(vc, PCO_VOLCANIC_CC_EXEC_MASK, oob_tmp, tap_hi) &&
+           vemit_bit_lut2(vc, PCO_VOLCANIC_CC_EXEC_MASK, 0x8888U,
+                          oob_tmp, oob_tmp, sc_two) &&
+           vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_EXEC_MASK,
+                               PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_NOTEQUAL,
+                               oob_tmp, false, false, sc0, false, false) &&
+           vemit_u16_lo(vc, PCO_VOLCANIC_CC_ALWAYS, tap_hi, tap_hi);
+      if (!ok)
+         break;
+
+      struct pco_volcanic_dma st = {
+         .op = PCO_VOLCANIC_DMA_ST,
+         .cc = PCO_VOLCANIC_CC_NOT_P0,
+         .sf = 4U,
+         .fence_set = 0U,
+         .cache_bypass = true,
+         .cache_coherent = true,
+         .data = items[k].data_reg,
+         .index = pco_vreg_none(),
+         .addr_base = items[k].tap_addr,
+         .addr_off = pco_vreg_none(),
+         .dst = pco_vreg_none(),
+         .stride_src = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
+         .burst_bytes = pco_vreg(PCO_VOLCANIC_BANK_IMM, items[k].write_bytes),
+         .elem_count = pco_vreg(PCO_VOLCANIC_BANK_IMM, 1U),
+         .aux_state = pco_vreg_none(),
+      };
+      ok = vemit_dma(vc, st);
+      if (!ok)
+         break;
+
+      /* Drop tap_addr[k] from pinned mask as soon as its DMA.ST is emitted. */
+      if (k + 1U < chosen) {
+         vc->pinned_temps_mask[0] = saved_pin[0];
+         vc->pinned_temps_mask[1] = saved_pin[1];
+         for (unsigned j = k + 1U; j < chosen; j++)
+            vtap_mark_range_busy(vc->pinned_temps_mask,
+                                 items[j].tap_addr.index, 2U);
+         vtap_mark_range_busy(vc->pinned_temps_mask, oob_tmp_idx, 1U);
+
+         for (pco_instr *m = pco_next_instr(items[k].instr);
+              m && m != items[k + 1U].instr; m = pco_next_instr(m)) {
+            if (!vemit_pco_instr(vc, m)) {
+               ok = false;
+               break;
+            }
+         }
+         if (ok) {
+            struct vnode_offset koff = {
+               .ptr = items[k + 1U].instr,
+               .dword_offset = vemit_cur_dword(vc),
+            };
+            util_dynarray_append(&vc->instr_offsets, koff);
+         }
+      }
+   }
+
+   vc->pinned_temps_mask[0] = saved_pin[0];
+   vc->pinned_temps_mask[1] = saved_pin[1];
+
+   if (!ok) {
+      *fatal_out = true;
+      return false;
+   }
+
+   *skip_to_out = items[chosen - 1U].instr;
+   return true;
 }
 
 static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
@@ -14123,6 +14727,18 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
          vemit_invalidate_block_caches(&vc);
 
          pco_foreach_instr_in_block (instr, block) {
+            pco_instr *skip_to = NULL;
+            bool tap_fatal = false;
+            if (instr->op == PCO_OP_SMP_WRT &&
+                vtry_emit_compute_tap_batch(&vc, instr, &skip_to, &tap_fatal)) {
+               if (skip_to)
+                  instr = skip_to;
+               continue;
+            }
+            if (tap_fatal) {
+               ok = false;
+               break;
+            }
             if (!vemit_pco_instr(&vc, instr)) {
                mesa_loge("pco-volcanic: failed to encode PCO op '%s' (idx=%u stage=%d)",
                          pco_op_info[instr->op].str,
