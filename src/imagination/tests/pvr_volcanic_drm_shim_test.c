@@ -54015,6 +54015,7 @@ run_transfer_compute_overlap_child(void)
    LOAD_DEV(vkCmdBeginRendering);
    LOAD_DEV(vkCmdEndRendering);
    LOAD_DEV(vkCmdCopyBuffer);
+   LOAD_DEV(vkCmdCopyImage);
    LOAD_DEV(vkCmdPipelineBarrier2);
 
    VkQueue queue = VK_NULL_HANDLE;
@@ -54344,6 +54345,164 @@ run_transfer_compute_overlap_child(void)
       assert(g_xfer_ovl_spy.render_calls == 1U);
       assert(g_xfer_ovl_spy.compute_calls == 1U);
       assert(g_xfer_ovl_spy.compute_waits[0] == g_xfer_ovl_spy.render_frag_signals[0]);
+      assert(g_xfer_ovl_spy.compute_pav[0]);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   }
+
+   /* Case 9: Trailing TRANSFER -> TRANSFER barrier after a transfer dispatch
+    * only orders later kicks via signal_sync, so prevent_all_overlap stays
+    * false even on CSF5 where copy_to_copy_barrier is recorded.
+    */
+   const bool is_csf5 =
+      PVR_GET_FEATURE_VALUE(&pvr_dev->pdevice->dev_info,
+                            cdm_control_stream_format, 5U) == 5U;
+   {
+      xfer_ovl_reset_spy();
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &ri);
+      p_vkCmdEndRendering(cb);
+      p_vkCmdCopyBuffer(cb, src_buf, dst_buf, 1U, &copy0);
+      p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1U,
+         .pMemoryBarriers = &xfer_to_xfer,
+      });
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      struct pvr_volcanic_sub_cmd *tail_sub = NULL;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, s, &pvr_cb->sub_cmds, link) {
+         if (s->type == PVR_SUB_CMD_TYPE_COMPUTE)
+            tail_sub = s;
+      }
+      assert(tail_sub != NULL);
+      assert(tail_sub->has_transfer_dispatch);
+      assert(tail_sub->has_api_barrier);
+      assert(tail_sub->barrier_dispatch_count == tail_sub->dispatch_count);
+      assert(tail_sub->copy_to_copy_barrier == is_csf5);
+      assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_xfer_ovl_spy.render_calls == 1U);
+      assert(g_xfer_ovl_spy.compute_calls == 1U);
+      assert(!g_xfer_ovl_spy.compute_pav[0]);
+      assert(g_xfer_ovl_spy.compute_waits[0] != g_xfer_ovl_spy.render_frag_signals[0]);
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+   }
+
+   /* Case 10: GFX0 -> CopyImage0 -> TRANSFER->TRANSFER -> CopyImage1.
+    * On CSF5, begin_image_copy() splits into two kicks ordered by syncobj, so
+    * neither kick sets prevent_all_overlap and kick 0 overlaps GFX0. On CSF4,
+    * both copies stay in one kick with a mid-stream barrier (pav=true).
+    */
+   {
+      VkImage ci_src = VK_NULL_HANDLE, ci_dst = VK_NULL_HANDLE;
+      VkDeviceMemory ci_mem = VK_NULL_HANDLE;
+      const VkImageCreateInfo ci_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = { 16U, 16U, 1U },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_LINEAR,
+         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      };
+      assert(p_vkCreateImage(device, &ci_info, NULL, &ci_src) == VK_SUCCESS);
+      assert(p_vkCreateImage(device, &ci_info, NULL, &ci_dst) == VK_SUCCESS);
+      VkMemoryRequirements cmr;
+      p_vkGetImageMemoryRequirements(device, ci_src, &cmr);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = cmr.size * 2U,
+         .memoryTypeIndex = 0U,
+      }, NULL, &ci_mem) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, ci_src, ci_mem, 0U) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, ci_dst, ci_mem, cmr.size) == VK_SUCCESS);
+
+      const VkImageCopy icopy = {
+         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+         .extent = { 16U, 16U, 1U },
+      };
+      xfer_ovl_reset_spy();
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &ri);
+      p_vkCmdEndRendering(cb);
+      p_vkCmdCopyImage(cb, ci_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       ci_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1U, &icopy);
+      p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1U,
+         .pMemoryBarriers = &xfer_to_xfer,
+      });
+      p_vkCmdCopyImage(cb, ci_dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       ci_src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1U, &icopy);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_xfer_ovl_spy.render_calls == 1U);
+      if (is_csf5) {
+         assert(g_xfer_ovl_spy.compute_calls == 2U);
+         assert(!g_xfer_ovl_spy.compute_pav[0]);
+         assert(!g_xfer_ovl_spy.compute_pav[1]);
+         assert(g_xfer_ovl_spy.compute_waits[0] !=
+                g_xfer_ovl_spy.render_frag_signals[0]);
+         /* TRANSFER->TRANSFER expands to LANE_ALL, so kick 1 waits on either
+          * kick 0 directly or the merged wait_sync covering kick 0.
+          */
+         bool waits_on_kick0 =
+            g_xfer_ovl_spy.compute_waits[1] == g_xfer_ovl_spy.compute_signals[0];
+         if (!waits_on_kick0) {
+            for (uint32_t n = 0U; n < g_xfer_ovl_spy.null_calls; n++) {
+               if (g_xfer_ovl_spy.null_signals[n] == g_xfer_ovl_spy.compute_waits[1]) {
+                  for (uint32_t w = 0U; w < g_xfer_ovl_spy.null_wait_counts[n] && w < 2U; w++) {
+                     if (g_xfer_ovl_spy.null_waits[n][w] == g_xfer_ovl_spy.compute_signals[0])
+                        waits_on_kick0 = true;
+                  }
+               }
+            }
+         }
+         assert(waits_on_kick0);
+      } else {
+         assert(g_xfer_ovl_spy.compute_calls == 1U);
+         assert(g_xfer_ovl_spy.compute_pav[0]);
+      }
+      assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+      p_vkFreeMemory(device, ci_mem, NULL);
+      p_vkDestroyImage(device, ci_dst, NULL);
+      p_vkDestroyImage(device, ci_src, NULL);
+   }
+
+   /* Case 11: Negative hazard — trailing TRANSFER -> TRANSFER barrier on a
+    * transfer sub-command writing an external BO stays fail-closed (pav=true).
+    */
+   {
+      xfer_ovl_reset_spy();
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &ri);
+      p_vkCmdEndRendering(cb);
+      p_vkCmdCopyBuffer(cb, src_buf, dst_buf, 1U, &copy0);
+      p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1U,
+         .pMemoryBarriers = &xfer_to_xfer,
+      });
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      struct pvr_volcanic_sub_cmd *ext_sub = NULL;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, s, &pvr_cb->sub_cmds, link) {
+         if (s->type == PVR_SUB_CMD_TYPE_COMPUTE)
+            ext_sub = s;
+      }
+      assert(ext_sub != NULL);
+      ext_sub->writes_external_bo = true;
+      assert(p_vkQueueSubmit(queue, 1U, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(g_xfer_ovl_spy.render_calls == 1U);
+      assert(g_xfer_ovl_spy.compute_calls == 1U);
       assert(g_xfer_ovl_spy.compute_pav[0]);
       assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
    }

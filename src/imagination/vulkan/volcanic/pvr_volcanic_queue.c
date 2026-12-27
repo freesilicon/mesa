@@ -2825,12 +2825,20 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
       sizeof(submit_info.fw_stream));
    submit_info.volcanic_shared_dwords = sub_cmd->num_shared_regs;
    /* An API barrier after the last dispatch only affects later jobs, which
-    * wait for this one if they have to. Barriers in shaders only order the
+    * wait for this one if they have to (including CSF5 copy_to_copy_barrier
+    * splits emitted by begin_image_copy()). Barriers in shaders only order the
     * invocations of a workgroup, so they don't concern other jobs at all.
+    * Keep prevent_all_overlap for internal transfers, mid-stream API barriers,
+    * non-overlap-eligible sub-commands, and synthetic copy_to_copy_barrier
+    * without an API barrier position.
     */
+   const bool has_tail_api_barrier =
+      sub_cmd->has_api_barrier &&
+      sub_cmd->barrier_dispatch_count == sub_cmd->dispatch_count;
    submit_info.flags.prevent_all_overlap =
       sub_cmd->has_internal_transfer_dispatch ||
-      (sub_cmd->copy_to_copy_barrier && sub_cmd->has_transfer_dispatch) ||
+      (sub_cmd->copy_to_copy_barrier && sub_cmd->has_transfer_dispatch &&
+       !has_tail_api_barrier) ||
       (sub_cmd->has_api_barrier &&
        !(pvr_volcanic_sub_cmd_can_overlap_gfx(sub_cmd) &&
          sub_cmd->barrier_dispatch_count == sub_cmd->dispatch_count));
@@ -2907,12 +2915,13 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
          .kind = sub_cmd->is_gs_pre_compute ? PVR_KICK_COMP_PRE
                                             : PVR_KICK_COMP_MAIN,
          /* An overlapping pre-pass or compute/transfer job does not wait for
-          * the prior fragments.
+          * the prior fragments unless firmware prevent_all_overlap serializes
+          * it against all in-flight engines.
           */
-         .deps = wait_sync == queue_opt->volcanic_wait_sync
-                    ? PVR_KICK_DEP_ALL
-                    : (can_ovl ? (wait_sync ? PVR_KICK_DEP(COMP) : 0U)
-                               : (PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(COMP))),
+         .deps = pvr_kick_compute_deps(wait_sync == queue_opt->volcanic_wait_sync,
+                                       submit_info.flags.prevent_all_overlap,
+                                       can_ovl,
+                                       wait_sync != NULL),
          .flags =
             (pvr_volcanic_effective_geom_wait_frag(queue_opt, sub_cmd)
                 ? PVR_KICK_FLAG_GEOM_WAIT_FRAG
