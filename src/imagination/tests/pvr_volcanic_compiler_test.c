@@ -11125,6 +11125,147 @@ static void test_volcanic_cxtp_ap_atomic_wf_tracking(pco_ctx *csf4_ctx)
    free(saved_wf_copy);
 }
 
+static void test_volcanic_cxtp_ap_wf_fold(pco_ctx *csf4_ctx)
+{
+   const char *saved_wf = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved_wf_copy = saved_wf ? strdup(saved_wf) : NULL;
+   const char *saved_dt = getenv("PVR_VOLCANIC_DOT_TREE");
+   char *saved_dt_copy = saved_dt ? strdup(saved_dt) : NULL;
+   test_check(!saved_wf || saved_wf_copy, "strdup wf");
+   test_check(!saved_dt || saved_dt_copy, "strdup dt");
+   test_check(setenv("PVR_VOLCANIC_WF_MODE", "tail", 1) == 0, "setenv wf");
+   test_check(setenv("PVR_VOLCANIC_DOT_TREE", "2", 1) == 0, "setenv dt");
+
+   enum {
+      CASE_W0_RENAME_TO_AP,
+      CASE_AP_D0_TO_D1_PING_PONG,
+      CASE_BAR_FOLD_W0,
+      CASE_BAR_FOLD_W1,
+      CASE_COUNT,
+   };
+
+   for (unsigned tc = 0; tc < CASE_COUNT; ++tc) {
+      pco_builder b = volcanic_schedule_test_builder(csf4_ctx, "ap_wf_fold");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+      pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+      pco_ref r9 = pco_ref_hwreg(9, PCO_REG_CLASS_TEMP);
+
+      switch (tc) {
+      case CASE_W0_RENAME_TO_AP:
+         pco_iadd32(&b, r0, r1, r2, pco_ref_null());
+         pco_atomic_local(&b, r9, pco_ref_imm16(4U), r0, r3,
+                          .atom_op = PCO_ATOM_OP_ADD);
+         break;
+      case CASE_AP_D0_TO_D1_PING_PONG:
+         pco_atomic_local(&b, r9, pco_ref_imm16(4U), r0, r1,
+                          .atom_op = PCO_ATOM_OP_ADD);
+         pco_atomic_local(&b, r4, pco_ref_imm16(5U), r2, r3,
+                          .atom_op = PCO_ATOM_OP_ADD, .s = true);
+         pco_ld_buffer(&b, pco_ref_hwreg_vec(6, PCO_REG_CLASS_TEMP, 2),
+                       pco_ref_drc(PCO_DRC_0), pco_ref_imm8(2U),
+                       pco_ref_hwreg_vec(12, PCO_REG_CLASS_SHARED, 2),
+                       pco_ref_hwreg(5, PCO_REG_CLASS_TEMP));
+         break;
+      case CASE_BAR_FOLD_W0:
+         pco_iadd32(&b, r0, r1, r2, pco_ref_null());
+         pco_nop(&b);
+         pco_mutex(&b, pco_ref_imm8(PCO_MUTEX_ID_BARRIER),
+                   .mutex_op = PCO_MUTEX_OP_RELEASE_WAKEUP);
+         break;
+      case CASE_BAR_FOLD_W1:
+         pco_iadd32(&b, r0, r1, r2, pco_ref_null());
+         pco_iadd32(&b, r3, r0, r4, pco_ref_null());
+         pco_nop(&b);
+         pco_mutex(&b, pco_ref_imm8(PCO_MUTEX_ID_BARRIER),
+                   .mutex_op = PCO_MUTEX_OP_RELEASE_WAKEUP);
+         break;
+      }
+
+      pco_end(shader);
+      pco_encode_ir(csf4_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "ap_wf_fold encode OK");
+
+      const uint32_t *words = pco_shader_binary_data(shader);
+      unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+      unsigned ap_count = 0U;
+      unsigned nops_before_last_ap = 0U;
+      bool saw_target_ap = false;
+      bool saw_d1_ld_wait = false;
+
+      for (unsigned off = 0, len; off < count; off += len) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+         len = pco_volcanic_packet_len(words + off, count - off);
+         test_check(len != 0U && off + len <= count, "ap_wf_fold len valid");
+
+         if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl ctrl;
+            if (pco_volcanic_decode_ctrl(words + off, len, &ctrl, NULL) &&
+                ctrl.op == PCO_VOLCANIC_CTRL_NOP) {
+               if (!saw_target_ap)
+                  nops_before_last_ap++;
+               if (tc == CASE_AP_D0_TO_D1_PING_PONG && ap_count == 2U &&
+                   (ctrl.fence_wait & 2U))
+                  saw_d1_ld_wait = true;
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_AP) {
+            struct pco_volcanic_ap ap;
+            test_check(pco_volcanic_decode_ap(words + off, len, &ap, NULL),
+                       "ap_wf_fold decode OK");
+            ap_count++;
+            if (tc == CASE_W0_RENAME_TO_AP && ap.barrier_mode == 0U &&
+                ap.sf_type == 1U && ap.sf_sub == 0U &&
+                ap.fence_set == 1U && ap.fence_wait == 2U) {
+               saw_target_ap = true;
+            } else if (tc == CASE_AP_D0_TO_D1_PING_PONG && ap_count == 2U &&
+                       ap.barrier_mode == 0U &&
+                       ap.sf_type == 1U && ap.sf_sub == 1U &&
+                       ap.fence_set == 2U && ap.fence_wait == 1U) {
+               saw_target_ap = true;
+            } else if (tc == CASE_BAR_FOLD_W0 && ap.barrier_mode == 2U &&
+                       ap.op == 3U && ap.sf_type == 2U &&
+                       ap.fence_set == 0U && ap.fence_wait == 1U) {
+               saw_target_ap = true;
+            } else if (tc == CASE_BAR_FOLD_W1 && ap.barrier_mode == 2U &&
+                       ap.op == 3U && ap.sf_type == 2U &&
+                       ap.fence_set == 0U && ap.fence_wait == 2U) {
+               saw_target_ap = true;
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_DMA &&
+                    tc == CASE_AP_D0_TO_D1_PING_PONG && ap_count == 2U) {
+            struct pco_volcanic_dma dma;
+            if (pco_volcanic_decode_dma(words + off, len, &dma, NULL) &&
+                dma.op == PCO_VOLCANIC_DMA_LD && (dma.fence_wait & 2U))
+               saw_d1_ld_wait = true;
+         }
+      }
+
+      test_check(saw_target_ap, "ap_wf_fold saw expected folded ISA_AP");
+      test_check(nops_before_last_ap == 0U,
+                 "ap_wf_fold emitted 0 CTRL.NOP before folded ISA_AP");
+      if (tc == CASE_AP_D0_TO_D1_PING_PONG)
+         test_check(saw_d1_ld_wait,
+                    "ap_wf_fold D1 s=1 ISA_AP waits on fw=2 before DMA.LD");
+      ralloc_free(shader->nir);
+   }
+
+   if (saved_dt_copy)
+      test_check(setenv("PVR_VOLCANIC_DOT_TREE", saved_dt_copy, 1) == 0, "restore dt");
+   else
+      test_check(unsetenv("PVR_VOLCANIC_DOT_TREE") == 0, "unset dt");
+   if (saved_wf_copy)
+      test_check(setenv("PVR_VOLCANIC_WF_MODE", saved_wf_copy, 1) == 0, "restore wf");
+   else
+      test_check(unsetenv("PVR_VOLCANIC_WF_MODE") == 0, "unset wf");
+   free(saved_dt_copy);
+   free(saved_wf_copy);
+   printf("PASS: volcanic_cxtp_ap_wf_fold (W0->W1 AP fw=2, D0->D1 fw=1, BAR fw=1/2, 0 NOP)\n");
+}
+
 /* Post-LUT LSR reads amt[13:8] as an extraction width, so a dynamic amount
  * must be masked with 0x1f first. Return the number of LSRs with a TEMP
  * amount, checking that a mask feeds each one.
@@ -11941,6 +12082,7 @@ static void test_volcanic_csf4_global_shmem_slot_sr(pco_ctx *volcanic_ctx,
    test_check(csf4_ctx != NULL, "csf4_ctx != NULL");
    test_volcanic_cxtp_ap_lm_atomics(csf4_ctx, volcanic_ctx);
    test_volcanic_cxtp_ap_atomic_wf_tracking(csf4_ctx);
+   test_volcanic_cxtp_ap_wf_fold(csf4_ctx);
    test_volcanic_stale_const_shift(csf4_ctx);
    test_volcanic_smp_local_mem(csf4_ctx, volcanic_ctx);
    test_volcanic_device_barriers(csf4_ctx);
@@ -20530,6 +20672,7 @@ static void test_volcanic_compute_tap_batch(pco_ctx *ctx);
 static void test_volcanic_compute_stmov_wf_pingpong(pco_ctx *ctx);
 static void test_volcanic_compute_ldmov_wf_fold(pco_ctx *ctx);
 static void test_volcanic_smp_narrow_components(pco_ctx *ctx);
+static void test_volcanic_desched_d0_prepare(pco_ctx *ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
@@ -20714,6 +20857,7 @@ int main(void)
    test_volcanic_compute_stmov_wf_pingpong(volcanic_ctx);
    test_volcanic_compute_ldmov_wf_fold(volcanic_ctx);
    test_volcanic_smp_narrow_components(volcanic_ctx);
+   test_volcanic_desched_d0_prepare(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
    test_volcanic_psb_wr_validator(volcanic_ctx);
@@ -29358,4 +29502,253 @@ static void test_volcanic_smp_narrow_components(pco_ctx *ctx)
    }
 
    printf("PASS: volcanic_smp_narrow_components (x/xy/z/w/dref/shadow_1d/no_uses/tg4/img_load + ISA chan 0..3)\n");
+}
+
+static void
+test_volcanic_desched_d0_prepare(pco_ctx *ctx)
+{
+   const char *saved_wf = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved_wf_copy = saved_wf ? strdup(saved_wf) : NULL;
+   test_check(unsetenv("PVR_VOLCANIC_WF_MODE") == 0, "unsetenv wf mode");
+
+   pco_ref drc = pco_ref_drc(PCO_DRC_0);
+   pco_ref sh_img = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4);
+   pco_ref sh_smp = pco_ref_hwreg_vec(8, PCO_REG_CLASS_SHARED, 4);
+   pco_ref smp_dst = pco_ref_hwreg_vec(8, PCO_REG_CLASS_TEMP, 4);
+   pco_ref coord = pco_ref_hwreg_vec(4, PCO_REG_CLASS_TEMP, 3);
+   pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref r12 = pco_ref_hwreg(12, PCO_REG_CLASS_TEMP);
+   pco_ref r13 = pco_ref_hwreg(13, PCO_REG_CLASS_TEMP);
+   pco_ref r14 = pco_ref_hwreg(14, PCO_REG_CLASS_TEMP);
+   pco_ref r15 = pco_ref_hwreg(15, PCO_REG_CLASS_TEMP);
+
+   /* 1. SMP rename-before-drain:
+    *    SMP #1 (async D0) -> FADD(W0) -> SMP #2 (conflicts on smp_dst).
+    *    FADD must be renamed to W1 before CTRL.NOP(fs=1), letting SMP #2
+    *    wait inline on W1 (fw=2) with a single CTRL.NOP.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_desched_d0_smp_rename");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 16;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_smp(&b, smp_dst, drc, sh_img, coord, sh_smp, pco_ref_null(),
+              pco_ref_imm8(4), .dim = PCO_DIM_2D, .fcnorm = true,
+              .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
+      pco_fadd(&b, r14, r12, r13);
+      pco_smp(&b, smp_dst, drc, sh_img, coord, sh_smp, pco_ref_null(),
+              pco_ref_imm8(4), .dim = PCO_DIM_2D, .fcnorm = true,
+              .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(ctx, shader), "smp rename encode OK");
+      const uint32_t *words = shader->binary.data;
+      unsigned rem = shader->binary.size / sizeof(uint32_t);
+      unsigned len = 0U;
+      struct pco_volcanic_smp smp;
+      struct pco_volcanic_fop fop;
+      struct pco_volcanic_ctrl ctrl;
+
+      test_check(pco_volcanic_decode_smp(words, rem, &smp, &len), "decode smp1");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_fop(words, rem, &fop, &len), "decode renamed fop");
+      test_check(fop.sf == PCO_VOLCANIC_SF_ALT && fop.fence_wait == 0U,
+                 "fop renamed to W1 before D0 drain");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_ctrl(words, rem, &ctrl, &len), "decode d0 nop");
+      test_check(ctrl.op == PCO_VOLCANIC_CTRL_NOP && ctrl.fence_wait == 0U &&
+                 ctrl.fence_set == 1U,
+                 "single CTRL.NOP(fs=1) after W1 rename");
+      words += len; rem -= len;
+      test_check(pco_volcanic_decode_smp(words, rem, &smp, &len), "decode smp2");
+      test_check(smp.sf == PCO_VOLCANIC_SF_1 && smp.fence_wait == 2U,
+                 "smp2 waits inline on renamed W1");
+      ralloc_free(nir.shader);
+   }
+
+   /* 2. SMP coalesced CTRL.NOP(fw=1, fs=1):
+    *    FADD(W0->W1) -> SMP #1(W1, async D0) -> FADD(W2->sf0) -> SMP #2 (conflict).
+    *    FADD(W2->sf0) cannot be renamed across SMP #1, so SMP #2 must coalesce
+    *    both waits into one CTRL.NOP(fw=1, fs=1) and issue with fw=0.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_desched_d0_smp_coalesce");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 16;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_fadd(&b, r0, r12, r13);
+      pco_smp(&b, smp_dst, drc, sh_img, coord, sh_smp, pco_ref_null(),
+              pco_ref_imm8(4), .dim = PCO_DIM_2D, .fcnorm = true,
+              .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
+      pco_fadd(&b, r14, r12, r15);
+      pco_smp(&b, smp_dst, drc, sh_img, coord, sh_smp, pco_ref_null(),
+              pco_ref_imm8(4), .dim = PCO_DIM_2D, .fcnorm = true,
+              .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(ctx, shader), "smp coalesce encode OK");
+      const uint32_t *words = shader->binary.data;
+      unsigned rem = shader->binary.size / sizeof(uint32_t);
+      unsigned len = 0U, nop_count = 0U;
+      bool saw_coalesced = false, saw_smp2_fw0 = false;
+      unsigned smp_seen = 0U;
+      while (rem) {
+         struct pco_volcanic_ctrl ctrl;
+         struct pco_volcanic_smp smp;
+         if (pco_volcanic_decode_ctrl(words, rem, &ctrl, &len)) {
+            if (ctrl.op == PCO_VOLCANIC_CTRL_NOP) {
+               nop_count++;
+               if (ctrl.fence_wait == 1U && ctrl.fence_set == 1U)
+                  saw_coalesced = true;
+            }
+         } else if (pco_volcanic_decode_smp(words, rem, &smp, &len)) {
+            smp_seen++;
+            if (smp_seen == 2U && smp.sf == PCO_VOLCANIC_SF_1 &&
+                smp.fence_wait == 0U)
+               saw_smp2_fw0 = true;
+         } else {
+            len = pco_volcanic_packet_len(words, rem);
+         }
+         test_check(len > 0U && len <= rem, "walk smp coalesce stream");
+         words += len; rem -= len;
+      }
+      test_check(saw_coalesced && saw_smp2_fw0 && nop_count == 2U,
+                 "smp coalesced CTRL.NOP(fw=1,fs=1) + smp2 fw=0 (plus tail D0 drain)");
+      ralloc_free(nir.shader);
+   }
+
+   /* 3. DMA.ATOM32 coalesced CTRL.NOP(fw=1, fs=1):
+    *    FADD(W0->W1) -> SMP #1(W1, async D0) -> FADD(W2->sf0) -> ATOM32(sf=1,fs=1).
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_desched_d0_atom_coalesce");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 16;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_fadd(&b, r0, r12, r13);
+      pco_smp(&b, smp_dst, drc, sh_img, coord, sh_smp, pco_ref_null(),
+              pco_ref_imm8(4), .dim = PCO_DIM_2D, .fcnorm = true,
+              .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
+      pco_fadd(&b, r14, r12, r15);
+      pco_atomic(&b, r15, drc, pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 3),
+                 .atom_op = PCO_ATOM_OP_ADD);
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(ctx, shader), "atom coalesce encode OK");
+      const uint32_t *words = shader->binary.data;
+      unsigned rem = shader->binary.size / sizeof(uint32_t);
+      unsigned len = 0U, nop_count = 0U;
+      bool saw_coalesced = false, saw_atom_fw0 = false;
+      while (rem) {
+         struct pco_volcanic_ctrl ctrl;
+         struct pco_volcanic_dma dma;
+         if (pco_volcanic_decode_ctrl(words, rem, &ctrl, &len)) {
+            if (ctrl.op == PCO_VOLCANIC_CTRL_NOP) {
+               nop_count++;
+               if (ctrl.fence_wait == 1U && ctrl.fence_set == 1U)
+                  saw_coalesced = true;
+            }
+         } else if (pco_volcanic_decode_dma(words, rem, &dma, &len)) {
+            if (dma.op == PCO_VOLCANIC_DMA_ATOM32 && dma.sf == 1U &&
+                dma.fence_set == 1U && dma.fence_wait == 0U)
+               saw_atom_fw0 = true;
+         } else {
+            len = pco_volcanic_packet_len(words, rem);
+         }
+         test_check(len > 0U && len <= rem, "walk atom coalesce stream");
+         words += len; rem -= len;
+      }
+      test_check(saw_coalesced && saw_atom_fw0 && nop_count == 1U,
+                 "atom32 coalesced CTRL.NOP(fw=1,fs=1) with single NOP");
+      ralloc_free(nir.shader);
+   }
+
+   /* 4. TAP (smp.wrt) coalesced CTRL.NOP(fw=1, fs=1) when W0 p0-seed spans
+    *    an async D0 SMP conflict: single CTRL.NOP(fw=1,fs=1) before TAP.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       pco_ctx_nir_options(ctx),
+                                                       "volcanic_desched_d0_tap_coalesce");
+      pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+      util_dynarray_init(&shader->binary, shader);
+      shader->data.common.temps = 16;
+      pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_fadd(&b, r0, r12, r13);
+      pco_smp(&b, smp_dst, drc, sh_img, coord, sh_smp, pco_ref_null(),
+              pco_ref_imm8(4), .dim = PCO_DIM_2D, .fcnorm = true,
+              .lod_mode = PCO_LOD_MODE_REPLACE, .pplod = true);
+      pco_smp_wrt(&b, drc, sh_img, pco_ref_hwreg_vec(8, PCO_REG_CLASS_TEMP, 4),
+                  pco_ref_null(), pco_ref_null(), pco_ref_imm32(136U),
+                  .dim = PCO_DIM_2D, .fcnorm = true,
+                  .mcu_cache_mode_st = PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK);
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(ctx, shader), "tap coalesce encode OK");
+      const uint32_t *words = shader->binary.data;
+      unsigned rem = shader->binary.size / sizeof(uint32_t);
+      unsigned len = 0U, nop_count = 0U;
+      bool saw_coalesced = false, saw_tap_fw0 = false, saw_tap = false;
+      while (rem) {
+         struct pco_volcanic_ctrl ctrl;
+         struct pco_volcanic_tap tap;
+         if (pco_volcanic_decode_ctrl(words, rem, &ctrl, &len)) {
+            if (ctrl.op == PCO_VOLCANIC_CTRL_NOP) {
+               nop_count++;
+               if (!saw_tap && ctrl.fence_wait == 1U && ctrl.fence_set == 1U)
+                  saw_coalesced = true;
+            }
+         } else if (pco_volcanic_decode_tap(words, rem, &tap, &len)) {
+            saw_tap = true;
+            if (tap.sf == PCO_VOLCANIC_SF_1 && tap.fence_wait == 0U)
+               saw_tap_fw0 = true;
+         } else {
+            len = pco_volcanic_packet_len(words, rem);
+         }
+         test_check(len > 0U && len <= rem, "walk tap coalesce stream");
+         words += len; rem -= len;
+      }
+      if (!(saw_coalesced && saw_tap_fw0 && nop_count == 2U))
+         fprintf(stderr, "tap_coalesce: coal=%d tap_fw0=%d nops=%u\n",
+                 saw_coalesced, saw_tap_fw0, nop_count);
+      test_check(saw_coalesced && saw_tap_fw0 && nop_count == 2U,
+                 "tap coalesced CTRL.NOP(fw=1,fs=1) before TAP (+ u16_lo D0 drain)");
+      ralloc_free(nir.shader);
+   }
+
+   if (saved_wf_copy) {
+      test_check(setenv("PVR_VOLCANIC_WF_MODE", saved_wf_copy, 1) == 0,
+                 "restore wf mode");
+      free(saved_wf_copy);
+   }
+   printf("PASS: volcanic_desched_d0_prepare (SMP rename, SMP/ATOM32/TAP coalesced CTRL.NOP W1 FS1)\n");
 }
