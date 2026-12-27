@@ -2194,6 +2194,83 @@ static void test_volcanic_dual_batch(pco_ctx *ctx)
    ralloc_free(b.shader);
 }
 
+static void test_volcanic_dma_load_ubo_desc_comp(pco_ctx *ctx)
+{
+   enum {
+      CASE_VEC2_DIFF_ELEM,
+      CASE_VEC2_SAME_ELEM,
+      CASE_SCALAR_VS_VEC2,
+      CASE_SCALAR_SAME,
+      CASE_DYN_ELEM,
+      CASE_COUNT,
+   };
+
+   for (unsigned c = 0; c < CASE_COUNT; c++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_ubo_desc_comp");
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *c16 = nir_imm_int(&b, 16);
+      nir_def *desc_a = NULL;
+      nir_def *desc_b = NULL;
+      switch (c) {
+      case CASE_VEC2_DIFF_ELEM:
+         desc_a = nir_imm_ivec2(&b, 0x00010000, 0);
+         desc_b = nir_imm_ivec2(&b, 0x00010000, 1);
+         break;
+      case CASE_VEC2_SAME_ELEM:
+         desc_a = nir_imm_ivec2(&b, 0x00010000, 1);
+         desc_b = nir_imm_ivec2(&b, 0x00010000, 1);
+         break;
+      case CASE_SCALAR_VS_VEC2:
+         desc_a = nir_imm_int(&b, 0x00010000);
+         desc_b = nir_imm_ivec2(&b, 0x00010000, 0);
+         break;
+      case CASE_SCALAR_SAME:
+         desc_a = nir_imm_int(&b, 0x00010000);
+         desc_b = nir_imm_int(&b, 0x00010000);
+         break;
+      case CASE_DYN_ELEM:
+         desc_a = nir_imm_ivec2(&b, 0x00010000, 0);
+         desc_b = nir_vec2(&b, nir_imm_int(&b, 0x00010000), lane);
+         break;
+      }
+
+      nir_def *load_a = nir_load_ubo(&b, 4, 32, desc_a, nir_imm_int(&b, 0),
+                                     .align_mul = 16, .range = 64);
+      nir_def *off_b = nir_iadd(&b, lane, c16);
+      nir_def *load_b = nir_load_ubo(&b, 4, 32, desc_b, off_b,
+                                     .align_mul = 16, .range = 64);
+      nir_def *sum = nir_iadd(&b, nir_channel(&b, load_a, 0),
+                              nir_channel(&b, load_b, 0));
+      nir_store_global_2x32(&b, sum, nir_vec2(&b, lane, nir_imm_int(&b, 0)),
+                            .write_mask = 1, .align_mul = 4);
+
+      nir_validate_shader(b.shader, "before dma load grouping");
+      bool changed = pco_nir_group_volcanic_dma_loads(b.shader, 5, true, false, false);
+      nir_validate_shader(b.shader, "after dma load grouping");
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_index_instrs(impl);
+      unsigned idx_a = nir_def_instr(load_a)->index;
+      unsigned idx_off_b = nir_def_instr(off_b)->index;
+      unsigned idx_b = nir_def_instr(load_b)->index;
+
+      bool expect_grouped = (c == CASE_VEC2_SAME_ELEM || c == CASE_SCALAR_SAME);
+      test_check(changed == expect_grouped,
+                 expect_grouped ? "matching load_ubo descriptors should group"
+                                : "mismatched or dynamic load_ubo descriptors must not group");
+      if (expect_grouped) {
+         test_check(idx_off_b < idx_a && idx_b > idx_a,
+                    "grouped load_ubo hoists offset dependency before first load");
+      } else {
+         test_check(idx_a < idx_off_b && idx_off_b < idx_b,
+                    "ungrouped load_ubo leaves offset dependency in place");
+      }
+      ralloc_free(b.shader);
+   }
+}
+
 static void test_volcanic_packed_stream(pco_ctx *ctx, bool paired)
 {
    assert(setenv("PVR_VOLCANIC_WF_MODE", "tail", 1) == 0);
@@ -19606,6 +19683,7 @@ int main(void)
    test_volcanic_dot_tree(volcanic_ctx, 4, false);
    test_volcanic_dot_tree(volcanic_ctx, 2, true);
    test_volcanic_dual_batch(volcanic_ctx);
+   test_volcanic_dma_load_ubo_desc_comp(volcanic_ctx);
    test_volcanic_packed_stream(volcanic_ctx, false);
    test_volcanic_packed_stream(volcanic_ctx, true);
    test_volcanic_address_iv(volcanic_ctx, 10, 34);
