@@ -12369,14 +12369,14 @@ upload_image:
 
    /* Compare the patched image, not the UBO contents. Reusing the DMA
     * program still fetches the addressed UBO on every execution. For
-    * templated stages up to PVR_VOLCANIC_MAX_DRAW_SHAREDS, hash only the
+    * templated stages up to PVR_VOLCANIC_MAX_STAGE_SHAREDS, hash only the
     * template pointer and variable words (push constants and active dynamic
     * descriptor patches); full memcmp against sc->words prevents false
     * aliasing across template eviction or static descriptor updates.
     */
    const bool by_content =
       !tmpl ||
-      (total_sh_dw <= PVR_VOLCANIC_MAX_DRAW_SHAREDS &&
+      (total_sh_dw <= PVR_VOLCANIC_MAX_STAGE_SHAREDS &&
        (push_const_count || tmpl->dyn_patch_count));
    uint32_t sh_data_offset = 0U, sh_code_offset = 0U;
    uint64_t sh_hash = 0ULL;
@@ -12533,15 +12533,34 @@ static bool pvr_volcanic_build_stage_sh_pds(
                              (fragment || !pipe->graphics.vs_gs_out_va_count);
    const uint32_t used_mask = pvr_volcanic_desc_set_used_mask(desc_set_used);
 
-   /* A stage with only push constants needs neither a descriptor template
-    * nor a slow-path build on every new push generation. Reserved unused
-    * spill registers and padding must still be loaded as zeros. With no
-    * UBO spans this is exactly one DOUTD. Check the 1-entry MRU first,
-    * then probe sh_caches directly on cycling push constants.
+   const uint32_t *const_pool = fragment ? pipe->graphics.fs_const_pool
+                                         : pipe->graphics.vs_const_pool;
+   const uint32_t const_pool_count =
+      fragment ? pipe->graphics.fs_const_pool_count
+               : pipe->graphics.vs_const_pool_count;
+   const uint32_t const_pool_sh_start =
+      fragment ? pipe->graphics.fs_const_pool_sh_start
+               : pipe->graphics.vs_const_pool_sh_start;
+
+   /* A stage with only push constants (and optional trailing const_pool)
+    * needs neither a descriptor template nor a slow-path build on every
+    * new push generation. Reserved unused spill registers and padding must
+    * still be loaded as zeros. With no UBO spans this is exactly one
+    * DOUTD. Check the 1-entry MRU first, then probe sh_caches directly on
+    * cycling push constants or pipeline switches.
     */
+   const bool const_pool_ok =
+      !const_pool_count ||
+      (const_pool_count <= PCO_VOLCANIC_MAX_CONST_POOL &&
+       const_pool_sh_start >= push_const_count &&
+       const_pool_sh_start <= total_sh_dw &&
+       const_pool_count <= total_sh_dw - const_pool_sh_start);
    const bool stage_push_only =
       use_template && !ubo_sh->count && !push_const_start && push_const_count &&
-      push_const_count <= total_sh_dw && total_sh_dw <= ARRAY_SIZE(caches->vs_push.words) &&
+      push_const_count <= PVR_MAX_PUSH_CONSTANTS_SIZE / sizeof(uint32_t) &&
+      push_const_count <= total_sh_dw &&
+      total_sh_dw <= ARRAY_SIZE(caches->vs_push.words) &&
+      const_pool_ok &&
       used_mask == 0U &&
       (fragment
           ? (!pipe->graphics.fs_fragcoord_vp_count &&
@@ -12549,10 +12568,8 @@ static bool pvr_volcanic_build_stage_sh_pds(
              !pipe->graphics.fs_point_sampler.count &&
              !pipe->graphics.fs_ia_sampler.count &&
              !meta_count &&
-             !pipe->graphics.fs_front_face_op_count &&
-             !pipe->graphics.fs_const_pool_count)
-          : (!pipe->graphics.vs_point_sampler.count && !meta_count &&
-             !pipe->graphics.vs_const_pool_count));
+             !pipe->graphics.fs_front_face_op_count)
+          : (!pipe->graphics.vs_point_sampler.count && !meta_count));
    if (stage_push_only) {
       struct pvr_volcanic_vs_push_upload *push =
          fragment ? &caches->fs_push : &caches->vs_push;
@@ -12560,7 +12577,11 @@ static bool pvr_volcanic_build_stage_sh_pds(
       const size_t total = PVR_DW_TO_BYTES(total_sh_dw);
       const bool mru_meta_match =
          push->valid_gen == cmd_buffer->cache_gen &&
-         push->push_dw == push_const_count && push->total_dw == total_sh_dw;
+         push->push_dw == push_const_count &&
+         push->total_dw == total_sh_dw &&
+         push->const_pool_count == const_pool_count &&
+         push->const_pool_sh_start == const_pool_sh_start &&
+         (!const_pool_count || push->pipe == pipe);
       if (!mru_meta_match ||
           (push->push_gen != cmd_buffer->draw.push_const_gen &&
            memcmp(push->words, cmd_buffer->draw.push_constants, bytes) != 0)) {
@@ -12569,8 +12590,13 @@ static bool pvr_volcanic_build_stage_sh_pds(
             prog_out ? prog_out : &local_prog;
          push->valid_gen = 0U;
          memcpy(push->words, cmd_buffer->draw.push_constants, bytes);
-         if (total > bytes)
-            memset(push->words + push_const_count, 0, total - bytes);
+         if (!mru_meta_match) {
+            if (total > bytes)
+               memset(push->words + push_const_count, 0, total - bytes);
+            if (const_pool_count > 0U)
+               memcpy(push->words + const_pool_sh_start, const_pool,
+                      PVR_DW_TO_BYTES(const_pool_count));
+         }
 
          struct pvr_volcanic_stage_sh_cache *sh_caches =
             fragment ? caches->fs_sh_cache : caches->vs_sh_cache;
@@ -12600,6 +12626,9 @@ static bool pvr_volcanic_build_stage_sh_pds(
                   push->data_offset = sc->data_off.addr;
                   push->push_dw = push_const_count;
                   push->total_dw = total_sh_dw;
+                  push->pipe = pipe;
+                  push->const_pool_sh_start = const_pool_sh_start;
+                  push->const_pool_count = const_pool_count;
                   push->push_gen = cmd_buffer->draw.push_const_gen;
                   push->valid_gen = cmd_buffer->cache_gen;
                   goto push_only_hit;
@@ -12643,6 +12672,9 @@ static bool pvr_volcanic_build_stage_sh_pds(
          }
          push->push_dw = push_const_count;
          push->total_dw = total_sh_dw;
+         push->pipe = pipe;
+         push->const_pool_sh_start = const_pool_sh_start;
+         push->const_pool_count = const_pool_count;
          push->push_gen = cmd_buffer->draw.push_const_gen;
          push->valid_gen = cmd_buffer->cache_gen;
       } else {
@@ -12704,7 +12736,7 @@ push_only_hit:
          return true;
       }
       if (!tmpl->dyn_patch_count && push_const_count > 0U &&
-          total_sh_dw <= PVR_VOLCANIC_MAX_DRAW_SHAREDS &&
+          total_sh_dw <= PVR_VOLCANIC_MAX_STAGE_SHAREDS &&
           likely(!PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))) {
          struct pvr_volcanic_stage_sh_cache *sh_caches =
             fragment ? caches->fs_sh_cache : caches->vs_sh_cache;
