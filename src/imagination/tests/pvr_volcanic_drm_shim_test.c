@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
+#include "hwdef/pvr_hw_utils.h"
 #include "hwdef/volcanic_hw_defs.h"
 #include "pvr_volcanic_draw_shader.h"
 #include "pvr_volcanic_dynamic_ubo_spv.h"
@@ -63982,6 +63983,566 @@ check_sh_cache_static_skip(const char *bvnc)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static int
+run_usc_prog_cache_512_child(void)
+{
+   static_assert(PVR_VOLCANIC_USC_PROG_CACHE_WAYS == 4U,
+                 "expected 4-way usc_prog_cache");
+   static_assert(PVR_VOLCANIC_USC_PROG_CACHE_SIZE == 512U,
+                 "expected 512-entry usc_prog_cache");
+   static_assert(PVR_VOLCANIC_USC_PROG_CACHE_BUCKETS == 128U,
+                 "expected 128 usc_prog_cache buckets");
+   static_assert(PVR_VOLCANIC_USC_PROG_CACHE_MAX_DW == 160U,
+                 "expected 160-dword max usc_prog_cache entry");
+
+   const char *bvnc = getenv("PVR_SHIM_DEVICE_BVNC");
+   assert(bvnc != NULL);
+   assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
+
+   const size_t entry_sz = sizeof(struct pvr_volcanic_usc_prog_cache_entry);
+   const size_t array_sz =
+      sizeof(((struct pvr_device *)0)->volcanic.usc_prog_cache);
+   const size_t dev_sz = sizeof(struct pvr_device);
+   assert(array_sz == 512U * entry_sz);
+
+   /* 1. Pure hash/probe unit test: 5 distinct programs colliding into the
+    * exact same bucket. Programs 0..3 must all cache and hit; program 4 must
+    * return NULL without evicting any live entry.
+    */
+   struct pvr_volcanic_usc_prog_cache_entry *mock =
+      calloc(PVR_VOLCANIC_USC_PROG_CACHE_SIZE, sizeof(*mock));
+   assert(mock != NULL);
+
+   const uint32_t target_bucket = 37U;
+   uint32_t progs[5][16];
+   uint64_t hashes[5];
+   unsigned found = 0U;
+   for (uint32_t seed = 1U; found < 5U && seed < 100000U; seed++) {
+      uint32_t w[16];
+      for (uint32_t i = 0U; i < 16U; i++)
+         w[i] = 0x10000000U + seed * 0x9e37U + i * 17U;
+      const uint64_t h = pvr_volcanic_usc_prog_cache_hash(w, 16U);
+      if (((uint32_t)h & (PVR_VOLCANIC_USC_PROG_CACHE_BUCKETS - 1U)) ==
+          target_bucket) {
+         memcpy(progs[found], w, sizeof(w));
+         hashes[found] = h;
+         found++;
+      }
+   }
+   assert(found == 5U);
+
+   for (unsigned k = 0U; k < 4U; k++) {
+      bool hit = true;
+      struct pvr_volcanic_usc_prog_cache_entry *slot =
+         pvr_volcanic_usc_prog_cache_probe(mock, hashes[k], progs[k], 16U,
+                                           &hit);
+      assert(!hit && slot != NULL);
+      assert(slot == &mock[target_bucket * PVR_VOLCANIC_USC_PROG_CACHE_WAYS + k]);
+      slot->valid = true;
+      slot->hash = hashes[k];
+      slot->dwords = 16U;
+      memcpy(slot->words, progs[k], sizeof(progs[k]));
+      slot->dev_addr = PVR_DEV_ADDR(UINT64_C(0x100000) + k * UINT64_C(0x100));
+   }
+
+   /* All 4 (including 3rd and 4th colliding entries) must hit cleanly. */
+   for (unsigned k = 0U; k < 4U; k++) {
+      bool hit = false;
+      struct pvr_volcanic_usc_prog_cache_entry *slot =
+         pvr_volcanic_usc_prog_cache_probe(mock, hashes[k], progs[k], 16U,
+                                           &hit);
+      assert(hit && slot != NULL);
+      assert(slot->dev_addr.addr == UINT64_C(0x100000) + k * UINT64_C(0x100));
+   }
+
+   /* Hole test: clearing way 0 must not hide a live hit in way 1..3. */
+   mock[target_bucket * PVR_VOLCANIC_USC_PROG_CACHE_WAYS].valid = false;
+   {
+      bool hit = false;
+      struct pvr_volcanic_usc_prog_cache_entry *slot =
+         pvr_volcanic_usc_prog_cache_probe(mock, hashes[2], progs[2], 16U,
+                                           &hit);
+      assert(hit && slot != NULL);
+      assert(slot == &mock[target_bucket * PVR_VOLCANIC_USC_PROG_CACHE_WAYS + 2U]);
+      /* Re-insert program 0 into the vacated way 0. */
+      slot = pvr_volcanic_usc_prog_cache_probe(mock, hashes[0], progs[0], 16U,
+                                               &hit);
+      assert(!hit && slot == &mock[target_bucket * PVR_VOLCANIC_USC_PROG_CACHE_WAYS]);
+      slot->valid = true;
+      slot->hash = hashes[0];
+      slot->dwords = 16U;
+      memcpy(slot->words, progs[0], sizeof(progs[0]));
+      slot->dev_addr = PVR_DEV_ADDR(UINT64_C(0x100000));
+   }
+
+   /* Exact-match checks: length mismatch and last-word mutation must miss. */
+   {
+      bool hit = true;
+      (void)pvr_volcanic_usc_prog_cache_probe(mock, hashes[1], progs[1], 15U,
+                                              &hit);
+      assert(!hit);
+      uint32_t mutated[16];
+      memcpy(mutated, progs[1], sizeof(mutated));
+      mutated[15] ^= 1U;
+      (void)pvr_volcanic_usc_prog_cache_probe(mock, hashes[1], mutated, 16U,
+                                              &hit);
+      assert(!hit);
+   }
+
+   /* 5th colliding program must return slot == NULL without evicting. */
+   {
+      bool hit = true;
+      struct pvr_volcanic_usc_prog_cache_entry *slot =
+         pvr_volcanic_usc_prog_cache_probe(mock, hashes[4], progs[4], 16U,
+                                           &hit);
+      assert(!hit && slot == NULL);
+      for (unsigned k = 0U; k < 4U; k++) {
+         const struct pvr_volcanic_usc_prog_cache_entry *e =
+            &mock[target_bucket * PVR_VOLCANIC_USC_PROG_CACHE_WAYS + k];
+         assert(e->valid);
+         assert(e->hash == hashes[k]);
+         assert(e->dwords == 16U);
+         assert(memcmp(e->words, progs[k], sizeof(progs[k])) == 0);
+         assert(e->dev_addr.addr == UINT64_C(0x100000) + k * UINT64_C(0x100));
+      }
+   }
+
+   /* 2. Working-set fallback-count comparison: old 64x2-way vs new 128x4-way
+    * across diverse EOT/BGND-sized working sets (64, 128, 192, 256 programs,
+    * 8 passes each = 8x repeat lookups per program).
+    */
+   uint64_t bench_old_fb[4] = { 0 };
+   uint64_t bench_new_fb[4] = { 0 };
+   const uint32_t ws_sizes[4] = { 64U, 128U, 192U, 256U };
+   for (unsigned s = 0U; s < 4U; s++) {
+      const uint32_t nprog = ws_sizes[s];
+      uint32_t old_occ[64] = { 0 };
+      uint32_t new_occ[128] = { 0 };
+      uint64_t old_hashes[256];
+      uint64_t new_hashes[256];
+      bool old_cached[256] = { false };
+      bool new_cached[256] = { false };
+      for (uint32_t p = 0U; p < nprog; p++) {
+         uint32_t w[16];
+         for (uint32_t i = 0U; i < 16U; i++)
+            w[i] = 0x55000000U ^ (nprog << 16) ^ (p * 0x1013U) ^ (i * 0x37U);
+         const uint64_t h = pvr_volcanic_usc_prog_cache_hash(w, 16U);
+         old_hashes[p] = h;
+         new_hashes[p] = h;
+      }
+      for (unsigned pass = 0U; pass < 8U; pass++) {
+         for (uint32_t p = 0U; p < nprog; p++) {
+            const uint32_t ob = (uint32_t)old_hashes[p] & 63U;
+            if (!old_cached[p]) {
+               if (old_occ[ob] < 2U) {
+                  old_occ[ob]++;
+                  old_cached[p] = true;
+               } else {
+                  bench_old_fb[s]++;
+               }
+            }
+            const uint32_t nb = (uint32_t)new_hashes[p] & 127U;
+            if (!new_cached[p]) {
+               if (new_occ[nb] < 4U) {
+                  new_occ[nb]++;
+                  new_cached[p] = true;
+               } else {
+                  bench_new_fb[s]++;
+               }
+            }
+         }
+      }
+      assert(bench_new_fb[s] <= bench_old_fb[s]);
+   }
+   free(mock);
+
+   /* 3. End-to-end Vulkan drm-shim verification using 5 real distinct BGND
+    * clear USC programs hashing into the exact same bucket of 128.
+    */
+   uint32_t clear_vals[5] = { 0 };
+   uint32_t bgnd_words[5][PVR_VOLCANIC_BGND_USC_MAX_DW];
+   uint32_t bgnd_dwords[5] = { 0 };
+   uint64_t bgnd_hashes[5] = { 0 };
+   uint32_t real_bucket = UINT32_MAX;
+   unsigned real_found = 0U;
+   for (uint32_t cv = 1U; real_found < 5U && cv < 200000U; cv++) {
+      struct pco_volcanic_bgnd_clear_rt rt = {
+         .pout_offset = 0U,
+         .word_count = 1U,
+         .packed_words = { cv, 0U, 0U, 0U },
+      };
+      uint32_t w[PVR_VOLCANIC_BGND_USC_MAX_DW];
+      const uint32_t ndw =
+         pco_volcanic_build_bgnd_clear_mrt_usc(&rt, 1U, w, ARRAY_SIZE(w));
+      assert(ndw > 0U && ndw <= PVR_VOLCANIC_USC_PROG_CACHE_MAX_DW);
+      const uint64_t h = pvr_volcanic_usc_prog_cache_hash(w, ndw);
+      const uint32_t b =
+         (uint32_t)h & (PVR_VOLCANIC_USC_PROG_CACHE_BUCKETS - 1U);
+      if (real_bucket == UINT32_MAX) {
+         real_bucket = b;
+      } else if (b != real_bucket) {
+         continue;
+      }
+      bool dup = false;
+      for (unsigned j = 0U; j < real_found; j++) {
+         if (bgnd_dwords[j] == ndw &&
+             memcmp(bgnd_words[j], w, (size_t)ndw * sizeof(uint32_t)) == 0) {
+            dup = true;
+            break;
+         }
+      }
+      if (dup)
+         continue;
+      clear_vals[real_found] = cv;
+      bgnd_dwords[real_found] = ndw;
+      bgnd_hashes[real_found] = h;
+      memcpy(bgnd_words[real_found], w, (size_t)ndw * sizeof(uint32_t));
+      real_found++;
+   }
+   assert(real_found == 5U);
+
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(NULL, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .pApplicationName = "usc_prog_cache_512_test",
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkGetPhysicalDeviceMemoryProperties);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t gpu_count = 1U;
+   VkPhysicalDevice gpu = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &gpu_count, &gpu) == VK_SUCCESS);
+   VkPhysicalDeviceMemoryProperties mem_props;
+   p_vkGetPhysicalDeviceMemoryProperties(gpu, &mem_props);
+
+   const float qprio = 1.0f;
+   VkPhysicalDeviceVulkan13Features vk13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .dynamicRendering = VK_TRUE,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(gpu, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &vk13,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U,
+         .queueCount = 1U,
+         .pQueuePriorities = &qprio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+
+   struct pvr_device *dev = pvr_device_from_handle(device);
+   const uint32_t cache_line =
+      pvr_get_slc_cache_line_size(&dev->pdevice->dev_info);
+   const uint32_t base = real_bucket * PVR_VOLCANIC_USC_PROG_CACHE_WAYS;
+   for (uint32_t w = 0U; w < PVR_VOLCANIC_USC_PROG_CACHE_WAYS; w++)
+      assert(!dev->volcanic.usc_prog_cache[base + w].valid);
+
+   VkImage rt_img = VK_NULL_HANDLE;
+   VkDeviceMemory rt_mem = VK_NULL_HANDLE;
+   VkImageView rt_view = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R32_UINT,
+      .extent = { 16U, 16U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   }, NULL, &rt_img) == VK_SUCCESS);
+   VkMemoryRequirements req;
+   p_vkGetImageMemoryRequirements(device, rt_img, &req);
+   uint32_t mem_idx = UINT32_MAX;
+   for (uint32_t m = 0U; m < mem_props.memoryTypeCount; m++) {
+      if (req.memoryTypeBits & (1U << m)) {
+         mem_idx = m;
+         break;
+      }
+   }
+   assert(mem_idx != UINT32_MAX);
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size,
+      .memoryTypeIndex = mem_idx,
+   }, NULL, &rt_mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, rt_img, rt_mem, 0U) == VK_SUCCESS);
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = rt_img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R32_UINT,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+   }, NULL, &rt_view) == VK_SUCCESS);
+
+   VkCommandPool cp = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+   }, NULL, &cp) == VK_SUCCESS);
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cp,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+   struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+   assert(cmd->device == dev);
+
+   /* Non-zero renderArea offset forces full_fb_clear=false, routing through
+    * pvr_volcanic_emit_bgnd_clear_shader() -> pvr_volcanic_cmd_get_cached_usc()
+    * instead of hardware clear registers. STORE prevents DONT_CARE elision,
+    * and ending/resetting the CB between passes prevents same-attachment clear
+    * coalescing so every k=0..4 emits its own BGND USC program.
+    */
+   for (unsigned k = 0U; k < 4U; k++) {
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = rt_view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue.color.uint32 = { clear_vals[k], 0U, 0U, 0U },
+      };
+      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 4, 4 }, { 8U, 8U } },
+         .layerCount = 1U,
+         .colorAttachmentCount = 1U,
+         .pColorAttachments = &att,
+      });
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   }
+
+   /* Verify all 4 colliding BGND programs live in the same bucket with valid
+    * BOs, matching words, and zeroed prefetch padding.
+    */
+   struct pvr_volcanic_usc_prog_cache_entry saved[4];
+   for (unsigned k = 0U; k < 4U; k++) {
+      const struct pvr_volcanic_usc_prog_cache_entry *e =
+         &dev->volcanic.usc_prog_cache[base + k];
+      assert(e->valid);
+      assert(e->bo != NULL);
+      assert(e->dev_addr.addr == e->bo->dev_addr.addr);
+      assert(e->hash == bgnd_hashes[k]);
+      assert(e->dwords == bgnd_dwords[k]);
+      const size_t code_bytes = (size_t)bgnd_dwords[k] * sizeof(uint32_t);
+      assert(memcmp(e->words, bgnd_words[k], code_bytes) == 0);
+      assert(e->bo != NULL && e->bo->bo != NULL && e->bo->bo->bo != NULL &&
+             e->bo->bo->bo->map != NULL);
+      const uint8_t *mapped =
+         (const uint8_t *)e->bo->bo->bo->map + e->bo->offset;
+      assert(memcmp(mapped, bgnd_words[k], code_bytes) == 0);
+      for (size_t z = 0U; z < ROGUE_MAX_INSTR_BYTES; z++)
+         assert(mapped[code_bytes + z] == 0U);
+      saved[k] = *e;
+   }
+
+   /* Replaying programs 0..3 (including 3rd & 4th colliding entries) must hit
+    * with zero usc_upload delta.
+    */
+   for (unsigned k = 0U; k < 4U; k++) {
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      struct pvr_suballoc_bo *before_bo = cmd->usc_upload.bo;
+      uint32_t before_off = cmd->usc_upload.next_offset;
+      VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = rt_view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue.color.uint32 = { clear_vals[k], 0U, 0U, 0U },
+      };
+      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 4, 4 }, { 8U, 8U } },
+         .layerCount = 1U,
+         .colorAttachmentCount = 1U,
+         .pColorAttachments = &att,
+      });
+      p_vkCmdEndRendering(cb);
+      assert(cmd->usc_upload.bo == before_bo);
+      assert(cmd->usc_upload.next_offset == before_off);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   }
+
+   /* 5th colliding program must fall back to pvr_volcanic_cmd_upload_usc()
+    * twice with identical bytes + zero prefetch tail, without evicting 0..3.
+    */
+   for (unsigned rep = 0U; rep < 2U; rep++) {
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      struct pvr_suballoc_bo *before_bo = cmd->usc_upload.bo;
+      uint32_t before_off = cmd->usc_upload.next_offset;
+      VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = rt_view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue.color.uint32 = { clear_vals[4], 0U, 0U, 0U },
+      };
+      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 4, 4 }, { 8U, 8U } },
+         .layerCount = 1U,
+         .colorAttachmentCount = 1U,
+         .pColorAttachments = &att,
+      });
+      p_vkCmdEndRendering(cb);
+
+      assert(cmd->usc_upload.bo != NULL);
+      assert(cmd->usc_upload.bo != before_bo ||
+             cmd->usc_upload.next_offset > before_off);
+      const size_t code_bytes = (size_t)bgnd_dwords[4] * sizeof(uint32_t);
+      const uint32_t start = (cmd->usc_upload.bo == before_bo) ? before_off : 0U;
+      const uint64_t bo_base = cmd->usc_upload.bo->dev_addr.addr;
+      const uint32_t aligned_off =
+         (uint32_t)(ALIGN_POT(bo_base + start, cache_line) - bo_base);
+      assert(cmd->usc_upload.bo->bo != NULL &&
+             cmd->usc_upload.bo->bo->bo != NULL &&
+             cmd->usc_upload.bo->bo->bo->map != NULL);
+      const uint8_t *mapped =
+         (const uint8_t *)cmd->usc_upload.bo->bo->bo->map +
+         cmd->usc_upload.bo->offset;
+      assert(aligned_off + code_bytes + ROGUE_MAX_INSTR_BYTES <=
+             cmd->usc_upload.next_offset);
+      assert(memcmp(mapped + aligned_off, bgnd_words[4], code_bytes) == 0);
+      for (size_t z = 0U; z < ROGUE_MAX_INSTR_BYTES; z++)
+         assert(mapped[aligned_off + code_bytes + z] == 0U);
+
+      /* All 4 cached ways must remain completely untouched. */
+      for (unsigned k = 0U; k < 4U; k++) {
+         const struct pvr_volcanic_usc_prog_cache_entry *e =
+            &dev->volcanic.usc_prog_cache[base + k];
+         assert(e->valid && e->bo == saved[k].bo &&
+                e->dev_addr.addr == saved[k].dev_addr.addr &&
+                e->hash == saved[k].hash && e->dwords == saved[k].dwords &&
+                memcmp(e->words, saved[k].words,
+                       (size_t)saved[k].dwords * sizeof(uint32_t)) == 0);
+      }
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   }
+
+   /* Replaying programs 0..3 after the 5th-program fallbacks must still hit. */
+   for (unsigned k = 0U; k < 4U; k++) {
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      struct pvr_suballoc_bo *before_bo = cmd->usc_upload.bo;
+      uint32_t before_off = cmd->usc_upload.next_offset;
+      VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = rt_view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue.color.uint32 = { clear_vals[k], 0U, 0U, 0U },
+      };
+      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 4, 4 }, { 8U, 8U } },
+         .layerCount = 1U,
+         .colorAttachmentCount = 1U,
+         .pColorAttachments = &att,
+      });
+      p_vkCmdEndRendering(cb);
+      assert(cmd->usc_upload.bo == before_bo);
+      assert(cmd->usc_upload.next_offset == before_off);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   }
+
+   p_vkDestroyCommandPool(device, cp, NULL);
+   p_vkDestroyImageView(device, rt_view, NULL);
+   p_vkDestroyImage(device, rt_img, NULL);
+   p_vkFreeMemory(device, rt_mem, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+
+   fprintf(stderr,
+           "PASS: usc_prog_cache 512/4-way (%s): bucket=%u "
+           "sizeof(entry=%zu array=%zu dev=%zu) "
+           "fb_8pass(64=%" PRIu64 "->%" PRIu64
+           " 128=%" PRIu64 "->%" PRIu64
+           " 192=%" PRIu64 "->%" PRIu64
+           " 256=%" PRIu64 "->%" PRIu64 ")\n",
+           bvnc, real_bucket, entry_sz, array_sz, dev_sz,
+           bench_old_fb[0], bench_new_fb[0],
+           bench_old_fb[1], bench_new_fb[1],
+           bench_old_fb[2], bench_new_fb[2],
+           bench_old_fb[3], bench_new_fb[3]);
+   return 0;
+}
+
+static void
+check_usc_prog_cache_512(const char *bvnc)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
+      assert(setenv("PVR_TEST_USC_PROG_CACHE_512_CHILD", "1", 1) == 0);
+      execv("/proc/self/exe", (char *[]){ "/proc/self/exe", NULL });
+      _exit(127);
+   }
+   int status = 0;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void)
 {
    /* Keep negative cache-corruption tests from poisoning the shared host
@@ -63990,6 +64551,8 @@ int main(void)
     */
    assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
 
+   if (getenv("PVR_TEST_USC_PROG_CACHE_512_CHILD"))
+      return run_usc_prog_cache_512_child();
    if (getenv("PVR_TEST_SH_CACHE_STATIC_SKIP_CHILD"))
       return run_sh_cache_static_skip_child();
    if (getenv("PVR_TEST_TEX_COMBINED_CACHE_ASSOC_CHILD"))
@@ -64214,5 +64777,7 @@ int main(void)
    check_lazy_gfx_spill_info("71.2.2448.1212");
    check_sh_cache_static_skip("70.3.2448.1042");
    check_sh_cache_static_skip("71.2.2448.1212");
+   check_usc_prog_cache_512("70.3.2448.1042");
+   check_usc_prog_cache_512("71.2.2448.1212");
    return 0;
 }
