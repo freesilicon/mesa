@@ -9989,13 +9989,16 @@ static bool vtry_emit_compute_tap_batch(struct vemit_ctx *vc,
       if (!ok)
          break;
 
+      const bool write_through =
+         pco_instr_get_mcu_cache_mode_st(items[k].instr) ==
+         PCO_MCU_CACHE_MODE_ST_WRITE_THROUGH;
       struct pco_volcanic_dma st = {
          .op = PCO_VOLCANIC_DMA_ST,
          .cc = PCO_VOLCANIC_CC_NOT_P0,
          .sf = 4U,
          .fence_set = 0U,
-         .cache_bypass = true,
-         .cache_coherent = true,
+         .cache_bypass = write_through || !vc->st_cached,
+         .cache_coherent = write_through || vc->ld_coherent || !vc->st_cached,
          .data = items[k].data_reg,
          .index = pco_vreg_none(),
          .addr_base = items[k].tap_addr,
@@ -10009,6 +10012,7 @@ static bool vtry_emit_compute_tap_batch(struct vemit_ctx *vc,
       ok = vemit_dma(vc, st);
       if (!ok)
          break;
+      vc->mcu_drained = false;
 
       /* Drop tap_addr[k] from pinned mask as soon as its DMA.ST is emitted. */
       if (k + 1U < chosen) {
@@ -13892,8 +13896,8 @@ imadd64_unfolded:
          .cc = PCO_VOLCANIC_CC_NOT_P0,
          .sf = 4U,
          .fence_set = 0U,
-         .cache_bypass = true,
-         .cache_coherent = true,
+         .cache_bypass = write_through || (compute && !vc->st_cached),
+         .cache_coherent = write_through || (compute && (vc->ld_coherent || !vc->st_cached)),
          .data = pco_vreg(coord.bank, (uint16_t)(coord.index + data_off)),
          .index = pco_vreg_none(),
          .addr_base = tap_addr,

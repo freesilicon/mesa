@@ -21052,6 +21052,7 @@ static void test_loop_bypass_remat(pco_ctx *volcanic_ctx);
 static void test_high_blk_and_loop_chain_remat(pco_ctx *volcanic_ctx);
 static void test_volcanic_gfx_bit_mov_d1_pingpong(pco_ctx *ctx);
 static void test_volcanic_compute_tap_batch(pco_ctx *ctx);
+static void test_volcanic_smp_wrt_st_cached(pco_ctx *ctx);
 static void test_volcanic_compute_stmov_wf_pingpong(pco_ctx *ctx);
 static void test_volcanic_compute_ldmov_wf_fold(pco_ctx *ctx);
 static void test_volcanic_compute_limm_fw_fold(pco_ctx *ctx);
@@ -21241,6 +21242,7 @@ int main(void)
    test_volcanic_smp_war_dead_hole(volcanic_ctx);
    test_volcanic_smp_vreg_alias(volcanic_ctx);
    test_volcanic_compute_tap_batch(volcanic_ctx);
+   test_volcanic_smp_wrt_st_cached(volcanic_ctx);
    test_volcanic_compute_stmov_wf_pingpong(volcanic_ctx);
    test_volcanic_compute_ldmov_wf_fold(volcanic_ctx);
    test_volcanic_compute_limm_fw_fold(volcanic_ctx);
@@ -29323,6 +29325,237 @@ static void test_volcanic_compute_tap_batch(pco_ctx *ctx)
 
    ralloc_free(mem_ctx);
    printf("PASS: volcanic_compute_tap_batch (4x direct + 4x interleaved -> 1 D0, neg image/barrier serialized)\n");
+}
+
+static unsigned
+collect_smp_wrt_dma_st_flags(const uint32_t *words,
+                             unsigned count,
+                             bool *bypass_out,
+                             bool *coherent_out,
+                             unsigned max_out,
+                             unsigned *membarrier3_out)
+{
+   unsigned n = 0U;
+   unsigned mb3 = 0U;
+   for (unsigned i = 0U, len; i < count; i += len) {
+      len = pco_volcanic_packet_len(words + i, count - i);
+      test_check(len && i + len <= count, "smp.wrt cache packet len");
+      struct pco_volcanic_dma d;
+      if (!pco_volcanic_decode_dma(words + i, len, &d, NULL))
+         continue;
+      if (d.op == PCO_VOLCANIC_DMA_MEMBARRIER3) {
+         mb3++;
+         continue;
+      }
+      if (d.op == PCO_VOLCANIC_DMA_ST) {
+         test_check(n < max_out, "smp.wrt cache dma.st cap");
+         bypass_out[n] = d.cache_bypass;
+         coherent_out[n] = d.cache_coherent;
+         n++;
+      }
+   }
+   if (membarrier3_out)
+      *membarrier3_out = mb3;
+   return n;
+}
+
+static pco_shader *
+encode_smp_wrt_cache_test(pco_ctx *ctx,
+                          void *mem_ctx,
+                          mesa_shader_stage stage,
+                          const enum pco_mcu_cache_mode_st *modes,
+                          unsigned mode_count,
+                          bool test_batched_drain)
+{
+   nir_builder nb = nir_builder_init_simple_shader(stage,
+                                                   pco_ctx_nir_options(ctx),
+                                                   "smp_wrt_st_cached_test");
+   nb.shader->info.internal = false;
+   if (stage == MESA_SHADER_COMPUTE) {
+      nb.shader->info.workgroup_size[0] = 64U;
+      nb.shader->info.workgroup_size[1] = 1U;
+      nb.shader->info.workgroup_size[2] = 1U;
+   }
+
+   pco_data data = { 0 };
+   if (stage == MESA_SHADER_COMPUTE) {
+      data.cs.workgroup_size[0] = 64U;
+      data.cs.workgroup_size[1] = 1U;
+      data.cs.workgroup_size[2] = 1U;
+      if (test_batched_drain)
+         data.cs.global_shmem = true;
+   }
+   data.common.vtxins = 1U;
+   data.common.shareds = 16U;
+
+   pco_shader *sh = pco_shader_create(ctx, nb.shader, mem_ctx);
+   sh->data = data;
+   util_dynarray_init(&sh->binary, sh);
+   pco_func *func = pco_func_create(sh, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *blk = pco_block_create(func);
+   blk->cf_node.parent = &func->cf_node;
+   list_addtail(&blk->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+   sh->data.common.temps = 32U;
+   sh->is_grouped = false;
+
+   pco_ref sh0 = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4U);
+   if (test_batched_drain) {
+      pco_idf(&b, pco_ref_drc(PCO_DRC_0), pco_ref_null(), .tex_inval = false);
+      pco_nop(&b);
+   }
+   for (unsigned k = 0U; k < mode_count; k++) {
+      pco_ref tup = pco_ref_hwreg_vec(4U + k * 4U, PCO_REG_CLASS_TEMP, 4U);
+      pco_smp_wrt(&b, pco_ref_drc(PCO_DRC_0), sh0, tup,
+                  pco_ref_null(), pco_ref_null(), pco_ref_imm32(136U),
+                  .dim = PCO_DIM_2D, .fcnorm = true,
+                  .mcu_cache_mode_st = modes[k]);
+   }
+   if (test_batched_drain) {
+      pco_mutex(&b, pco_ref_imm32(PCO_MUTEX_ID_BARRIER),
+                .mutex_op = PCO_MUTEX_OP_RELEASE_WAKEUP);
+   }
+   pco_nop(&b, .end = true);
+   pco_foreach_instr_in_block (instr, blk) {
+      instr->live_temps = 32U;
+      instr->live_temps_mask[0] = 0x0000000fULL;
+      instr->live_temps_mask[1] = 0ULL;
+   }
+   test_check(pco_encode_volcanic_shader(ctx, sh), "smp.wrt cache encode OK");
+   return sh;
+}
+
+static void
+test_volcanic_smp_wrt_st_cached(pco_ctx *ctx)
+{
+   const char *saved_st = getenv("PVR_VOLCANIC_ST_CACHED");
+   char *saved_st_copy = saved_st ? strdup(saved_st) : NULL;
+   const char *saved_ld = getenv("PVR_VOLCANIC_LD_COHERENT");
+   char *saved_ld_copy = saved_ld ? strdup(saved_ld) : NULL;
+   void *mem_ctx = ralloc_context(NULL);
+
+   bool bypass[4], coherent[4];
+   unsigned mb3 = 0U;
+   const enum pco_mcu_cache_mode_st single_lwb[1] = {
+      PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK,
+   };
+   const enum pco_mcu_cache_mode_st single_wt[1] = {
+      PCO_MCU_CACHE_MODE_ST_WRITE_THROUGH,
+   };
+   const enum pco_mcu_cache_mode_st pair_lwb[2] = {
+      PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK,
+      PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK,
+   };
+   const enum pco_mcu_cache_mode_st pair_mixed[2] = {
+      PCO_MCU_CACHE_MODE_ST_WRITE_THROUGH,
+      PCO_MCU_CACHE_MODE_ST_LAZY_WRITE_BACK,
+   };
+
+   /* 1. Default (st_cached=true, ld_coherent=false). */
+   test_check(unsetenv("PVR_VOLCANIC_ST_CACHED") == 0, "unsetenv st_cached");
+   test_check(unsetenv("PVR_VOLCANIC_LD_COHERENT") == 0, "unsetenv ld_coherent");
+
+   pco_shader *sh = encode_smp_wrt_cache_test(ctx, mem_ctx, MESA_SHADER_COMPUTE,
+                                              single_lwb, 1U, false);
+   test_check(collect_smp_wrt_dma_st_flags(sh->binary.data,
+                                           sh->binary.size / 4U,
+                                           bypass, coherent, 4U, NULL) == 1U &&
+              !bypass[0] && !coherent[0],
+              "default st_cached=true clears bypass/coherent on compute smp.wrt");
+
+   sh = encode_smp_wrt_cache_test(ctx, mem_ctx, MESA_SHADER_COMPUTE,
+                                  pair_lwb, 2U, true);
+   test_check(collect_smp_wrt_dma_st_flags(sh->binary.data,
+                                           sh->binary.size / 4U,
+                                           bypass, coherent, 4U, &mb3) == 2U &&
+              !bypass[0] && !coherent[0] && !bypass[1] && !coherent[1] &&
+              mb3 == 2U,
+              "batched compute smp.wrt cached and clears mcu_drained before barrier");
+
+   sh = encode_smp_wrt_cache_test(ctx, mem_ctx, MESA_SHADER_COMPUTE,
+                                  single_wt, 1U, false);
+   test_check(collect_smp_wrt_dma_st_flags(sh->binary.data,
+                                           sh->binary.size / 4U,
+                                           bypass, coherent, 4U, NULL) == 1U &&
+              bypass[0] && coherent[0],
+              "write-through compute smp.wrt keeps bypass/coherent");
+
+   sh = encode_smp_wrt_cache_test(ctx, mem_ctx, MESA_SHADER_COMPUTE,
+                                  pair_mixed, 2U, false);
+   test_check(collect_smp_wrt_dma_st_flags(sh->binary.data,
+                                           sh->binary.size / 4U,
+                                           bypass, coherent, 4U, NULL) == 2U &&
+              bypass[0] && coherent[0] && !bypass[1] && !coherent[1],
+              "batched mixed write-through + lazy-wb preserves per-store cache bits");
+
+   sh = encode_smp_wrt_cache_test(ctx, mem_ctx, MESA_SHADER_FRAGMENT,
+                                  single_lwb, 1U, false);
+   test_check(collect_smp_wrt_dma_st_flags(sh->binary.data,
+                                           sh->binary.size / 4U,
+                                           bypass, coherent, 4U, NULL) == 1U &&
+              !bypass[0] && !coherent[0],
+              "fragment non-coherent smp.wrt clears bypass/coherent");
+
+   sh = encode_smp_wrt_cache_test(ctx, mem_ctx, MESA_SHADER_FRAGMENT,
+                                  single_wt, 1U, false);
+   test_check(collect_smp_wrt_dma_st_flags(sh->binary.data,
+                                           sh->binary.size / 4U,
+                                           bypass, coherent, 4U, NULL) == 1U &&
+              bypass[0] && coherent[0],
+              "fragment write-through smp.wrt keeps bypass/coherent");
+
+   /* 2. PVR_VOLCANIC_ST_CACHED=0 forces bypass+coherent on compute only. */
+   test_check(setenv("PVR_VOLCANIC_ST_CACHED", "0", 1) == 0, "setenv st_cached=0");
+   sh = encode_smp_wrt_cache_test(ctx, mem_ctx, MESA_SHADER_COMPUTE,
+                                  single_lwb, 1U, false);
+   test_check(collect_smp_wrt_dma_st_flags(sh->binary.data,
+                                           sh->binary.size / 4U,
+                                           bypass, coherent, 4U, NULL) == 1U &&
+              bypass[0] && coherent[0],
+              "PVR_VOLCANIC_ST_CACHED=0 forces bypass/coherent on compute smp.wrt");
+
+   sh = encode_smp_wrt_cache_test(ctx, mem_ctx, MESA_SHADER_COMPUTE,
+                                  pair_lwb, 2U, false);
+   test_check(collect_smp_wrt_dma_st_flags(sh->binary.data,
+                                           sh->binary.size / 4U,
+                                           bypass, coherent, 4U, NULL) == 2U &&
+              bypass[0] && coherent[0] && bypass[1] && coherent[1],
+              "PVR_VOLCANIC_ST_CACHED=0 forces bypass/coherent on batched compute smp.wrt");
+
+   sh = encode_smp_wrt_cache_test(ctx, mem_ctx, MESA_SHADER_FRAGMENT,
+                                  single_lwb, 1U, false);
+   test_check(collect_smp_wrt_dma_st_flags(sh->binary.data,
+                                           sh->binary.size / 4U,
+                                           bypass, coherent, 4U, NULL) == 1U &&
+              !bypass[0] && !coherent[0],
+              "PVR_VOLCANIC_ST_CACHED=0 leaves fragment non-coherent smp.wrt cached");
+
+   /* 3. PVR_VOLCANIC_ST_CACHED=1 + PVR_VOLCANIC_LD_COHERENT=1. */
+   test_check(setenv("PVR_VOLCANIC_ST_CACHED", "1", 1) == 0, "setenv st_cached=1");
+   test_check(setenv("PVR_VOLCANIC_LD_COHERENT", "1", 1) == 0, "setenv ld_coherent=1");
+   sh = encode_smp_wrt_cache_test(ctx, mem_ctx, MESA_SHADER_COMPUTE,
+                                  single_lwb, 1U, false);
+   test_check(collect_smp_wrt_dma_st_flags(sh->binary.data,
+                                           sh->binary.size / 4U,
+                                           bypass, coherent, 4U, NULL) == 1U &&
+              !bypass[0] && coherent[0],
+              "ld_coherent=1 sets cache_coherent without cache_bypass on compute smp.wrt");
+
+   if (saved_st_copy) {
+      setenv("PVR_VOLCANIC_ST_CACHED", saved_st_copy, 1);
+      free(saved_st_copy);
+   } else {
+      unsetenv("PVR_VOLCANIC_ST_CACHED");
+   }
+   if (saved_ld_copy) {
+      setenv("PVR_VOLCANIC_LD_COHERENT", saved_ld_copy, 1);
+      free(saved_ld_copy);
+   } else {
+      unsetenv("PVR_VOLCANIC_LD_COHERENT");
+   }
+   ralloc_free(mem_ctx);
+   printf("PASS: volcanic_smp_wrt_st_cached\n");
 }
 
 static void
