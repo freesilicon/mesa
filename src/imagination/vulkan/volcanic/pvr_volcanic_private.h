@@ -2788,10 +2788,26 @@ void pvr_gs_add_var_slots(struct pvr_gs_slot_table *tbl,
                           const nir_variable *var,
                           bool arrayed_io);
 void pvr_gs_finalize_slot_table(struct pvr_gs_slot_table *tbl);
+static inline bool
+pvr_volcanic_pre_rast_preserve_outputs(const struct pvr_volcanic_pipeline *pipeline,
+                                       const nir_shader *fs_nir)
+{
+   if (fs_nir)
+      return false;
+   if (pipeline->graphics.is_library)
+      return true;
+   const bool static_rast_discard =
+      pipeline->graphics.rasterizer_discard &&
+      !BITSET_TEST(pipeline->graphics.dynamic_states,
+                   MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE);
+   return !static_rast_discard &&
+          (pipeline->graphics.stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) != 0U;
+}
+
 void pvr_gs_prune_dead_output_slots(struct pvr_gs_slot_table *tbl,
                                     nir_shader *fs_nir,
                                     const nir_shader *producer_nir,
-                                    bool is_library);
+                                    bool preserve_outputs);
 void pvr_gs_collect_intrinsics(nir_function_impl *impl, struct util_dynarray *out);
 void pvr_gs_coalesce_vs_load_inputs(nir_function_impl *vs_impl);
 void pvr_gs_collect_slots_from_shader_inputs(const nir_shader *nir,

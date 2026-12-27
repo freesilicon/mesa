@@ -3147,8 +3147,9 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
          }
          pvr_gs_finalize_slot_table(&gs_out);
       }
-      pvr_gs_prune_dead_output_slots(&gs_out, fs_nir, gs_nir,
-                                     pipeline->graphics.is_library);
+      pvr_gs_prune_dead_output_slots(
+         &gs_out, fs_nir, gs_nir,
+         pvr_volcanic_pre_rast_preserve_outputs(pipeline, fs_nir));
    } else {
       pvr_gs_collect_slots_from_shader_outputs(tes_nir, &tes_out, false);
       if (fs_nir) {
@@ -3186,8 +3187,9 @@ pvr_volcanic_build_tess_shaders(struct pvr_device *device,
          }
          pvr_gs_finalize_slot_table(&tes_out);
       }
-      pvr_gs_prune_dead_output_slots(&tes_out, fs_nir, tes_nir,
-                                     pipeline->graphics.is_library);
+      pvr_gs_prune_dead_output_slots(
+         &tes_out, fs_nir, tes_nir,
+         pvr_volcanic_pre_rast_preserve_outputs(pipeline, fs_nir));
    }
 
    NIR_PASS(_, tcs_nir, nir_remove_dead_variables,
