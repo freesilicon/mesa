@@ -1547,6 +1547,316 @@ struct vreg_dead_gaps {
    struct util_dynarray gaps;
 };
 
+static bool volcanic_op_keeps_d0_open(enum pco_op op)
+{
+   switch (op) {
+   case PCO_OP_KEEP_DMA_OFFSET:
+   case PCO_OP_WDF:
+   case PCO_OP_COMP:
+   case PCO_OP_VEC:
+   case PCO_OP_MOV:
+   case PCO_OP_MOVI32:
+   case PCO_OP_MOVS1:
+   case PCO_OP_MBYP:
+   case PCO_OP_MBYP2:
+   case PCO_OP_FNEG:
+   case PCO_OP_FABS:
+   case PCO_OP_FFLR:
+   case PCO_OP_FCEIL:
+   case PCO_OP_FSIGN:
+   case PCO_OP_ISIGN:
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_FRCP:
+   case PCO_OP_FRSQ:
+   case PCO_OP_FSQRT:
+   case PCO_OP_FLOG:
+   case PCO_OP_FLOGCN:
+   case PCO_OP_FEXP:
+   case PCO_OP_FSIN:
+   case PCO_OP_FCOS:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+   case PCO_OP_IMADD32:
+   case PCO_OP_ADD64_32:
+   case PCO_OP_IMADD64:
+   case PCO_OP_SCMP:
+   case PCO_OP_BCMP:
+   case PCO_OP_BCSEL:
+   case PCO_OP_CSEL:
+   case PCO_OP_PCK:
+   case PCO_OP_UNPCK:
+   case PCO_OP_PCK_PROG:
+   case PCO_OP_PACK_HALF:
+   case PCO_OP_PACK_HALF_MUL:
+   case PCO_OP_MERGE_HALVES:
+   case PCO_OP_FADD_HALF:
+   case PCO_OP_PACKED_FADD:
+   case PCO_OP_PACKED_FMUL:
+   case PCO_OP_PACKED_FMAD:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_SHIFT:
+   case PCO_OP_CBS:
+   case PCO_OP_FTB:
+   case PCO_OP_REV:
+   case PCO_OP_COPYSIGN:
+   case PCO_OP_IBFE:
+   case PCO_OP_UBFE:
+   case PCO_OP_BFI:
+   case PCO_OP_FDSX:
+   case PCO_OP_FDSXF:
+   case PCO_OP_FDSY:
+   case PCO_OP_FDSYF:
+   case PCO_OP_QUAD_SWAP_X:
+   case PCO_OP_QUAD_SWAP_Y:
+   case PCO_OP_FITR:
+   case PCO_OP_FITRP:
+   case PCO_OP_SMP:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static unsigned ra_resolve_var(struct hash_table_u64 *overrides,
+                               const unsigned *comp_origin,
+                               unsigned num_ssas,
+                               pco_ref ref)
+{
+   unsigned var;
+   if (pco_ref_is_ssa(ref)) {
+      var = ref.val;
+      if (comp_origin && comp_origin[var] != ~0U)
+         var = comp_origin[var];
+   } else if (pco_ref_is_vreg(ref)) {
+      var = num_ssas + ref.val;
+   } else {
+      return ~0U;
+   }
+   const struct vec_override *override =
+      _mesa_hash_table_u64_search(overrides, var);
+   return override ? override->ref.val : var;
+}
+
+struct war_avoid_prefs {
+   unsigned reg_count;
+   unsigned occ_ceil;
+   unsigned avoided;
+   bool use_packed;
+   bool high_to_low;
+   bool scalars_only;
+   unsigned *assigned_reg;
+   const struct live_range *live_ranges;
+   struct util_dynarray *neighbors;
+   bool *has_edges;
+};
+
+static inline void add_war_avoid_edge(struct util_dynarray *neighbors,
+                                      bool *has_edges,
+                                      unsigned a,
+                                      unsigned b)
+{
+   if (a == b || a == ~0U || b == ~0U)
+      return;
+   util_dynarray_foreach (&neighbors[a], unsigned, existing) {
+      if (*existing == b)
+         return;
+   }
+   util_dynarray_append_typed(&neighbors[a], unsigned, b);
+   util_dynarray_append_typed(&neighbors[b], unsigned, a);
+   *has_edges = true;
+}
+
+static unsigned select_smp_war_avoid_reg(unsigned node, BITSET_WORD *available,
+                                         void *data, UNUSED bool optimistic)
+{
+   struct war_avoid_prefs *prefs = data;
+   const unsigned first =
+      prefs->use_packed
+         ? select_packed_reg(node, available, &prefs->reg_count, optimistic)
+         : (__bitset_ffs(available, BITSET_WORDS(prefs->reg_count)) - 1U);
+   const unsigned node_chans = MAX2(prefs->live_ranges[node].channels, 1U);
+   unsigned pick = first;
+
+   if (util_dynarray_num_elements(&prefs->neighbors[node], unsigned) > 0U &&
+       prefs->occ_ceil >= node_chans &&
+       (!prefs->scalars_only || node_chans == 1U)) {
+      BITSET_DECLARE(avoid, 256);
+      BITSET_ZERO(avoid);
+      bool any_avoid = false;
+      util_dynarray_foreach (&prefs->neighbors[node], unsigned, nb) {
+         const unsigned r_nb = prefs->assigned_reg[*nb];
+         if (r_nb == ~0U)
+            continue;
+         const unsigned c_nb = MAX2(prefs->live_ranges[*nb].channels, 1U);
+         for (unsigned c = 0U; c < c_nb; ++c) {
+            if (r_nb + c < 256U) {
+               BITSET_SET(avoid, r_nb + c);
+               any_avoid = true;
+            }
+         }
+      }
+
+      if (any_avoid) {
+         bool first_bad = false;
+         for (unsigned c = 0U; c < node_chans; ++c) {
+            if (first + c < 256U && BITSET_TEST(avoid, first + c)) {
+               first_bad = true;
+               break;
+            }
+         }
+         if (first_bad) {
+            /* Pick the WAR-free register inside the shader's occupancy bucket
+             * that sits in the shortest contiguous available run, preserving
+             * longer aligned holes for vector allocations.
+             */
+            const unsigned lim =
+               MIN2(prefs->occ_ceil, prefs->reg_count) - node_chans;
+            unsigned best = ~0U;
+            unsigned best_run = ~0U;
+            for (unsigned r = 0U; r <= lim; ++r) {
+               if (!BITSET_TEST(available, r))
+                  continue;
+               const unsigned run_start = r;
+               unsigned run_end = r;
+               while (run_end < prefs->reg_count &&
+                      BITSET_TEST(available, run_end))
+                  ++run_end;
+               const unsigned run_len = run_end - run_start;
+               const unsigned cand_end = MIN2(run_end - 1U, lim);
+               for (unsigned step = 0U; step <= cand_end - run_start; ++step) {
+                  const unsigned cand =
+                     prefs->high_to_low ? (cand_end - step) : (run_start + step);
+                  if (!BITSET_TEST(available, cand))
+                     continue;
+                  bool ok = true;
+                  for (unsigned c = 0U; c < node_chans; ++c) {
+                     if (cand + c < 256U && BITSET_TEST(avoid, cand + c)) {
+                        ok = false;
+                        break;
+                     }
+                  }
+                  if (ok) {
+                     if (run_len < best_run ||
+                         (prefs->high_to_low && run_len == best_run && cand > best)) {
+                        best = cand;
+                        best_run = run_len;
+                     }
+                     break;
+                  }
+               }
+               r = run_end;
+            }
+            if (best != ~0U) {
+               pick = best;
+               prefs->avoided++;
+            }
+         }
+      }
+   }
+
+   prefs->assigned_reg[node] = pick;
+   return pick;
+}
+
+/* Build symmetric soft-avoidance edges between Volcanic SMP register inputs
+ * (indirect img base src[1] and coord src[2]) and any variable written
+ * strictly between the SMP and its D0 batch drain point. Indirect sampler
+ * bases (src[3]) are always staged to SLOT before vemit_smp(), and scalar
+ * lod (src[4]) is SH/SLOT-only.
+ */
+static void build_volcanic_smp_war_edges(pco_func *func,
+                                         struct hash_table_u64 *overrides,
+                                         const unsigned *comp_origin,
+                                         unsigned num_ssas,
+                                         unsigned num_vregs,
+                                         struct util_dynarray *neighbors,
+                                         bool *has_edges)
+{
+   struct pending_smp {
+      unsigned dst;
+      unsigned srcs[2];
+      unsigned num_srcs;
+   };
+
+   pco_foreach_block_in_func (block, func) {
+      struct pending_smp pending[6];
+      unsigned pending_count = 0U;
+
+      pco_foreach_instr_in_block (instr, block) {
+         if (instr->op == PCO_OP_COMP || instr->op == PCO_OP_KEEP_DMA_OFFSET ||
+             instr->op == PCO_OP_WDF)
+            continue;
+
+         bool drains = false;
+         if (pending_count > 0U) {
+            if (!volcanic_op_keeps_d0_open(instr->op) ||
+                (instr->op == PCO_OP_SMP && pending_count >= ARRAY_SIZE(pending))) {
+               drains = true;
+            } else {
+               pco_foreach_instr_src (psrc, instr) {
+                  unsigned src_var =
+                     ra_resolve_var(overrides, comp_origin, num_ssas, *psrc);
+                  if (src_var == ~0U)
+                     continue;
+                  for (unsigned k = 0U; k < pending_count; ++k) {
+                     if (pending[k].dst != ~0U && src_var == pending[k].dst) {
+                        drains = true;
+                        break;
+                     }
+                  }
+                  if (drains)
+                     break;
+               }
+            }
+         }
+
+         if (drains) {
+            pending_count = 0U;
+         } else if (pending_count > 0U) {
+            /* instr executes while pending SMPs are still in flight on D0. */
+            pco_foreach_instr_dest (pdest, instr) {
+               unsigned dst_var =
+                  ra_resolve_var(overrides, comp_origin, num_ssas, *pdest);
+               if (dst_var == ~0U || dst_var >= num_ssas + num_vregs)
+                  continue;
+               for (unsigned k = 0U; k < pending_count; ++k) {
+                  for (unsigned s = 0U; s < pending[k].num_srcs; ++s) {
+                     add_war_avoid_edge(neighbors, has_edges,
+                                        pending[k].srcs[s], dst_var);
+                  }
+               }
+            }
+         }
+
+         if (instr->op == PCO_OP_SMP && pending_count < ARRAY_SIZE(pending)) {
+            struct pending_smp entry = {
+               .dst = instr->num_dests > 0
+                         ? ra_resolve_var(overrides, comp_origin, num_ssas,
+                                          instr->dest[0])
+                         : ~0U,
+               .num_srcs = 0U,
+            };
+            static const unsigned smp_src_idxs[] = { 1U, 2U };
+            for (unsigned i = 0U; i < ARRAY_SIZE(smp_src_idxs); ++i) {
+               unsigned si = smp_src_idxs[i];
+               if (si >= instr->num_srcs)
+                  continue;
+               unsigned sv =
+                  ra_resolve_var(overrides, comp_origin, num_ssas, instr->src[si]);
+               if (sv != ~0U && sv < num_ssas + num_vregs)
+                  entry.srcs[entry.num_srcs++] = sv;
+            }
+            if (entry.num_srcs > 0U)
+               pending[pending_count++] = entry;
+         }
+      }
+   }
+}
+
 static inline bool
 vreg_dead_during(const struct vreg_dead_gaps *vreg_gaps, unsigned vreg_idx,
                  unsigned ssa_start, unsigned ssa_end)
@@ -2500,6 +2810,23 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
    }
 
+   /* Build soft WAR-avoidance edges for Volcanic SMP register inputs across
+    * each D0 batch so reg selection avoids pure-WAR uvsw_d0_reads drains
+    * without growing register pressure past the shader's occupancy bucket.
+    */
+   struct util_dynarray *war_neighbors = NULL;
+   bool has_war_edges = false;
+   if (volcanic && !shader->data.volcanic.disable_smp_war_pin &&
+       (shader->stage == MESA_SHADER_FRAGMENT ||
+        shader->stage == MESA_SHADER_VERTEX)) {
+      war_neighbors =
+         rzalloc_array_size(ra_regs, sizeof(*war_neighbors), num_vars);
+      for (unsigned v = 0U; v < num_vars; ++v)
+         util_dynarray_init(&war_neighbors[v], ra_regs);
+      build_volcanic_smp_war_edges(func, overrides, comp_origin, num_ssas,
+                                   num_vregs, war_neighbors, &has_war_edges);
+   }
+
    ralloc_free(comp_def_idx);
    ralloc_free(comp_origin);
 
@@ -2744,11 +3071,77 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * Only keep the packed assignment if it uses fewer registers.
        */
       const unsigned used = count_used_regs(ra_graph, live_ranges, num_vars);
+      bool used_packed = true;
       ra_set_select_reg_callback(ra_graph, select_packed_reg, &prefs.reg_count);
       if (!ra_allocate(ra_graph) ||
           count_used_regs(ra_graph, live_ranges, num_vars) >= used) {
+         used_packed = false;
          ra_set_select_reg_callback(ra_graph, NULL, NULL);
          allocated = ra_allocate(ra_graph);
+      }
+
+      if (allocated && has_war_edges &&
+          (ctx->sharing == PCO_RA_SHARING_OFF ||
+           ctx->sharing == PCO_RA_SHARING_ON)) {
+         const unsigned base_used =
+            count_used_regs(ra_graph, live_ranges, num_vars);
+         const unsigned base_total = base_used + ctx->temp_alloc_offset;
+         const unsigned vtxins = func->parent_shader->data.common.vtxins;
+         const unsigned tv_ceil = ALIGN_POT(MAX2(base_total + vtxins, 1U), 8U);
+         const unsigned tv_max_temps =
+            tv_ceil > vtxins ? (tv_ceil - vtxins) : base_total;
+         const unsigned base_occ_ceil =
+            MIN2(ALIGN_POT(MAX2(base_total, 1U), 8U), tv_max_temps);
+         const unsigned avail_ceil =
+            base_occ_ceil > ctx->temp_alloc_offset
+               ? (base_occ_ceil - ctx->temp_alloc_offset)
+               : 0U;
+         struct war_avoid_prefs war_prefs = {
+            .reg_count = prefs.reg_count,
+            .occ_ceil = MIN2(avail_ceil, prefs.reg_count),
+            .avoided = 0U,
+            .use_packed = used_packed,
+            .high_to_low = false,
+            .scalars_only = false,
+            .assigned_reg =
+               ralloc_array_size(ra_regs, sizeof(unsigned), num_vars),
+            .live_ranges = live_ranges,
+            .neighbors = war_neighbors,
+            .has_edges = &has_war_edges,
+         };
+         bool war_ok = false;
+         for (unsigned attempt = 0U; attempt < 3U && !war_ok; ++attempt) {
+            war_prefs.avoided = 0U;
+            war_prefs.use_packed = (attempt == 1U) ? true : used_packed;
+            war_prefs.high_to_low = (attempt == 1U);
+            war_prefs.scalars_only = (attempt == 2U);
+            memset(war_prefs.assigned_reg, 0xff, sizeof(unsigned) * num_vars);
+            ra_set_select_reg_callback(ra_graph, select_smp_war_avoid_reg,
+                                       &war_prefs);
+            if (ra_allocate(ra_graph)) {
+               const unsigned war_used =
+                  count_used_regs(ra_graph, live_ranges, num_vars);
+               const unsigned war_total = war_used + ctx->temp_alloc_offset;
+               if (war_prefs.avoided > 0U &&
+                   war_used <= war_prefs.occ_ceil &&
+                   pco_volcanic_compute_occ_bucket(war_total) >=
+                      pco_volcanic_compute_occ_bucket(base_total) &&
+                   pco_volcanic_compute_occ_bucket(war_total + vtxins) >=
+                      pco_volcanic_compute_occ_bucket(base_total + vtxins)) {
+                  war_ok = true;
+                  func->parent_shader->data.volcanic.smp_war_pin_applied = true;
+               }
+            }
+         }
+         if (!war_ok) {
+            if (used_packed)
+               ra_set_select_reg_callback(ra_graph, select_packed_reg,
+                                          &prefs.reg_count);
+            else
+               ra_set_select_reg_callback(ra_graph, NULL, NULL);
+            allocated = ra_allocate(ra_graph);
+         }
+         ralloc_free(war_prefs.assigned_reg);
       }
    }
    if (!allocated && ctx->state != PCO_RA_CTX_STATE_OPTIMAL &&

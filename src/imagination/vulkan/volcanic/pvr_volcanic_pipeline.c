@@ -7692,6 +7692,51 @@ pvr_volcanic_save_draw_pre_pp(const nir_shader *nir,
 }
 
 static pco_shader *
+pvr_volcanic_compile_smp_war_gated(pco_ctx *ctx,
+                                   nir_shader *nir,
+                                   const pco_data *data,
+                                   void *mem_ctx)
+{
+   pco_data pin_data = *data;
+   pin_data.volcanic.disable_smp_war_pin = false;
+   pin_data.volcanic.smp_war_pin_applied = false;
+   pco_shader *shader = pco_trans_nir(ctx, nir, &pin_data, mem_ctx);
+   if (!shader)
+      return NULL;
+   pco_process_ir(ctx, shader);
+   pco_encode_ir(ctx, shader);
+
+   if (nir->info.internal ||
+       !pco_shader_data(shader)->volcanic.smp_war_pin_applied)
+      return shader;
+
+   const pco_data *sdata = pco_shader_data(shader);
+   const bool ok = pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK;
+
+   pco_data fallback_data = *data;
+   fallback_data.volcanic.disable_smp_war_pin = true;
+   fallback_data.volcanic.smp_war_pin_applied = false;
+   pco_shader *fallback = pco_trans_nir(ctx, nir, &fallback_data, mem_ctx);
+   if (!fallback)
+      return shader;
+   pco_process_ir(ctx, fallback);
+   pco_encode_ir(ctx, fallback);
+
+   if (pco_shader_encode_status(fallback) != PCO_ENCODE_STATUS_OK) {
+      ralloc_free(fallback);
+      return shader;
+   }
+   if (ok &&
+       pco_volcanic_accept_vs_sample_schedule(pco_shader_data(fallback),
+                                              sdata)) {
+      ralloc_free(fallback);
+      return shader;
+   }
+   ralloc_free(shader);
+   return fallback;
+}
+
+static pco_shader *
 pvr_volcanic_compile_fragment_with_retry(
    pco_ctx *ctx,
    const struct pvr_device_info *dev_info,
@@ -7706,11 +7751,10 @@ pvr_volcanic_compile_fragment_with_retry(
    const pco_data *pre_pp_data,
    void *mem_ctx)
 {
-   pco_shader *shader = pco_trans_nir(ctx, *fs_nir_inout, fs_data, mem_ctx);
+   pco_shader *shader =
+      pvr_volcanic_compile_smp_war_gated(ctx, *fs_nir_inout, fs_data, mem_ctx);
    if (!shader)
       return NULL;
-   pco_process_ir(ctx, shader);
-   pco_encode_ir(ctx, shader);
 
    if (!pre_pp_nir || (*fs_nir_inout)->info.internal ||
        pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK)
@@ -7753,10 +7797,10 @@ pvr_volcanic_compile_fragment_with_retry(
 
    if (retry_data.common.shareds <= base_shareds ||
        !pvr_volcanic_draw_shareds_over_budget(&retry_data)) {
-      pco_shader *retry_shader = pco_trans_nir(ctx, pre_pp_nir, &retry_data, mem_ctx);
+      pco_shader *retry_shader =
+         pvr_volcanic_compile_smp_war_gated(ctx, pre_pp_nir, &retry_data,
+                                            mem_ctx);
       if (retry_shader) {
-         pco_process_ir(ctx, retry_shader);
-         pco_encode_ir(ctx, retry_shader);
          if (pco_shader_encode_status(retry_shader) == PCO_ENCODE_STATUS_OK) {
             const pco_data *rdata = pco_shader_data(retry_shader);
             const unsigned retry_total = rdata->common.temps + rdata->common.vtxins;
@@ -7795,11 +7839,10 @@ pvr_volcanic_compile_vertex_sample_gated(pco_ctx *ctx,
    pco_data batched_data = *data;
    batched_data.volcanic.disable_sample_schedule = false;
    batched_data.volcanic.sample_schedule_applied = false;
-   pco_shader *shader = pco_trans_nir(ctx, nir, &batched_data, mem_ctx);
+   pco_shader *shader =
+      pvr_volcanic_compile_smp_war_gated(ctx, nir, &batched_data, mem_ctx);
    if (!shader)
       return NULL;
-   pco_process_ir(ctx, shader);
-   pco_encode_ir(ctx, shader);
 
    if (nir->info.internal ||
        !pco_shader_data(shader)->volcanic.sample_schedule_applied)
@@ -7810,11 +7853,10 @@ pvr_volcanic_compile_vertex_sample_gated(pco_ctx *ctx,
    pco_data unbatched_data = *data;
    unbatched_data.volcanic.disable_sample_schedule = true;
    unbatched_data.volcanic.sample_schedule_applied = false;
-   pco_shader *unbatched = pco_trans_nir(ctx, nir, &unbatched_data, mem_ctx);
+   pco_shader *unbatched =
+      pvr_volcanic_compile_smp_war_gated(ctx, nir, &unbatched_data, mem_ctx);
    if (!unbatched)
       return shader;
-   pco_process_ir(ctx, unbatched);
-   pco_encode_ir(ctx, unbatched);
 
    if (pco_shader_encode_status(unbatched) != PCO_ENCODE_STATUS_OK) {
       ralloc_free(unbatched);

@@ -2973,6 +2973,17 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(
    }
 }
 
+static size_t
+pvr_volcanic_push_storage_new_cap(size_t needed)
+{
+   const size_t target = MAX2(needed, (size_t)16U);
+   const size_t max_pot = (SIZE_MAX >> 1) + 1U;
+   if (target > max_pot)
+      return needed;
+
+   return (size_t)util_next_power_of_two64((uint64_t)target);
+}
+
 static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_push_set *push_set,
@@ -3011,11 +3022,20 @@ static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
       /* Keep both CPU shadows so regular writes and templates populate the
        * same texture slots as a pool-backed descriptor set.
        */
-      const size_t size = (size_t)set_layout->size + set_layout->tex_state_size;
+      size_t size;
+      if (util_add_overflow(size_t,
+                            (size_t)set_layout->size,
+                            (size_t)set_layout->tex_state_size,
+                            &size)) {
+         cmd_buffer->status = vk_error(cmd_buffer->device,
+                                       VK_ERROR_OUT_OF_HOST_MEMORY);
+         return NULL;
+      }
       if (size > push_set->storage_cap) {
+         const size_t new_cap = pvr_volcanic_push_storage_new_cap(size);
          uint8_t *new_storage = vk_realloc(&cmd_buffer->vk.pool->alloc,
                                            push_set->storage,
-                                           size,
+                                           new_cap,
                                            8U,
                                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
          if (!new_storage) {
@@ -3024,11 +3044,11 @@ static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
             return NULL;
          }
          push_set->storage = new_storage;
-         push_set->storage_cap = size;
-      }
-
-      if (size > 0U)
+         push_set->storage_cap = new_cap;
+         memset(push_set->storage, 0, new_cap);
+      } else if (size > 0U) {
          memset(push_set->storage, 0, size);
+      }
 
       if (push_set->set->layout != set_layout) {
          vk_descriptor_set_layout_ref(&set_layout->vk);
@@ -11692,6 +11712,23 @@ invalid:
  * UBOs/SSBOs, indirect texture/sampler indices), push constants, and per-stage
  * scratch memory, and upload it with DOUTD to SH.
  * Used by BOTH FS and VS. */
+static uint32_t
+pvr_volcanic_dyn_patches_new_cap(uint32_t needed)
+{
+   const uint32_t elem_size = (uint32_t)sizeof(struct pvr_volcanic_dyn_sh_patch);
+   const uint32_t max_count =
+      (uint32_t)MIN2((size_t)UINT32_MAX, SIZE_MAX / elem_size);
+   if (needed > max_count)
+      return 0U;
+
+   const uint32_t target = MAX2(needed, 8U);
+   /* util_next_power_of_two() shifts signed int 1, so stay at or below 2^30. */
+   if (target > (1U << 30))
+      return target <= (1U << 31) ? MIN2(1U << 31, max_count) : target;
+
+   return MIN2(util_next_power_of_two(target), max_count);
+}
+
 static bool pvr_volcanic_ensure_cache_words(const VkAllocationCallbacks *alloc,
                                             uint32_t **words_io,
                                             uint32_t *cap_io,
@@ -12436,22 +12473,26 @@ pvr_volcanic_build_stage_sh_pds_slow(
       tmpl->dyn_patch_count = dyn_patch_count;
       if (dyn_patch_count > 0U) {
          if (tmpl->dyn_patches_cap < dyn_patch_count) {
-            vk_free(&cmd_buffer->vk.pool->alloc, tmpl->dyn_patches);
-            tmpl->dyn_patches = vk_alloc(&cmd_buffer->vk.pool->alloc,
-                                         dyn_patch_count * sizeof(dyn_patches[0]),
-                                         _Alignof(struct pvr_volcanic_dyn_sh_patch),
-                                         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-            if (!tmpl->dyn_patches) {
-               tmpl->dyn_patches_cap = 0U;
+            const uint32_t new_cap =
+               pvr_volcanic_dyn_patches_new_cap(dyn_patch_count);
+            struct pvr_volcanic_dyn_sh_patch *new_patches =
+               new_cap ? vk_alloc(&cmd_buffer->vk.pool->alloc,
+                                  (size_t)new_cap * sizeof(dyn_patches[0]),
+                                  _Alignof(struct pvr_volcanic_dyn_sh_patch),
+                                  VK_SYSTEM_ALLOCATION_SCOPE_OBJECT)
+                       : NULL;
+            if (!new_patches) {
                tmpl->dyn_patch_count = 0U;
                tmpl->valid_gen = 0U;
                cmd_buffer->status = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
                return false;
             }
-            tmpl->dyn_patches_cap = dyn_patch_count;
+            vk_free(&cmd_buffer->vk.pool->alloc, tmpl->dyn_patches);
+            tmpl->dyn_patches = new_patches;
+            tmpl->dyn_patches_cap = new_cap;
          }
          memcpy(tmpl->dyn_patches, dyn_patches,
-                dyn_patch_count * sizeof(dyn_patches[0]));
+                (size_t)dyn_patch_count * sizeof(dyn_patches[0]));
       }
       memcpy(tmpl->words, sh_buf, total_sh_dw * sizeof(uint32_t));
    }
