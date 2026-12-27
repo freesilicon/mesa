@@ -3386,10 +3386,11 @@ static void pvr_volcanic_setup_descriptors(pco_data *data,
       data->common.shareds += count;
    }
 
-   /* Reserve spill_info (addr_lo, addr_hi, block_size) before RA runs so any
-    * graphics stage that spills has an aligned shared-register descriptor.
+   /* Reserve spill_info (addr_lo, addr_hi, block_size) only when RA requires
+    * spilling (via retry with spill_info.count preset), matching compute's
+    * lazy reservation.
     */
-   if (true || data->common.spilled_temps) {
+   if (data->common.spill_info.count > 0U || data->common.spilled_temps) {
       data->common.shareds = ALIGN_POT(data->common.shareds, 2U);
       data->common.spill_info = (pco_range){
          .start = data->common.shareds,
@@ -7831,17 +7832,9 @@ pvr_volcanic_compile_fragment_with_retry(
    if (!shader)
       return NULL;
 
-   if (!pre_pp_nir || (*fs_nir_inout)->info.internal ||
-       pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK)
+   if (!pre_pp_nir || (*fs_nir_inout)->info.internal)
       return shader;
 
-   const pco_data *sdata = pco_shader_data(shader);
-   const unsigned tgt = pco_volcanic_next_occ_cliff_limit(sdata->common.temps);
-   if (tgt < 40U || sdata->common.spilled_temps != 0U)
-      return shader;
-
-   const unsigned base_total = sdata->common.temps + sdata->common.vtxins;
-   const unsigned base_shareds = sdata->common.shareds;
    const pco_range orig_view_index = pipeline->graphics.fs_view_index;
    const pco_gfx_ubo_sh orig_ubo_sh = pipeline->graphics.fs_ubo_sh;
    struct pvr_volcanic_gpl_fs_input orig_gpl_inputs[PVR_VOLCANIC_MAX_GPL_VARYINGS];
@@ -7855,6 +7848,58 @@ pvr_volcanic_compile_fragment_with_retry(
       memcpy(orig_gpl_inputs, pipeline->graphics.fs_gpl_inputs,
              orig_gpl_input_count * sizeof(orig_gpl_inputs[0]));
    }
+
+   if (pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK) {
+      if (pco_shader_data(shader)->common.spill_info.count == 0U) {
+         /* Non-spilling graphics stages omit spill_info; retry once with
+          * spill_info reserved if RA required spilling.
+          */
+         pco_data retry_data = { 0 };
+         pvr_volcanic_save_draw_desc_data(&retry_data, pre_pp_data, mem_ctx);
+         retry_data.common.spill_info.count = 3U;
+         pco_postprocess_nir(ctx, pre_pp_nir, &retry_data);
+         if (is_gpl)
+            pvr_volcanic_setup_gpl_fs_data(pipeline, &retry_data, pre_pp_nir,
+                                           layout, gpl_clip_xy_loc);
+         else
+            pvr_volcanic_setup_fragment_data(dev_info, pipeline, &retry_data,
+                                             vs_data, pre_pp_nir, layout);
+         pvr_volcanic_setup_ubo_sh_spans(&retry_data, pre_pp_nir, layout,
+                                         &pipeline->graphics.fs_ubo_sh);
+
+         pco_shader *retry_shader =
+            pvr_volcanic_compile_sample_gated(ctx, pre_pp_nir, &retry_data,
+                                              mem_ctx);
+         if (retry_shader) {
+            if (pco_shader_encode_status(retry_shader) == PCO_ENCODE_STATUS_OK) {
+               ralloc_free(shader);
+               *fs_nir_inout = pre_pp_nir;
+               *fs_data = retry_data;
+               return retry_shader;
+            }
+            ralloc_free(retry_shader);
+         }
+
+         pipeline->graphics.fs_view_index = orig_view_index;
+         pipeline->graphics.fs_ubo_sh = orig_ubo_sh;
+         if (is_gpl) {
+            pipeline->graphics.fs_gpl_input_count = orig_gpl_input_count;
+            pipeline->graphics.fs_gpl_uses_clip_xy = orig_gpl_uses_clip_xy;
+            pipeline->graphics.fs_gpl_clip_xy_cf = orig_gpl_clip_xy_cf;
+            memcpy(pipeline->graphics.fs_gpl_inputs, orig_gpl_inputs,
+                   orig_gpl_input_count * sizeof(orig_gpl_inputs[0]));
+         }
+      }
+      return shader;
+   }
+
+   const pco_data *sdata = pco_shader_data(shader);
+   const unsigned tgt = pco_volcanic_next_occ_cliff_limit(sdata->common.temps);
+   if (tgt < 40U || sdata->common.spilled_temps != 0U)
+      return shader;
+
+   const unsigned base_total = sdata->common.temps + sdata->common.vtxins;
+   const unsigned base_shareds = sdata->common.shareds;
 
    pco_data retry_data = { 0 };
    pvr_volcanic_save_draw_desc_data(&retry_data, pre_pp_data, mem_ctx);
@@ -7926,17 +7971,9 @@ pvr_volcanic_compile_vertex_with_retry(
    if (!shader)
       return NULL;
 
-   if (!pre_pp_nir || (*vs_nir_inout)->info.internal ||
-       pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK)
+   if (!pre_pp_nir || (*vs_nir_inout)->info.internal)
       return shader;
 
-   const pco_data *sdata = pco_shader_data(shader);
-   const unsigned tgt = pco_volcanic_next_occ_cliff_limit(sdata->common.temps);
-   if (tgt < 40U || sdata->common.spilled_temps != 0U)
-      return shader;
-
-   const unsigned base_total = sdata->common.temps + sdata->common.vtxins;
-   const unsigned base_shareds = sdata->common.shareds;
    const pco_range orig_view_index = pipeline->graphics.vs_view_index;
    const pco_gfx_ubo_sh orig_ubo_sh = pipeline->graphics.vs_ubo_sh;
    const bool orig_has_psiz = pipeline->graphics.vs_has_psiz;
@@ -7952,6 +7989,65 @@ pvr_volcanic_compile_vertex_with_retry(
       orig_vi_start[a] = pipeline->graphics.vertex_attribs[a].vi_start;
       orig_vi_dwords[a] = pipeline->graphics.vertex_attribs[a].vi_dwords;
    }
+
+   if (pco_shader_encode_status(shader) != PCO_ENCODE_STATUS_OK) {
+      if (pco_shader_data(shader)->common.spill_info.count == 0U) {
+         /* Non-spilling graphics stages omit spill_info; retry once with
+          * spill_info reserved if RA required spilling.
+          */
+         pco_data retry_data = { 0 };
+         pvr_volcanic_save_draw_desc_data(&retry_data, pre_pp_data, mem_ctx);
+         retry_data.common.spill_info.count = 3U;
+         pco_postprocess_nir(ctx, pre_pp_nir, &retry_data);
+         if (strip_psiz)
+            pvr_volcanic_strip_output(pre_pp_nir, VARYING_SLOT_PSIZ);
+         const bool retry_allow_psiz =
+            auto_allow_psiz
+               ? (pre_pp_nir->info.outputs_written &
+                  BITFIELD64_BIT(VARYING_SLOT_PSIZ)) != 0
+               : allow_psiz;
+         pvr_volcanic_setup_vertex_data(&retry_data, pre_pp_nir, layout,
+                                        pipeline, fs_nir, retry_allow_psiz);
+         pvr_volcanic_setup_ubo_sh_spans(&retry_data, pre_pp_nir, layout,
+                                         &pipeline->graphics.vs_ubo_sh);
+
+         if (retry_data.common.vtxins <= 128U) {
+            pco_shader *retry_shader =
+               pvr_volcanic_compile_sample_gated(ctx, pre_pp_nir, &retry_data,
+                                                 mem_ctx);
+            if (retry_shader) {
+               if (pco_shader_encode_status(retry_shader) == PCO_ENCODE_STATUS_OK) {
+                  ralloc_free(shader);
+                  *vs_nir_inout = pre_pp_nir;
+                  *vs_data_inout = retry_data;
+                  return retry_shader;
+               }
+               ralloc_free(retry_shader);
+            }
+         }
+
+         pipeline->graphics.vs_view_index = orig_view_index;
+         pipeline->graphics.vs_ubo_sh = orig_ubo_sh;
+         pipeline->graphics.vs_has_psiz = orig_has_psiz;
+         pipeline->graphics.vs_has_viewport = orig_has_viewport;
+         pipeline->graphics.vs_has_layer = orig_has_layer;
+         pipeline->graphics.vs_clip_cull_planes = orig_clip_cull_planes;
+         pipeline->graphics.vs_output_clip_planes = orig_output_clip_planes;
+         for (uint32_t a = 0U; a < orig_attrib_count; a++) {
+            pipeline->graphics.vertex_attribs[a].vi_start = orig_vi_start[a];
+            pipeline->graphics.vertex_attribs[a].vi_dwords = orig_vi_dwords[a];
+         }
+      }
+      return shader;
+   }
+
+   const pco_data *sdata = pco_shader_data(shader);
+   const unsigned tgt = pco_volcanic_next_occ_cliff_limit(sdata->common.temps);
+   if (tgt < 40U || sdata->common.spilled_temps != 0U)
+      return shader;
+
+   const unsigned base_total = sdata->common.temps + sdata->common.vtxins;
+   const unsigned base_shareds = sdata->common.shareds;
 
    pco_data retry_data = { 0 };
    pvr_volcanic_save_draw_desc_data(&retry_data, pre_pp_data, mem_ctx);
