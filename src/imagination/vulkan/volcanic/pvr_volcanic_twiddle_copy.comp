@@ -5,9 +5,13 @@
  * Compute shader for linear <-> 2D Morton-twiddled image/buffer copies using
  * physical storage buffer addresses (32-bit, 64-bit, or 128-bit elements).
  *
+ * Callers verify src/dst BO ranges are strictly disjoint and each invocation
+ * writes unique destination elements, so buffer references omit coherent.
+ *
  * Push constant flags:
  *   bit 0: source is 2D Morton-twiddled (otherwise linear)
  *   bit 1: destination is 2D Morton-twiddled (otherwise linear)
+ *   bit 2: 2x2 vectorized tile per invocation (aligned base & pitches)
  */
 #version 450
 #extension GL_EXT_buffer_reference : require
@@ -15,27 +19,27 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 16) coherent readonly buffer Src128 {
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Src128 {
    uvec4 v;
 };
 
-layout(buffer_reference, std430, buffer_reference_align = 16) coherent writeonly buffer Dst128 {
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Dst128 {
    uvec4 v;
 };
 
-layout(buffer_reference, std430, buffer_reference_align = 8) coherent readonly buffer Src64 {
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Src64 {
    uvec2 v;
 };
 
-layout(buffer_reference, std430, buffer_reference_align = 8) coherent writeonly buffer Dst64 {
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Dst64 {
    uvec2 v;
 };
 
-layout(buffer_reference, std430, buffer_reference_align = 4) coherent readonly buffer Src32 {
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Src32 {
    uint v;
 };
 
-layout(buffer_reference, std430, buffer_reference_align = 4) coherent writeonly buffer Dst32 {
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Dst32 {
    uint v;
 };
 
@@ -61,26 +65,33 @@ layout(push_constant) uniform PC {
    uint flags;
 } pc;
 
+uint part1by1(uint v)
+{
+   v &= 0x0000ffffu;
+   v = (v | (v << 8u)) & 0x00ff00ffu;
+   v = (v | (v << 4u)) & 0x0f0f0f0fu;
+   v = (v | (v << 2u)) & 0x33333333u;
+   v = (v | (v << 1u)) & 0x55555555u;
+   return v;
+}
+
 uint twiddle_2d(uint x, uint y, uint tw_w, uint tw_h)
 {
-   uint idx = 0u;
-   uint sh = 0u;
-   uint max_d = max(tw_w, tw_h);
+   uint min_d = min(tw_w, tw_h);
+   uint min_bits = uint(findLSB(min_d));
+   uint sq_mask = min_d - 1u;
+   uint lo = part1by1(x & sq_mask) | (part1by1(y & sq_mask) << 1u);
+   uint hi_part = (min_bits < 16u)
+      ? (((x >> min_bits) | (y >> min_bits)) << (min_bits << 1u))
+      : 0u;
+   return lo | hi_part;
+}
 
-   for (uint b = 1u; b < max_d; b <<= 1u) {
-      if (b < tw_w) {
-         if ((x & b) != 0u)
-            idx |= 1u << sh;
-         sh++;
-      }
-      if (b < tw_h) {
-         if ((y & b) != 0u)
-            idx |= 1u << sh;
-         sh++;
-      }
-   }
-
-   return idx;
+uvec2 add_u32(uvec2 base, uint off)
+{
+   uint c;
+   uint rlo = uaddCarry(base.x, off, c);
+   return uvec2(rlo, base.y + c);
 }
 
 uvec2 add_mul(uvec2 base, uint a, uint b)
@@ -94,35 +105,22 @@ uvec2 add_mul(uvec2 base, uint a, uint b)
    return uvec2(rlo, base.y + hi + c);
 }
 
-void main()
+uvec2 pixel_addr(uvec2 layer_va, uint x, uint y, uint row_pitch,
+                 uint tw_w, uint tw_h, bool twiddled)
 {
-   uint x = gl_GlobalInvocationID.x;
-   uint y = gl_GlobalInvocationID.y;
-   uint l = gl_GlobalInvocationID.z;
+   if (twiddled)
+      return add_mul(layer_va, twiddle_2d(x, y, tw_w, tw_h), pc.elem_bytes);
+   return add_mul(add_mul(layer_va, y, row_pitch), x, pc.elem_bytes);
+}
 
-   if (x >= pc.width || y >= pc.height || l >= pc.layers)
-      return;
-
-   uint sx = pc.src_x0 + x;
-   uint sy = pc.src_y0 + y;
-   uint dx = pc.dst_x0 + x;
-   uint dy = pc.dst_y0 + y;
-
-   uvec2 sa = add_mul(pc.src_va, l, pc.src_layer_pitch);
-   if ((pc.flags & 1u) != 0u) {
-      sa = add_mul(sa, twiddle_2d(sx, sy, pc.src_tw_w, pc.src_tw_h), pc.elem_bytes);
-   } else {
-      sa = add_mul(sa, sy, pc.src_row_pitch);
-      sa = add_mul(sa, sx, pc.elem_bytes);
-   }
-
-   uvec2 da = add_mul(pc.dst_va, l, pc.dst_layer_pitch);
-   if ((pc.flags & 2u) != 0u) {
-      da = add_mul(da, twiddle_2d(dx, dy, pc.dst_tw_w, pc.dst_tw_h), pc.elem_bytes);
-   } else {
-      da = add_mul(da, dy, pc.dst_row_pitch);
-      da = add_mul(da, dx, pc.elem_bytes);
-   }
+void copy_pixel(uvec2 src_layer, uvec2 dst_layer,
+                uint sx, uint sy, uint dx, uint dy,
+                bool src_tw, bool dst_tw)
+{
+   uvec2 sa = pixel_addr(src_layer, sx, sy, pc.src_row_pitch,
+                         pc.src_tw_w, pc.src_tw_h, src_tw);
+   uvec2 da = pixel_addr(dst_layer, dx, dy, pc.dst_row_pitch,
+                         pc.dst_tw_w, pc.dst_tw_h, dst_tw);
 
    if (pc.elem_bytes == 16u) {
       Dst128(da).v = Src128(sa).v;
@@ -131,4 +129,90 @@ void main()
    } else {
       Dst32(da).v = Src32(sa).v;
    }
+}
+
+void copy_2x2_vec(uvec2 src_layer, uvec2 dst_layer,
+                  uint sx, uint sy, uint dx, uint dy,
+                  bool src_tw, bool dst_tw)
+{
+   uvec2 sa00 = pixel_addr(src_layer, sx, sy, pc.src_row_pitch,
+                           pc.src_tw_w, pc.src_tw_h, src_tw);
+   uvec2 da00 = pixel_addr(dst_layer, dx, dy, pc.dst_row_pitch,
+                           pc.dst_tw_w, pc.dst_tw_h, dst_tw);
+
+   if (pc.elem_bytes == 4u) {
+      uvec4 pix;
+      if (src_tw) {
+         pix = Src128(sa00).v;
+      } else {
+         uvec2 r0 = Src64(sa00).v;
+         uvec2 r1 = Src64(add_u32(sa00, pc.src_row_pitch)).v;
+         pix = uvec4(r0, r1);
+      }
+
+      if (dst_tw) {
+         Dst128(da00).v = pix;
+      } else {
+         Dst64(da00).v = pix.xy;
+         Dst64(add_u32(da00, pc.dst_row_pitch)).v = pix.zw;
+      }
+   } else if (pc.elem_bytes == 8u) {
+      uvec4 r0 = Src128(sa00).v;
+      uvec4 r1 = Src128(add_u32(sa00, src_tw ? 16u : pc.src_row_pitch)).v;
+      Dst128(da00).v = r0;
+      Dst128(add_u32(da00, dst_tw ? 16u : pc.dst_row_pitch)).v = r1;
+   } else {
+      uvec2 sa01 = add_u32(sa00, 16u);
+      uvec2 sa10 = add_u32(sa00, src_tw ? 32u : pc.src_row_pitch);
+      uvec2 sa11 = add_u32(sa10, 16u);
+      uvec2 da01 = add_u32(da00, 16u);
+      uvec2 da10 = add_u32(da00, dst_tw ? 32u : pc.dst_row_pitch);
+      uvec2 da11 = add_u32(da10, 16u);
+
+      uvec4 v00 = Src128(sa00).v;
+      uvec4 v01 = Src128(sa01).v;
+      uvec4 v10 = Src128(sa10).v;
+      uvec4 v11 = Src128(sa11).v;
+      Dst128(da00).v = v00;
+      Dst128(da01).v = v01;
+      Dst128(da10).v = v10;
+      Dst128(da11).v = v11;
+   }
+}
+
+void main()
+{
+   bool src_tw = (pc.flags & 1u) != 0u;
+   bool dst_tw = (pc.flags & 2u) != 0u;
+   bool vec2x2 = (pc.flags & 4u) != 0u;
+
+   uint x = vec2x2 ? (gl_GlobalInvocationID.x << 1u) : gl_GlobalInvocationID.x;
+   uint y = vec2x2 ? (gl_GlobalInvocationID.y << 1u) : gl_GlobalInvocationID.y;
+   uint l = gl_GlobalInvocationID.z;
+
+   if (x >= pc.width || y >= pc.height || l >= pc.layers)
+      return;
+
+   uvec2 src_layer = add_mul(pc.src_va, l, pc.src_layer_pitch);
+   uvec2 dst_layer = add_mul(pc.dst_va, l, pc.dst_layer_pitch);
+   uint sx = pc.src_x0 + x;
+   uint sy = pc.src_y0 + y;
+   uint dx = pc.dst_x0 + x;
+   uint dy = pc.dst_y0 + y;
+
+   if (!vec2x2) {
+      copy_pixel(src_layer, dst_layer, sx, sy, dx, dy, src_tw, dst_tw);
+      return;
+   }
+
+   if (x + 1u < pc.width && y + 1u < pc.height) {
+      copy_2x2_vec(src_layer, dst_layer, sx, sy, dx, dy, src_tw, dst_tw);
+      return;
+   }
+
+   copy_pixel(src_layer, dst_layer, sx, sy, dx, dy, src_tw, dst_tw);
+   if (x + 1u < pc.width)
+      copy_pixel(src_layer, dst_layer, sx + 1u, sy, dx + 1u, dy, src_tw, dst_tw);
+   if (y + 1u < pc.height)
+      copy_pixel(src_layer, dst_layer, sx, sy + 1u, dx, dy + 1u, src_tw, dst_tw);
 }

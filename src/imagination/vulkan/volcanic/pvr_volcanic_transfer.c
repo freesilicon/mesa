@@ -2535,8 +2535,13 @@ static bool pvr_volcanic_ensure_gpu_comp_xfer(struct pvr_device *device)
       &device->volcanic.twiddle_copy_cs,
       &device->volcanic.twiddle_copy_pipe);
 
-   if (res == VK_SUCCESS)
+   if (res == VK_SUCCESS) {
+      struct pvr_volcanic_pipeline *pipe =
+         pvr_volcanic_pipeline_from_handle(device->volcanic.twiddle_copy_pipe);
+      if (pipe)
+         pipe->compute.prof_hash = PVR_KICK_HASH_TWIDDLE_COPY;
       device->volcanic.gpu_xfer_comp_ready = true;
+   }
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
    return res == VK_SUCCESS;
 }
@@ -3797,6 +3802,12 @@ static bool pvr_volcanic_ensure_twiddle_subdword_copy(struct pvr_device *device)
    VkResult res = PVR_PER_ARCH(CreateComputePipelines)(
       dev_h, VK_NULL_HANDLE, 1U, &cpci, NULL, &device->volcanic.twiddle_subdword_pipe);
    ralloc_free(stage.nir);
+   if (res == VK_SUCCESS) {
+      struct pvr_volcanic_pipeline *pipe =
+         pvr_volcanic_pipeline_from_handle(device->volcanic.twiddle_subdword_pipe);
+      if (pipe)
+         pipe->compute.prof_hash = PVR_KICK_HASH_SUBDWORD_TWIDDLE;
+   }
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
    return res == VK_SUCCESS;
 }
@@ -4627,6 +4638,61 @@ bool pvr_volcanic_try_gpu_twiddle3d_b2i(
 /* For a BPTC upload this writes only the compressed blocks. The caller,
  * pvr_volcanic_try_gpu_bptc_b2i(), also decodes the sampled shadow.
  */
+#define PVR_TWIDDLE_COPY_FLAG_VEC2X2 (1U << 2)
+
+static bool pvr_volcanic_twiddle_side_vec2x2_ok(uint64_t va,
+                                                uint32_t row_pitch,
+                                                uint32_t layer_pitch,
+                                                uint32_t x0,
+                                                uint32_t y0,
+                                                uint32_t tw_w,
+                                                uint32_t tw_h,
+                                                uint32_t elem_bytes,
+                                                bool twiddled)
+{
+   if (twiddled) {
+      return tw_w >= 2U && tw_h >= 2U &&
+             ((x0 | y0) & 1U) == 0U &&
+             ((va | layer_pitch) & 15ULL) == 0ULL;
+   }
+
+   const uint64_t align_mask = (elem_bytes == 4U) ? 7ULL : 15ULL;
+   return (((va + (uint64_t)x0 * elem_bytes) | row_pitch | layer_pitch) &
+           align_mask) == 0ULL;
+}
+
+static bool pvr_volcanic_twiddle_can_vec2x2(uint64_t src_va,
+                                            uint64_t dst_va,
+                                            uint32_t src_row_pitch,
+                                            uint32_t dst_row_pitch,
+                                            uint32_t src_layer_pitch,
+                                            uint32_t dst_layer_pitch,
+                                            uint32_t width,
+                                            uint32_t height,
+                                            uint32_t src_x0,
+                                            uint32_t src_y0,
+                                            uint32_t dst_x0,
+                                            uint32_t dst_y0,
+                                            uint32_t src_tw_w,
+                                            uint32_t src_tw_h,
+                                            uint32_t dst_tw_w,
+                                            uint32_t dst_tw_h,
+                                            uint32_t elem_bytes,
+                                            bool src_tw,
+                                            bool dst_tw)
+{
+   return width >= 2U && height >= 2U &&
+          (elem_bytes == 4U || elem_bytes == 8U || elem_bytes == 16U) &&
+          pvr_volcanic_twiddle_side_vec2x2_ok(src_va, src_row_pitch,
+                                              src_layer_pitch, src_x0, src_y0,
+                                              src_tw_w, src_tw_h, elem_bytes,
+                                              src_tw) &&
+          pvr_volcanic_twiddle_side_vec2x2_ok(dst_va, dst_row_pitch,
+                                              dst_layer_pitch, dst_x0, dst_y0,
+                                              dst_tw_w, dst_tw_h, elem_bytes,
+                                              dst_tw);
+}
+
 bool pvr_volcanic_try_gpu_twiddle_b2i(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_buffer *buf,
@@ -4742,6 +4808,35 @@ bool pvr_volcanic_try_gpu_twiddle_b2i(
       return false;
    }
 
+   const bool src_tw = !to_image && isurf.twiddled;
+   const bool dst_tw = to_image && isurf.twiddled;
+   const uint64_t src_va =
+      to_image ? (buf->dev_addr.addr + r->bufferOffset) : isurf.base_va;
+   const uint64_t dst_va =
+      to_image ? isurf.base_va : (buf->dev_addr.addr + r->bufferOffset);
+   const uint32_t src_row_pitch =
+      (uint32_t)(to_image ? buf_row_pitch : isurf.row_pitch);
+   const uint32_t dst_row_pitch =
+      (uint32_t)(to_image ? isurf.row_pitch : buf_row_pitch);
+   const uint32_t src_layer_pitch =
+      (uint32_t)(to_image ? buf_layer_pitch : isurf.layer_pitch);
+   const uint32_t dst_layer_pitch =
+      (uint32_t)(to_image ? isurf.layer_pitch : buf_layer_pitch);
+   const uint32_t src_x0 = to_image ? 0U : ox;
+   const uint32_t src_y0 = to_image ? 0U : oy;
+   const uint32_t dst_x0 = to_image ? ox : 0U;
+   const uint32_t dst_y0 = to_image ? oy : 0U;
+   const uint32_t src_tw_w = to_image ? 1U : isurf.tw_w;
+   const uint32_t src_tw_h = to_image ? 1U : isurf.tw_h;
+   const uint32_t dst_tw_w = to_image ? isurf.tw_w : 1U;
+   const uint32_t dst_tw_h = to_image ? isurf.tw_h : 1U;
+   const bool vec2x2 = pvr_volcanic_twiddle_can_vec2x2(
+      src_va, dst_va, src_row_pitch, dst_row_pitch,
+      src_layer_pitch, dst_layer_pitch, w, h,
+      src_x0, src_y0, dst_x0, dst_y0,
+      src_tw_w, src_tw_h, dst_tw_w, dst_tw_h,
+      isurf.bytes, src_tw, dst_tw);
+
    const struct {
       uint64_t src_va;
       uint64_t dst_va;
@@ -4763,26 +4858,26 @@ bool pvr_volcanic_try_gpu_twiddle_b2i(
       uint32_t elem_bytes;
       uint32_t flags;
    } pc = {
-      .src_va = to_image ? (buf->dev_addr.addr + r->bufferOffset) : isurf.base_va,
-      .dst_va = to_image ? isurf.base_va : (buf->dev_addr.addr + r->bufferOffset),
-      .src_row_pitch = (uint32_t)(to_image ? buf_row_pitch : isurf.row_pitch),
-      .dst_row_pitch = (uint32_t)(to_image ? isurf.row_pitch : buf_row_pitch),
-      .src_layer_pitch = (uint32_t)(to_image ? buf_layer_pitch : isurf.layer_pitch),
-      .dst_layer_pitch = (uint32_t)(to_image ? isurf.layer_pitch : buf_layer_pitch),
+      .src_va = src_va,
+      .dst_va = dst_va,
+      .src_row_pitch = src_row_pitch,
+      .dst_row_pitch = dst_row_pitch,
+      .src_layer_pitch = src_layer_pitch,
+      .dst_layer_pitch = dst_layer_pitch,
       .width = w,
       .height = h,
       .layers = isurf.layers,
-      .src_x0 = to_image ? 0U : ox,
-      .src_y0 = to_image ? 0U : oy,
-      .dst_x0 = to_image ? ox : 0U,
-      .dst_y0 = to_image ? oy : 0U,
-      .src_tw_w = to_image ? 1U : isurf.tw_w,
-      .src_tw_h = to_image ? 1U : isurf.tw_h,
-      .dst_tw_w = to_image ? isurf.tw_w : 1U,
-      .dst_tw_h = to_image ? isurf.tw_h : 1U,
+      .src_x0 = src_x0,
+      .src_y0 = src_y0,
+      .dst_x0 = dst_x0,
+      .dst_y0 = dst_y0,
+      .src_tw_w = src_tw_w,
+      .src_tw_h = src_tw_h,
+      .dst_tw_w = dst_tw_w,
+      .dst_tw_h = dst_tw_h,
       .elem_bytes = isurf.bytes,
-      .flags = to_image ? (isurf.twiddled ? 2U : 0U)
-                        : (isurf.twiddled ? 1U : 0U),
+      .flags = (src_tw ? 1U : 0U) | (dst_tw ? 2U : 0U) |
+               (vec2x2 ? PVR_TWIDDLE_COPY_FLAG_VEC2X2 : 0U),
    };
 
    pvr_volcanic_dispatch_internal_compute(
@@ -4791,8 +4886,8 @@ bool pvr_volcanic_try_gpu_twiddle_b2i(
       device->volcanic.twiddle_copy_pl,
       &pc,
       sizeof(pc),
-      DIV_ROUND_UP(w, 8U),
-      DIV_ROUND_UP(h, 8U),
+      DIV_ROUND_UP(vec2x2 ? DIV_ROUND_UP(w, 2U) : w, 8U),
+      DIV_ROUND_UP(vec2x2 ? DIV_ROUND_UP(h, 2U) : h, 8U),
       isurf.layers);
    return true;
 }
@@ -4863,6 +4958,14 @@ bool pvr_volcanic_try_gpu_twiddle_i2i(
    if (!pvr_volcanic_ensure_gpu_comp_xfer(device))
       return false;
 
+   const bool vec2x2 = pvr_volcanic_twiddle_can_vec2x2(
+      s.base_va, d.base_va,
+      (uint32_t)s.row_pitch, (uint32_t)d.row_pitch,
+      (uint32_t)s.layer_pitch, (uint32_t)d.layer_pitch,
+      w, h, sx, sy, dx, dy,
+      s.tw_w, s.tw_h, d.tw_w, d.tw_h,
+      s.bytes, s.twiddled, d.twiddled);
+
    const struct {
       uint64_t src_va;
       uint64_t dst_va;
@@ -4902,7 +5005,8 @@ bool pvr_volcanic_try_gpu_twiddle_i2i(
       .dst_tw_w = d.tw_w,
       .dst_tw_h = d.tw_h,
       .elem_bytes = s.bytes,
-      .flags = (s.twiddled ? 1U : 0U) | (d.twiddled ? 2U : 0U),
+      .flags = (s.twiddled ? 1U : 0U) | (d.twiddled ? 2U : 0U) |
+               (vec2x2 ? PVR_TWIDDLE_COPY_FLAG_VEC2X2 : 0U),
    };
 
    pvr_volcanic_dispatch_internal_compute(
@@ -4911,8 +5015,8 @@ bool pvr_volcanic_try_gpu_twiddle_i2i(
       device->volcanic.twiddle_copy_pl,
       &pc,
       sizeof(pc),
-      DIV_ROUND_UP(w, 8U),
-      DIV_ROUND_UP(h, 8U),
+      DIV_ROUND_UP(vec2x2 ? DIV_ROUND_UP(w, 2U) : w, 8U),
+      DIV_ROUND_UP(vec2x2 ? DIV_ROUND_UP(h, 2U) : h, 8U),
       layers);
    return true;
 }
@@ -7105,6 +7209,11 @@ static bool pvr_volcanic_ensure_fbcdc_raw_copy(struct pvr_device *device,
       simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
       return false;
    }
+
+   struct pvr_volcanic_pipeline *pipe =
+      pvr_volcanic_pipeline_from_handle(*pipe_slot);
+   if (pipe)
+      pipe->compute.prof_hash = PVR_KICK_HASH_FBCDC_RAW_I2I;
 
    *pl_out = *pl_slot;
    *pipe_out = *pipe_slot;
