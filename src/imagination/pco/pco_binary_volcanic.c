@@ -7562,11 +7562,20 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       }
    }
 
-   /* Local loads use D0 and emit directly with fence_wait == 0; drain pending
-    * wait fences for LDMOV and legacy mode. Under scoreboard wait fences,
-    * STMOV delegates to vemit_mov() -> vemit_wf_issue() to carry fence_wait
-    * and ping-pong W0/W1.
+   /* Local loads use D0 (sf=1, fence_set=1) and must never self-wait on W0
+    * (fw=1 or fw=3). Under scoreboard wait fences with no pending async D0 op,
+    * fold a W1-only active wait fence (active_wf == 2U) directly into
+    * LDMOV's fence_wait=2 instead of emitting a redundant CTRL.NOP(fw=2).
+    * Under scoreboard wait fences, STMOV delegates to vemit_mov() ->
+    * vemit_wf_issue() to carry fence_wait and ping-pong W0/W1.
     */
+   uint8_t ld_fw = 0U;
+   if (load && vc->wf_batch_limit && vc->active_wf == 2U && !vc->uvsw_d0_pending) {
+      ld_fw = 2U;
+      vemit_clear_wait(vc, 2U);
+      vemit_clear_slot_ctrl_fence(vc, 2U);
+      vc->wf_tail.fence = 0;
+   }
    if ((load || !vc->wf_batch_limit) && vc->active_wf) {
       if (vc->wf_batch_limit) {
          if (!vemit_wf_nop(vc, vc->active_wf))
@@ -7582,6 +7591,7 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       .cc = cc,
       .sf = load ? 1U : 4U,
       .fence_set = 1U,
+      .fence_wait = ld_fw,
       .cs_mem_en = true,
       .dst = load ? reg : dummy,
       .src = load ? dummy : reg,
