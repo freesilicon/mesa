@@ -2928,6 +2928,9 @@ struct vemit_ctx {
    bool func_uses_setl;
    bool has_last_psb_wr;
    uint32_t last_psb_wr_dword;
+   bool mcu_drained;    /* MEMBARRIER3 drained earlier MCU writes; no stores since. */
+   bool mcu_d0_pending; /* MEMBARRIER3 D0 deferred into next CSF5 CTRL.WGBARRIER. */
+   bool mcu_idf_deferred; /* DMA.IDF(sh) skipped; next CSF5 WGBARRIER emits MEMBARRIER3. */
    uint8_t limm_min_words;
    bool limm_nop;
    bool failed;
@@ -9080,8 +9083,125 @@ static bool vemit_pco_iadd32(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
    return true;
 }
 
+/* Return true only for register-local ops that issue no memory accesses,
+ * atomics, barriers, mutexes, control-flow changes, or external side effects.
+ * Any op not listed here conservatively clears vc->mcu_drained.
+ */
+static bool vop_preserves_mcu_drained(const pco_instr *instr)
+{
+   switch (instr->op) {
+   case PCO_OP_KEEP_DMA_OFFSET:
+   case PCO_OP_WDF:
+   case PCO_OP_MOVI32:
+   case PCO_OP_MOV:
+   case PCO_OP_MBYP:
+   case PCO_OP_MOVS1:
+   case PCO_OP_MBYP2:
+   case PCO_OP_PACK_HALF:
+   case PCO_OP_PACK_HALF_MUL:
+   case PCO_OP_PCK:
+   case PCO_OP_UNPCK:
+   case PCO_OP_PCK_PROG:
+   case PCO_OP_FNEG:
+   case PCO_OP_FABS:
+   case PCO_OP_PACKED_FADD:
+   case PCO_OP_PACKED_FMUL:
+   case PCO_OP_PACKED_FMAD:
+   case PCO_OP_FADD_HALF:
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_FFLR:
+   case PCO_OP_FCEIL:
+   case PCO_OP_FRCP:
+   case PCO_OP_FRSQ:
+   case PCO_OP_FSQRT:
+   case PCO_OP_FLOG:
+   case PCO_OP_FLOGCN:
+   case PCO_OP_FEXP:
+   case PCO_OP_FSIN:
+   case PCO_OP_FCOS:
+   case PCO_OP_FRED:
+   case PCO_OP_FSINC:
+   case PCO_OP_PSEL_TRIG:
+   case PCO_OP_FSIGN:
+   case PCO_OP_ISIGN:
+   case PCO_OP_UADD_SAT:
+   case PCO_OP_WOP:
+   case PCO_OP_PSEL:
+   case PCO_OP_UADD_CARRY:
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+   case PCO_OP_IMADD32:
+   case PCO_OP_IMADD64:
+   case PCO_OP_ADD64_32:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+   case PCO_OP_BCMP:
+   case PCO_OP_SCMP:
+   case PCO_OP_TSTZ:
+   case PCO_OP_BCSEL:
+   case PCO_OP_CSEL:
+   case PCO_OP_COPYSIGN:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_SEXT_BYTE:
+   case PCO_OP_ALIGN_DOWN:
+   case PCO_OP_SHIFT:
+   case PCO_OP_UBFE:
+   case PCO_OP_IBFE:
+   case PCO_OP_BFI:
+   case PCO_OP_MERGE_HALVES:
+   case PCO_OP_UDOT8:
+      return true;
+   case PCO_OP_NOP:
+      return !(pco_instr_has_end(instr) && pco_instr_get_end(instr));
+   default:
+      return false;
+   }
+}
+
+static uint32_t vemit_cdm_csf(const struct vemit_ctx *vc)
+{
+   const struct pvr_device_info *dev_info = vc->shader->ctx->dev_info;
+   return dev_info ? PVR_GET_FEATURE_VALUE(dev_info,
+                                           cdm_control_stream_format,
+                                           5U)
+                   : 5U;
+}
+
+static bool vnext_is_csf5_wgbarrier(const struct vemit_ctx *vc,
+                                    pco_instr *instr)
+{
+   if (vc->shader->stage != MESA_SHADER_COMPUTE || vemit_cdm_csf(vc) < 5U)
+      return false;
+
+   pco_instr *next = pco_next_instr(instr);
+   if (next && next->parent_block == instr->parent_block &&
+       next->op == PCO_OP_NOP &&
+       !(pco_instr_has_end(next) && pco_instr_get_end(next)))
+      next = pco_next_instr(next);
+
+   return next && next->parent_block == instr->parent_block &&
+          next->op == PCO_OP_MUTEX &&
+          !(pco_instr_has_end(next) && pco_instr_get_end(next)) &&
+          pco_ref_get_imm(next->src[0]) == PCO_MUTEX_ID_BARRIER &&
+          pco_instr_get_mutex_op(next) == PCO_MUTEX_OP_RELEASE_WAKEUP;
+}
+
 static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
 {
+   const bool was_mcu_drained = vc->mcu_drained;
+   vc->mcu_drained = was_mcu_drained && vop_preserves_mcu_drained(instr);
+   if (vc->mcu_idf_deferred && instr->op != PCO_OP_NOP && instr->op != PCO_OP_MUTEX)
+      vc->mcu_idf_deferred = false;
+   if (vc->mcu_d0_pending && instr->op != PCO_OP_NOP &&
+       instr->op != PCO_OP_MUTEX) {
+      if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
+             .op = PCO_VOLCANIC_CTRL_NOP, .fence_wait = 1U,
+          }))
+         return false;
+      vc->mcu_d0_pending = false;
+   }
    vc->live_temps = instr->live_temps;
    vc->live_temps_mask[0] = instr->live_temps_mask[0];
    vc->live_temps_mask[1] = instr->live_temps_mask[1];
@@ -9152,11 +9272,17 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
    case PCO_OP_NOP: {
       if (has_end) {
          uint8_t end_fw = vemit_end_wait(vc, vc->wf_batch_limit);
+         if (vc->mcu_d0_pending) {
+            end_fw |= 1U;
+            vc->mcu_d0_pending = false;
+         }
          return vemit_ctrl(vc, (struct pco_volcanic_ctrl){
             .op = PCO_VOLCANIC_CTRL_END,
             .fence_wait = end_fw & 0x3U,
          });
       }
+      if (vc->mcu_d0_pending || vc->mcu_idf_deferred)
+         return true;
       /* An explicit IDF drain already orders the stores at this barrier. */
       const pco_instr *prev = pco_prev_instr(instr);
       const pco_instr *next = pco_next_instr(instr);
@@ -12323,10 +12449,24 @@ imadd64_unfolded:
          /* A barrier alongside flat-local shared memory can also order
           * external accesses, independent of a backing shared-memory BO.
           */
-         return vemit_membarrier(vc, pco_instr_get_tex_inval(instr)) &&
-                vemit_ctrl(vc, (struct pco_volcanic_ctrl){
-                   .op = PCO_VOLCANIC_CTRL_NOP, .fence_wait = 1U,
-                });
+         const bool tex_inval = pco_instr_get_tex_inval(instr);
+         if (!vemit_membarrier(vc, tex_inval))
+            return false;
+         if (!tex_inval && !vc->active_wf && vnext_is_csf5_wgbarrier(vc, instr)) {
+            vc->mcu_drained = true;
+            vc->mcu_d0_pending = true;
+            return true;
+         }
+         if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
+                .op = PCO_VOLCANIC_CTRL_NOP, .fence_wait = 1U,
+             }))
+            return false;
+         /* MEMBARRIER2 drops cached texels without guaranteeing earlier stores
+          * have landed, so only MEMBARRIER3 sets mcu_drained. MEMBARRIER2 does
+          * not issue stores, so it preserves an already-drained state.
+          */
+         vc->mcu_drained = tex_inval ? was_mcu_drained : true;
+         return true;
       }
       if (pco_instr_get_workgroup_local(instr) && !vc->single_slot_idf) {
          /* Single-slot barriers only need to drain an outstanding store
@@ -12339,6 +12479,18 @@ imadd64_unfolded:
              }))
             return false;
          break;
+      }
+      if (vc->shader->stage == MESA_SHADER_COMPUTE &&
+          vc->shader->data.cs.global_shmem &&
+          vnext_is_csf5_wgbarrier(vc, instr)) {
+         /* The immediately following CSF5 workgroup barrier emits
+          * DMA.MEMBARRIER3 (draining earlier MCU writes) and WGBARRIER(fw=1).
+          */
+         unsigned drc = pco_ref_get_drc(instr->src[0]);
+         vc->drc_wait_fence_mask &= (uint8_t)~(1U << (drc & 1U));
+         vc->mcu_drained = was_mcu_drained;
+         vc->mcu_idf_deferred = true;
+         return true;
       }
       struct pco_volcanic_reg addr, addr_off;
       if (!vmap_ref(vc, instr->src[1], &addr))
@@ -12390,16 +12542,13 @@ imadd64_unfolded:
        * Wait-Fence.
        */
       if (mid == PCO_MUTEX_ID_BARRIER && mop == PCO_MUTEX_OP_RELEASE_WAKEUP) {
-         const struct pvr_device_info *dev_info = vc->shader->ctx->dev_info;
-         const uint32_t cdm_csf =
-            dev_info ? PVR_GET_FEATURE_VALUE(dev_info,
-                                             cdm_control_stream_format,
-                                             5U)
-                     : 5U;
-         uint8_t wgb_fw = 0U;
+         const uint32_t cdm_csf = vemit_cdm_csf(vc);
+         uint8_t wgb_fw = vc->mcu_d0_pending ? 1U : 0U;
+         vc->mcu_d0_pending = false;
+         vc->mcu_idf_deferred = false;
          if (vc->shader->stage == MESA_SHADER_COMPUTE &&
              vc->shader->data.cs.global_shmem &&
-             cdm_csf >= 5U) {
+             cdm_csf >= 5U && !was_mcu_drained) {
             if (!vemit_membarrier(vc, false))
                return false;
             wgb_fw = 1U;
@@ -12428,6 +12577,13 @@ imadd64_unfolded:
                return false;
          }
          break;
+      }
+      if (vc->mcu_d0_pending) {
+         if (!vemit_ctrl(vc, (struct pco_volcanic_ctrl){
+                .op = PCO_VOLCANIC_CTRL_NOP, .fence_wait = 1U,
+             }))
+            return false;
+         vc->mcu_d0_pending = false;
       }
       struct pco_volcanic_ctrl mtx = {
          .op = PCO_VOLCANIC_CTRL_MUTEX,
@@ -13619,6 +13775,9 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       vc.func_has_isp_fb = false;
       vc.has_last_psb_wr = false;
       vc.last_psb_wr_dword = 0;
+      vc.mcu_drained = false;
+      vc.mcu_d0_pending = false;
+      vc.mcu_idf_deferred = false;
       vc.spill_base_folded = false;
       vc.spill_sh_base = 0U;
 
@@ -13704,6 +13863,9 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
 
       pco_foreach_block_in_func (block, func) {
          vc.ld_batch_count = 0;
+         vc.mcu_drained = false;
+         vc.mcu_d0_pending = false;
+         vc.mcu_idf_deferred = false;
          /* A branch can enter here. Keep any fallthrough wait on this
           * block's first consumer and start a new tail at the target.
           */
