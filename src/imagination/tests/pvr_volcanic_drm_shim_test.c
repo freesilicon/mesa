@@ -56594,6 +56594,116 @@ run_sh_cache_512_and_push_const_pool_child(void)
    assert(memcmp(fp->words + fp->const_pool_sh_start, pw->graphics.fs_const_pool,
                  pw->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
 
+   /* A2. Cycling push constants + pipeline switches with large const_pool
+    * (PCO_VOLCANIC_MAX_CONST_POOL = 256 dw, total_sh_dw >= 256 dw) under
+    * fast hash-only-push-words. */
+   VkShaderModule fs_big1 = VK_NULL_HANDLE, fs_big2 = VK_NULL_HANDLE;
+   sz = build_sh_cache_test_fs_spv(spv_buf, ARRAY_SIZE(spv_buf), 16U, 0U, 140U, 0x71e2d3c1U);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
+   }, NULL, &fs_big1) == VK_SUCCESS);
+   sz = build_sh_cache_test_fs_spv(spv_buf, ARRAY_SIZE(spv_buf), 16U, 0U, 140U, 0x71e2d3c2U);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
+   }, NULL, &fs_big2) == VK_SUCCESS);
+
+   const VkPushConstantRange pc64_push = { VK_SHADER_STAGE_FRAGMENT_BIT, 0U, 256U };
+   VkPipelineLayout pl_push64 = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1U, .pPushConstantRanges = &pc64_push,
+   }, NULL, &pl_push64) == VK_SUCCESS);
+
+   VkPipeline pipe_big1 = VK_NULL_HANDLE, pipe_big2 = VK_NULL_HANDLE;
+   VkShaderModule big_mods[2] = { fs_big1, fs_big2 };
+   VkPipeline *big_pipes[2] = { &pipe_big1, &pipe_big2 };
+   for (unsigned i = 0U; i < 2U; i++) {
+      VkPipelineShaderStageCreateInfo stages[2] = {
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_mod, .pName = "main" },
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+           .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = big_mods[i], .pName = "main" },
+      };
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
+         &(VkGraphicsPipelineCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+            .pNext = &rend_ci,
+            .stageCount = 2U, .pStages = stages,
+            .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+            .pViewportState = &vps, .pRasterizationState = &rs,
+            .pMultisampleState = &ms, .pColorBlendState = &cb_st,
+            .layout = pl_push64,
+         }, NULL, big_pipes[i]) == VK_SUCCESS);
+   }
+   const struct pvr_volcanic_pipeline *pbig[2] = {
+      pvr_volcanic_pipeline_from_handle(pipe_big1),
+      pvr_volcanic_pipeline_from_handle(pipe_big2),
+   };
+   const VkPipeline big_vk[2] = { pipe_big1, pipe_big2 };
+   assert(pbig[0]->graphics.fs_const_pool_count == PCO_VOLCANIC_MAX_CONST_POOL);
+   assert(pbig[1]->graphics.fs_const_pool_count == pbig[0]->graphics.fs_const_pool_count);
+   assert(pbig[0]->graphics.fs_usc_shareds >= 256U &&
+          pbig[0]->graphics.fs_usc_shareds <= PVR_VOLCANIC_MAX_STAGE_SHAREDS);
+   assert(pbig[1]->graphics.fs_usc_shareds == pbig[0]->graphics.fs_usc_shareds);
+   assert(pbig[1]->graphics.fs_const_pool_sh_start == pbig[0]->graphics.fs_const_pool_sh_start);
+   assert(memcmp(pbig[0]->graphics.fs_const_pool, pbig[1]->graphics.fs_const_pool,
+                 pbig[0]->graphics.fs_const_pool_count * sizeof(uint32_t)) != 0);
+
+   uint32_t pc_cyc[4][64];
+   for (unsigned k = 0U; k < 4U; k++) {
+      for (unsigned j = 0U; j < 64U; j++)
+         pc_cyc[k][j] = 0x50000000U + k * 0x01000000U + j;
+   }
+   uint32_t big_code[2][4] = { { 0 } }, big_data[2][4] = { { 0 } };
+   /* Populate sh_cache for both pipelines x 4 push constant variants. */
+   for (unsigned p = 0U; p < 2U; p++) {
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, big_vk[p]);
+      for (unsigned k = 0U; k < 4U; k++) {
+         p_vkCmdPushConstants(cb, pl_push64, VK_SHADER_STAGE_FRAGMENT_BIT,
+                              0U, sizeof(pc_cyc[k]), pc_cyc[k]);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pbig[p]);
+         assert(fp->push_dw == 64U && fp->total_dw == pbig[p]->graphics.fs_usc_shareds);
+         assert(memcmp(fp->words, pc_cyc[k], sizeof(pc_cyc[k])) == 0);
+         for (uint32_t j = fp->push_dw; j < fp->const_pool_sh_start; j++)
+            assert(fp->words[j] == 0U);
+         assert(memcmp(fp->words + fp->const_pool_sh_start,
+                       pbig[p]->graphics.fs_const_pool,
+                       pbig[p]->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
+         big_code[p][k] = fp->code_offset;
+         big_data[p][k] = fp->data_offset;
+      }
+      assert(sh_cache_count_entries(cmd, pbig[p]) == 4U);
+   }
+   /* Interleave pipeline switches with identical and cycling push constants:
+    * must hit sh_cache with zero new entries and zero const_pool aliasing. */
+   for (unsigned k = 0U; k < 4U; k++) {
+      p_vkCmdPushConstants(cb, pl_push64, VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0U, sizeof(pc_cyc[k]), pc_cyc[k]);
+      for (unsigned p = 0U; p < 2U; p++) {
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, big_vk[p]);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pbig[p]);
+         assert(fp->code_offset == big_code[p][k] &&
+                fp->data_offset == big_data[p][k]);
+         assert(memcmp(fp->words, pc_cyc[k], sizeof(pc_cyc[k])) == 0);
+         for (uint32_t j = fp->push_dw; j < fp->const_pool_sh_start; j++)
+            assert(fp->words[j] == 0U);
+         assert(memcmp(fp->words + fp->const_pool_sh_start,
+                       pbig[p]->graphics.fs_const_pool,
+                       pbig[p]->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
+      }
+   }
+   assert(sh_cache_count_entries(cmd, pbig[0]) == 4U);
+   assert(sh_cache_count_entries(cmd, pbig[1]) == 4U);
+   assert(cmd->caches->last_fs_desc_tmpl == NULL);
+
+   p_vkDestroyPipeline(device, pipe_big2, NULL);
+   p_vkDestroyPipeline(device, pipe_big1, NULL);
+   p_vkDestroyPipelineLayout(device, pl_push64, NULL);
+   p_vkDestroyShaderModule(device, fs_big2, NULL);
+   p_vkDestroyShaderModule(device, fs_big1, NULL);
+
    /* B. High-SH (449..480) pc_only hit (static UBO, dyn_patch_count == 0). */
    uint32_t big_pc1[64], big_pc2[64];
    for (unsigned i = 0U; i < 64U; i++) {
