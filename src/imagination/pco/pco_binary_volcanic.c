@@ -14956,19 +14956,38 @@ static pco_cf_node *vbrlt_cf_sibling_prev(pco_cf_node *n)
    return list_entry(n->link.prev, pco_cf_node, link);
 }
 
-static bool vbrlt_reg_dead_in_list(const struct list_head *nodes, pco_ref reg,
-                                   unsigned depth, bool *killed_out)
+static bool vbrlt_instr_kills_reg(const pco_instr *in, pco_ref reg)
+{
+   if (!vbrlt_instr_writes_reg(in, reg))
+      return false;
+   if (pco_instr_has_cnd(in) && pco_instr_get_cnd(in) != PCO_CND_ALWAYS)
+      return false;
+   if (pco_instr_has_exec_cnd(in)) {
+      enum pco_exec_cnd ec = pco_instr_get_exec_cnd(in);
+      if (ec != PCO_EXEC_CND_E1_ZX && ec != PCO_EXEC_CND_EX_ZX)
+         return false;
+   }
+   return true;
+}
+
+static bool vbrlt_reg_dead_in_list(const struct list_head *nodes,
+                                   const pco_cf_node *stop_at,
+                                   pco_ref reg,
+                                   unsigned depth,
+                                   bool *killed_out)
 {
    *killed_out = false;
    if (depth == 0U)
       return false;
    list_for_each_entry (pco_cf_node, cur, (struct list_head *)nodes, link) {
+      if (stop_at && cur == stop_at)
+         return true;
       if (cur->type == PCO_CF_NODE_TYPE_BLOCK) {
          pco_block *b = pco_cf_node_as_block(cur);
          pco_foreach_instr_in_block (in, b) {
             if (vbrlt_instr_reads_reg(in, reg))
                return false;
-            if (vbrlt_instr_writes_reg(in, reg)) {
+            if (vbrlt_instr_kills_reg(in, reg)) {
                *killed_out = true;
                return true;
             }
@@ -14979,20 +14998,24 @@ static bool vbrlt_reg_dead_in_list(const struct list_head *nodes, pco_ref reg,
          pco_if *pif = pco_cf_node_as_if(cur);
          bool k = false;
          if (!list_is_empty(&pif->prologue)) {
-            pco_block *pb = pco_cf_node_as_block(pco_cf_node_head(&pif->prologue));
-            pco_foreach_instr_in_block (in, pb) {
-               if (vbrlt_instr_reads_reg(in, reg))
+            list_for_each_entry (pco_cf_node, pn, &pif->prologue, link) {
+               if (pn->type != PCO_CF_NODE_TYPE_BLOCK)
                   return false;
-               if (vbrlt_instr_writes_reg(in, reg)) {
-                  *killed_out = true;
-                  return true;
+               pco_block *pb = pco_cf_node_as_block(pn);
+               pco_foreach_instr_in_block (in, pb) {
+                  if (vbrlt_instr_reads_reg(in, reg))
+                     return false;
+                  if (vbrlt_instr_kills_reg(in, reg)) {
+                     *killed_out = true;
+                     return true;
+                  }
                }
             }
          }
          if (!list_is_empty(&pif->then_body) && !list_is_empty(&pif->else_body)) {
             bool th_k = false, el_k = false;
-            if (!vbrlt_reg_dead_in_list(&pif->then_body, reg, depth - 1U, &th_k) ||
-                !vbrlt_reg_dead_in_list(&pif->else_body, reg, depth - 1U, &el_k))
+            if (!vbrlt_reg_dead_in_list(&pif->then_body, NULL, reg, depth - 1U, &th_k) ||
+                !vbrlt_reg_dead_in_list(&pif->else_body, NULL, reg, depth - 1U, &el_k))
                return false;
             if (th_k && el_k) {
                *killed_out = true;
@@ -15021,7 +15044,7 @@ static bool vbrlt_reg_dead_after_cf(const pco_cf_node *node, pco_ref reg,
          pco_foreach_instr_in_block (in, b) {
             if (vbrlt_instr_reads_reg(in, reg))
                return false;
-            if (vbrlt_instr_writes_reg(in, reg))
+            if (vbrlt_instr_kills_reg(in, reg))
                return true;
             if (in->op == PCO_OP_BR)
                return false;
@@ -15029,18 +15052,22 @@ static bool vbrlt_reg_dead_after_cf(const pco_cf_node *node, pco_ref reg,
       } else if (next->type == PCO_CF_NODE_TYPE_IF) {
          pco_if *pif = pco_cf_node_as_if(next);
          if (!list_is_empty(&pif->prologue)) {
-            pco_block *pb = pco_cf_node_as_block(pco_cf_node_head(&pif->prologue));
-            pco_foreach_instr_in_block (in, pb) {
-               if (vbrlt_instr_reads_reg(in, reg))
+            list_for_each_entry (pco_cf_node, pn, &pif->prologue, link) {
+               if (pn->type != PCO_CF_NODE_TYPE_BLOCK)
                   return false;
-               if (vbrlt_instr_writes_reg(in, reg))
-                  return true;
+               pco_block *pb = pco_cf_node_as_block(pn);
+               pco_foreach_instr_in_block (in, pb) {
+                  if (vbrlt_instr_reads_reg(in, reg))
+                     return false;
+                  if (vbrlt_instr_kills_reg(in, reg))
+                     return true;
+               }
             }
          }
          if (!list_is_empty(&pif->then_body) && !list_is_empty(&pif->else_body)) {
             bool th_k = false, el_k = false;
-            if (!vbrlt_reg_dead_in_list(&pif->then_body, reg, depth - 1U, &th_k) ||
-                !vbrlt_reg_dead_in_list(&pif->else_body, reg, depth - 1U, &el_k))
+            if (!vbrlt_reg_dead_in_list(&pif->then_body, NULL, reg, depth - 1U, &th_k) ||
+                !vbrlt_reg_dead_in_list(&pif->else_body, NULL, reg, depth - 1U, &el_k))
                return false;
             if (th_k && el_k)
                return true;
@@ -15051,7 +15078,49 @@ static bool vbrlt_reg_dead_after_cf(const pco_cf_node *node, pco_ref reg,
          return false;
       }
    }
-   return node->parent == NULL;
+   if (!node->parent)
+      return true;
+   if (node->parent->type == PCO_CF_NODE_TYPE_FUNC &&
+       pco_cf_node_as_func((pco_cf_node *)node->parent)->type ==
+          PCO_FUNC_TYPE_ENTRYPOINT)
+      return true;
+   if (node->parent->type == PCO_CF_NODE_TYPE_IF &&
+       (node->flag == PCO_CF_NODE_FLAG_IF_THEN ||
+        node->flag == PCO_CF_NODE_FLAG_IF_ELSE))
+      return vbrlt_reg_dead_after_cf(node->parent, reg, depth - 1U);
+   if (node->parent->type == PCO_CF_NODE_TYPE_LOOP &&
+       node->flag == PCO_CF_NODE_FLAG_BODY) {
+      const pco_loop *pl = pco_cf_node_as_loop((pco_cf_node *)node->parent);
+      bool bk = false, ek = false;
+      bool p_ok = true;
+      list_for_each_entry (pco_cf_node, pn, (struct list_head *)&pl->prologue, link) {
+         if (pn->type != PCO_CF_NODE_TYPE_BLOCK) {
+            p_ok = false;
+            break;
+         }
+         pco_foreach_instr_in_block (in, pco_cf_node_as_block(pn)) {
+            if (vbrlt_instr_reads_reg(in, reg)) {
+               p_ok = false;
+               break;
+            }
+         }
+         if (!p_ok)
+            break;
+      }
+      bool e_ok = vbrlt_reg_dead_in_list(&pl->epilogue, NULL, reg, depth - 1U, &ek);
+      bool b_ok = vbrlt_reg_dead_in_list(&pl->body, node, reg, depth - 1U, &bk);
+      bool i_ok = list_length(&pl->interlogue) == 1U &&
+                  pco_cf_node_head((struct list_head *)&pl->interlogue)->type == PCO_CF_NODE_TYPE_BLOCK;
+      if (i_ok) {
+         const pco_block *iblk =
+            pco_cf_node_as_block(pco_cf_node_head((struct list_head *)&pl->interlogue));
+         const pco_instr *ib = list_length(&iblk->instrs) == 1U ? pco_first_instr((pco_block *)iblk) : NULL;
+         i_ok = ib && ib->op == PCO_OP_BR && !vbrlt_instr_reads_reg(ib, reg);
+      }
+      if (p_ok && i_ok && e_ok && b_ok)
+         return vbrlt_reg_dead_after_cf(node->parent, reg, depth - 1U);
+   }
+   return false;
 }
 
 static bool vbrlt_count_inc_in_list(const struct list_head *nodes,
@@ -15296,9 +15365,24 @@ static bool vbrlt_try_begin_loop(struct vemit_ctx *vc, pco_block *prologue)
       return false;
    }
 
+   /* Promoting top-tested (body_head; if (i >= n) break; rest) to bottom-tested
+    * CTRL.BRLT skips body_head's final exhausted execution (and all executions
+    * when n <= 0). Require every body_head op to be pure and every destination
+    * to be a scalar temp proven dead on all loop exits.
+    */
    pco_foreach_instr_in_block (in, body_head) {
-      if (in->op == PCO_OP_BR)
+      if (!vbrlt_op_is_pure_uniform(in->op))
          return false;
+      for (unsigned d = 0; d < in->num_dests; ++d) {
+         pco_ref dr = in->dest[d];
+         if (pco_ref_is_null(dr))
+            continue;
+         if (!pco_ref_is_reg(dr) ||
+             pco_ref_get_reg_class(dr) != PCO_REG_CLASS_TEMP ||
+             pco_ref_get_chans(dr) != 1U ||
+             !vbrlt_reg_dead_after_cf(&loop->cf_node, dr, 4U))
+            return false;
+      }
    }
 
    pco_cf_node *prev_node = vbrlt_cf_sibling_prev(&loop->cf_node);
