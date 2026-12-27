@@ -3338,14 +3338,52 @@ static VkResult pvr_volcanic_process_queue_waits(
    if (result != VK_SUCCESS)
       return result;
 
-   pvr_volcanic_queue_join_lanes_reason(device, queue, PVR_VOLCANIC_LANE_ALL,
-                                        PVR_DA_BLK_QUEUE_WAIT,
-                                        0ULL, 0ULL, 0ULL, 0ULL);
+   bool all_frag_only = true;
+   for (uint32_t i = 0U; i < wait_count; i++) {
+      if (!pvr_volcanic_stages_are_frag_only(waits[i].stage_mask)) {
+         all_frag_only = false;
+         break;
+      }
+   }
+
+   const bool had_wait_sync = queue->volcanic_wait_sync != NULL;
+   const bool prev_geom_overlap =
+      queue->volcanic_wait_sync_is_frag_only ||
+      queue->volcanic_geom_overlap_allowed;
+   const bool open_lanes =
+      queue->volcanic_gfx_sync != NULL || queue->volcanic_compute_sync != NULL;
+   const bool preserve_geom_overlap =
+      all_frag_only && !open_lanes && (!had_wait_sync || prev_geom_overlap);
+
+   if (!preserve_geom_overlap) {
+      pvr_volcanic_queue_join_lanes_reason(device, queue, PVR_VOLCANIC_LANE_ALL,
+                                           PVR_DA_BLK_QUEUE_WAIT,
+                                           0ULL, 0ULL, 0ULL, 0ULL);
+      pvr_volcanic_clear_geom_wait_sync(device, queue);
+   } else {
+      /* External frag-only semaphores cannot be elided from fragment.wait,
+       * and execution dependency chaining in a later command buffer can make
+       * external writes visible to vertex stages after a FRAG->VS barrier, so
+       * pending_frag_writes must still be marked unknown. Join only
+       * LANE_COMPUTE to clear pre_gfx_compute_sync so future async compute
+       * waits on the merged external wait, without spuriously joining
+       * LANE_GFX or clearing volcanic_geom_wait_sync.
+       */
+      pvr_volcanic_queue_join_lanes_reason(device, queue,
+                                           PVR_VOLCANIC_LANE_COMPUTE,
+                                           PVR_DA_BLK_QUEUE_WAIT,
+                                           0ULL, 0ULL, 0ULL, 0ULL);
+   }
    pvr_volcanic_render_ctx_mark_frag_writes_unknown(queue);
 
    STACK_ARRAY(struct vk_sync_wait, combined_waits, wait_count + 1U);
-   if (!combined_waits)
+   if (!combined_waits) {
+      pvr_volcanic_queue_join_lanes_reason(device, queue, PVR_VOLCANIC_LANE_ALL,
+                                           PVR_DA_BLK_QUEUE_WAIT,
+                                           0ULL, 0ULL, 0ULL, 0ULL);
+      pvr_volcanic_clear_geom_wait_sync(device, queue);
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
 
    uint32_t count = 0U;
    if (queue->volcanic_wait_sync) {
@@ -3356,10 +3394,7 @@ static VkResult pvr_volcanic_process_queue_waits(
       };
    }
 
-   bool all_frag_only = true;
    for (uint32_t i = 0U; i < wait_count; i++) {
-      if (!pvr_volcanic_stages_are_frag_only(waits[i].stage_mask))
-         all_frag_only = false;
       combined_waits[count++] = (struct vk_sync_wait){
          .sync = waits[i].sync,
          .stage_mask = ~(VkPipelineStageFlags2)0,
@@ -3370,6 +3405,10 @@ static VkResult pvr_volcanic_process_queue_waits(
    result = pvr_volcanic_queue_alloc_sync(device, queue, &merged_wait);
    if (result != VK_SUCCESS) {
       STACK_ARRAY_FINISH(combined_waits);
+      pvr_volcanic_queue_join_lanes_reason(device, queue, PVR_VOLCANIC_LANE_ALL,
+                                           PVR_DA_BLK_QUEUE_WAIT,
+                                           0ULL, 0ULL, 0ULL, 0ULL);
+      pvr_volcanic_clear_geom_wait_sync(device, queue);
       return result;
    }
 
@@ -3386,14 +3425,14 @@ static VkResult pvr_volcanic_process_queue_waits(
    STACK_ARRAY_FINISH(combined_waits);
    if (result != VK_SUCCESS) {
       pvr_volcanic_queue_release_sync(device, queue, merged_wait);
+      pvr_volcanic_queue_join_lanes_reason(device, queue, PVR_VOLCANIC_LANE_ALL,
+                                           PVR_DA_BLK_QUEUE_WAIT,
+                                           0ULL, 0ULL, 0ULL, 0ULL);
+      pvr_volcanic_clear_geom_wait_sync(device, queue);
       return result;
    }
 
-   const bool had_wait_sync = queue->volcanic_wait_sync != NULL;
-   const bool prev_geom_overlap =
-      queue->volcanic_wait_sync_is_frag_only ||
-      queue->volcanic_geom_overlap_allowed;
-   if (!all_frag_only) {
+   if (!preserve_geom_overlap) {
       pvr_volcanic_clear_geom_wait_sync(device, queue);
    } else {
       /* External frag-only semaphores cannot be elided from fragment.wait,
@@ -3401,7 +3440,7 @@ static VkResult pvr_volcanic_process_queue_waits(
        * when the queue had no prior work).
        */
       queue->volcanic_wait_sync_is_frag_only = false;
-      queue->volcanic_geom_overlap_allowed = !had_wait_sync || prev_geom_overlap;
+      queue->volcanic_geom_overlap_allowed = true;
    }
    const uint64_t cur_seq =
       __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_RELAXED);
