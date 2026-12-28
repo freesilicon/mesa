@@ -3608,6 +3608,26 @@ static void share_sample_results(pco_func *func,
    }
 }
 
+/* Don't coalesce a scalar source into a wide vector when the source is also
+ * used in another block more than 16 instructions past the vector's last use;
+ * otherwise the unused vector channels stay live for the whole extended span
+ * solely to save one copy.
+ */
+static bool vec_src_extends_vector_lifetime(const struct ssa_info *infos,
+                                            pco_ref dest,
+                                            pco_ref src)
+{
+   if (!infos || pco_ref_get_chans(src) != 1U || pco_ref_get_chans(dest) < 4U)
+      return false;
+
+   const struct ssa_info *si = &infos[src.val];
+   const struct ssa_info *di = &infos[dest.val];
+   if (!si->other_block || !si->last_user || !di->last_user)
+      return false;
+
+   return si->last_user->index > di->last_user->index + 16U;
+}
+
 /**
  * \brief Drops shared registers that would increase the number of temps.
  *
@@ -3723,12 +3743,19 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    BITSET_WORD *comps =
       rzalloc_array_size(ra_regs, sizeof(*comps), BITSET_WORDS(num_ssas));
 
+   const pco_shader *shader = func->parent_shader;
+   const bool volcanic =
+      shader->ctx->dev_info &&
+      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+
    /* Overrides for vector coalescing. */
    struct hash_table_u64 *overrides = _mesa_hash_table_u64_create(ra_regs);
    BITSET_WORD *shared_vecs =
       rzalloc_array_size(ra_regs, sizeof(*shared_vecs), BITSET_WORDS(num_ssas));
+   const struct ssa_info *infos = NULL;
+   if (!ctx->no_overrides && (volcanic || ctx->sharing >= PCO_RA_SHARING_TRIM))
+      infos = gather_ssa_info(func, ra_regs);
    if (!ctx->no_overrides && ctx->sharing >= PCO_RA_SHARING_TRIM) {
-      const struct ssa_info *infos = gather_ssa_info(func, ra_regs);
       share_vecs(func, ctx, infos, overrides, shared_vecs);
       share_sample_results(func, ctx, infos, overrides, shared_vecs);
    }
@@ -3773,6 +3800,11 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
              * can be used in this way? */
 
             if (pco_ref_is_ssa(*psrc)) {
+               if (volcanic && vec_src_extends_vector_lifetime(infos, dest, *psrc)) {
+                  offset += pco_ref_get_chans(*psrc);
+                  continue;
+               }
+
                /* Make sure this hasn't already been overridden somewhere else! */
 #if 1
                if (_mesa_hash_table_u64_search(overrides, psrc->val)) {
@@ -3891,10 +3923,6 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       .reg_count = ctx->allocable_temps + ctx->allocable_vtxins,
       .temp_offset = ctx->temp_alloc_offset,
    };
-   const pco_shader *shader = func->parent_shader;
-   const bool volcanic =
-      shader->ctx->dev_info &&
-      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
    if (volcanic && shader->stage == MESA_SHADER_COMPUTE &&
        shader->data.cs.global_shmem) {
       /* A TEMP DMA base is quad-aligned. Prefer the nearest available quad
