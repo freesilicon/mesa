@@ -21444,6 +21444,7 @@ static void test_volcanic_hoist_narrow_extracts(pco_ctx *ctx);
 static void test_volcanic_schedule_pressure_monotone(pco_ctx *ctx);
 static void test_volcanic_fold_trivial_and_deriv_neg(pco_ctx *ctx);
 static void test_volcanic_remat_sh_const_and_fneg_csel(pco_ctx *ctx);
+static void test_volcanic_remat_fs_inputs_tight_band(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
 static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
@@ -21648,6 +21649,7 @@ int main(void)
    test_volcanic_schedule_pressure_monotone(volcanic_ctx);
    test_volcanic_fold_trivial_and_deriv_neg(volcanic_ctx);
    test_volcanic_remat_sh_const_and_fneg_csel(volcanic_ctx);
+   test_volcanic_remat_fs_inputs_tight_band(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_ld_block_slot_const(volcanic_ctx);
    test_volcanic_ld_block_dyn_burst(volcanic_ctx);
@@ -34521,4 +34523,112 @@ test_volcanic_remat_sh_const_and_fneg_csel(pco_ctx *volcanic_ctx)
    ralloc_free(shader->nir);
 
    printf("PASS: volcanic_remat_sh_const_and_fneg_csel (sh_const_remat, fneg_csel_flip)\n");
+}
+
+static unsigned
+count_nir_intr_in_block(nir_block *block, nir_intrinsic_op op)
+{
+   unsigned n = 0U;
+   nir_foreach_instr (instr, block) {
+      if (instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic == op)
+         n++;
+   }
+   return n;
+}
+
+static nir_shader *
+build_tight_band_fs(const char *name, bool add_tex_in_use)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "%s", name);
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32,
+                                              .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *target = nir_load_interpolated_input(
+      &b, 4, 32, bary, nir_imm_int(&b, 0),
+      .base = 1, .dest_type = nir_type_float32,
+      .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+   nir_def *cond = nir_load_input(&b, 1, 1, nir_imm_int(&b, 0),
+                                  .base = 0, .dest_type = nir_type_bool1);
+
+   /* Keep 60 scalar values live across the intervening if-block so the
+    * if-block is strictly the peak block (60 + vec4 target + 4 temps = 68,
+    * bucket ceiling 64, avail = 4 >= 68 - 64).
+    */
+   nir_def *live[60];
+   for (unsigned i = 0; i < ARRAY_SIZE(live); i++) {
+      live[i] = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                               .base = i + 2U, .dest_type = nir_type_float32);
+   }
+
+   nir_push_if(&b, cond);
+   nir_def *t0 = nir_fadd(&b, live[0], live[1]);
+   nir_def *t1 = nir_fadd(&b, live[2], live[3]);
+   nir_def *t2 = nir_fadd(&b, live[4], live[5]);
+   nir_def *t3 = nir_fadd(&b, live[6], live[7]);
+   nir_def *dummy = nir_fadd(&b, nir_fadd(&b, t0, t1), nir_fadd(&b, t2, t3));
+   nir_store_output(&b, dummy, nir_imm_int(&b, 0),
+                    .base = 0, .write_mask = 0x1, .src_type = nir_type_float32);
+   nir_pop_if(&b, NULL);
+
+   nir_def *acc = nir_channel(&b, target, 0);
+   if (add_tex_in_use) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->op = nir_texop_tex;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_trim_vector(&b, target, 2));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      acc = nir_channel(&b, &tex->def, 0);
+   } else {
+      acc = nir_fadd(&b, acc, nir_channel(&b, target, 1));
+      acc = nir_fadd(&b, acc, nir_channel(&b, target, 2));
+      acc = nir_fadd(&b, acc, nir_channel(&b, target, 3));
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(live); i++)
+      acc = nir_fadd(&b, acc, live[i]);
+   nir_store_output(&b, acc, nir_imm_int(&b, 0),
+                    .base = 1, .write_mask = 0x1, .src_type = nir_type_float32);
+   return b.shader;
+}
+
+static void
+test_volcanic_remat_fs_inputs_tight_band(pco_ctx *volcanic_ctx)
+{
+   (void)volcanic_ctx;
+
+   /* 1. Compact CFG with 64 < peak <= 72 crosses the 64-temp cliff when a
+    * non-tex interpolated varying has <= 2 external consumer blocks.
+    */
+   nir_shader *s_win = build_tight_band_fs("tight_band_win", false);
+   nir_function_impl *impl = nir_shader_get_entrypoint(s_win);
+   nir_block *start_blk = nir_start_block(impl);
+   nir_block *end_blk = nir_impl_last_block(impl);
+   test_check(count_nir_intr_in_block(start_blk,
+                                      nir_intrinsic_load_interpolated_input) == 1U,
+              "tight band win starts with interpolated input in entry");
+   test_check(pco_nir_remat_sh_const_alu(s_win),
+              "tight band win triggers fs input remat across 64T cliff");
+   nir_opt_dce(s_win);
+   test_check(count_nir_intr_in_block(start_blk,
+                                      nir_intrinsic_load_interpolated_input) == 0U,
+              "tight band win removes entry interpolated input after dce");
+   test_check(count_nir_intr_in_block(end_blk,
+                                      nir_intrinsic_load_interpolated_input) == 1U,
+              "tight band win clones interpolated input into consumer block");
+   ralloc_free(s_win);
+
+   /* 2. Consumer block containing a texture op must be skipped in the tight
+    * 60 < peak <= 72 band so fitrp does not stall drc0 behind tex/smp.
+    */
+   nir_shader *s_tex = build_tight_band_fs("tight_band_tex_skip", true);
+   test_check(!pco_nir_remat_sh_const_alu(s_tex),
+              "tight band skips consumer block containing tex");
+   ralloc_free(s_tex);
+
+   printf("PASS: volcanic_remat_fs_inputs_tight_band (cliff_remat, tex_skip)\n");
 }
