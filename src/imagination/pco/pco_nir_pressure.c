@@ -2466,3 +2466,272 @@ pco_nir_remat_live_through(nir_shader *nir, unsigned threshold)
    }
    return progress;
 }
+
+static unsigned
+nir_def_reg_width(nir_def *def)
+{
+   if (!def)
+      return 0U;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef)
+      return 0U;
+   if (def->bit_size == 1U)
+      return 1U;
+   return def->num_components * (def->bit_size > 32U ? 2U : 1U);
+}
+
+static bool
+is_narrowing_extract_of(const nir_instr *user, const nir_def *vec,
+                        nir_alu_instr **out_alu)
+{
+   if (user->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *alu = nir_instr_as_alu(user);
+   if (alu->op != nir_op_mov || alu->src[0].src.ssa != vec)
+      return false;
+   if (alu->def.bit_size != vec->bit_size || alu->def.bit_size == 1U)
+      return false;
+   if (alu->def.num_components >= vec->num_components)
+      return false;
+   for (unsigned c = 0; c < alu->def.num_components; c++) {
+      if (alu->src[0].swizzle[c] >= vec->num_components)
+         return false;
+   }
+   if (out_alu)
+      *out_alu = (nir_alu_instr *)alu;
+   return true;
+}
+
+static bool
+extract_movs_match(const nir_alu_instr *a, const nir_alu_instr *b)
+{
+   if (a->def.num_components != b->def.num_components ||
+       a->def.bit_size != b->def.bit_size)
+      return false;
+   for (unsigned c = 0; c < a->def.num_components; c++) {
+      if (a->src[0].swizzle[c] != b->src[0].swizzle[c])
+         return false;
+   }
+   return true;
+}
+
+/* When a wide vector defined in B_def is only consumed outside B_def via
+ * scalar ALU channel reads (or narrowing mov extracts) whose union of
+ * referenced channels is strictly narrower than the vector width, materialize
+ * one scalar extract per referenced channel right after the definition (or
+ * hoist/deduplicate existing narrowing movs) so only the narrow channels
+ * remain live across blocks and loops.
+ */
+static bool
+hoist_narrow_extracts_impl(nir_shader *nir, nir_function_impl *impl)
+{
+   bool progress = false;
+   nir_builder b = nir_builder_create(impl);
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         nir_def *v = nir_instr_def(instr);
+         if (!v || v->bit_size == 1U || v->num_components < 2U ||
+             v->num_components > 32U)
+            continue;
+         if (instr->type == nir_instr_type_load_const ||
+             instr->type == nir_instr_type_undef)
+            continue;
+         const unsigned vw = nir_def_reg_width(v);
+         if (vw < 2U)
+            continue;
+
+         nir_alu_instr *ext_movs[32];
+         unsigned num_ext_movs = 0U;
+         bool all_ext_narrow = true;
+         bool has_ext_use = false;
+         uint32_t lane_mask = 0U;
+         const unsigned elem_w = v->bit_size > 32U ? 2U : 1U;
+
+         nir_foreach_use_including_if (use, v) {
+            if (nir_src_is_if(use)) {
+               all_ext_narrow = false;
+               break;
+            }
+            nir_instr *user = nir_src_use_instr(use);
+            if (user->block == block)
+               continue;
+
+            has_ext_use = true;
+            if (!nir_block_dominates(block, user->block) ||
+                user->type != nir_instr_type_alu) {
+               all_ext_narrow = false;
+               break;
+            }
+
+            nir_alu_instr *alu = nir_instr_as_alu(user);
+            nir_alu_instr *mov = NULL;
+            if (is_narrowing_extract_of(user, v, &mov)) {
+               if (num_ext_movs >= ARRAY_SIZE(ext_movs)) {
+                  all_ext_narrow = false;
+                  break;
+               }
+               ext_movs[num_ext_movs++] = mov;
+               for (unsigned c = 0; c < mov->def.num_components; c++)
+                  lane_mask |= 1U << mov->src[0].swizzle[c];
+               continue;
+            }
+
+            /* Direct folded ALU swizzle: only rewrite single-component reads
+             * so we don't emit extra vecN reassemblies across blocks.
+             */
+            bool ok = true;
+            for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; s++) {
+               if (alu->src[s].src.ssa != v)
+                  continue;
+               unsigned ncomp = nir_ssa_alu_instr_src_components(alu, s);
+               if (ncomp != 1U || alu->src[s].swizzle[0] >= v->num_components) {
+                  ok = false;
+                  break;
+               }
+               lane_mask |= 1U << alu->src[s].swizzle[0];
+            }
+            if (!ok) {
+               all_ext_narrow = false;
+               break;
+            }
+         }
+
+         if (!all_ext_narrow || !has_ext_use)
+            continue;
+
+         const unsigned unique_w = util_bitcount(lane_mask) * elem_w;
+         if (unique_w == 0U || unique_w >= vw)
+            continue;
+
+         /* Check whether hoisting existing narrowing movs alone would still
+          * stay strictly narrower than v.
+          */
+         nir_cursor ins = (instr->type == nir_instr_type_phi)
+                             ? nir_after_phis(block)
+                             : nir_after_instr(instr);
+
+         /* Materialize one scalar extract per referenced channel right after
+          * v, reusing any existing single-component mov extract when present.
+          */
+         nir_def *chan_defs[32] = { 0 };
+         nir_alu_instr *hoisted[32];
+         unsigned num_hoisted = 0U;
+         unsigned hoisted_w = 0U;
+         bool can_hoist = true;
+
+         for (unsigned i = 0; i < num_ext_movs; i++) {
+            nir_alu_instr *m = ext_movs[i];
+            if (m->def.num_components == 1U) {
+               unsigned ch = m->src[0].swizzle[0];
+               if (!chan_defs[ch]) {
+                  chan_defs[ch] = &m->def;
+                  hoisted_w += elem_w;
+               }
+               continue;
+            }
+            bool dup = false;
+            for (unsigned j = 0; j < num_hoisted; j++) {
+               if (extract_movs_match(hoisted[j], m)) {
+                  dup = true;
+                  break;
+               }
+            }
+            if (!dup) {
+               hoisted_w += nir_def_reg_width(&m->def);
+               hoisted[num_hoisted++] = m;
+            }
+         }
+
+         for (unsigned ch = 0; ch < v->num_components; ch++) {
+            if ((lane_mask & (1U << ch)) && !chan_defs[ch])
+               hoisted_w += elem_w;
+         }
+         if (hoisted_w >= vw)
+            can_hoist = false;
+         if (!can_hoist)
+            continue;
+
+         /* First hoist/deduplicate existing narrowing movs. */
+         num_hoisted = 0U;
+         for (unsigned i = 0; i < num_ext_movs; i++) {
+            nir_alu_instr *m = ext_movs[i];
+            if (m->def.num_components == 1U) {
+               unsigned ch = m->src[0].swizzle[0];
+               if (chan_defs[ch] == &m->def) {
+                  nir_instr_move(ins, &m->instr);
+                  ins = nir_after_instr(&m->instr);
+               } else {
+                  nir_def_rewrite_uses(&m->def, chan_defs[ch]);
+                  nir_instr_remove(&m->instr);
+               }
+               progress = true;
+               continue;
+            }
+            nir_alu_instr *dup = NULL;
+            for (unsigned j = 0; j < num_hoisted; j++) {
+               if (extract_movs_match(hoisted[j], m)) {
+                  dup = hoisted[j];
+                  break;
+               }
+            }
+            if (dup) {
+               nir_def_rewrite_uses(&m->def, &dup->def);
+               nir_instr_remove(&m->instr);
+            } else {
+               nir_instr_move(ins, &m->instr);
+               ins = nir_after_instr(&m->instr);
+               hoisted[num_hoisted++] = m;
+            }
+            progress = true;
+         }
+
+         /* Materialize scalar channel extracts for remaining folded uses. */
+         b.cursor = ins;
+         for (unsigned ch = 0; ch < v->num_components; ch++) {
+            if ((lane_mask & (1U << ch)) && !chan_defs[ch]) {
+               chan_defs[ch] = nir_channel(&b, v, ch);
+               progress = true;
+            }
+         }
+
+         /* Rewrite external folded single-component ALU uses. */
+         nir_foreach_use_safe (use, v) {
+            nir_instr *user = nir_src_use_instr(use);
+            if (user->block == block || user->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(user);
+            for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; s++) {
+               if (&alu->src[s].src != use)
+                  continue;
+               if (nir_ssa_alu_instr_src_components(alu, s) == 1U) {
+                  unsigned ch = alu->src[s].swizzle[0];
+                  nir_def *rep = chan_defs[ch];
+                  if (rep) {
+                     nir_src_rewrite(&alu->src[s].src, rep);
+                     alu->src[s].swizzle[0] = 0U;
+                     progress = true;
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   return progress;
+}
+
+bool
+pco_nir_hoist_narrow_extracts(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_dominance |
+                                 nir_metadata_block_index);
+      progress |= nir_progress(hoist_narrow_extracts_impl(nir, impl), impl,
+                               nir_metadata_control_flow);
+   }
+   return progress;
+}
+

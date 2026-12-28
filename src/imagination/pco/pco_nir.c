@@ -8524,6 +8524,9 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, sink_sample_coords,
                nir_metadata_control_flow, NULL);
 
+   if (volcanic && !internal)
+      NIR_PASS(_, nir, pco_nir_hoist_narrow_extracts);
+
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_move_vec_src_uses_to_dest, true);
