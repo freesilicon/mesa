@@ -253,7 +253,9 @@ static inline bool tex_src_is_float(nir_tex_instr *tex,
    return nir_tex_instr_src_type(tex, src_idx) == nir_type_float;
 }
 
-nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
+static nir_intrinsic_instr *
+emit_nir_smp_impl(nir_builder *b, pco_smp_params *params,
+                  bool volcanic_scalar_lod0)
 {
    nir_def *comps[NIR_MAX_VEC_COMPONENTS];
    unsigned count = 0;
@@ -301,9 +303,24 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
       smp_flags.lod_mode = PCO_LOD_MODE_BIAS;
    } else if (params->lod_replace) {
       lod_present = true;
-      comps[count++] = params->lod_replace;
-
-      smp_flags.pplod = true;
+      /* On Volcanic, pass constant +0.0f replace LOD out-of-band via SMP
+       * src[4] so the coord vector drops a register and avoids per-tap zero
+       * moves. Keep raw/coeffs/write/TAO paths per-pixel.
+       */
+      if (volcanic_scalar_lod0 &&
+          !params->addr_lo &&
+          !params->sample_coeffs &&
+          !params->sample_raw &&
+          !params->write_data &&
+          params->lod_replace->num_components == 1 &&
+          params->lod_replace->bit_size == 32 &&
+          nir_src_is_const(nir_src_for_ssa(params->lod_replace)) &&
+          nir_src_as_uint(nir_src_for_ssa(params->lod_replace)) == 0U) {
+         smp_flags.pplod = false;
+      } else {
+         comps[count++] = params->lod_replace;
+         smp_flags.pplod = true;
+      }
       smp_flags.lod_mode = PCO_LOD_MODE_REPLACE;
    } else if (params->lod_ddx) {
       lod_present = true;
@@ -448,6 +465,11 @@ nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
                               .range = count);
 
    return nir_def_as_intrinsic(def);
+}
+
+nir_intrinsic_instr *pco_emit_nir_smp(nir_builder *b, pco_smp_params *params)
+{
+   return emit_nir_smp_impl(b, params, false);
 }
 
 static nir_def *
@@ -961,7 +983,8 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       params.sample_components =
          tex->is_sparse ? tex->def.num_components
                         : volcanic_live_sample_components(&tex->def, dev_info);
-      smp = pco_emit_nir_smp(b, &params);
+      smp = emit_nir_smp_impl(b, &params,
+                              dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC);
       result = &smp->def;
       break;
 

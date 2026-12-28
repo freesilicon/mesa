@@ -23317,6 +23317,101 @@ int main(void)
          ralloc_free(pb.shader);
       }
 
+      /* 3b. Scalar imm lod=0.0f SMP uses a single const_pool SH entry,
+       *     reuses it across samples without CTRL.LIMM, and caps fast draws
+       *     at SH 416 (falling back to SLOT).
+       */
+      {
+         const unsigned smp_cases[] = { 16U, 416U };
+         for (unsigned ci = 0U; ci < ARRAY_SIZE(smp_cases); ++ci) {
+            nir_builder sb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                            pco_ctx_nir_options(volcanic_ctx),
+                                                            "volcanic_fs_scalar_lod0_pool");
+            sb.shader->info.internal = false;
+            pco_shader *ssh = pco_shader_create(volcanic_ctx, sb.shader, mem_ctx);
+            util_dynarray_init(&ssh->binary, ssh);
+            ssh->data.common.temps = 16U;
+            ssh->data.common.shareds = smp_cases[ci];
+            pco_func *sf = pco_func_create(ssh, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+            pco_block *sblk = pco_block_create(sf);
+            sblk->cf_node.parent = &sf->cf_node;
+            list_addtail(&sblk->cf_node.link, &sf->body);
+            pco_builder sbb = pco_builder_create(sf, pco_cursor_after_block(sblk));
+            for (unsigned t = 0U; t < 2U; ++t) {
+               pco_instr *smp = pco_instr_create(sf, true, 6U);
+               smp->op = PCO_OP_SMP;
+               smp->dest[0] = pco_ref_hwreg_vec(8U + t * 4U, PCO_REG_CLASS_TEMP, 1U);
+               smp->src[0] = pco_ref_drc(PCO_DRC_0);
+               smp->src[1] = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4U);
+               smp->src[2] = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 4U);
+               smp->src[3] = pco_ref_hwreg_vec(8U, PCO_REG_CLASS_SHARED, 4U);
+               smp->src[4] = pco_ref_imm32(0U);
+               smp->src[5] = pco_ref_imm8(1U);
+               pco_instr_set_dim(smp, PCO_DIM_2D);
+               pco_instr_set_fcnorm(smp, true);
+               pco_instr_set_lod_mode(smp, PCO_LOD_MODE_REPLACE);
+               pco_instr_set_pplod(smp, false);
+               pco_instr_set_array(smp, true);
+               pco_instr_set_dref(smp, true);
+               pco_builder_insert_instr(&sbb, smp);
+            }
+            pco_nop(&sbb, .end = true);
+
+            test_check(pco_encode_volcanic_shader(volcanic_ctx, ssh),
+                       "volcanic_fs_scalar_lod0_pool encode OK");
+            const uint32_t *sw = ssh->binary.data;
+            const unsigned sdw = ssh->binary.size / sizeof(uint32_t);
+            validate_volcanic_binary_stream(sw, sdw, NULL, NULL, NULL, NULL, NULL);
+
+            unsigned n_smp = 0U, n_limm = 0U;
+            for (unsigned off = 0U; off < sdw; ) {
+               enum pco_volcanic_family fam = pco_volcanic_classify_w0(sw[off]);
+               unsigned len = 0U;
+               if (fam == PCO_VOLCANIC_FAM_SMP) {
+                  struct pco_volcanic_smp dec;
+                  test_check(pco_volcanic_decode_smp(sw + off, sdw - off, &dec, &len),
+                             "volcanic_fs_scalar_lod0_pool decode SMP");
+                  test_check(!dec.pplod && dec.lodm == 1U && dec.array && dec.dref,
+                             "volcanic_fs_scalar_lod0_pool SMP flags");
+                  if (smp_cases[ci] == 16U) {
+                     test_check(dec.lod.bank == PCO_VOLCANIC_BANK_SH &&
+                                dec.lod.index == 16U,
+                                "volcanic_fs_scalar_lod0_pool uses shared SH(0.0f)");
+                  } else {
+                     test_check(dec.lod.bank == PCO_VOLCANIC_BANK_SLOT,
+                                "volcanic_fs_scalar_lod0_pool falls back to SLOT at SH=416");
+                  }
+                  n_smp++;
+               } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
+                  struct pco_volcanic_ctrl dec;
+                  test_check(pco_volcanic_decode_ctrl(sw + off, sdw - off, &dec, &len),
+                             "volcanic_fs_scalar_lod0_pool decode CTRL");
+                  if (dec.op == PCO_VOLCANIC_CTRL_LIMM)
+                     n_limm++;
+               } else {
+                  uint32_t tmp[4];
+                  test_check(pco_volcanic_unpack_words(sw + off, sdw - off, &fam, tmp, &len),
+                             "volcanic_fs_scalar_lod0_pool unpack");
+               }
+               off += len;
+            }
+            test_check(n_smp == 2U, "volcanic_fs_scalar_lod0_pool saw 2 SMPs");
+            if (smp_cases[ci] == 16U) {
+               test_check(ssh->data.common.const_pool_count == 1U &&
+                          ssh->data.common.const_pool[0] == 0U &&
+                          ssh->data.common.shareds == 17U &&
+                          n_limm == 0U,
+                          "volcanic_fs_scalar_lod0_pool allocates 1 SH(0.0f) and 0 LIMM");
+            } else {
+               test_check(ssh->data.common.const_pool_count == 0U &&
+                          ssh->data.common.shareds == 416U &&
+                          n_limm == 1U,
+                          "volcanic_fs_scalar_lod0_pool caps at SH=416 with 1 cached SLOT LIMM");
+            }
+            ralloc_free(sb.shader);
+         }
+      }
+
       /* 4. Audit SH indices 128..511 round-trip across Volcanic ISA encoders. */
       const uint16_t sh_vals[] = { 128U, 145U, 255U, 256U, 384U, 510U, 511U };
       for (unsigned si = 0U; si < ARRAY_SIZE(sh_vals); ++si) {
