@@ -57,9 +57,10 @@
 #define PVR_VOLCANIC_CS_CACHE_MAGIC         0x50564331U /* "PVC1" */
 #define PVR_VOLCANIC_GPL_VS_CACHE_MAGIC     0x50564756U /* "PVGV" */
 #define PVR_VOLCANIC_GPL_FS_CACHE_MAGIC     0x50564746U /* "PVGF" */
-#define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC 0x50564750U /* "PVGP" */
-#define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC 0x50564745U /* "PVGE" */
-#define PVR_VOLCANIC_CACHE_VERSION          51U
+#define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC    0x50564750U /* "PVGP" */
+#define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC    0x50564745U /* "PVGE" */
+#define PVR_VOLCANIC_GPL_DEPTH_LTO_CACHE_MAGIC 0x50564744U /* "PVGD" */
+#define PVR_VOLCANIC_CACHE_VERSION             51U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -9591,6 +9592,170 @@ struct pvr_volcanic_gpl_epilog_cache_hdr {
    uint8_t fs_color_write_mask;
 };
 
+struct pvr_volcanic_gpl_depth_lto_cache_hdr {
+   struct pvr_volcanic_gpl_vs_cache_hdr base;
+   uint32_t vs_subgroup_size;
+   uint32_t vs_attrib_vi_start[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
+   uint32_t vs_attrib_vi_dwords[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS];
+};
+
+static void
+pvr_volcanic_gpl_fill_vs_cache_hdr(
+   uint32_t magic,
+   const struct pvr_volcanic_pipeline *pipeline,
+   uint32_t bin_size,
+   const uint64_t *storage_used,
+   const uint64_t *storage_writable,
+   bool storage_unknown,
+   struct pvr_volcanic_gpl_vs_cache_hdr *hdr)
+{
+   memset(hdr, 0, sizeof(*hdr));
+   hdr->magic = magic;
+   hdr->version = PVR_VOLCANIC_CACHE_VERSION;
+   hdr->binary_size = bin_size;
+   hdr->vs_nir_instr_count = pipeline->graphics.vs_nir_instr_count;
+   hdr->has_xfb = pipeline->graphics.has_xfb;
+   hdr->xfb_buffers_written = pipeline->graphics.xfb_buffers_written;
+   memcpy(hdr->xfb_strides, pipeline->graphics.xfb_strides, sizeof(hdr->xfb_strides));
+   hdr->vs_xfb_range = pipeline->graphics.vs_xfb_range;
+   hdr->vs_has_psiz = pipeline->graphics.vs_has_psiz;
+   hdr->vs_has_viewport = pipeline->graphics.vs_has_viewport;
+   hdr->vs_has_layer = pipeline->graphics.vs_has_layer;
+   hdr->vs_writes_memory = pipeline->graphics.vs_writes_memory;
+   hdr->vs_reads_global_mem = pipeline->graphics.vs_reads_global_mem;
+   hdr->vs_uses_non_ubo_desc = pipeline->graphics.vs_uses_non_ubo_desc;
+   memcpy(hdr->vs_non_ubo_bindings, pipeline->graphics.vs_non_ubo_bindings,
+          sizeof(hdr->vs_non_ubo_bindings));
+   hdr->vs_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
+   hdr->vs_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
+   hdr->vs_point_sampler = pipeline->graphics.vs_point_sampler;
+   hdr->vs_usc_temps = pipeline->graphics.vs_usc_temps;
+   hdr->vs_usc_vtxins = pipeline->graphics.vs_usc_vtxins;
+   hdr->vs_usc_vtxouts = pipeline->graphics.vs_usc_vtxouts;
+   hdr->vs_usc_shareds = pipeline->graphics.vs_usc_shareds;
+   hdr->vs_ubo_sh = pipeline->graphics.vs_ubo_sh;
+   pvr_volcanic_copy_const_pool(hdr->vs_const_pool,
+                                &hdr->vs_const_pool_count,
+                                &hdr->vs_const_pool_sh_start,
+                                pipeline->graphics.vs_const_pool,
+                                pipeline->graphics.vs_const_pool_count,
+                                pipeline->graphics.vs_const_pool_sh_start);
+   hdr->vs_view_index = pipeline->graphics.vs_view_index;
+   hdr->vs_entry_offset = pipeline->graphics.vs_entry_offset;
+   hdr->vertex_pds_info = pipeline->graphics.vertex_pds_info;
+   memcpy(hdr->vs_desc_set_used, pipeline->graphics.vs_desc_set_used,
+          sizeof(hdr->vs_desc_set_used));
+   memcpy(hdr->vs_desc_set_in_memory, pipeline->graphics.vs_desc_set_in_memory,
+          sizeof(hdr->vs_desc_set_in_memory));
+   memcpy(hdr->vs_desc_set_sh_start, pipeline->graphics.vs_desc_set_sh_start,
+          sizeof(hdr->vs_desc_set_sh_start));
+   memcpy(hdr->vs_desc_set_sh_count, pipeline->graphics.vs_desc_set_sh_count,
+          sizeof(hdr->vs_desc_set_sh_count));
+   memcpy(hdr->vs_desc_set_dyn_sh_start, pipeline->graphics.vs_desc_set_dyn_sh_start,
+          sizeof(hdr->vs_desc_set_dyn_sh_start));
+   memcpy(hdr->vs_desc_set_dyn_sh_count, pipeline->graphics.vs_desc_set_dyn_sh_count,
+          sizeof(hdr->vs_desc_set_dyn_sh_count));
+   memcpy(hdr->storage_image_used, storage_used, sizeof(hdr->storage_image_used));
+   memcpy(hdr->storage_image_writable, storage_writable,
+          sizeof(hdr->storage_image_writable));
+   hdr->storage_image_unknown = storage_unknown;
+   hdr->vs_push_const_start = pipeline->graphics.vs_push_const_start;
+   hdr->vs_push_const_count = pipeline->graphics.vs_push_const_count;
+   hdr->vs_scratch_size = pipeline->graphics.vs_scratch_size;
+   hdr->vs_scratch_start = pipeline->graphics.vs_scratch_start;
+   hdr->vs_scratch_count = pipeline->graphics.vs_scratch_count;
+   hdr->vs_spill_size = pipeline->graphics.vs_spill_size;
+   hdr->vs_spill_start = pipeline->graphics.vs_spill_start;
+   hdr->vs_spill_count = pipeline->graphics.vs_spill_count;
+   hdr->vs_f32_linear = pipeline->graphics.vs_f32_linear;
+   hdr->vs_f32_npc = pipeline->graphics.vs_f32_npc;
+   hdr->vs_f32_flat = pipeline->graphics.vs_f32_flat;
+   hdr->vs_gpl_decoupled = pipeline->graphics.vs_gpl_decoupled;
+   hdr->vs_gpl_has_clip_xy = pipeline->graphics.vs_gpl_has_clip_xy;
+   hdr->vs_gpl_clip_xy_off = pipeline->graphics.vs_gpl_clip_xy_off;
+   memcpy(hdr->vs_gpl_inputs, pipeline->graphics.vs_gpl_inputs,
+          sizeof(hdr->vs_gpl_inputs));
+   hdr->vs_gpl_output_count = pipeline->graphics.vs_gpl_output_count;
+   memcpy(hdr->vs_gpl_outputs, pipeline->graphics.vs_gpl_outputs,
+          sizeof(hdr->vs_gpl_outputs));
+}
+
+static void
+pvr_volcanic_gpl_apply_vs_cache_hdr(
+   struct pvr_volcanic_pipeline *pipeline,
+   const struct pvr_volcanic_gpl_vs_cache_hdr *hdr)
+{
+   pipeline->graphics.vs_nir_instr_count = hdr->vs_nir_instr_count;
+   pipeline->graphics.has_xfb = hdr->has_xfb;
+   pipeline->graphics.xfb_buffers_written = hdr->xfb_buffers_written;
+   memcpy(pipeline->graphics.xfb_strides, hdr->xfb_strides,
+          sizeof(hdr->xfb_strides));
+   pipeline->graphics.vs_xfb_range = hdr->vs_xfb_range;
+   pipeline->graphics.vs_has_psiz = hdr->vs_has_psiz;
+   pipeline->graphics.vs_has_viewport = hdr->vs_has_viewport;
+   pipeline->graphics.vs_has_layer = hdr->vs_has_layer;
+   pipeline->graphics.vs_writes_memory = hdr->vs_writes_memory;
+   pipeline->graphics.vs_reads_global_mem = hdr->vs_reads_global_mem;
+   pipeline->graphics.vs_uses_non_ubo_desc = hdr->vs_uses_non_ubo_desc;
+   memcpy(pipeline->graphics.vs_non_ubo_bindings, hdr->vs_non_ubo_bindings,
+          sizeof(hdr->vs_non_ubo_bindings));
+   pipeline->graphics.vs_clip_cull_planes = hdr->vs_clip_cull_planes;
+   pipeline->graphics.vs_output_clip_planes = hdr->vs_output_clip_planes;
+   pipeline->graphics.vs_point_sampler = hdr->vs_point_sampler;
+   pipeline->graphics.vs_usc_temps = hdr->vs_usc_temps;
+   pipeline->graphics.vs_usc_vtxins = hdr->vs_usc_vtxins;
+   pipeline->graphics.vs_usc_vtxouts = hdr->vs_usc_vtxouts;
+   pipeline->graphics.vs_usc_shareds = hdr->vs_usc_shareds;
+   pipeline->graphics.vs_ubo_sh = hdr->vs_ubo_sh;
+   pvr_volcanic_copy_const_pool(pipeline->graphics.vs_const_pool,
+                                &pipeline->graphics.vs_const_pool_count,
+                                &pipeline->graphics.vs_const_pool_sh_start,
+                                hdr->vs_const_pool,
+                                hdr->vs_const_pool_count,
+                                hdr->vs_const_pool_sh_start);
+   pipeline->graphics.vs_view_index = hdr->vs_view_index;
+   pipeline->graphics.vs_entry_offset = hdr->vs_entry_offset;
+   pipeline->graphics.vertex_pds_info = hdr->vertex_pds_info;
+   memcpy(pipeline->graphics.vs_desc_set_used, hdr->vs_desc_set_used,
+          sizeof(hdr->vs_desc_set_used));
+   memcpy(pipeline->graphics.vs_desc_set_in_memory, hdr->vs_desc_set_in_memory,
+          sizeof(hdr->vs_desc_set_in_memory));
+   memcpy(pipeline->graphics.vs_desc_set_sh_start, hdr->vs_desc_set_sh_start,
+          sizeof(hdr->vs_desc_set_sh_start));
+   memcpy(pipeline->graphics.vs_desc_set_sh_count, hdr->vs_desc_set_sh_count,
+          sizeof(hdr->vs_desc_set_sh_count));
+   memcpy(pipeline->graphics.vs_desc_set_dyn_sh_start,
+          hdr->vs_desc_set_dyn_sh_start,
+          sizeof(hdr->vs_desc_set_dyn_sh_start));
+   memcpy(pipeline->graphics.vs_desc_set_dyn_sh_count,
+          hdr->vs_desc_set_dyn_sh_count,
+          sizeof(hdr->vs_desc_set_dyn_sh_count));
+   pipeline->graphics.vs_push_const_start = hdr->vs_push_const_start;
+   pipeline->graphics.vs_push_const_count = hdr->vs_push_const_count;
+   pipeline->graphics.vs_scratch_size = hdr->vs_scratch_size;
+   pipeline->graphics.vs_scratch_start = hdr->vs_scratch_start;
+   pipeline->graphics.vs_scratch_count = hdr->vs_scratch_count;
+   pipeline->graphics.vs_spill_size = hdr->vs_spill_size;
+   pipeline->graphics.vs_spill_start = hdr->vs_spill_start;
+   pipeline->graphics.vs_spill_count = hdr->vs_spill_count;
+   pipeline->graphics.vs_subgroup_size = pipeline->target_info.subgroup_size;
+   pipeline->graphics.vs_f32_linear = hdr->vs_f32_linear;
+   pipeline->graphics.vs_f32_npc = hdr->vs_f32_npc;
+   pipeline->graphics.vs_f32_flat = hdr->vs_f32_flat;
+   pipeline->graphics.vs_gpl_decoupled = hdr->vs_gpl_decoupled;
+   pipeline->graphics.vs_gpl_has_clip_xy = hdr->vs_gpl_has_clip_xy;
+   pipeline->graphics.vs_gpl_clip_xy_off = hdr->vs_gpl_clip_xy_off;
+   memcpy(pipeline->graphics.vs_gpl_inputs, hdr->vs_gpl_inputs,
+          sizeof(hdr->vs_gpl_inputs));
+   pipeline->graphics.vs_gpl_output_count = hdr->vs_gpl_output_count;
+   memcpy(pipeline->graphics.vs_gpl_outputs, hdr->vs_gpl_outputs,
+          sizeof(hdr->vs_gpl_outputs));
+   pvr_volcanic_apply_storage_usage(pipeline,
+                                    hdr->storage_image_used,
+                                    hdr->storage_image_writable,
+                                    hdr->storage_image_unknown);
+}
+
 /* nir_unlower_io_to_vars loses VS interpolation qualifiers. Without a
  * linked FS to restore them, the TA clipper interpolates flat exports
  * before DOUTI can select the provoking vertex. GPL requires matching
@@ -9677,78 +9842,7 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                if (res == VK_SUCCESS) {
                   pipeline->graphics.vs_binary_size = (uint32_t)out_sz;
                   pipeline->graphics.stage_mask |= VK_SHADER_STAGE_VERTEX_BIT;
-                  pipeline->graphics.vs_nir_instr_count = hdr->vs_nir_instr_count;
-                  pipeline->graphics.has_xfb = hdr->has_xfb;
-                  pipeline->graphics.xfb_buffers_written = hdr->xfb_buffers_written;
-                  memcpy(pipeline->graphics.xfb_strides, hdr->xfb_strides,
-                         sizeof(hdr->xfb_strides));
-                  pipeline->graphics.vs_xfb_range = hdr->vs_xfb_range;
-                  pipeline->graphics.vs_has_psiz = hdr->vs_has_psiz;
-                  pipeline->graphics.vs_has_viewport = hdr->vs_has_viewport;
-                  pipeline->graphics.vs_has_layer = hdr->vs_has_layer;
-                  pipeline->graphics.vs_writes_memory = hdr->vs_writes_memory;
-                     pipeline->graphics.vs_reads_global_mem = hdr->vs_reads_global_mem;
-                     pipeline->graphics.vs_uses_non_ubo_desc = hdr->vs_uses_non_ubo_desc;
-                     memcpy(pipeline->graphics.vs_non_ubo_bindings,
-                            hdr->vs_non_ubo_bindings,
-                            sizeof(hdr->vs_non_ubo_bindings));
-                  pipeline->graphics.vs_clip_cull_planes = hdr->vs_clip_cull_planes;
-                  pipeline->graphics.vs_output_clip_planes = hdr->vs_output_clip_planes;
-                  pipeline->graphics.vs_point_sampler = hdr->vs_point_sampler;
-                  pipeline->graphics.vs_usc_temps = hdr->vs_usc_temps;
-                  pipeline->graphics.vs_usc_vtxins = hdr->vs_usc_vtxins;
-                  pipeline->graphics.vs_usc_vtxouts = hdr->vs_usc_vtxouts;
-                  pipeline->graphics.vs_usc_shareds = hdr->vs_usc_shareds;
-                  pipeline->graphics.vs_ubo_sh = hdr->vs_ubo_sh;
-                  pvr_volcanic_copy_const_pool(pipeline->graphics.vs_const_pool,
-                                               &pipeline->graphics.vs_const_pool_count,
-                                               &pipeline->graphics.vs_const_pool_sh_start,
-                                               hdr->vs_const_pool,
-                                               hdr->vs_const_pool_count,
-                                               hdr->vs_const_pool_sh_start);
-                  pipeline->graphics.vs_view_index = hdr->vs_view_index;
-                  pipeline->graphics.vs_entry_offset = hdr->vs_entry_offset;
-                  pipeline->graphics.vertex_pds_info = hdr->vertex_pds_info;
-                  memcpy(pipeline->graphics.vs_desc_set_used, hdr->vs_desc_set_used,
-                         sizeof(hdr->vs_desc_set_used));
-                  memcpy(pipeline->graphics.vs_desc_set_in_memory,
-                         hdr->vs_desc_set_in_memory,
-                         sizeof(hdr->vs_desc_set_in_memory));
-                  memcpy(pipeline->graphics.vs_desc_set_sh_start, hdr->vs_desc_set_sh_start,
-                         sizeof(hdr->vs_desc_set_sh_start));
-                  memcpy(pipeline->graphics.vs_desc_set_sh_count, hdr->vs_desc_set_sh_count,
-                         sizeof(hdr->vs_desc_set_sh_count));
-                  memcpy(pipeline->graphics.vs_desc_set_dyn_sh_start,
-                         hdr->vs_desc_set_dyn_sh_start,
-                         sizeof(hdr->vs_desc_set_dyn_sh_start));
-                  memcpy(pipeline->graphics.vs_desc_set_dyn_sh_count,
-                         hdr->vs_desc_set_dyn_sh_count,
-                         sizeof(hdr->vs_desc_set_dyn_sh_count));
-                  pipeline->graphics.vs_push_const_start = hdr->vs_push_const_start;
-                  pipeline->graphics.vs_push_const_count = hdr->vs_push_const_count;
-                  pipeline->graphics.vs_scratch_size = hdr->vs_scratch_size;
-                  pipeline->graphics.vs_scratch_start = hdr->vs_scratch_start;
-                  pipeline->graphics.vs_scratch_count = hdr->vs_scratch_count;
-                  pipeline->graphics.vs_spill_size = hdr->vs_spill_size;
-                  pipeline->graphics.vs_spill_start = hdr->vs_spill_start;
-                  pipeline->graphics.vs_spill_count = hdr->vs_spill_count;
-                  pipeline->graphics.vs_subgroup_size =
-                     pipeline->target_info.subgroup_size;
-                  pipeline->graphics.vs_f32_linear = hdr->vs_f32_linear;
-                  pipeline->graphics.vs_f32_npc = hdr->vs_f32_npc;
-                  pipeline->graphics.vs_f32_flat = hdr->vs_f32_flat;
-                  pipeline->graphics.vs_gpl_decoupled = hdr->vs_gpl_decoupled;
-                  pipeline->graphics.vs_gpl_has_clip_xy = hdr->vs_gpl_has_clip_xy;
-                  pipeline->graphics.vs_gpl_clip_xy_off = hdr->vs_gpl_clip_xy_off;
-                  memcpy(pipeline->graphics.vs_gpl_inputs, hdr->vs_gpl_inputs,
-                         sizeof(hdr->vs_gpl_inputs));
-                  pipeline->graphics.vs_gpl_output_count = hdr->vs_gpl_output_count;
-                  memcpy(pipeline->graphics.vs_gpl_outputs, hdr->vs_gpl_outputs,
-                         sizeof(hdr->vs_gpl_outputs));
-                  pvr_volcanic_apply_storage_usage(pipeline,
-                                                   hdr->storage_image_used,
-                                                   hdr->storage_image_writable,
-                                                   hdr->storage_image_unknown);
+                  pvr_volcanic_gpl_apply_vs_cache_hdr(pipeline, hdr);
                   if (hit_app_cache_out)
                      *hit_app_cache_out = has_app_cache && cache_hit;
                }
@@ -10096,76 +10190,11 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       if (blob_buf) {
          struct pvr_volcanic_gpl_vs_cache_hdr *hdr =
             (struct pvr_volcanic_gpl_vs_cache_hdr *)blob_buf;
-         memset(hdr, 0, sizeof(*hdr));
-         hdr->magic = PVR_VOLCANIC_GPL_VS_CACHE_MAGIC;
-         hdr->version = PVR_VOLCANIC_CACHE_VERSION;
-         hdr->binary_size = bin_size;
-         hdr->vs_nir_instr_count = pipeline->graphics.vs_nir_instr_count;
-         hdr->has_xfb = pipeline->graphics.has_xfb;
-         hdr->xfb_buffers_written = pipeline->graphics.xfb_buffers_written;
-         memcpy(hdr->xfb_strides, pipeline->graphics.xfb_strides, sizeof(hdr->xfb_strides));
-         hdr->vs_xfb_range = pipeline->graphics.vs_xfb_range;
-         hdr->vs_has_psiz = pipeline->graphics.vs_has_psiz;
-         hdr->vs_has_viewport = pipeline->graphics.vs_has_viewport;
-         hdr->vs_has_layer = pipeline->graphics.vs_has_layer;
-         hdr->vs_writes_memory = pipeline->graphics.vs_writes_memory;
-         hdr->vs_reads_global_mem = pipeline->graphics.vs_reads_global_mem;
-         hdr->vs_uses_non_ubo_desc = pipeline->graphics.vs_uses_non_ubo_desc;
-         memcpy(hdr->vs_non_ubo_bindings, pipeline->graphics.vs_non_ubo_bindings,
-                sizeof(hdr->vs_non_ubo_bindings));
-         hdr->vs_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
-         hdr->vs_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
-         hdr->vs_point_sampler = pipeline->graphics.vs_point_sampler;
-         hdr->vs_usc_temps = pipeline->graphics.vs_usc_temps;
-         hdr->vs_usc_vtxins = pipeline->graphics.vs_usc_vtxins;
-         hdr->vs_usc_vtxouts = pipeline->graphics.vs_usc_vtxouts;
-         hdr->vs_usc_shareds = pipeline->graphics.vs_usc_shareds;
-         hdr->vs_ubo_sh = pipeline->graphics.vs_ubo_sh;
-         pvr_volcanic_copy_const_pool(hdr->vs_const_pool,
-                                      &hdr->vs_const_pool_count,
-                                      &hdr->vs_const_pool_sh_start,
-                                      pipeline->graphics.vs_const_pool,
-                                      pipeline->graphics.vs_const_pool_count,
-                                      pipeline->graphics.vs_const_pool_sh_start);
-         hdr->vs_view_index = pipeline->graphics.vs_view_index;
-         hdr->vs_entry_offset = pipeline->graphics.vs_entry_offset;
-         hdr->vertex_pds_info = pipeline->graphics.vertex_pds_info;
-         memcpy(hdr->vs_desc_set_used, pipeline->graphics.vs_desc_set_used,
-                sizeof(hdr->vs_desc_set_used));
-         memcpy(hdr->vs_desc_set_in_memory, pipeline->graphics.vs_desc_set_in_memory,
-                sizeof(hdr->vs_desc_set_in_memory));
-         memcpy(hdr->vs_desc_set_sh_start, pipeline->graphics.vs_desc_set_sh_start,
-                sizeof(hdr->vs_desc_set_sh_start));
-         memcpy(hdr->vs_desc_set_sh_count, pipeline->graphics.vs_desc_set_sh_count,
-                sizeof(hdr->vs_desc_set_sh_count));
-         memcpy(hdr->vs_desc_set_dyn_sh_start, pipeline->graphics.vs_desc_set_dyn_sh_start,
-                sizeof(hdr->vs_desc_set_dyn_sh_start));
-         memcpy(hdr->vs_desc_set_dyn_sh_count, pipeline->graphics.vs_desc_set_dyn_sh_count,
-                sizeof(hdr->vs_desc_set_dyn_sh_count));
-         memcpy(hdr->storage_image_used, vs_storage_usage.used,
-                sizeof(hdr->storage_image_used));
-         memcpy(hdr->storage_image_writable, vs_storage_usage.writable,
-                sizeof(hdr->storage_image_writable));
-         hdr->storage_image_unknown = vs_storage_usage.unknown;
-         hdr->vs_push_const_start = pipeline->graphics.vs_push_const_start;
-         hdr->vs_push_const_count = pipeline->graphics.vs_push_const_count;
-         hdr->vs_scratch_size = pipeline->graphics.vs_scratch_size;
-         hdr->vs_scratch_start = pipeline->graphics.vs_scratch_start;
-         hdr->vs_scratch_count = pipeline->graphics.vs_scratch_count;
-         hdr->vs_spill_size = pipeline->graphics.vs_spill_size;
-         hdr->vs_spill_start = pipeline->graphics.vs_spill_start;
-         hdr->vs_spill_count = pipeline->graphics.vs_spill_count;
-         hdr->vs_f32_linear = pipeline->graphics.vs_f32_linear;
-         hdr->vs_f32_npc = pipeline->graphics.vs_f32_npc;
-         hdr->vs_f32_flat = pipeline->graphics.vs_f32_flat;
-         hdr->vs_gpl_decoupled = pipeline->graphics.vs_gpl_decoupled;
-         hdr->vs_gpl_has_clip_xy = pipeline->graphics.vs_gpl_has_clip_xy;
-         hdr->vs_gpl_clip_xy_off = pipeline->graphics.vs_gpl_clip_xy_off;
-         memcpy(hdr->vs_gpl_inputs, pipeline->graphics.vs_gpl_inputs,
-                sizeof(hdr->vs_gpl_inputs));
-         hdr->vs_gpl_output_count = pipeline->graphics.vs_gpl_output_count;
-         memcpy(hdr->vs_gpl_outputs, pipeline->graphics.vs_gpl_outputs,
-                sizeof(hdr->vs_gpl_outputs));
+         pvr_volcanic_gpl_fill_vs_cache_hdr(PVR_VOLCANIC_GPL_VS_CACHE_MAGIC,
+                                            pipeline, bin_size,
+                                            vs_storage_usage.used,
+                                            vs_storage_usage.writable,
+                                            vs_storage_usage.unknown, hdr);
          memcpy(blob_buf + sizeof(*hdr), bin_data, bin_size);
          pvr_volcanic_cache_binary(device, cache, cache_key, blob_buf, total_size);
       }
@@ -11613,6 +11642,181 @@ static VkResult pvr_volcanic_gpl_finish_fast_link_fs(
    return pvr_volcanic_gpl_upload_coeff_pds(device, pipeline);
 }
 
+static void
+pvr_volcanic_gpl_depth_lto_cache_key(struct pvr_device *device,
+                                     const struct pvr_volcanic_pipeline *pipeline,
+                                     blake3_hash key_out)
+{
+   struct vk_pipeline_layout *vs_layout =
+      pipeline->graphics.vs_layout ? pipeline->graphics.vs_layout : pipeline->layout;
+   uint32_t magic = PVR_VOLCANIC_GPL_DEPTH_LTO_CACHE_MAGIC;
+   uint32_t version = PVR_VOLCANIC_CACHE_VERSION;
+   uint64_t bvnc = pvr_get_packed_bvnc(&device->pdevice->dev_info);
+   uint8_t robust_u8 = pipeline->graphics.lto_vs_robust ? 1U : 0U;
+   uint8_t allow_psiz_u8 = pvr_volcanic_pipeline_allow_psiz(pipeline) ? 1U : 0U;
+   uint8_t elide_tao_u8 = pco_volcanic_elide_array_tao() ? 1U : 0U;
+   uint64_t nir_size = (uint64_t)pipeline->graphics.lto_vs_nir_size;
+   uint32_t attrib_fmts[PVR_VOLCANIC_MAX_VERTEX_ATTRIBS] = { 0 };
+
+   for (uint32_t a = 0U; a < pipeline->graphics.vertex_attrib_count; a++) {
+      const uint32_t loc = pipeline->graphics.vertex_attribs[a].location;
+      if (loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS) {
+         attrib_fmts[loc] = (uint32_t)vk_format_to_pipe_format(
+            pipeline->graphics.vertex_attribs[a].format);
+      }
+   }
+
+   struct mesa_blake3 bctx;
+   _mesa_blake3_init(&bctx);
+   _mesa_blake3_update(&bctx, &magic, sizeof(magic));
+   _mesa_blake3_update(&bctx, &version, sizeof(version));
+   _mesa_blake3_update(&bctx, &bvnc, sizeof(bvnc));
+   _mesa_blake3_update(&bctx, &robust_u8, sizeof(robust_u8));
+   _mesa_blake3_update(&bctx, &allow_psiz_u8, sizeof(allow_psiz_u8));
+   _mesa_blake3_update(&bctx, &elide_tao_u8, sizeof(elide_tao_u8));
+   _mesa_blake3_update(&bctx, &nir_size, sizeof(nir_size));
+   _mesa_blake3_update(&bctx, pipeline->graphics.lto_vs_nir_blob,
+                       pipeline->graphics.lto_vs_nir_size);
+   pvr_volcanic_hash_pipeline_layout(&bctx, vs_layout);
+   _mesa_blake3_update(&bctx, attrib_fmts, sizeof(attrib_fmts));
+   _mesa_blake3_final(&bctx, key_out);
+}
+
+static VkResult
+pvr_volcanic_gpl_lookup_depth_lto(struct pvr_device *device,
+                                  struct vk_pipeline_cache *cache,
+                                  bool has_app_cache,
+                                  struct pvr_volcanic_pipeline *pipeline,
+                                  const VkAllocationCallbacks *allocator,
+                                  const blake3_hash key,
+                                  bool *cache_hit_out,
+                                  bool *hit_app_cache_out)
+{
+   *cache_hit_out = false;
+   bool raw_hit = false;
+   struct vk_pipeline_cache_object *obj =
+      pvr_volcanic_lookup_binary(device, cache, key, &raw_hit);
+   if (!obj)
+      return VK_SUCCESS;
+
+   struct vk_raw_data_cache_object *raw =
+      container_of(obj, struct vk_raw_data_cache_object, base);
+   if (raw->data_size < sizeof(struct pvr_volcanic_gpl_depth_lto_cache_hdr)) {
+      vk_pipeline_cache_evict_object(cache, obj);
+      vk_pipeline_cache_object_unref(&device->vk, obj);
+      return VK_SUCCESS;
+   }
+
+   const struct pvr_volcanic_gpl_depth_lto_cache_hdr *hdr = raw->data;
+   if (hdr->base.magic != PVR_VOLCANIC_GPL_DEPTH_LTO_CACHE_MAGIC ||
+       hdr->base.version != PVR_VOLCANIC_CACHE_VERSION ||
+       hdr->base.binary_size == 0U ||
+       hdr->base.vs_usc_vtxins > 128U ||
+       !pvr_volcanic_valid_const_pool(hdr->base.vs_const_pool_sh_start,
+                                      hdr->base.vs_const_pool_count,
+                                      hdr->base.vs_usc_shareds) ||
+       raw->data_size - sizeof(*hdr) != hdr->base.binary_size) {
+      vk_pipeline_cache_evict_object(cache, obj);
+      vk_pipeline_cache_object_unref(&device->vk, obj);
+      return VK_SUCCESS;
+   }
+
+   const uint8_t *bin = (const uint8_t *)(hdr + 1);
+   uint8_t *new_bin = NULL;
+   size_t out_sz = 0U;
+   VkResult res = pvr_volcanic_gpl_copy_blob(
+      device, allocator, bin, hdr->base.binary_size, &new_bin, &out_sz);
+   if (res != VK_SUCCESS) {
+      vk_pipeline_cache_object_unref(&device->vk, obj);
+      return res;
+   }
+
+   const uint32_t slc_align = pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
+   struct pvr_suballoc_bo *new_bo = NULL;
+   res = pvr_gpu_upload_usc(device, new_bin, (uint32_t)out_sz, slc_align, &new_bo);
+   if (res != VK_SUCCESS) {
+      vk_free2(&device->vk.alloc, allocator, new_bin);
+      vk_pipeline_cache_object_unref(&device->vk, obj);
+      return res;
+   }
+
+   vk_free2(&device->vk.alloc, allocator, pipeline->graphics.vs_binary_copy);
+   pvr_bo_suballoc_free(pipeline->graphics.vs_shader_bo);
+   pipeline->graphics.vs_binary_copy = new_bin;
+   pipeline->graphics.vs_binary_size = (uint32_t)out_sz;
+   pipeline->graphics.vs_shader_bo = new_bo;
+   pipeline->graphics.stage_mask |= VK_SHADER_STAGE_VERTEX_BIT;
+
+   pvr_volcanic_gpl_apply_vs_cache_hdr(pipeline, &hdr->base);
+   pipeline->graphics.vs_subgroup_size =
+      hdr->vs_subgroup_size ? hdr->vs_subgroup_size : pipeline->target_info.subgroup_size;
+   for (uint32_t a = 0U; a < pipeline->graphics.vertex_attrib_count; a++) {
+      const uint32_t vk_loc = pipeline->graphics.vertex_attribs[a].location;
+      if (vk_loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS) {
+         pipeline->graphics.vertex_attribs[a].vi_start =
+            hdr->vs_attrib_vi_start[vk_loc];
+         pipeline->graphics.vertex_attribs[a].vi_dwords =
+            hdr->vs_attrib_vi_dwords[vk_loc];
+      } else {
+         pipeline->graphics.vertex_attribs[a].vi_start = 0U;
+         pipeline->graphics.vertex_attribs[a].vi_dwords = 0U;
+      }
+   }
+
+   res = pvr_volcanic_upload_vertex_pds_from_info(
+      device, pipeline, &hdr->base.vertex_pds_info);
+   vk_pipeline_cache_object_unref(&device->vk, obj);
+   if (res == VK_SUCCESS) {
+      *cache_hit_out = true;
+      if (hit_app_cache_out)
+         *hit_app_cache_out = has_app_cache && raw_hit;
+   }
+   return res;
+}
+
+static void
+pvr_volcanic_gpl_store_depth_lto(struct pvr_device *device,
+                                 struct vk_pipeline_cache *cache,
+                                 const struct pvr_volcanic_pipeline *pipeline,
+                                 const blake3_hash key,
+                                 void *mem_ctx)
+{
+   if (!pipeline->graphics.vs_binary_copy || !pipeline->graphics.vs_binary_size ||
+       pipeline->graphics.vs_sg_shmem_count)
+      return;
+
+   const size_t total_size =
+      sizeof(struct pvr_volcanic_gpl_depth_lto_cache_hdr) +
+      pipeline->graphics.vs_binary_size;
+   uint8_t *blob_buf = ralloc_size(mem_ctx, total_size);
+   if (!blob_buf)
+      return;
+
+   struct pvr_volcanic_gpl_depth_lto_cache_hdr *hdr =
+      (struct pvr_volcanic_gpl_depth_lto_cache_hdr *)blob_buf;
+   memset(hdr, 0, sizeof(*hdr));
+   pvr_volcanic_gpl_fill_vs_cache_hdr(PVR_VOLCANIC_GPL_DEPTH_LTO_CACHE_MAGIC,
+                                      pipeline, pipeline->graphics.vs_binary_size,
+                                      pipeline->graphics.storage_image_used,
+                                      pipeline->graphics.storage_image_writable,
+                                      pipeline->graphics.storage_image_unknown,
+                                      &hdr->base);
+   hdr->base.vertex_pds_info.usc_exec_offset = PVR_DEV_ADDR(0U);
+   hdr->vs_subgroup_size = pipeline->graphics.vs_subgroup_size;
+   for (uint32_t a = 0U; a < pipeline->graphics.vertex_attrib_count; a++) {
+      const uint32_t vk_loc = pipeline->graphics.vertex_attribs[a].location;
+      if (vk_loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS) {
+         hdr->vs_attrib_vi_start[vk_loc] =
+            pipeline->graphics.vertex_attribs[a].vi_start;
+         hdr->vs_attrib_vi_dwords[vk_loc] =
+            pipeline->graphics.vertex_attribs[a].vi_dwords;
+      }
+   }
+   memcpy(blob_buf + sizeof(*hdr), pipeline->graphics.vs_binary_copy,
+          pipeline->graphics.vs_binary_size);
+   pvr_volcanic_cache_binary(device, cache, key, blob_buf, total_size);
+}
+
 static VkResult pvr_volcanic_gpl_link_lto(
    struct pvr_device *device,
    struct vk_pipeline_cache *cache,
@@ -12332,26 +12536,57 @@ static VkResult pvr_volcanic_create_gpl_pipeline(
       !BITSET_TEST(pipeline->graphics.dynamic_states,
                    MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE);
    const bool depth_only_lto =
-      !fail_on_compile &&
       !pipeline->graphics.has_xfb &&
       (static_rast_discard ||
        !(pipeline->graphics.stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT));
    const bool has_pre_rast_compute_lto =
       (pipeline->graphics.lto_tcs_nir_blob && pipeline->graphics.lto_tes_nir_blob) ||
       pipeline->graphics.lto_gs_nir_blob != NULL;
-   if ((request_lto || has_pre_rast_compute_lto || depth_only_lto) &&
+   const bool depth_only_vs_lto =
+      depth_only_lto &&
+      !has_pre_rast_compute_lto &&
+      (pipeline->graphics.stage_mask & VK_SHADER_STAGE_VERTEX_BIT) != 0 &&
+      pipeline->graphics.lto_vs_nir_blob != NULL &&
+      pipeline->graphics.lto_vs_nir_size > 0U &&
+      (pipeline->graphics.rasterizer_discard ||
+       !(pipeline->graphics.stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT));
+
+   blake3_hash depth_lto_key;
+   if (depth_only_vs_lto && cache != NULL && !capture_ir) {
+      pvr_volcanic_gpl_depth_lto_cache_key(device, pipeline, depth_lto_key);
+      bool depth_lto_hit = false;
+      VkResult res = pvr_volcanic_gpl_lookup_depth_lto(
+         device, cache, has_app_cache, pipeline, allocator, depth_lto_key,
+         &depth_lto_hit, hit_app_cache_out);
+      if (res != VK_SUCCESS)
+         return res;
+      if (depth_lto_hit) {
+         pipeline->binary_encoded = true;
+         return VK_SUCCESS;
+      }
+   }
+
+   if ((request_lto || has_pre_rast_compute_lto || depth_only_vs_lto) &&
        pipeline->graphics.lto_vs_nir_blob &&
        (pipeline->graphics.rasterizer_discard ||
         !(pipeline->graphics.stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) ||
         pipeline->graphics.lto_fs_nir_blob ||
         pipeline->graphics.fs_binary_copy)) {
-      if (fail_on_compile)
-         return VK_PIPELINE_COMPILE_REQUIRED;
-      VkResult res = pvr_volcanic_gpl_link_lto(device, cache, pipeline, allocator, mem_ctx);
-      if (res != VK_SUCCESS)
-         return res;
-      pipeline->binary_encoded = true;
-      return VK_SUCCESS;
+      if (fail_on_compile) {
+         if (request_lto || has_pre_rast_compute_lto)
+            return VK_PIPELINE_COMPILE_REQUIRED;
+      } else {
+         VkResult res = pvr_volcanic_gpl_link_lto(device, cache, pipeline, allocator, mem_ctx);
+         if (res != VK_SUCCESS)
+            return res;
+         if (depth_only_vs_lto && cache != NULL && !capture_ir &&
+             !pipeline->graphics.has_xfb) {
+            pvr_volcanic_gpl_store_depth_lto(
+               device, cache, pipeline, depth_lto_key, mem_ctx);
+         }
+         pipeline->binary_encoded = true;
+         return VK_SUCCESS;
+      }
    }
 
    const uint32_t slc_align = pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
