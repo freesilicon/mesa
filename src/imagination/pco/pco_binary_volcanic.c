@@ -2626,7 +2626,7 @@ bool pco_volcanic_decode_psb_rd(const uint32_t *words,
 }
 
 /* =========================================================================
- * ISA_AP (0x28): CSF4 atomic local memory / LMATOM_BARRIER — [V-BIN] [V-PROBE]
+ * ISA_AP (0x28): CSF4 atomic local memory / LMATOM_BARRIER — [V-PROBE] [V-HW] (freesilicon/freepvr@61f30eb3, spec/freeusc/VOLCANIC-USC-OPCODES.md)
  * ========================================================================= */
 
 static const struct vbit_pos ap_cc_bits[2] = { {1,7}, {0,30} };
