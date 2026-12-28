@@ -1093,7 +1093,23 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
 
          pco_instr *use = single_use[id].instr;
          pco_ref *psrc = single_use[id].psrc;
-         if (use->parent_block != move->parent_block ||
+         bool same_block = (use->parent_block == move->parent_block);
+         bool to_if_prologue = false;
+         if (!same_block &&
+             use->op == PCO_OP_BCMP &&
+             use->parent_block->cf_node.flag == PCO_CF_NODE_FLAG_PROLOGUE &&
+             use->parent_block->cf_node.parent &&
+             use->parent_block->cf_node.parent->type == PCO_CF_NODE_TYPE_IF &&
+             use == pco_first_instr(use->parent_block)) {
+            pco_cf_node *if_node = use->parent_block->cf_node.parent;
+            struct list_head *head = pco_parent_cf_node_head(if_node);
+            if (if_node->link.prev != head) {
+               pco_cf_node *prev =
+                  list_entry(if_node->link.prev, pco_cf_node, link);
+               to_if_prologue = (prev == &move->parent_block->cf_node);
+            }
+         }
+         if ((!same_block && !to_if_prologue) ||
              use->op == PCO_OP_COMP ||
              !list_is_empty(&use->phi_srcs) ||
              !pco_ref_is_scalar(*psrc) ||
@@ -1104,9 +1120,12 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
             continue;
 
          bool clobbered = false;
-         for (pco_instr *scan = pco_next_instr(move);
-              scan && scan != use;
-              scan = pco_next_instr(scan)) {
+         for (struct list_head *n = move->link.next;
+              n != &move->parent_block->instrs;
+              n = n->next) {
+            pco_instr *scan = list_entry(n, pco_instr, link);
+            if (same_block && scan == use)
+               break;
             if (!pco_instr_has_default_exec(scan)) {
                clobbered = true;
                break;

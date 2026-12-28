@@ -1407,6 +1407,57 @@ volcanic_unroll_small_indirect_temp_loops(nir_shader *nir)
  * indirectly index function_temp arrays, preventing lower_indirect_derefs
  * from exploding into bcsel mux trees and occupancy-killing TEMP counts.
  */
+static bool volcanic_cse_dynamic_shift_masks(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE || nir->info.internal)
+      return false;
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool changed = false;
+      nir_builder b = nir_builder_create(impl);
+      struct hash_table_u64 *counts = _mesa_hash_table_u64_create(NULL);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu) continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_ushr && alu->op != nir_op_ishr && alu->op != nir_op_ishl)
+               continue;
+            nir_def *sh = alu->src[1].src.ssa;
+            if (sh->bit_size != 32 || sh->num_components != 1) continue;
+            nir_instr *si = nir_def_instr(sh);
+            if (si->type == nir_instr_type_load_const) continue;
+            if (si->type == nir_instr_type_alu &&
+                nir_instr_as_alu(si)->op == nir_op_iand) {
+               nir_alu_instr *aa = nir_instr_as_alu(si);
+               if (nir_src_is_const(aa->src[1].src) && nir_src_as_uint(aa->src[1].src) <= 31U)
+                  continue;
+            }
+            uintptr_t c = (uintptr_t)_mesa_hash_table_u64_search(counts, (uintptr_t)sh);
+            _mesa_hash_table_u64_insert(counts, (uintptr_t)sh, (void *)(c + 1));
+         }
+      }
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu) continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_ushr && alu->op != nir_op_ishr && alu->op != nir_op_ishl)
+               continue;
+            nir_def *sh = alu->src[1].src.ssa;
+            if ((uintptr_t)_mesa_hash_table_u64_search(counts, (uintptr_t)sh) < 2)
+               continue;
+            b.cursor = nir_before_instr(instr);
+            nir_def *masked = nir_iand_imm(&b, sh, 31U);
+            nir_src_rewrite(&alu->src[1].src, masked);
+            changed = true;
+         }
+      }
+      _mesa_hash_table_u64_destroy(counts);
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
 static bool volcanic_unroll_indirect_func_temp_loops(nir_shader *nir)
 {
    bool marked = false;
@@ -6081,6 +6132,231 @@ static bool volcanic_is_readonly_load_sink_barrier(nir_instr *instr)
    }
 }
 
+static bool volcanic_split_load_halves_sequential(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool changed = false;
+      nir_foreach_block(block, impl) {
+         nir_intrinsic_instr *v16[32];
+         unsigned nv16 = 0;
+         nir_foreach_instr(instr, block) {
+            if (volcanic_is_readonly_vec_load(instr) &&
+                nir_instr_as_intrinsic(instr)->def.num_components == 16U) {
+               if (nv16 < ARRAY_SIZE(v16))
+                  v16[nv16++] = nir_instr_as_intrinsic(instr);
+            }
+         }
+         if (nv16 < 4U)
+            continue;
+
+         for (unsigned g = 0; g + 3U < nv16; g += 4U) {
+            nir_index_instrs(impl);
+            nir_instr *l0 = &v16[g]->instr;
+            nir_instr *l1 = &v16[g + 1U]->instr;
+            nir_instr *l2 = &v16[g + 2U]->instr;
+            nir_instr *l3 = &v16[g + 3U]->instr;
+
+            if (l0->index >= l1->index || l1->index >= l2->index || l2->index >= l3->index)
+               continue;
+
+            nir_instr *region_end = (g + 4U < nv16) ? &v16[g + 4U]->instr : NULL;
+
+            struct set *lo_set = _mesa_pointer_set_create(NULL);
+            struct set *hi_set = _mesa_pointer_set_create(NULL);
+            struct set *merge_set = _mesa_pointer_set_create(NULL);
+            struct set *written_regs = _mesa_pointer_set_create(NULL);
+            _mesa_set_add(lo_set, l0);
+            _mesa_set_add(lo_set, l1);
+            _mesa_set_add(hi_set, l2);
+            _mesa_set_add(hi_set, l3);
+
+            nir_instr *last_lohi = l3;
+            bool ok = true;
+            for (nir_instr *scan = nir_instr_next(l0); scan && scan != region_end; scan = nir_instr_next(scan)) {
+               if (scan == l1 || scan == l2 || scan == l3) continue;
+               if (volcanic_is_readonly_load_sink_barrier(scan)) {
+                  region_end = scan;
+                  break;
+               }
+               if (scan->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(scan);
+                  if (intr->intrinsic == nir_intrinsic_store_reg) {
+                     nir_instr *v = nir_def_instr(intr->src[0].ssa);
+                     if (_mesa_set_search(lo_set, v) ||
+                         _mesa_set_search(hi_set, v) ||
+                         _mesa_set_search(merge_set, v)) {
+                        _mesa_set_add(merge_set, scan);
+                        _mesa_set_add(written_regs, intr->src[1].ssa);
+                     }
+                  } else if (intr->intrinsic == nir_intrinsic_load_reg) {
+                     if (_mesa_set_search(written_regs, intr->src[0].ssa)) {
+                        region_end = scan;
+                        break;
+                     }
+                  }
+                  continue;
+               }
+               if (scan->type != nir_instr_type_alu) continue;
+               nir_alu_instr *alu = nir_instr_as_alu(scan);
+               unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+               bool rl = false, rh = false, rm = false;
+               for (unsigned k = 0; k < nsrc; k++) {
+                  nir_instr *si = nir_def_instr(alu->src[k].src.ssa);
+                  if (_mesa_set_search(lo_set, si)) rl = true;
+                  if (_mesa_set_search(hi_set, si)) rh = true;
+                  if (_mesa_set_search(merge_set, si)) rm = true;
+               }
+               if (rm || (rl && rh)) {
+                  _mesa_set_add(merge_set, scan);
+               } else if (rl) {
+                  _mesa_set_add(lo_set, scan);
+                  last_lohi = scan;
+               } else if (rh) {
+                  _mesa_set_add(hi_set, scan);
+                  last_lohi = scan;
+               }
+            }
+
+            nir_instr *stop = nir_instr_next(last_lohi);
+            if (!stop || lo_set->entries < 20U || hi_set->entries < 20U) {
+               _mesa_set_destroy(written_regs, NULL);
+               _mesa_set_destroy(lo_set, NULL);
+               _mesa_set_destroy(hi_set, NULL);
+               _mesa_set_destroy(merge_set, NULL);
+               continue;
+            }
+
+            struct set *deps_lo = _mesa_pointer_set_create(NULL);
+            struct set *deps_hi = _mesa_pointer_set_create(NULL);
+
+            nir_instr *hld[2] = { l2, l3 };
+            for (int i = 0; i < 2; i++) {
+               nir_instr *ai = nir_def_instr(nir_instr_as_intrinsic(hld[i])->src[0].ssa);
+               if (ai->block == block && ai->index > l0->index && ai->index < stop->index &&
+                   !_mesa_set_search(lo_set, ai) && !_mesa_set_search(merge_set, ai)) {
+                  _mesa_set_add(deps_hi, ai);
+                  if (ai->type == nir_instr_type_alu) {
+                     nir_alu_instr *aa = nir_instr_as_alu(ai);
+                     for (unsigned k = 0; k < nir_op_infos[aa->op].num_inputs; k++) {
+                        nir_instr *di = nir_def_instr(aa->src[k].src.ssa);
+                        if (di->block == block && di->index > l0->index && di->index < stop->index &&
+                            !_mesa_set_search(lo_set, di) && !_mesa_set_search(merge_set, di))
+                           _mesa_set_add(deps_hi, di);
+                     }
+                  }
+               }
+            }
+
+            for (nir_instr *scan = l0; scan && scan != stop; scan = nir_instr_next(scan)) {
+               if (scan->type != nir_instr_type_alu) continue;
+               nir_alu_instr *alu = nir_instr_as_alu(scan);
+               if (alu->op != nir_op_unpack_unorm_4x8) continue;
+               bool ul = false, uh = false, uo = false;
+               nir_foreach_use_including_if(u, &alu->def) {
+                  if (nir_src_is_if(u)) { uo = true; break; }
+                  nir_instr *ui = nir_src_use_instr(u);
+                  if (_mesa_set_search(lo_set, ui)) ul = true;
+                  else if (_mesa_set_search(hi_set, ui)) uh = true;
+                  else uo = true;
+               }
+               if (!uo && ul && !uh) _mesa_set_add(deps_lo, scan);
+               else if (!uo && uh && !ul) _mesa_set_add(deps_hi, scan);
+            }
+
+            struct util_dynarray other_arr = UTIL_DYNARRAY_INIT;
+            struct util_dynarray lo_arr = UTIL_DYNARRAY_INIT;
+            struct util_dynarray hi_arr = UTIL_DYNARRAY_INIT;
+            struct util_dynarray merge_arr = UTIL_DYNARRAY_INIT;
+            struct set *deferred_writes = _mesa_pointer_set_create(NULL);
+
+            for (nir_instr *scan = l0; scan && scan != stop; scan = nir_instr_next(scan)) {
+               bool il = _mesa_set_search(lo_set, scan) || _mesa_set_search(deps_lo, scan);
+               bool ih = _mesa_set_search(hi_set, scan) || _mesa_set_search(deps_hi, scan);
+               bool im = _mesa_set_search(merge_set, scan) != NULL;
+               if ((il && ih) || ((il || ih) && im)) { ok = false; break; }
+               if (il) util_dynarray_append(&lo_arr, scan);
+               else if (ih) util_dynarray_append(&hi_arr, scan);
+               else if (im) {
+                  if (scan->type == nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(scan)->intrinsic == nir_intrinsic_store_reg)
+                     _mesa_set_add(deferred_writes, nir_instr_as_intrinsic(scan)->src[1].ssa);
+                  util_dynarray_append(&merge_arr, scan);
+               } else {
+                  if (scan->type == nir_instr_type_intrinsic) {
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(scan);
+                     if (intr->intrinsic == nir_intrinsic_load_reg &&
+                         _mesa_set_search(deferred_writes, intr->src[0].ssa)) {
+                        ok = false; break;
+                     }
+                     if (intr->intrinsic == nir_intrinsic_store_reg &&
+                         _mesa_set_search(deferred_writes, intr->src[1].ssa)) {
+                        ok = false; break;
+                     }
+                  }
+                  util_dynarray_append(&other_arr, scan);
+               }
+            }
+            _mesa_set_destroy(deferred_writes, NULL);
+
+            if (ok) {
+               struct set *placed = _mesa_pointer_set_create(NULL);
+               struct util_dynarray *order[4] = { &other_arr, &lo_arr, &hi_arr, &merge_arr };
+               for (int p = 0; p < 4 && ok; p++) {
+                  util_dynarray_foreach(order[p], nir_instr *, pi) {
+                     nir_instr *ins = *pi;
+                     if (ins->type == nir_instr_type_alu) {
+                        nir_alu_instr *a = nir_instr_as_alu(ins);
+                        for (unsigned k = 0; k < nir_op_infos[a->op].num_inputs; k++) {
+                           nir_instr *si = nir_def_instr(a->src[k].src.ssa);
+                           if (si->block == block && si->index >= l0->index && si->index < stop->index &&
+                               !_mesa_set_search(placed, si)) {
+                              ok = false; break;
+                           }
+                        }
+                     } else if (ins->type == nir_instr_type_intrinsic) {
+                        nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+                        for (unsigned k = 0; k < nir_intrinsic_infos[intr->intrinsic].num_srcs; k++) {
+                           nir_instr *si = nir_def_instr(intr->src[k].ssa);
+                           if (si->block == block && si->index >= l0->index && si->index < stop->index &&
+                               !_mesa_set_search(placed, si)) {
+                              ok = false; break;
+                           }
+                        }
+                     }
+                     if (!ok) break;
+                     _mesa_set_add(placed, ins);
+                  }
+               }
+               _mesa_set_destroy(placed, NULL);
+            }
+
+            if (ok) {
+               util_dynarray_foreach(&lo_arr, nir_instr *, pi)
+                  nir_instr_move(nir_before_instr(stop), *pi);
+               util_dynarray_foreach(&hi_arr, nir_instr *, pi)
+                  nir_instr_move(nir_before_instr(stop), *pi);
+               util_dynarray_foreach(&merge_arr, nir_instr *, pi)
+                  nir_instr_move(nir_before_instr(stop), *pi);
+               changed = true;
+            }
+            util_dynarray_fini(&other_arr);
+            util_dynarray_fini(&lo_arr);
+            util_dynarray_fini(&hi_arr);
+            util_dynarray_fini(&merge_arr);
+            _mesa_set_destroy(deps_lo, NULL);
+            _mesa_set_destroy(deps_hi, NULL);
+            _mesa_set_destroy(written_regs, NULL);
+            _mesa_set_destroy(merge_set, NULL);
+            _mesa_set_destroy(hi_set, NULL);
+            _mesa_set_destroy(lo_set, NULL);
+         }
+      }
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
 static bool sink_volcanic_readonly_loads(nir_shader *nir)
 {
    bool progress = false;
@@ -6376,12 +6652,22 @@ static bool batch_volcanic_readonly_loads(nir_shader *nir)
       bool changed = false;
       nir_foreach_block(block, impl) {
          unsigned vec_loads = 0;
+         unsigned nv16_blk = 0;
          nir_foreach_instr(instr, block) {
-            if (volcanic_is_readonly_vec_load(instr))
+            if (volcanic_is_readonly_vec_load(instr)) {
                vec_loads++;
+               if (nir_instr_as_intrinsic(instr)->def.num_components == 16U)
+                  nv16_blk++;
+            }
          }
          if (vec_loads < 4U)
             continue;
+         /* High-pressure tiled blocks keep disjoint halves sequential at b128
+          * to avoid exceeding the 128-temp occupancy tier while preserving b256
+          * batching on smaller kernels.
+          */
+         const unsigned max_batch_dwords =
+            (nv16_blk >= 20U) ? 32U : MAX_BATCH_DWORDS;
 
          nir_index_instrs(impl);
          nir_instr *loads[MAX_BATCH_LOADS];
@@ -6429,7 +6715,7 @@ static bool batch_volcanic_readonly_loads(nir_shader *nir)
 
             unsigned saved_deps = num_deps;
             bool fits = num_loads < MAX_BATCH_LOADS &&
-                        num_dwords + comps <= MAX_BATCH_DWORDS &&
+                        num_dwords + comps <= max_batch_dwords &&
                         volcanic_collect_load_addr_deps(instr, block, anchor_idx,
                                                         deps, &num_deps,
                                                         MAX_BATCH_DEPS);
@@ -9880,8 +10166,11 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          if (folded)
             NIR_PASS(_, nir, nir_opt_cse);
       }
-      if (volcanic_compute)
+      if (volcanic_compute) {
          NIR_PASS(_, nir, pco_nir_opt_volcanic_int);
+         if (volcanic_cse_dynamic_shift_masks(nir))
+            NIR_PASS(_, nir, nir_opt_cse);
+      }
       if (schedule_buffers)
          NIR_PASS(_, nir, pco_nir_opt_volcanic_packed);
       NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -10291,6 +10580,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          if (remat_inputs)
             NIR_PASS(_, nir, nir_opt_dce);
       }
+      NIR_PASS(_, nir, volcanic_split_load_halves_sequential);
       NIR_PASS(_, nir, hoist_volcanic_first_dma_batch);
    }
 
