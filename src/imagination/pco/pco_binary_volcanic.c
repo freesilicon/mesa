@@ -3279,7 +3279,10 @@ static bool vemit_ld_batch_has_alu_window(const struct vemit_ctx *vc)
                return false;
          }
       }
-      ops++;
+      if (scan->op == PCO_OP_UNPCK && pco_instr_get_rpt(scan) > 1U)
+         ops += pco_instr_get_rpt(scan);
+      else
+         ops++;
    }
    return ops >= 4U;
 }
@@ -4544,14 +4547,17 @@ static bool vemit_fop(struct vemit_ctx *vc, struct pco_volcanic_fop f)
       vc->shader->data.volcanic.tile_fmad_waits++;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_fop(&f, w);
+   if (!vc->ld_batch_count || !vc->dma_ld_defer_wait) {
+      if (!vemit_flush_ld_batch_d0(vc))
+         return false;
+   } else {
+      const struct pco_volcanic_reg fop_srcs[4] = { f.src0, f.src1, f.src2, pco_vreg_none() };
+      if (!vemit_batch_alu(vc, f.cc, f.dst0, fop_srcs) ||
+          (f.dst1.bank != PCO_VOLCANIC_BANK_NONE &&
+           !vemit_batch_alu(vc, f.cc, f.dst1, fop_srcs)))
+         return false;
+   }
    vemit_wf_set_tail(vc, tail_bits, f.cc, len, prod_wf, fop_dep_ok);
-   if (!vc->ld_batch_count || !vc->dma_ld_defer_wait)
-      return vemit_append_words(vc, w, len);
-   const struct pco_volcanic_reg fop_srcs[4] = { f.src0, f.src1, f.src2, pco_vreg_none() };
-   if (!vemit_batch_alu(vc, f.cc, f.dst0, fop_srcs) ||
-       (f.dst1.bank != PCO_VOLCANIC_BANK_NONE &&
-        !vemit_batch_alu(vc, f.cc, f.dst1, fop_srcs)))
-      return false;
    return vemit_append_packet(vc, w, len);
 }
 
@@ -4678,15 +4684,17 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
    i.sf = prod_wf ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_int(&i, w);
-   vemit_wf_set_tail(vc, tail_bits, i.cc, len, prod_wf, false);
    if (i.pred_out_en || i.dst1.bank != PCO_VOLCANIC_BANK_NONE ||
        i.dst_fmt >= PCO_VOLCANIC_INT_FMT_U64 || i.src0_fmt >= PCO_VOLCANIC_INT_FMT_U64 ||
        i.src1_fmt >= PCO_VOLCANIC_INT_FMT_U64 || i.src2_fmt >= PCO_VOLCANIC_INT_FMT_U64 ||
-       i.src3_fmt >= PCO_VOLCANIC_INT_FMT_U64)
-      return vemit_append_words(vc, w, len);
-   if (!vemit_batch_alu(vc, i.cc, i.dst0,
-                        (struct pco_volcanic_reg[]){ i.src0, i.src1, i.src2, i.src3 }))
+       i.src3_fmt >= PCO_VOLCANIC_INT_FMT_U64) {
+      if (!vemit_flush_ld_batch_d0(vc))
+         return false;
+   } else if (!vemit_batch_alu(vc, i.cc, i.dst0,
+                               (struct pco_volcanic_reg[]){ i.src0, i.src1, i.src2, i.src3 })) {
       return false;
+   }
+   vemit_wf_set_tail(vc, tail_bits, i.cc, len, prod_wf, false);
    return vemit_append_packet(vc, w, len);
 }
 
@@ -4819,13 +4827,15 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
    b.sf = prod_wf ? vemit_wf_to_std_sf(prod_wf) : PCO_VOLCANIC_SF_NONE;
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_bit(&b, w);
-   vemit_wf_set_tail(vc, tail_bits, b.cc, len, prod_wf, false);
    if (b.dst1.bank != PCO_VOLCANIC_BANK_NONE ||
-       b.dst0.bank == PCO_VOLCANIC_BANK_BIT_PRED_DST)
-      return vemit_append_words(vc, w, len);
-   if (!vemit_batch_alu(vc, b.cc, b.dst0,
-                        (struct pco_volcanic_reg[]){ b.src0, b.src1, b.src2, b.src3 }))
+       b.dst0.bank == PCO_VOLCANIC_BANK_BIT_PRED_DST) {
+      if (!vemit_flush_ld_batch_d0(vc))
+         return false;
+   } else if (!vemit_batch_alu(vc, b.cc, b.dst0,
+                               (struct pco_volcanic_reg[]){ b.src0, b.src1, b.src2, b.src3 })) {
       return false;
+   }
+   vemit_wf_set_tail(vc, tail_bits, b.cc, len, prod_wf, false);
    return vemit_append_packet(vc, w, len);
 }
 
@@ -4907,8 +4917,6 @@ static bool vemit_mov_ex(struct vemit_ctx *vc, struct pco_volcanic_mov m,
    }
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_mov(&m, w);
-   if (tail_bits)
-      vemit_wf_set_tail(vc, tail_bits, m.cc, len, prod_wf, false);
    if (m.mov_mode == PCO_VOLCANIC_MOV_NORMAL && vc->dma_ld_defer_wait && vc->ld_batch_count) {
       for (unsigned i = 0; i < vc->ld_batch_count; ++i) {
          const struct pco_volcanic_dma *ld = &vc->ld_batch[i];
@@ -4927,9 +4935,12 @@ static bool vemit_mov_ex(struct vemit_ctx *vc, struct pco_volcanic_mov m,
          words[vc->ld_batch_tail] &= ~(1U << DMA_FENCE_SET_SHIFT);
          vc->ld_batch_deferred_active = true;
       }
-      return vemit_append_packet(vc, w, len);
+   } else if (!vemit_flush_ld_batch_d0(vc)) {
+      return false;
    }
-   return vemit_append_words(vc, w, len);
+   if (tail_bits)
+      vemit_wf_set_tail(vc, tail_bits, m.cc, len, prod_wf, false);
+   return vemit_append_packet(vc, w, len);
 }
 
 static bool vemit_mov(struct vemit_ctx *vc, struct pco_volcanic_mov m)

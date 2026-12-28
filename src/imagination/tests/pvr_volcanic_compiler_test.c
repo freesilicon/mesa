@@ -8530,6 +8530,73 @@ static void test_volcanic_gfx_wait_and_f16_tail(pco_ctx *ctx)
    }
 }
 
+static void test_volcanic_dma_defer_rpt4_upck(pco_ctx *ctx)
+{
+   const char *mode = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved = mode ? strdup(mode) : NULL;
+   assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
+
+   nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                    pco_ctx_nir_options(ctx),
+                                                    "volcanic_dma_defer_rpt4_upck");
+   pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   shader->data.common.temps = 32;
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *block = pco_block_create(func);
+   block->cf_node.parent = &func->cf_node;
+   list_addtail(&block->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+   pco_ref base = pco_ref_hwreg_vec(8, PCO_REG_CLASS_SHARED, 2);
+   pco_ref drc = pco_ref_drc(PCO_DRC_0);
+   pco_ref r0 = pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 8);
+   pco_ref r12 = pco_ref_hwreg_vec(12, PCO_REG_CLASS_TEMP, 4);
+   pco_ref r10 = pco_ref_hwreg(10, PCO_REG_CLASS_TEMP);
+   pco_ref r16 = pco_ref_hwreg(16, PCO_REG_CLASS_TEMP);
+   pco_ref r17 = pco_ref_hwreg(17, PCO_REG_CLASS_TEMP);
+   pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+
+   pco_ld_buffer(&b, r0, drc, pco_ref_imm8(8), base, r16);
+   pco_unpck(&b, r12, r10, .pck_fmt = PCO_PCK_FMT_U8888, .scale = true, .rpt = 4);
+   pco_fmul(&b, r17, pco_ref_hwreg(12, PCO_REG_CLASS_TEMP), r1);
+   pco_fmad(&b, r17, pco_ref_hwreg(13, PCO_REG_CLASS_TEMP), r2, r17);
+   pco_nop(&b, .end = true);
+
+   assert(pco_encode_volcanic_shader(ctx, shader));
+   struct volcanic_test_stream stream = {
+      .words = shader->binary.data, .count = shader->binary.size / sizeof(uint32_t),
+   };
+
+   struct pco_volcanic_dma dma;
+   EXPECT_PACKET(&stream, dma, dma);
+   assert(dma.op == PCO_VOLCANIC_DMA_LD && dma.sf == 1 && dma.fence_set == 0);
+   struct pco_volcanic_mov mov;
+   EXPECT_PACKET(&stream, mov, mov);
+   assert(mov.mov_mode == PCO_VOLCANIC_MOV_NORMAL && mov.sf == 5 &&
+          mov.fence_set == 0);
+   struct pco_volcanic_ctrl ctrl;
+   EXPECT_PACKET(&stream, ctrl, ctrl);
+   assert(ctrl.op == PCO_VOLCANIC_CTRL_NOP && ctrl.fence_set == 1 &&
+          ctrl.fence_wait == 0);
+   /* Dependent FMUL -> FMAD must coalesce onto W0 (no stale wf_tail offset
+    * after CTRL.NOP FS1 insertion).
+    */
+   expect_volcanic_fop(&stream, 17, PCO_VOLCANIC_FOP_FMT_F32, 2,
+                       PCO_VOLCANIC_SF_NONE);
+   expect_volcanic_fop(&stream, 17, PCO_VOLCANIC_FOP_FMT_F32, 0,
+                       PCO_VOLCANIC_SF_0);
+   expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_END, 1);
+   assert(!stream.count);
+   ralloc_free(nir.shader);
+
+   if (saved) {
+      assert(setenv("PVR_VOLCANIC_WF_MODE", saved, 1) == 0);
+      free(saved);
+   }
+}
+
 static void test_volcanic_single_fence_tail(pco_ctx *ctx)
 {
    const char *mode = getenv("PVR_VOLCANIC_WF_MODE");
@@ -21621,6 +21688,7 @@ int main(void)
    test_volcanic_sample_register_sharing(volcanic_ctx);
    test_volcanic_cs_common_store_shmem(volcanic_ctx);
    test_volcanic_single_fence_tail(volcanic_ctx);
+   test_volcanic_dma_defer_rpt4_upck(volcanic_ctx);
    test_volcanic_gfx_wait_and_f16_tail(volcanic_ctx);
    test_volcanic_unpack_access(volcanic_ctx);
    test_volcanic_wait_scoreboard(volcanic_ctx);
