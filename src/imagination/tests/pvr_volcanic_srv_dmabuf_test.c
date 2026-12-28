@@ -260,7 +260,9 @@ check_dmabuf_import_flags(bool is_ddk25_plus, uint64_t expected_gpu_cache_flag)
    pvr_srv_winsys_buffer_destroy(bo);
    assert(g_spy.free_calls == 1U);
 
-   /* Regular CPU-accessible BO allocation must agree on GPU cache mode. */
+   /* Regular non-imported CPU-accessible BO allocation uses GPU_CACHE_COHERENT
+    * on DDK25+ and GPU_CACHE_INCOHERENT on legacy.
+    */
    struct pvr_winsys_bo *cpu_bo = NULL;
    res = pvr_srv_winsys_buffer_create(&srv_ws.base,
                                       4096U,
@@ -271,7 +273,8 @@ check_dmabuf_import_flags(bool is_ddk25_plus, uint64_t expected_gpu_cache_flag)
    assert(res == VK_SUCCESS);
    assert(g_spy.alloc_calls == 1U);
    assert((g_spy.last_alloc_flags & GPU_CACHE_MODE_MASK) ==
-          expected_gpu_cache_flag);
+          (is_ddk25_plus ? PVR_SRV_MEMALLOCFLAG_GPU_CACHE_COHERENT
+                         : PVR_SRV_MEMALLOCFLAG_GPU_CACHE_INCOHERENT));
    pvr_srv_winsys_buffer_destroy(cpu_bo);
    assert(g_spy.free_calls == 2U);
 

@@ -217,7 +217,9 @@ int main(void)
    pvr_srv_winsys_buffer_destroy(dl_bo);
    assert(g_spy.free_calls == 1U);
 
-   /* 2. DDK25+ HOST_VISIBLE (CPU_ACCESS) sets CPU_READABLE|WRITEABLE and GPU_UNCACHED. */
+   /* 2. DDK25+ non-imported HOST_VISIBLE (CPU_ACCESS) sets CPU_READABLE|WRITEABLE,
+    * CPU_CACHE_COHERENT, and GPU_CACHE_COHERENT.
+    */
    spy_reset();
    init_ws(&srv_ws, &abi, true, render_fd);
    struct pvr_winsys_bo *hv_bo = NULL;
@@ -226,8 +228,10 @@ int main(void)
                                        PVR_WINSYS_BO_FLAG_CPU_ACCESS,
                                        &hv_bo) == VK_SUCCESS);
    assert(hv_bo->cpu_accessible);
+   assert((g_spy.last_pmr_flags & PVR_SRV_MEMALLOCFLAG_CPU_CACHE_MODE_MASK) ==
+          PVR_SRV_MEMALLOCFLAG_CPU_CACHE_COHERENT);
    assert((g_spy.last_pmr_flags & PVR_SRV_MEMALLOCFLAG_GPU_CACHE_MODE_MASK) ==
-          PVR_SRV_MEMALLOCFLAG_GPU_UNCACHED);
+          PVR_SRV_MEMALLOCFLAG_GPU_CACHE_COHERENT);
    assert((g_spy.last_pmr_flags & (PVR_SRV_MEMALLOCFLAG_CPU_READABLE |
                                    PVR_SRV_MEMALLOCFLAG_CPU_WRITEABLE)) ==
           (PVR_SRV_MEMALLOCFLAG_CPU_READABLE | PVR_SRV_MEMALLOCFLAG_CPU_WRITEABLE));
