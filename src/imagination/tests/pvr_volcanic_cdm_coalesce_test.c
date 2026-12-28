@@ -413,7 +413,8 @@ static void check_stream(const struct pvr_volcanic_sub_cmd *sub,
          assert(blocks[b++] == BLOCK_PDS_FENCE);
       }
       assert(blocks[b++] ==
-             (i > 0 && !fenced ? BLOCK_LOAD_AFTER_USC : BLOCK_LOAD));
+             (i > 0 && !fenced && sub->has_transfer_dispatch ? BLOCK_LOAD_AFTER_USC
+                                                             : BLOCK_LOAD));
       assert(blocks[b++] == BLOCK_DISPATCH);
    }
    if (trailing_barrier) {
