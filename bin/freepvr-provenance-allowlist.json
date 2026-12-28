@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "path": "src/imagination/vulkan/volcanic/pvr_volcanic_bptc_spv.h",
+      "sha256": "fa8618db5dcd9836387fb511e3db223db675a5481346a56b747b0a7d77b17301",
+      "reason": "Clean-room BC7/BC6H compute shaders compiled from tracked GLSL 450 sources",
+      "regeneration": "glslangValidator -V --target-env vulkan1.2 src/imagination/vulkan/volcanic/pvr_volcanic_bptc_bc7.comp -o bc7.raw.spv && spirv-opt -O bc7.raw.spv -o bc7.opt.spv && spirv-val --target-env vulkan1.2 bc7.opt.spv && glslangValidator -V --target-env vulkan1.2 src/imagination/vulkan/volcanic/pvr_volcanic_bptc_bc6h.comp -o bc6h.raw.spv && spirv-opt -O bc6h.raw.spv -o bc6h.opt.spv && spirv-val --target-env vulkan1.2 bc6h.opt.spv && python3 src/imagination/vulkan/volcanic/pvr_volcanic_spv_gen.py src/imagination/vulkan/volcanic/pvr_volcanic_bptc_spv.h --shader pvr_volcanic_bptc_bc7_cs_spv bc7.opt.spv --shader pvr_volcanic_bptc_bc6h_cs_spv bc6h.opt.spv",
+      "sources": [
+        {
+          "path": "src/imagination/vulkan/volcanic/pvr_volcanic_bptc_bc7.comp",
+          "sha256": "8576e9f1c8afa40bf2a087393b542e369f4dc1367086922d575cae5a1fb45d7e"
+        },
+        {
+          "path": "src/imagination/vulkan/volcanic/pvr_volcanic_bptc_bc6h.comp",
+          "sha256": "204810d65b5f77fc4809d35801fad7a35a14adc6db40e26ab31b68cf7b359042"
+        }
+      ]
+    },
+    {
+      "path": "src/imagination/vulkan/volcanic/pvr_volcanic_spv_gen.py",
+      "sha256": "78f2986aeb7428f1673c9d8f389913f02ff421eac405545bf0a62966be0d4605",
+      "reason": "Build-time GLSL-to-C SPIR-V header generator defining SPIRV_MAGIC",
+      "regeneration": "Tracked source script (not generated)",
+      "sources": []
+    }
+  ]
+}

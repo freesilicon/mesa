@@ -18250,6 +18250,9 @@ static void resume_render_view(struct pvr_volcanic_cmd_buffer *cmd,
       sub->zls_stride = prev->zls_stride;
       sub->sls_stride = prev->sls_stride;
    }
+   sub->prof_started = prev->prof_started;
+   sub->prof_part = prev->prof_part ? prev->prof_part + 1U : 0U;
+   sub->prof_part_hash = prev->prof_part_hash;
    sub->writes_external_bo = prev->writes_external_bo;
    sub->writes_imported_bo = prev->writes_imported_bo;
    pvr_volcanic_copy_written_imported_bos(sub, prev);
@@ -18279,6 +18282,36 @@ ensure_graphics_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
    return cmd->status == VK_SUCCESS ? cmd->current_sub_cmd : NULL;
 }
 
+/* Like ensure_graphics_sub_cmd(), for the next draw. When the kick profiler
+ * splits this render, a draw with another fragment shader gets a new job.
+ */
+static struct pvr_volcanic_sub_cmd *
+ensure_draw_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd)
+{
+   struct pvr_volcanic_sub_cmd *sub = ensure_graphics_sub_cmd(cmd);
+   struct pvr_device *device = cmd->device;
+   if (likely(!device->volcanic.prof_split_hash) || !sub ||
+       !cmd->draw.gfx_pipeline)
+      return sub;
+
+   const uint32_t hash = cmd->draw.gfx_pipeline->graphics.prof_frag_hash;
+   if (!sub->prof_started) {
+      /* Leave every second render whole, to compare the parts with. */
+      sub->prof_started = true;
+      if (hash == device->volcanic.prof_split_hash && !sub->next_view &&
+          (p_atomic_inc_return(&device->volcanic.prof_split_count) & 1U))
+         sub->prof_part = 1U;
+   } else if (sub->prof_part && hash != sub->prof_part_hash &&
+              !cmd->draw.occlusion_pool && !cmd->xfb.active) {
+      pvr_volcanic_split_render(cmd);
+      sub = ensure_graphics_sub_cmd(cmd);
+      if (!sub)
+         return NULL;
+   }
+   sub->prof_part_hash = hash;
+   return sub;
+}
+
 /* A deferred draw can change state between two recorded draws, and vice
  * versa. Delta packets are valid only within one uninterrupted run.
  */
@@ -18304,7 +18337,7 @@ prepare_draw_op(struct pvr_volcanic_cmd_buffer *cmd, enum pvr_volcanic_draw_op o
       if (pvr_volcanic_cmd_buffer_end_sub_cmd(cmd) != VK_SUCCESS)
          return NULL;
    }
-   return ensure_graphics_sub_cmd(cmd);
+   return ensure_draw_sub_cmd(cmd);
 }
 
 static struct pvr_volcanic_indirect_draw *
@@ -19454,7 +19487,7 @@ pvr_volcanic_record_tess_draw(struct pvr_volcanic_cmd_buffer *cmd,
    if (prims_per_inst == 0U || instances == 0U)
       return;
 
-   struct pvr_volcanic_sub_cmd *gfx_sub = ensure_graphics_sub_cmd(cmd);
+   struct pvr_volcanic_sub_cmd *gfx_sub = ensure_draw_sub_cmd(cmd);
    if (!gfx_sub)
       return;
    const uint32_t level = pipe->graphics.tess_grid_level;
@@ -20060,7 +20093,7 @@ pvr_volcanic_try_record_direct_gs_hw_indirect(struct pvr_volcanic_cmd_buffer *cm
           ibo_bytes + draw_cmd_bytes > total_cap)
       return false;
 
-   struct pvr_volcanic_sub_cmd *gfx_sub = ensure_graphics_sub_cmd(cmd);
+   struct pvr_volcanic_sub_cmd *gfx_sub = ensure_draw_sub_cmd(cmd);
    if (!gfx_sub)
       return true;
    if (gfx_sub->simultaneous_use)
@@ -20224,7 +20257,7 @@ static void record_direct_draw(struct pvr_volcanic_cmd_buffer *cmd, bool indexed
    }
    if (!cmd->xfb.active &&
        !(cmd->draw.gfx_pipeline && cmd->draw.gfx_pipeline->graphics.has_gs)) {
-      if (!ensure_graphics_sub_cmd(cmd))
+      if (!ensure_draw_sub_cmd(cmd))
          return;
       pvr_volcanic_draw(cmd, indexed, count, instances, first, vertex_offset, first_instance, 0);
       return;
@@ -20401,7 +20434,7 @@ pvr_volcanic_try_hw_non_indexed_indirect(struct pvr_volcanic_cmd_buffer *cmd,
       }
    }
 
-   struct pvr_volcanic_sub_cmd *first_sub = ensure_graphics_sub_cmd(cmd);
+   struct pvr_volcanic_sub_cmd *first_sub = ensure_draw_sub_cmd(cmd);
    if (!first_sub)
       return true;
    for (const struct pvr_volcanic_sub_cmd *s = first_sub; s; s = s->next_view) {
@@ -20540,7 +20573,7 @@ pvr_volcanic_try_hw_indexed_indirect(struct pvr_volcanic_cmd_buffer *cmd,
       }
    }
 
-   struct pvr_volcanic_sub_cmd *first_sub = ensure_graphics_sub_cmd(cmd);
+   struct pvr_volcanic_sub_cmd *first_sub = ensure_draw_sub_cmd(cmd);
    if (!first_sub)
       return true;
    for (const struct pvr_volcanic_sub_cmd *s = first_sub; s; s = s->next_view) {

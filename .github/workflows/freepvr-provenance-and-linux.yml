@@ -1,0 +1,307 @@
+name: FreePVR Provenance Firewall & Linux PowerVR Winsys CI
+
+on:
+  pull_request:
+    branches:
+      - main
+      - feat/pvr-volcanic-dxt-48-1536
+  push:
+    branches:
+      - main
+      - feat/pvr-volcanic-dxt-48-1536
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freepvr-provenance-linux-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  provenance-firewall:
+    name: Provenance & Public Roads Firewall
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Fetch PR base commit
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "${BASE_SHA}"
+
+      - name: Run provenance firewall unit tests and repository scan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FIREWALL_DENYLIST_REGEX: ${{ secrets.FIREWALL_DENYLIST_REGEX }}
+        run: |
+          set -euo pipefail
+          python3 bin/test_freepvr_provenance_firewall.py
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            python3 bin/freepvr-provenance-firewall.py --repo-root . --base-ref "${BASE_SHA}"
+          else
+            python3 bin/freepvr-provenance-firewall.py --repo-root .
+          fi
+
+  changes:
+    name: Path Filter (Fail-Closed)
+    runs-on: ubuntu-latest
+    outputs:
+      run_imagination: ${{ steps.filter.outputs.run_imagination }}
+      reason: ${{ steps.filter.outputs.reason }}
+    steps:
+      - name: Checkout shallow PR diff
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Evaluate fail-closed path filter
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+
+          emit_decision() {
+            echo "run_imagination=$1" >> "$GITHUB_OUTPUT"
+            echo "reason=$2" >> "$GITHUB_OUTPUT"
+            echo "Decision: run_imagination=$1 (reason=$2)"
+          }
+
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            emit_decision "true" "full-${EVENT_NAME}"
+            exit 0
+          fi
+
+          CHANGED=""
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            CHANGED="$(git diff --no-renames --name-only HEAD^1 HEAD || true)"
+          elif [[ -n "${BASE_SHA:-}" ]] && git fetch --no-tags --depth=1 origin "$BASE_SHA" >/dev/null 2>&1; then
+            CHANGED="$(git diff --no-renames --name-only "$BASE_SHA" HEAD || true)"
+          else
+            emit_decision "true" "fail-closed-uncomputable-diff"
+            exit 0
+          fi
+
+          if [[ -z "$CHANGED" ]]; then
+            emit_decision "true" "fail-closed-empty-diff"
+            exit 0
+          fi
+
+          MATCHED_IMG=""
+          while IFS= read -r path; do
+            case "$path" in
+              src/imagination/*|\
+              src/vulkan/runtime/*|\
+              src/vulkan/util/*|\
+              src/vulkan/wsi/*|\
+              src/android_stub/*|\
+              include/android_stub/*|\
+              src/compiler/*|\
+              src/util/*|\
+              bin/freepvr-android-build.sh|\
+              bin/freepvr-provenance-*|\
+              bin/test_freepvr_provenance_firewall.py|\
+              bin/symbols-check.py|\
+              .github/workflows/freepvr-android.yml|\
+              .github/workflows/freepvr-provenance-and-linux.yml|\
+              meson.build|\
+              meson.options|\
+              VERSION|\
+              subprojects/libdrm.wrap|\
+              subprojects/wayland-protocols.wrap)
+                MATCHED_IMG+="${path}"$'\n'
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          if [[ -n "$MATCHED_IMG" ]]; then
+            echo "Matched Imagination/Linux winsys paths:"
+            printf '%s' "$MATCHED_IMG"
+            emit_decision "true" "matched-paths"
+          else
+            echo "No Imagination, WSI, compiler, or workflow files modified."
+            emit_decision "false" "unrelated-paths"
+          fi
+
+  linux-powervr-winsys:
+    name: Linux PowerVR Vulkan (X11 + Wayland) Build, Tests & Stage
+    needs: [changes]
+    if: needs.changes.outputs.run_imagination == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Restore Meson subproject packagecache
+        uses: actions/cache@v4
+        with:
+          path: subprojects/packagecache
+          key: freepvr-linux-subprojects-${{ hashFiles('subprojects/libdrm.wrap', 'subprojects/wayland-protocols.wrap') }}
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: freepvr-linux-winsys-ccache-${{ runner.os }}-${{ hashFiles('meson.build', 'src/imagination/**/meson.build') }}-${{ github.sha }}
+          restore-keys: |
+            freepvr-linux-winsys-ccache-${{ runner.os }}-${{ hashFiles('meson.build', 'src/imagination/**/meson.build') }}-
+            freepvr-linux-winsys-ccache-${{ runner.os }}-
+
+      - name: Install Linux PowerVR winsys build dependencies
+        id: deps
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+
+          LLVM_VER=""
+          for ver in 19 20 18; do
+            if apt-cache show "llvm-${ver}-dev" >/dev/null 2>&1 && \
+               apt-cache show "libllvmspirvlib-${ver}-dev" >/dev/null 2>&1; then
+              LLVM_VER="$ver"
+              break
+            fi
+          done
+          if [[ -z "$LLVM_VER" ]]; then
+            echo "ERROR: no matching llvm-N-dev + libllvmspirvlib-N-dev found" >&2
+            exit 1
+          fi
+          echo "llvm_ver=${LLVM_VER}" >> "$GITHUB_OUTPUT"
+
+          SPIRV_DEV_PKGS=()
+          for pkg in spirv-tools-dev libspirv-tools-dev; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              SPIRV_DEV_PKGS+=("$pkg")
+            fi
+          done
+
+          sudo apt-get install -y --no-install-recommends \
+            bison \
+            ccache \
+            flex \
+            glslang-tools \
+            "libclang-${LLVM_VER}-dev" \
+            "libclang-common-${LLVM_VER}-dev" \
+            "libclang-cpp${LLVM_VER}-dev" \
+            libdisplay-info-dev \
+            libdrm-dev \
+            libelf-dev \
+            libexpat1-dev \
+            "libllvmspirvlib-${LLVM_VER}-dev" \
+            libvulkan-dev \
+            libwayland-dev \
+            libwayland-egl-backend-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb-dri3-dev \
+            libxcb-present-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-sync-dev \
+            libxcb-xfixes0-dev \
+            libxrandr-dev \
+            libxshmfence-dev \
+            libzstd-dev \
+            "llvm-${LLVM_VER}-dev" \
+            meson \
+            ninja-build \
+            pkg-config \
+            python3-mako \
+            python3-packaging \
+            python3-venv \
+            python3-yaml \
+            spirv-headers \
+            spirv-tools \
+            "${SPIRV_DEV_PKGS[@]}" \
+            wayland-protocols \
+            zlib1g-dev
+
+          if ! python3 -c '
+          import subprocess
+          from packaging.version import Version
+          v = Version(subprocess.check_output(["meson", "--version"], text=True).strip())
+          assert Version("1.7.0") <= v < Version("2.0")
+          '; then
+            python3 -m venv --system-site-packages "$RUNNER_TEMP/meson-venv"
+            "$RUNNER_TEMP/meson-venv/bin/pip" install --no-cache-dir --ignore-installed 'meson>=1.7.0,<2.0'
+            echo "$RUNNER_TEMP/meson-venv/bin" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/meson-venv/bin:$PATH"
+          fi
+          meson --version
+
+      - name: Configure, compile, test, and verify staged Linux PowerVR ICD
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          export CCACHE_MAXSIZE=1G
+          ccache --zero-stats || true
+
+          LLVM_VER="${{ steps.deps.outputs.llvm_ver }}"
+          cat > "$RUNNER_TEMP/linux-native.ini" <<EOF
+          [binaries]
+          c = ['ccache', 'cc']
+          cpp = ['ccache', 'c++']
+          llvm-config = '/usr/bin/llvm-config-${LLVM_VER}'
+          EOF
+
+          meson setup build \
+            --native-file="$RUNNER_TEMP/linux-native.ini" \
+            --buildtype=release \
+            -Db_ndebug=true \
+            -Dplatforms=x11,wayland \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=imagination \
+            -Dimagination-srv=false \
+            -Dvulkan-layers= \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Degl=disabled \
+            -Dglx=disabled \
+            -Dglvnd=disabled \
+            -Dgbm=disabled \
+            -Dtools=imagination,drm-shim \
+            -Dbuild-tests=true \
+            -Dhtml-docs=disabled \
+            -Dvalgrind=disabled \
+            -Dlibunwind=disabled \
+            -Dlmsensors=disabled \
+            -Dandroid-libbacktrace=disabled \
+            -Dgallium-va=disabled \
+            -Dgallium-rusticl=false \
+            -Dgallium-mediafoundation=disabled \
+            -Dmicrosoft-clc=disabled \
+            -Dallow-fallback-for=libdrm
+
+          meson compile -C build
+          meson test -C build --suite imagination --print-errorlogs
+
+          rm -rf "$PWD/stage"
+          meson install -C build --destdir "$PWD/stage" --no-rebuild
+
+          ICD_SO="$(find "$PWD/stage" -type f -name 'libvulkan_powervr_mesa.so' | head -n 1)"
+          ICD_JSON="$(find "$PWD/stage" -type f \( -name 'powervr_mesa_icd.json' -o -name 'powervr_mesa_icd.*.json' \) | head -n 1)"
+          if [[ -z "$ICD_SO" ]]; then
+            echo "ERROR: libvulkan_powervr_mesa.so not found in $PWD/stage" >&2
+            exit 1
+          fi
+          if [[ -z "$ICD_JSON" ]]; then
+            echo "ERROR: powervr_mesa_icd*.json not found in $PWD/stage" >&2
+            exit 1
+          fi
+          echo "Verified staged ICD binary: $ICD_SO"
+          echo "Verified staged ICD manifest: $ICD_JSON"
+          ls -lh "$ICD_SO" "$ICD_JSON"
+
+          ccache --show-stats || true

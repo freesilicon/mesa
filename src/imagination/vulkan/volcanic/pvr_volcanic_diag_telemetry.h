@@ -309,6 +309,7 @@ struct pvr_kick_info {
    uint32_t width;
    uint32_t height;
    uint32_t samples;
+   uint32_t part; /* Of a render split for pvr_kick_prof_split_hash(), or 0. */
    enum pvr_kick_kind kind;
    uint32_t deps; /* PVR_KICK_DEP() mask of engines this kick waited on. */
    uint32_t flags; /* enum pvr_kick_flag */
@@ -422,8 +423,12 @@ uint64_t pvr_volcanic_diag_telemetry_alloc_add(uint64_t bytes,
                                                uint64_t *epoch_out);
 void pvr_volcanic_diag_telemetry_alloc_sub(uint64_t bytes, uint64_t epoch);
 
-/* Returns NULL unless FREEPVR_KICK_PROFILE=1 or debug.freepvr.kick_profile=1. */
+/* Returns NULL unless FREEPVR_KICK_PROFILE or debug.freepvr.kick_profile is 1, or
+ * the 8 hex digits of pvr_kick_prof_split_hash().
+ */
 struct pvr_kick_prof *pvr_kick_prof_create(void);
+/* The fragment shader which starts the renders to split, or 0. */
+uint32_t pvr_kick_prof_split_hash(void);
 /* Logs what is left and closes every tracked fd. */
 void pvr_kick_prof_destroy(struct pvr_kick_prof *prof);
 /* status is PVR_KICK_RESET_STATUS_DWORDS zeroed dwords that the firmware
@@ -716,6 +721,11 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
 static inline struct pvr_kick_prof *pvr_kick_prof_create(void)
 {
    return (struct pvr_kick_prof *)0;
+}
+
+static inline uint32_t pvr_kick_prof_split_hash(void)
+{
+   return 0U;
 }
 
 static inline void pvr_kick_prof_destroy(struct pvr_kick_prof *prof)

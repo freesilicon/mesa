@@ -44493,6 +44493,53 @@ static void check_dynamic_render_smart_barrier_split(void)
    p_vkDestroyImage(device, alias_a, NULL);
    p_vkFreeMemory(device, alias_mem, NULL);
 
+   /* 5. The kick profiler splits every second render which starts with the
+    *    chosen fragment shader, at each change to another one.
+    */
+   struct pvr_device *prof_dev = pvr_device_from_handle(device);
+   struct pvr_volcanic_pipeline *prof_pipe = pvr_volcanic_pipeline_from_handle(pipe);
+   prof_dev->volcanic.prof_split_hash = 0xaU;
+   const struct {
+      uint32_t hashes[5];
+      uint32_t parts;
+   } prof_cases[] = {
+      { { 0xaU, 0xaU, 0xbU, 0xcU, 0xaU }, 4U },
+      { { 0xaU, 0xaU, 0xbU, 0xcU, 0xaU }, 0U },
+      { { 0xbU, 0xaU, 0xbU, 0xcU, 0xaU }, 0U },
+      { { 0xaU, 0U, 0U, 0xbU, 0xbU }, 3U },
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(prof_cases); i++) {
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &ri);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+      for (unsigned d = 0U; d < ARRAY_SIZE(prof_cases[i].hashes); d++) {
+         prof_pipe->graphics.prof_geom_hash = 1U;
+         prof_pipe->graphics.prof_frag_hash = prof_cases[i].hashes[d];
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      }
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(count_gfx_sub_cmds(drv) == MAX2(prof_cases[i].parts, 1U));
+
+      uint32_t part = 0U, draws = 0U;
+      list_for_each_entry(struct pvr_volcanic_sub_cmd, sub, &drv->sub_cmds, link) {
+         draws += sub->draw_count;
+         if (!prof_cases[i].parts) {
+            assert(sub->prof_part == 0U && sub->color_store_mask == 0U);
+            continue;
+         }
+         assert(sub->prof_part == ++part);
+         assert(sub->prof_frag_hash[0] == sub->prof_frag_hash[1]);
+         assert((sub->color_load_mask != 0U) == (part > 1U));
+         assert((sub->color_store_mask != 0U) == (part < prof_cases[i].parts));
+      }
+      assert(draws == ARRAY_SIZE(prof_cases[i].hashes));
+   }
+   prof_dev->volcanic.prof_split_hash = 0U;
+
    p_vkDestroyCommandPool(device, pool, NULL);
    p_vkDestroyPipeline(device, pipe, NULL);
    p_vkDestroyPipelineLayout(device, layout, NULL);
