@@ -2157,6 +2157,242 @@ static bool is_upck_quad(const pco_instr *in)
           pco_instr_get_scale(in);
 }
 
+static bool is_volcanic_fop_ilp_op(const pco_instr *in, const pco_block *block)
+{
+   return is_volcanic_compute_fop(in, block) && pco_ref_is_ssa(in->dest[0]);
+}
+
+/* Interleave independent SSA FOP chains inside compute loops without
+ * reassociating arithmetic or exceeding the run's original intra-run live
+ * SSA peak, breaking distance-1 RAW stalls between consecutive dot/reduction
+ * chains while preserving occupancy buckets.
+ */
+static bool volcanic_fop_ilp_run(pco_func *func, pco_block *block,
+                                 pco_instr *first, pco_instr *last,
+                                 unsigned min_dist, unsigned max_extra_live)
+{
+   unsigned cap = 0;
+   unsigned n_comp = 0;
+   for (pco_instr *it = first; it; it = pco_next_instr(it)) {
+      if (is_volcanic_fop_ilp_op(it, block))
+         cap++;
+      else if (it->op == PCO_OP_COMP || it->op == PCO_OP_VEC)
+         n_comp++;
+      if (it == last)
+         break;
+   }
+   if (cap < 6U || cap > 96U)
+      return false;
+
+   pco_instr **ins = rzalloc_array_size(func, sizeof(*ins), cap);
+   pco_instr **comps = n_comp ? rzalloc_array_size(func, sizeof(*comps), n_comp) : NULL;
+   unsigned ci = 0, fi = 0;
+   for (pco_instr *it = first; it; it = pco_next_instr(it)) {
+      if (is_volcanic_fop_ilp_op(it, block))
+         ins[fi++] = it;
+      else if (it->op == PCO_OP_COMP || it->op == PCO_OP_VEC)
+         comps[ci++] = it;
+      if (it == last)
+         break;
+   }
+
+   bool changed = false;
+   bool *dep = NULL;
+   unsigned *in_deg = NULL;
+   bool *done = NULL;
+   unsigned *order = NULL;
+   unsigned *ext_use = NULL;
+   unsigned *rem_uses = NULL;
+
+   /* Bail if any COMP/VEC pseudo reads a FOP defined inside this run. */
+   for (unsigned c = 0; c < n_comp; ++c) {
+      pco_foreach_instr_src_ssa (sr, comps[c]) {
+         for (unsigned i = 0; i < cap; ++i) {
+            if (sr->val == ins[i]->dest[0].val)
+               goto out;
+         }
+      }
+   }
+
+   dep = rzalloc_array_size(func, sizeof(bool), cap * cap);
+   in_deg = rzalloc_array_size(func, sizeof(unsigned), cap);
+   done = rzalloc_array_size(func, sizeof(bool), cap);
+   order = rzalloc_array_size(func, sizeof(unsigned), cap);
+   ext_use = rzalloc_array_size(func, sizeof(unsigned), cap);
+   rem_uses = rzalloc_array_size(func, sizeof(unsigned), cap);
+
+   for (unsigned j = 0; j < cap; ++j) {
+      for (unsigned i = 0; i < j; ++i) {
+         unsigned dval = ins[i]->dest[0].val;
+         bool has = false;
+         pco_foreach_instr_src_ssa (sr, ins[j]) {
+            if (sr->val == dval) {
+               has = true;
+               break;
+            }
+         }
+         if (has) {
+            dep[i * cap + j] = true;
+            in_deg[j]++;
+            rem_uses[i]++;
+         }
+      }
+   }
+
+   for (pco_instr *sc = pco_next_instr(last); sc; sc = pco_next_instr(sc)) {
+      pco_foreach_instr_src_ssa (sr, sc) {
+         for (unsigned i = 0; i < cap; ++i) {
+            if (sr->val == ins[i]->dest[0].val)
+               ext_use[i] = 1U;
+         }
+      }
+   }
+
+   int orig_live = 0, orig_peak = 0;
+   unsigned *orig_rem = rzalloc_array_size(func, sizeof(unsigned), cap);
+   memcpy(orig_rem, rem_uses, cap * sizeof(unsigned));
+   for (unsigned i = 0; i < cap; ++i) {
+      for (unsigned k = 0; k < i; ++k) {
+         if (dep[k * cap + i]) {
+            orig_rem[k]--;
+            if (orig_rem[k] == 0U && !ext_use[k])
+               orig_live--;
+         }
+      }
+      orig_live++;
+      if (orig_live > orig_peak)
+         orig_peak = orig_live;
+   }
+   ralloc_free(orig_rem);
+
+   int live_cap = orig_peak + (int)max_extra_live;
+   int cur_live = 0;
+   unsigned out_n = 0;
+   int last_def[4] = { -1, -1, -1, -1 };
+
+   while (out_n < cap) {
+      int best = -1;
+      int best_score = -1000000;
+      for (unsigned i = 0; i < cap; ++i) {
+         if (done[i] || in_deg[i] != 0U)
+            continue;
+         int kills = 0;
+         for (unsigned k = 0; k < i; ++k) {
+            if (dep[k * cap + i] && rem_uses[k] == 1U && !ext_use[k])
+               kills++;
+         }
+         int next_live = cur_live + 1 - kills;
+         if (next_live > live_cap)
+            continue;
+
+         unsigned dist = min_dist;
+         for (unsigned d = 0; d < 4U && d < out_n; ++d) {
+            int p = last_def[d];
+            if (p >= 0 && dep[(unsigned)p * cap + i]) {
+               dist = d + 1U;
+               break;
+            }
+         }
+         int score = (int)(MIN2(dist, min_dist) * 100U) + kills * 50 - (int)i;
+         if (best < 0 || score > best_score) {
+            best = (int)i;
+            best_score = score;
+         }
+      }
+      if (best < 0)
+         break;
+
+      unsigned u = (unsigned)best;
+      done[u] = true;
+      order[out_n++] = u;
+      for (unsigned k = 0; k < u; ++k) {
+         if (dep[k * cap + u]) {
+            rem_uses[k]--;
+            if (rem_uses[k] == 0U && !ext_use[k])
+               cur_live--;
+         }
+      }
+      cur_live++;
+      for (unsigned j = 0; j < cap; ++j) {
+         if (dep[u * cap + j])
+            in_deg[j]--;
+      }
+      last_def[3] = last_def[2];
+      last_def[2] = last_def[1];
+      last_def[1] = last_def[0];
+      last_def[0] = (int)u;
+   }
+
+   if (out_n == cap) {
+      for (unsigned i = 0; i < cap; ++i) {
+         if (order[i] != i) {
+            changed = true;
+            break;
+         }
+      }
+   }
+   if (changed) {
+      pco_instr *anchor = pco_next_instr(last);
+      struct list_head *insert_before = anchor ? &anchor->link : &block->instrs;
+      for (unsigned c = 0; c < n_comp; ++c) {
+         list_del(&comps[c]->link);
+         list_addtail(&comps[c]->link, insert_before);
+      }
+      for (unsigned i = 0; i < cap; ++i) {
+         list_del(&ins[order[i]]->link);
+         list_addtail(&ins[order[i]]->link, insert_before);
+      }
+   }
+
+out:
+   ralloc_free(ins);
+   ralloc_free(comps);
+   ralloc_free(dep);
+   ralloc_free(in_deg);
+   ralloc_free(done);
+   ralloc_free(order);
+   ralloc_free(ext_use);
+   ralloc_free(rem_uses);
+   return changed;
+}
+
+static bool schedule_volcanic_fop_ilp(pco_shader *shader, unsigned min_dist,
+                                      unsigned max_extra)
+{
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      if (shader->stage != MESA_SHADER_COMPUTE || shader->data.common.uses.barriers)
+         continue;
+      pco_foreach_block_in_func (block, func) {
+         if (!block_in_loop(block))
+            continue;
+         pco_instr *it = pco_first_instr(block);
+         while (it && it->parent_block == block) {
+            if (!is_volcanic_fop_ilp_op(it, block)) {
+               it = pco_next_instr(it);
+               continue;
+            }
+            pco_instr *first = it;
+            pco_instr *last = it;
+            pco_instr *nx = pco_next_instr(it);
+            while (nx && nx->parent_block == block &&
+                   (is_volcanic_fop_ilp_op(nx, block) ||
+                    nx->op == PCO_OP_COMP || nx->op == PCO_OP_VEC)) {
+               if (is_volcanic_fop_ilp_op(nx, block))
+                  last = nx;
+               nx = pco_next_instr(nx);
+            }
+            unsigned blk_dist = block_has_upck_prefetch_headroom_margin(func, block, 4U)
+                                   ? min_dist : MIN2(min_dist, 2U);
+            progress |= volcanic_fop_ilp_run(func, block, first, last,
+                                             blk_dist, max_extra);
+            it = pco_next_instr(last);
+         }
+      }
+   }
+   return progress;
+}
+
 static bool schedule_volcanic_upck_batch(pco_shader *shader, unsigned max_k)
 {
    bool progress = false;
@@ -2177,9 +2413,9 @@ static bool schedule_volcanic_upck_batch(pco_shader *shader, unsigned max_k)
       pco_foreach_block_in_func (block, func) {
          if (!block_in_loop(block))
             continue;
-         unsigned blk_k = max_k;
+         unsigned blk_k = MIN2(max_k, 4U);
          if (!block_has_upck_prefetch_headroom_margin(func, block, 8U))
-            blk_k = MIN2(max_k, 2U);
+            blk_k = 1U;
 
          /* Walk block collecting consecutive pure (pre[0..2], UNPCK) runs
           * separated only by COMP/VEC pseudos and independent FOPs.
@@ -2356,6 +2592,7 @@ bool pco_schedule(pco_shader *shader)
       progress |= schedule_volcanic_alu_waves(shader);
       progress |= schedule_volcanic_upck_prefetch(shader);
       progress |= schedule_volcanic_upck_batch(shader, 8U);
+      progress |= schedule_volcanic_fop_ilp(shader, 3U, 0U);
    }
    if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        pco_volcanic_wf_tail_enabled()) {
