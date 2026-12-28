@@ -227,10 +227,18 @@ jobs:
             wayland-protocols \
             zlib1g-dev
 
-          python3 -m venv --system-site-packages "$RUNNER_TEMP/meson-venv"
-          "$RUNNER_TEMP/meson-venv/bin/pip" install --no-cache-dir 'meson>=1.7.0,<2.0'
-          echo "$RUNNER_TEMP/meson-venv/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/meson-venv/bin/meson" --version
+          if ! python3 -c '
+          import subprocess
+          from packaging.version import Version
+          v = Version(subprocess.check_output(["meson", "--version"], text=True).strip())
+          assert Version("1.7.0") <= v < Version("2.0")
+          '; then
+            python3 -m venv --system-site-packages "$RUNNER_TEMP/meson-venv"
+            "$RUNNER_TEMP/meson-venv/bin/pip" install --no-cache-dir --ignore-installed 'meson>=1.7.0,<2.0'
+            echo "$RUNNER_TEMP/meson-venv/bin" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/meson-venv/bin:$PATH"
+          fi
+          meson --version
 
       - name: Configure, compile, test, and verify staged Linux PowerVR ICD
         run: |
