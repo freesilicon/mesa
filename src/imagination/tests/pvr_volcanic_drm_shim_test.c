@@ -6563,15 +6563,17 @@ static void check_async_gpu_transfer_and_pipelining(
          pvr_csb_unpack(&subs[2]->last_ps_entry[1], TA_PIXEL_SHADER_TABLE_ENTRY1);
       assert(ispa2.passtype == VOLCANIC_TA_PASSTYPE_TRANSLUCENT);
       assert(ps_e1.disable_tri_merge);
-      /* Two identical draws in Pass 3 dedupe into one PS table entry
-       * (3 unique entries across 4 total draws in Passes 1..3).
+      /* Per-command-buffer PS table entry cache deduplicates identical
+       * entries across both draws and render passes (2 unique entries across
+       * 4 total draws in Passes 1..3).
        */
       assert(subs[2]->draw_count == 2U);
       assert(drv_pipe_cb->pds_indirect_upload.bo != NULL);
-      assert(subs[1]->last_ps_entry_va > subs[0]->last_ps_entry_va);
+      assert(subs[1]->last_ps_entry_va == subs[0]->last_ps_entry_va);
+      assert(subs[2]->last_ps_entry_va > subs[0]->last_ps_entry_va);
       const uint64_t ps_stride =
-         subs[1]->last_ps_entry_va - subs[0]->last_ps_entry_va;
-      assert(drv_pipe_cb->pds_indirect_upload.next_offset == 3U * ps_stride);
+         subs[2]->last_ps_entry_va - subs[0]->last_ps_entry_va;
+      assert(drv_pipe_cb->pds_indirect_upload.next_offset == 2U * ps_stride);
    }
 
    check_opaque_blend_hsr_cases(p_vkGetDeviceProcAddr, device, cb_alloc,
