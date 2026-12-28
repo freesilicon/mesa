@@ -8310,7 +8310,11 @@ static void test_volcanic_gfx_wait_and_f16_tail(pco_ctx *ctx)
             struct pco_volcanic_mov mov;
             EXPECT_PACKET(&stream, mov, mov);
             assert(mov.idx_addr.index == mov_fmts[i]);
-            if (mov_wf) {
+            if (mov_wf && compute) {
+               /* Compute MOV(NORMAL) unpacks coalesce onto a single W0 tail. */
+               assert(mov.sf == (i == 2 ? 5 : 0) && mov.fence_set == 0 &&
+                      mov.fence_wait == 0);
+            } else if (mov_wf) {
                assert(mov.sf == (i == 1 ? 4 : 5) && mov.fence_set == 0 &&
                       mov.fence_wait == (i == 0 ? 0 : i == 1 ? 2 : 1));
             } else if (!compute) {
@@ -8587,15 +8591,18 @@ static void test_volcanic_single_fence_tail(pco_ctx *ctx)
    assert(mov.idx_mod.bank == PCO_VOLCANIC_BANK_IMM && mov.idx_mod.index == 4);
    assert(mov.dst.bank == PCO_VOLCANIC_BANK_TEMP && mov.dst.index == 12);
    assert(mov.src.bank == PCO_VOLCANIC_BANK_TEMP && mov.src.index == 10);
-   /* Independent ALU ping-pongs to W1 while the vector UNPCK drains on W0. */
-   expect_volcanic_fop(&stream, 11, PCO_VOLCANIC_FOP_FMT_F32, 0, PCO_VOLCANIC_SF_ALT);
-   expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
-   expect_volcanic_fop(&stream, 16, PCO_VOLCANIC_FOP_FMT_F32, 2, PCO_VOLCANIC_SF_0);
-   expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
+   /* With dual-fence ALU ping-pong behind compute MOV(UPCK) disabled,
+    * r[11] waits on W0 and folds onto r[16] (signaling W1), eliminating both
+    * trailing CTRL.NOPs before the DMA load.
+    */
+   expect_volcanic_fop(&stream, 11, PCO_VOLCANIC_FOP_FMT_F32, 1,
+                       PCO_VOLCANIC_SF_NONE);
+   expect_volcanic_fop(&stream, 16, PCO_VOLCANIC_FOP_FMT_F32, 0,
+                       PCO_VOLCANIC_SF_ALT);
    struct pco_volcanic_dma dma;
    EXPECT_PACKET(&stream, dma, dma);
    assert(dma.op == PCO_VOLCANIC_DMA_LD && dma.sf == 1 &&
-          dma.fence_wait == 0 && dma.fence_set == 1);
+          dma.fence_wait == 2 && dma.fence_set == 1);
    expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 0);
    expect_volcanic_fop(&stream, 18, PCO_VOLCANIC_FOP_FMT_F32, 0, PCO_VOLCANIC_SF_ALT);
    EXPECT_PACKET(&stream, dma, dma);

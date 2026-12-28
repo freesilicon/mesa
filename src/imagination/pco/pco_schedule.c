@@ -1672,7 +1672,7 @@ static unsigned volcanic_occ_bucket(unsigned temps)
    return 256U;
 }
 
-static bool block_has_upck_prefetch_headroom(pco_func *func, pco_block *block)
+static bool block_has_upck_prefetch_headroom_margin(pco_func *func, pco_block *block, unsigned margin)
 {
    unsigned n = func->next_ssa;
    if (!n)
@@ -1760,7 +1760,7 @@ static bool block_has_upck_prefetch_headroom(pco_func *func, pco_block *block)
    ralloc_free(ddelta);
 
    unsigned bucket = volcanic_occ_bucket(peak);
-   return peak + 8U <= bucket;
+   return peak + margin <= bucket;
 }
 
 static bool instr_depends_on_range(const pco_instr *cand, pco_instr *first,
@@ -1775,6 +1775,263 @@ static bool instr_depends_on_range(const pco_instr *cand, pco_instr *first,
       }
    }
    return false;
+}
+
+
+enum volcanic_alu_pipe {
+   VALU_PIPE_INT = 0,
+   VALU_PIPE_BIT = 1,
+   VALU_PIPE_MOV = 2,
+   VALU_PIPE_SEL = 3,
+   VALU_PIPE_COUNT = 4,
+};
+
+static int volcanic_pure_alu_pipe(const pco_instr *in)
+{
+   if ((pco_instr_has_exec_cnd(in) && !pco_instr_has_default_exec(in)) ||
+       (pco_instr_has_rpt(in) && pco_instr_get_rpt(in) != 1U) ||
+       (pco_instr_has_atom(in) && pco_instr_get_atom(in)) ||
+       (pco_instr_has_end(in) && pco_instr_get_end(in)) ||
+       in->num_dests != 1 || !pco_ref_is_ssa(in->dest[0]) ||
+       pco_ref_get_chans(in->dest[0]) != 1U)
+      return -1;
+   pco_foreach_instr_src (sr, in) {
+      if (pco_ref_is_drc(*sr) || pco_ref_is_pred(*sr) || pco_ref_has_mods_set(*sr))
+         return -1;
+   }
+   switch (in->op) {
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+      return pco_ref_is_null(in->src[2]) ? VALU_PIPE_INT : -1;
+   case PCO_OP_SHIFT:
+      return VALU_PIPE_INT;
+   case PCO_OP_LOGICAL:
+      return (pco_ref_is_null(in->src[0]) && pco_ref_is_null(in->src[2])) ? VALU_PIPE_BIT : -1;
+   case PCO_OP_UNPCK:
+      return (pco_instr_get_pck_fmt(in) == PCO_PCK_FMT_U32 ||
+              pco_instr_get_pck_fmt(in) == PCO_PCK_FMT_S32)
+                ? VALU_PIPE_MOV
+                : -1;
+   case PCO_OP_BCMP:
+   case PCO_OP_BCSEL:
+      return VALU_PIPE_SEL;
+   default:
+      return -1;
+   }
+}
+
+static bool volcanic_alu_run_sched(pco_func *func, pco_block *block,
+                                   pco_instr *first, pco_instr *last)
+{
+   unsigned cap = 0;
+   for (pco_instr *it = first; it; it = pco_next_instr(it)) {
+      cap++;
+      if (it == last)
+         break;
+   }
+   if (cap < 6U || cap > 96U)
+      return false;
+
+   /* Leave select-dominated runs to schedule_volcanic_selects(); wave-grouping
+    * only pays off when wf_tail-eligible INT/BIT/MOV ops dominate the run.
+    */
+   unsigned n_sel = 0, n_alu = 0;
+   for (pco_instr *it = first; it; it = pco_next_instr(it)) {
+      if (volcanic_pure_alu_pipe(it) == VALU_PIPE_SEL)
+         n_sel++;
+      else
+         n_alu++;
+      if (it == last)
+         break;
+   }
+   if (n_sel > n_alu)
+      return false;
+
+   pco_instr **ins = rzalloc_array_size(func, sizeof(*ins), cap);
+   int *pipe = rzalloc_array_size(func, sizeof(*pipe), cap);
+   bool *done = rzalloc_array_size(func, sizeof(*done), cap);
+   unsigned *in_deg = rzalloc_array_size(func, sizeof(*in_deg), cap);
+   unsigned *order = rzalloc_array_size(func, sizeof(*order), cap);
+   /* Pair adjacent SHR+AND when const shift/mask so vtry_emit_shr_and_bit keeps firing. */
+   int *pair_next = rzalloc_array_size(func, sizeof(*pair_next), cap);
+   bool *is_paired_tail = rzalloc_array_size(func, sizeof(*is_paired_tail), cap);
+
+   unsigned idx = 0;
+   for (pco_instr *it = first; it; it = pco_next_instr(it)) {
+      ins[idx] = it;
+      pipe[idx] = volcanic_pure_alu_pipe(it);
+      pair_next[idx] = -1;
+      idx++;
+      if (it == last)
+         break;
+   }
+   for (unsigned i = 0; i + 1 < cap; ++i) {
+      if (ins[i]->op == PCO_OP_SHIFT &&
+          pco_instr_get_shiftop(ins[i]) == PCO_SHIFTOP_SHR &&
+          ins[i + 1]->op == PCO_OP_LOGICAL &&
+          pco_instr_get_logiop(ins[i + 1]) == PCO_LOGIOP_AND) {
+         unsigned ssa = ins[i]->dest[0].val;
+         bool used_later = false;
+         bool used_in_next = false;
+         pco_foreach_instr_src_ssa (sr, ins[i + 1]) {
+            if (sr->val == ssa)
+               used_in_next = true;
+         }
+         for (unsigned k = i + 2; k < cap; ++k) {
+            pco_foreach_instr_src_ssa (sr, ins[k]) {
+               if (sr->val == ssa)
+                  used_later = true;
+            }
+         }
+         if (used_in_next && !used_later) {
+            pair_next[i] = (int)(i + 1);
+            is_paired_tail[i + 1] = true;
+            pipe[i] = VALU_PIPE_BIT;
+         }
+      }
+   }
+
+   /* Build simple O(N^2) SSA dependency DAG inside [first..last]. */
+   bool *dep = rzalloc_array_size(func, sizeof(bool), cap * cap);
+   for (unsigned j = 0; j < cap; ++j) {
+      for (unsigned i = 0; i < j; ++i) {
+         unsigned dval = ins[i]->dest[0].val;
+         bool has = false;
+         pco_foreach_instr_src_ssa (sr, ins[j]) {
+            if (sr->val == dval) {
+               has = true;
+               break;
+            }
+         }
+         if (has && !(pair_next[i] == (int)j)) {
+            dep[i * cap + j] = true;
+            in_deg[j]++;
+         }
+      }
+   }
+   /* Also fold dependencies of paired tail onto head so pair schedules atomically. */
+   for (unsigned i = 0; i < cap; ++i) {
+      if (pair_next[i] >= 0) {
+         unsigned t = (unsigned)pair_next[i];
+         for (unsigned k = 0; k < i; ++k) {
+            if (dep[k * cap + t] && !dep[k * cap + i]) {
+               dep[k * cap + i] = true;
+               in_deg[i]++;
+            }
+         }
+      }
+   }
+
+   unsigned out_n = 0;
+   int cur_pipe = -1;
+   unsigned emitted_units = 0;
+   while (out_n < cap) {
+      unsigned counts[VALU_PIPE_COUNT] = { 0 };
+      for (unsigned i = 0; i < cap; ++i) {
+         if (!done[i] && !is_paired_tail[i] && in_deg[i] == 0U)
+            counts[pipe[i]]++;
+      }
+      int pick_pipe = cur_pipe;
+      if (pick_pipe < 0 || counts[pick_pipe] == 0U) {
+         pick_pipe = -1;
+         unsigned best = 0;
+         /* Tie-break INT -> BIT -> MOV -> SEL. */
+         for (int pc = 0; pc < VALU_PIPE_COUNT; ++pc) {
+            if (counts[pc] > best) {
+               best = counts[pc];
+               pick_pipe = pc;
+            }
+         }
+      }
+
+      if (pick_pipe < 0)
+         break;
+      cur_pipe = pick_pipe;
+      int pick = -1;
+      for (unsigned i = 0; i < cap; ++i) {
+         if (!done[i] && !is_paired_tail[i] && in_deg[i] == 0U && pipe[i] == cur_pipe) {
+            pick = (int)i;
+            break;
+         }
+      }
+      assert(pick >= 0);
+      unsigned u = (unsigned)pick;
+      done[u] = true;
+      order[out_n++] = u;
+      for (unsigned j = 0; j < cap; ++j) {
+         if (dep[u * cap + j])
+            in_deg[j]--;
+      }
+      if (pair_next[u] >= 0) {
+         unsigned t = (unsigned)pair_next[u];
+         done[t] = true;
+         order[out_n++] = t;
+         for (unsigned j = 0; j < cap; ++j) {
+            if (dep[t * cap + j])
+               in_deg[j]--;
+         }
+      }
+      emitted_units++;
+   }
+
+   bool changed = false;
+   if (out_n == cap) {
+      for (unsigned i = 0; i < cap; ++i) {
+         if (order[i] != i) {
+            changed = true;
+            break;
+         }
+      }
+   }
+   if (changed) {
+      pco_instr *anchor = pco_next_instr(last);
+      struct list_head *insert_before = anchor ? &anchor->link : &block->instrs;
+      for (unsigned i = 0; i < cap; ++i) {
+         pco_instr *m = ins[order[i]];
+         list_del(&m->link);
+         list_addtail(&m->link, insert_before);
+      }
+   }
+
+   ralloc_free(ins);
+   ralloc_free(pipe);
+   ralloc_free(done);
+   ralloc_free(in_deg);
+   ralloc_free(order);
+   ralloc_free(pair_next);
+   ralloc_free(is_paired_tail);
+   ralloc_free(dep);
+   return changed;
+}
+
+static bool schedule_volcanic_alu_waves(pco_shader *shader)
+{
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      if (shader->stage != MESA_SHADER_COMPUTE || shader->data.common.uses.barriers)
+         continue;
+      pco_foreach_block_in_func (block, func) {
+         if (!block_in_loop(block))
+            continue;
+         pco_instr *it = pco_first_instr(block);
+         while (it && it->parent_block == block) {
+            if (volcanic_pure_alu_pipe(it) < 0) {
+               it = pco_next_instr(it);
+               continue;
+            }
+            pco_instr *first = it;
+            pco_instr *last = it;
+            pco_instr *nx = pco_next_instr(it);
+            while (nx && nx->parent_block == block && volcanic_pure_alu_pipe(nx) >= 0) {
+               last = nx;
+               nx = pco_next_instr(nx);
+            }
+            progress |= volcanic_alu_run_sched(func, block, first, last);
+            it = nx;
+         }
+      }
+   }
+   return progress;
 }
 
 static bool schedule_volcanic_upck_prefetch(pco_shader *shader)
@@ -1805,7 +2062,7 @@ static bool schedule_volcanic_upck_prefetch(pco_shader *shader)
       pco_foreach_block_in_func (block, func) {
          if (!block_in_loop(block))
             continue;
-         if (!block_has_upck_prefetch_headroom(func, block))
+         if (!block_has_upck_prefetch_headroom_margin(func, block, 8U))
             continue;
          pco_instr *instr = pco_first_instr(block);
          while (instr && instr->parent_block == block) {
@@ -1891,6 +2148,174 @@ static bool schedule_volcanic_upck_prefetch(pco_shader *shader)
    return progress;
 }
 
+
+static bool is_upck_quad(const pco_instr *in)
+{
+   return in->op == PCO_OP_UNPCK &&
+          pco_instr_get_rpt(in) == 4U &&
+          pco_instr_get_pck_fmt(in) == PCO_PCK_FMT_U8888 &&
+          pco_instr_get_scale(in);
+}
+
+static bool schedule_volcanic_upck_batch(pco_shader *shader, unsigned max_k)
+{
+   bool progress = false;
+   if (max_k < 2U)
+      return false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      if (shader->stage != MESA_SHADER_COMPUTE || shader->data.common.uses.barriers)
+         continue;
+      unsigned n_unpck = 0;
+      pco_foreach_instr_in_func (it, func) {
+         if (is_upck_quad(it))
+            n_unpck++;
+      }
+      if (n_unpck < 4U)
+         continue;
+
+      pco_foreach_block_in_func (block, func) {
+         if (!block_in_loop(block))
+            continue;
+         unsigned blk_k = max_k;
+         if (!block_has_upck_prefetch_headroom_margin(func, block, 8U))
+            blk_k = MIN2(max_k, 2U);
+
+         /* Walk block collecting consecutive pure (pre[0..2], UNPCK) runs
+          * separated only by COMP/VEC pseudos and independent FOPs.
+          * Hoist each subsequent (pre, UNPCK) right behind the first UNPCK,
+          * keeping all pre ops together BEFORE all UNPCKs!
+          */
+         pco_instr *it = pco_first_instr(block);
+         while (it && it->parent_block == block) {
+            if (!is_upck_quad(it)) {
+               it = pco_next_instr(it);
+               continue;
+            }
+            /* Collect first group's pre ops + UNPCK. */
+            pco_instr *pre_first[8], *pre_last[8], *unpcks[8];
+            unsigned k = 0;
+            pco_instr *grp0_first = it;
+            pco_instr *pv = pco_prev_instr(it);
+            unsigned pre0 = 0;
+            while (pv && pv->parent_block == block && pre0 < 2U &&
+                   (pv->op == PCO_OP_LOGICAL || pv->op == PCO_OP_SHIFT) &&
+                   pco_instr_get_rpt(pv) == 1U &&
+                   pv->num_dests == 1 && pco_ref_is_ssa(pv->dest[0]) &&
+                   instr_depends_on_range(grp0_first, pv, grp0_first)) {
+               grp0_first = pv;
+               pv = pco_prev_instr(pv);
+               pre0++;
+            }
+            pre_first[0] = (pre0 > 0) ? grp0_first : NULL;
+            pre_last[0] = (pre0 > 0) ? pco_prev_instr(it) : NULL;
+            unpcks[0] = it;
+            k = 1;
+
+            pco_instr *scan = pco_next_instr(it);
+            while (k < blk_k && scan && scan->parent_block == block) {
+               /* Skip COMP/VEC pseudos and independent FOPs. */
+               while (scan && scan->parent_block == block &&
+                      (scan->op == PCO_OP_COMP || scan->op == PCO_OP_VEC ||
+                       is_upck_fop_op(scan->op))) {
+                  scan = pco_next_instr(scan);
+               }
+               if (!scan || scan->parent_block != block)
+                  break;
+               /* Optional 1-2 pure BIT/SHIFT producers. */
+               pco_instr *pf = NULL, *pl = NULL;
+               pco_instr *u = scan;
+               if ((u->op == PCO_OP_LOGICAL || u->op == PCO_OP_SHIFT) &&
+                   pco_instr_get_rpt(u) == 1U && u->num_dests == 1 &&
+                   pco_ref_is_ssa(u->dest[0])) {
+                  pf = u;
+                  pl = u;
+                  u = pco_next_instr(u);
+                  if (u && u->parent_block == block &&
+                      (u->op == PCO_OP_LOGICAL || u->op == PCO_OP_SHIFT) &&
+                      pco_instr_get_rpt(u) == 1U && u->num_dests == 1 &&
+                      pco_ref_is_ssa(u->dest[0])) {
+                     pl = u;
+                     u = pco_next_instr(u);
+                  }
+               }
+               if (!u || u->parent_block != block || !is_upck_quad(u))
+                  break;
+               /* Verify [pf..u] does not depend on anything in [pco_next(unpcks[k-1]) .. prev(pf or u)]. */
+               pco_instr *gap_start = pco_next_instr(unpcks[k - 1]);
+               pco_instr *check_first = pf ? pf : u;
+               pco_instr *gap_end = pco_prev_instr(check_first);
+               bool dep = false;
+               if (gap_start && gap_end && check_first != gap_start) {
+                  for (pco_instr *c = check_first; c; c = pco_next_instr(c)) {
+                     if (instr_depends_on_range(c, gap_start, gap_end)) {
+                        dep = true;
+                        break;
+                     }
+                     if (c == u)
+                        break;
+                  }
+               }
+               /* Also ensure pf..pl doesn't depend on earlier unpcks[0..k-1] */
+               if (!dep && pf) {
+                  for (pco_instr *c = pf; c; c = pco_next_instr(c)) {
+                     for (unsigned j = 0; j < k; ++j) {
+                        if (instr_depends_on_range(c, unpcks[j], unpcks[j])) {
+                           dep = true;
+                           break;
+                        }
+                     }
+                     if (dep || c == pl)
+                        break;
+                  }
+               }
+               if (dep)
+                  break;
+               pre_first[k] = pf;
+               pre_last[k] = pl;
+               unpcks[k] = u;
+               k++;
+               scan = pco_next_instr(u);
+            }
+
+            if (k >= 2U) {
+               /* Reorder: [all pre_first..pre_last] then [all unpcks] right before unpcks[0]. */
+               /* Group pure single-op LOGICAL (sh0) before SHIFT+LOGICAL (sh2)
+                * so BIT_LUT16 wf_tail stays homogeneous per shift mode.
+                */
+               pco_instr *anchor = unpcks[0];
+               for (unsigned pass = 0; pass < 2U; ++pass) {
+                  for (unsigned j = 0; j < k; ++j) {
+                     if (!pre_first[j])
+                        continue;
+                     bool has_shift = (pre_first[j]->op == PCO_OP_SHIFT);
+                     if ((pass == 0U) == has_shift)
+                        continue;
+                     pco_instr *m = pre_first[j];
+                     while (m) {
+                        pco_instr *nxt = (m == pre_last[j]) ? NULL : pco_next_instr(m);
+                        list_del(&m->link);
+                        list_addtail(&m->link, &anchor->link);
+                        m = nxt;
+                     }
+                  }
+               }
+               pco_instr *u_anchor = pco_next_instr(unpcks[0]);
+               for (unsigned j = 1; j < k; ++j) {
+                  list_del(&unpcks[j]->link);
+                  list_addtail(&unpcks[j]->link, &u_anchor->link);
+               }
+               progress = true;
+               it = scan;
+            } else {
+               it = pco_next_instr(it);
+            }
+         }
+      }
+   }
+   return progress;
+}
+
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
@@ -1928,7 +2353,9 @@ bool pco_schedule(pco_shader *shader)
        pco_volcanic_wf_tail_enabled()) {
       progress |= schedule_volcanic_fmad_rows(shader);
       progress |= schedule_volcanic_compute_fop_waves(shader);
+      progress |= schedule_volcanic_alu_waves(shader);
       progress |= schedule_volcanic_upck_prefetch(shader);
+      progress |= schedule_volcanic_upck_batch(shader, 8U);
    }
    if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        pco_volcanic_wf_tail_enabled()) {
