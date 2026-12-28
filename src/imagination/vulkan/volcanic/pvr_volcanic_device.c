@@ -815,6 +815,10 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device,
    pvr_volcanic_release_suballoc_bo(device, &device->usc_volcanic_nop_bo, unquiesced);
    pvr_volcanic_release_bo(device, &device->volcanic.dce_arg_desc_bo, unquiesced);
    pvr_volcanic_release_suballoc_bo(device, &device->volcanic.sh_dma_pds_code.pvr_bo, unquiesced);
+   for (unsigned i = 0U; i < ARRAY_SIZE(device->volcanic.cs_sh_load_pds); i++) {
+      pvr_volcanic_release_suballoc_bo(
+         device, &device->volcanic.cs_sh_load_pds[i].pvr_bo, unquiesced);
+   }
    pvr_volcanic_release_suballoc_bo(device, &device->pds_volcanic_doutu_code.pvr_bo, unquiesced);
    pvr_volcanic_release_bo(device, &device->compute_local_mem_spill_bo, unquiesced);
    pvr_volcanic_release_suballoc_bo(device, &device->usc_compute_wgid_coeff_bo, unquiesced);
@@ -1102,6 +1106,7 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
    ws->vk_device = &device->vk;
    device->vk.check_status = pvr_volcanic_device_check_status;
    simple_mtx_init(&device->volcanic.gpu_xfer_mtx, mtx_plain);
+   simple_mtx_init(&device->volcanic.cs_sh_load_pds_mtx, mtx_plain);
    device->volcanic.cdm_bisect = pvr_volcanic_get_cdm_bisect_mode();
    device->volcanic.cdm_fence_mode = pvr_volcanic_get_cdm_fence_mode();
    device->volcanic.min_vtxins = pvr_volcanic_get_min_vtxins();
@@ -1623,6 +1628,7 @@ void PVR_PER_ARCH(destroy_device)(struct pvr_device *device,
    pvr_volcanic_draw_attr_destroy(device->volcanic.draw_attr);
    device->volcanic.draw_attr = NULL;
 
+   simple_mtx_destroy(&device->volcanic.cs_sh_load_pds_mtx);
    simple_mtx_destroy(&device->volcanic.gpu_xfer_mtx);
 
    simple_mtx_destroy(&device->compute_shmem_pool_mtx);

@@ -2912,7 +2912,8 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 
    if (cmd_buffer->status != VK_SUCCESS)
       vk_command_buffer_set_error(&cmd_buffer->vk, cmd_buffer->status);
-   else
+   else if (!(cmd_buffer->usage_flags &
+              VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
       pvr_volcanic_cmd_buffer_build_submit_bo_cache(cmd_buffer);
    return vk_command_buffer_end(&cmd_buffer->vk);
 }
@@ -6080,8 +6081,50 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    code_size_dw = chunk_idx + 1U;
    /* The code depends only on the burst count. Addresses, lengths and
     * destination offsets are all in the per-dispatch data segment.
+    * Cache immutable DOUTD*N+HALT code programs on the device so reset
+    * ONE_TIME_SUBMIT command buffers never re-upload them.
     */
+   STATIC_ASSERT(ARRAY_SIZE(device->volcanic.cs_sh_load_pds) ==
+                 PVR_VOLCANIC_MAX_DOUTD_BURSTS);
    code_offset = &cmd_buffer->shared_load_code_offsets[chunk_idx - 1U];
+
+   if (!*code_offset) {
+      const uint32_t idx = chunk_idx - 1U;
+      uint32_t dev_code_off =
+         __atomic_load_n(&device->volcanic.cs_sh_load_pds_offsets[idx],
+                         __ATOMIC_ACQUIRE);
+      if (!dev_code_off) {
+         simple_mtx_lock(&device->volcanic.cs_sh_load_pds_mtx);
+         dev_code_off = device->volcanic.cs_sh_load_pds_offsets[idx];
+         if (!device->volcanic.cs_sh_load_pds[idx].pvr_bo) {
+            struct pvr_pds_upload pds_upload;
+            VkResult result = pvr_gpu_upload_pds(device,
+                                                 NULL,
+                                                 0U,
+                                                 0U,
+                                                 code_buf,
+                                                 code_size_dw,
+                                                 16U,
+                                                 16U,
+                                                 &pds_upload);
+            if (result != VK_SUCCESS) {
+               simple_mtx_unlock(&device->volcanic.cs_sh_load_pds_mtx);
+               cmd_buffer->status = result;
+               return result;
+            }
+            device->volcanic.cs_sh_load_pds[idx] = pds_upload;
+            dev_code_off = pds_upload.code_offset;
+            __atomic_store_n(&device->volcanic.cs_sh_load_pds_offsets[idx],
+                             dev_code_off,
+                             __ATOMIC_RELEASE);
+         }
+         simple_mtx_unlock(&device->volcanic.cs_sh_load_pds_mtx);
+      }
+      if (dev_code_off) {
+         *code_offset = dev_code_off;
+         cmd_buffer->reset_dirty_flags |= PVR_VOLCANIC_RESET_SHARED_LOAD_OFFSETS;
+      }
+   }
 
    if (*code_offset) {
       pvr_dev_addr_t data_addr;

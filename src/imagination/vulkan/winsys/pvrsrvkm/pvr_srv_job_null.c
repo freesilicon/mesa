@@ -48,6 +48,16 @@ VkResult pvr_srv_winsys_null_job_submit(struct pvr_winsys *ws,
    assert((signal->signal_value == 0) &&
           !(signal->sync->flags & VK_SYNC_IS_TIMELINE));
 
+   if (wait_count == 1U) {
+      assert((waits[0].wait_value == 0) &&
+             !(waits[0].sync->flags & VK_SYNC_IS_TIMELINE));
+      VkResult dup_res = pvr_srv_sync_dup_fd(to_srv_sync(waits[0].sync), &fd);
+      if (dup_res != VK_SUCCESS)
+         return dup_res;
+      pvr_srv_set_sync_payload(to_srv_sync(signal->sync), fd);
+      return VK_SUCCESS;
+   }
+
    for (uint32_t wait_idx = 0; wait_idx < wait_count; wait_idx++) {
       struct pvr_srv_sync *srv_wait_sync = to_srv_sync(waits[wait_idx].sync);
       int wait_fd = -1;
