@@ -49643,6 +49643,8 @@ run_depth_vs_strip_sh_cache_child(void)
    LOAD_DEV(vkDestroyDescriptorPool);
    LOAD_DEV(vkAllocateDescriptorSets);
    LOAD_DEV(vkUpdateDescriptorSets);
+   LOAD_DEV(vkCreatePipelineCache);
+   LOAD_DEV(vkDestroyPipelineCache);
    LOAD_DEV(vkCreatePipelineLayout);
    LOAD_DEV(vkDestroyPipelineLayout);
    LOAD_DEV(vkCreateGraphicsPipelines);
@@ -49786,9 +49788,19 @@ run_depth_vs_strip_sh_cache_child(void)
    assert(pmono->graphics.vertex_attribs[1].vi_dwords == 0U);
    assert(pmono->graphics.vertex_attribs[2].vi_dwords == 0U);
 
-   /* 2. GPL depth-only VS with retained LTO NIR strips via LTO unless
-    * FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT is set.
+   /* 2. GPL depth-only VS with retained LTO NIR:
+    *    - uncached FAIL_ON_COMPILE bypasses depth_only_lto without error
+    *      (returns VK_SUCCESS with unstripped varyings);
+    *    - normal link strips via LTO and populates VkPipelineCache;
+    *    - subsequent FAIL_ON_COMPILE hits the cached stripped binary directly;
+    *    - mismatched attrib format or allow_psiz misses cleanly without error
+    *      or stale stripped output.
     */
+   VkPipelineCache depth_lto_cache = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineCache(device, &(VkPipelineCacheCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+   }, NULL, &depth_lto_cache) == VK_SUCCESS);
+
    const VkGraphicsPipelineLibraryCreateInfoEXT vi_lib_ci = {
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
       .flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT,
@@ -49830,12 +49842,36 @@ run_depth_vs_strip_sh_cache_child(void)
    }, NULL, &gpl_fo) == VK_SUCCESS);
 
    VkPipeline gpl_libs[3] = { gpl_vi, gpl_pr, gpl_fo };
+   VkPipelineCreationFeedback lto_fb = { 0 };
+   const VkPipelineCreationFeedbackCreateInfo lto_fb_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO,
+      .pPipelineCreationFeedback = &lto_fb,
+   };
    const VkPipelineLibraryCreateInfoKHR lci = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+      .pNext = &lto_fb_ci,
       .libraryCount = 3U, .pLibraries = gpl_libs,
    };
-   VkPipeline pipe_gpl_lto = VK_NULL_HANDLE, pipe_gpl_fail_compile = VK_NULL_HANDLE;
-   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+   VkPipeline pipe_gpl_lto = VK_NULL_HANDLE, pipe_gpl_fail_compile = VK_NULL_HANDLE,
+              pipe_gpl_cached_hit = VK_NULL_HANDLE;
+
+   /* Cold cache miss with FAIL_ON_COMPILE bypasses depth_only_lto cleanly. */
+   lto_fb = (VkPipelineCreationFeedback){ 0 };
+   assert(p_vkCreateGraphicsPipelines(device, depth_lto_cache, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &lci,
+      .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+      .layout = empty_pl,
+   }, NULL, &pipe_gpl_fail_compile) == VK_SUCCESS);
+   const struct pvr_volcanic_pipeline *pgpl_fc =
+      pvr_volcanic_pipeline_from_handle(pipe_gpl_fail_compile);
+   assert(pgpl_fc->graphics.vs_usc_vtxouts > 4U);
+   assert((lto_fb.flags &
+           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) == 0U);
+
+   /* Normal link compiles, strips, and populates depth_lto_cache. */
+   lto_fb = (VkPipelineCreationFeedback){ 0 };
+   assert(p_vkCreateGraphicsPipelines(device, depth_lto_cache, 1U, &(VkGraphicsPipelineCreateInfo){
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = &lci,
       .layout = empty_pl,
@@ -49849,16 +49885,160 @@ run_depth_vs_strip_sh_cache_child(void)
    assert(pgpl->graphics.vertex_attribs[0].vi_dwords == 4U);
    assert(pgpl->graphics.vertex_attribs[1].vi_dwords == 0U);
    assert(pgpl->graphics.vertex_attribs[2].vi_dwords == 0U);
+   assert((lto_fb.flags &
+           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) == 0U);
 
-   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+   /* Warm FAIL_ON_COMPILE hits the cached stripped depth_only_lto binary. */
+   lto_fb = (VkPipelineCreationFeedback){ 0 };
+   assert(p_vkCreateGraphicsPipelines(device, depth_lto_cache, 1U, &(VkGraphicsPipelineCreateInfo){
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = &lci,
       .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
       .layout = empty_pl,
-   }, NULL, &pipe_gpl_fail_compile) == VK_SUCCESS);
-   const struct pvr_volcanic_pipeline *pgpl_fc =
-      pvr_volcanic_pipeline_from_handle(pipe_gpl_fail_compile);
-   assert(pgpl_fc->graphics.vs_usc_vtxouts > 4U);
+   }, NULL, &pipe_gpl_cached_hit) == VK_SUCCESS);
+   const struct pvr_volcanic_pipeline *pgpl_hit =
+      pvr_volcanic_pipeline_from_handle(pipe_gpl_cached_hit);
+   assert(pgpl_hit->graphics.vs_usc_vtxouts == 4U);
+   assert(pgpl_hit->graphics.vs_f32_linear == 0U);
+   assert(pgpl_hit->graphics.vs_f32_npc == 0U);
+   assert(pgpl_hit->graphics.vs_f32_flat == 0U);
+   assert(pgpl_hit->graphics.vs_usc_vtxins == 4U);
+   assert(pgpl_hit->graphics.vertex_attribs[0].vi_dwords == 4U);
+   assert(pgpl_hit->graphics.vertex_attribs[1].vi_dwords == 0U);
+   assert(pgpl_hit->graphics.vertex_attribs[2].vi_dwords == 0U);
+   assert((lto_fb.flags &
+           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0U);
+   p_vkDestroyPipeline(device, pipe_gpl_cached_hit, NULL);
+
+   /* Key mismatch (attrib format change) misses cache cleanly without error. */
+   const VkVertexInputAttributeDescription vi_attrs_alt[3] = {
+      { .location = 0U, .binding = 0U, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0U },
+      { .location = 1U, .binding = 0U, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 16U },
+      { .location = 2U, .binding = 0U, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 32U },
+   };
+   const VkPipelineVertexInputStateCreateInfo vi_3attr_alt = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      .vertexBindingDescriptionCount = 1U, .pVertexBindingDescriptions = &vi_bind,
+      .vertexAttributeDescriptionCount = 3U, .pVertexAttributeDescriptions = vi_attrs_alt,
+   };
+   VkPipeline gpl_vi_alt = VK_NULL_HANDLE, pipe_gpl_alt_miss = VK_NULL_HANDLE;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &vi_lib_ci,
+      .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
+               VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT,
+      .pVertexInputState = &vi_3attr_alt,
+      .pInputAssemblyState = &ia_tri,
+   }, NULL, &gpl_vi_alt) == VK_SUCCESS);
+   VkPipeline gpl_libs_alt[3] = { gpl_vi_alt, gpl_pr, gpl_fo };
+   const VkPipelineLibraryCreateInfoKHR lci_alt = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+      .pNext = &lto_fb_ci,
+      .libraryCount = 3U, .pLibraries = gpl_libs_alt,
+   };
+   lto_fb = (VkPipelineCreationFeedback){ 0 };
+   assert(p_vkCreateGraphicsPipelines(device, depth_lto_cache, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &lci_alt,
+      .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+      .layout = empty_pl,
+   }, NULL, &pipe_gpl_alt_miss) == VK_SUCCESS);
+   assert(pvr_volcanic_pipeline_from_handle(pipe_gpl_alt_miss)->graphics.vs_usc_vtxouts > 4U);
+   assert((lto_fb.flags &
+           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) == 0U);
+   p_vkDestroyPipeline(device, pipe_gpl_alt_miss, NULL);
+   p_vkDestroyPipeline(device, gpl_vi_alt, NULL);
+
+   /* Key mismatch (allow_psiz: TRIANGLE_LIST vs POINT_LIST) never returns stale 4U. */
+   const VkPipelineShaderStageCreateInfo st_psiz_gpl = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = mod_psiz, .pName = "main",
+   };
+   const VkVertexInputAttributeDescription vi_1attr_desc = vi_attrs[0];
+   const VkPipelineVertexInputStateCreateInfo vi_1attr_gpl = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      .vertexBindingDescriptionCount = 1U, .pVertexBindingDescriptions = &vi_bind,
+      .vertexAttributeDescriptionCount = 1U, .pVertexAttributeDescriptions = &vi_1attr_desc,
+   };
+   VkPipeline gpl_vi_pt = VK_NULL_HANDLE, gpl_pr_psiz = VK_NULL_HANDLE,
+              pipe_psiz_tri_lto = VK_NULL_HANDLE, pipe_psiz_pt_miss = VK_NULL_HANDLE,
+              pipe_psiz_pt_lto = VK_NULL_HANDLE, pipe_psiz_pt_hit = VK_NULL_HANDLE;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &vi_lib_ci,
+      .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
+               VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT,
+      .pVertexInputState = &vi_1attr_gpl,
+      .pInputAssemblyState = &ia_tri,
+   }, NULL, &gpl_vi_alt) == VK_SUCCESS);
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &vi_lib_ci,
+      .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
+               VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT,
+      .pVertexInputState = &vi_1attr_gpl,
+      .pInputAssemblyState = &ia_pt,
+   }, NULL, &gpl_vi_pt) == VK_SUCCESS);
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &pr_lib_ci,
+      .flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
+               VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT,
+      .stageCount = 1U, .pStages = &st_psiz_gpl,
+      .pViewportState = &vps,
+      .pRasterizationState = &rs,
+      .layout = empty_pl,
+   }, NULL, &gpl_pr_psiz) == VK_SUCCESS);
+   VkPipeline libs_psiz_tri[3] = { gpl_vi_alt, gpl_pr_psiz, gpl_fo };
+   VkPipeline libs_psiz_pt[3] = { gpl_vi_pt, gpl_pr_psiz, gpl_fo };
+   const VkPipelineLibraryCreateInfoKHR lci_psiz_tri = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+      .pNext = &lto_fb_ci, .libraryCount = 3U, .pLibraries = libs_psiz_tri,
+   };
+   const VkPipelineLibraryCreateInfoKHR lci_psiz_pt = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+      .pNext = &lto_fb_ci, .libraryCount = 3U, .pLibraries = libs_psiz_pt,
+   };
+   assert(p_vkCreateGraphicsPipelines(device, depth_lto_cache, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &lci_psiz_tri, .layout = empty_pl,
+   }, NULL, &pipe_psiz_tri_lto) == VK_SUCCESS);
+   assert(pvr_volcanic_pipeline_from_handle(pipe_psiz_tri_lto)->graphics.vs_usc_vtxouts == 4U);
+   lto_fb = (VkPipelineCreationFeedback){ 0 };
+   assert(p_vkCreateGraphicsPipelines(device, depth_lto_cache, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &lci_psiz_pt,
+      .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+      .layout = empty_pl,
+   }, NULL, &pipe_psiz_pt_miss) == VK_SUCCESS);
+   assert((lto_fb.flags &
+           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) == 0U);
+   assert(pvr_volcanic_pipeline_from_handle(pipe_psiz_pt_miss)->graphics.vs_usc_vtxouts >= 5U);
+   assert(p_vkCreateGraphicsPipelines(device, depth_lto_cache, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &lci_psiz_pt, .layout = empty_pl,
+   }, NULL, &pipe_psiz_pt_lto) == VK_SUCCESS);
+   assert(pvr_volcanic_pipeline_from_handle(pipe_psiz_pt_lto)->graphics.vs_has_psiz);
+   assert(pvr_volcanic_pipeline_from_handle(pipe_psiz_pt_lto)->graphics.vs_usc_vtxouts == 5U);
+   lto_fb = (VkPipelineCreationFeedback){ 0 };
+   assert(p_vkCreateGraphicsPipelines(device, depth_lto_cache, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &lci_psiz_pt,
+      .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
+      .layout = empty_pl,
+   }, NULL, &pipe_psiz_pt_hit) == VK_SUCCESS);
+   assert((lto_fb.flags &
+           VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0U);
+   assert(pvr_volcanic_pipeline_from_handle(pipe_psiz_pt_hit)->graphics.vs_has_psiz);
+   assert(pvr_volcanic_pipeline_from_handle(pipe_psiz_pt_hit)->graphics.vs_usc_vtxouts == 5U);
+   p_vkDestroyPipeline(device, pipe_psiz_pt_hit, NULL);
+   p_vkDestroyPipeline(device, pipe_psiz_pt_lto, NULL);
+   p_vkDestroyPipeline(device, pipe_psiz_pt_miss, NULL);
+   p_vkDestroyPipeline(device, pipe_psiz_tri_lto, NULL);
+   p_vkDestroyPipeline(device, gpl_pr_psiz, NULL);
+   p_vkDestroyPipeline(device, gpl_vi_pt, NULL);
+   p_vkDestroyPipeline(device, gpl_vi_alt, NULL);
+   p_vkDestroyPipelineCache(device, depth_lto_cache, NULL);
 
    /* 3. Depth-only VS preserves CLIP_DIST0 & LAYER while stripping dead varyings. */
    const VkPipelineShaderStageCreateInfo st_clip_layer = {

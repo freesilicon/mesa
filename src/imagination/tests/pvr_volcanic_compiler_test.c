@@ -21440,6 +21440,7 @@ static void test_volcanic_loop_break_pred(pco_ctx *ctx);
 static void test_volcanic_ctrl_brlt(pco_ctx *ctx);
 static void test_volcanic_fuse_same_cond_ifs(pco_ctx *ctx);
 static void test_volcanic_opt_cse_vecs(pco_ctx *ctx);
+static void test_volcanic_hoist_narrow_extracts(pco_ctx *ctx);
 static void test_volcanic_schedule_pressure_monotone(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
@@ -21641,6 +21642,7 @@ int main(void)
    test_volcanic_ctrl_brlt(volcanic_ctx);
    test_volcanic_fuse_same_cond_ifs(volcanic_ctx);
    test_volcanic_opt_cse_vecs(volcanic_ctx);
+   test_volcanic_hoist_narrow_extracts(volcanic_ctx);
    test_volcanic_schedule_pressure_monotone(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_ld_block_slot_const(volcanic_ctx);
@@ -34159,6 +34161,97 @@ test_volcanic_opt_cse_vecs(pco_ctx *volcanic_ctx)
 
    ralloc_free(mem_ctx);
    printf("PASS: volcanic_opt_cse_vecs (collapse, rewrite, diff_op, hw_src, idempotent)\n");
+}
+
+static unsigned
+count_narrow_vec_movs_in_block(nir_block *blk, const nir_def *vec)
+{
+   unsigned n = 0U;
+   nir_foreach_instr (instr, blk) {
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_mov && alu->src[0].src.ssa == vec &&
+          alu->def.num_components < vec->num_components)
+         n++;
+   }
+   return n;
+}
+
+static void
+test_volcanic_hoist_narrow_extracts(pco_ctx *volcanic_ctx)
+{
+   (void)volcanic_ctx;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "volcanic_hoist_narrow_extracts");
+   nir_def *cond = nir_load_front_face(&b, 1);
+   /* Case 1: vec4 read across a branch only via folded .x swizzle -> hoist 1 scalar mov. */
+   nir_def *vec_fold = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                                    nir_imm_int(&b, 0),
+                                    .align_mul = 16, .range = 16);
+   /* Case 2: vec4 read across both arms via duplicate .x and .y movs -> hoist & dedup to 2. */
+   nir_def *vec_mov = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                                   nir_imm_int(&b, 16),
+                                   .align_mul = 16, .range = 16);
+   /* Case 3: vec4 whose all 4 channels are read externally -> must stay untouched. */
+   nir_def *vec_full = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                                    nir_imm_int(&b, 32),
+                                    .align_mul = 16, .range = 16);
+
+   nir_push_if(&b, cond);
+   nir_def *fx = nir_fadd(&b, nir_channel(&b, vec_fold, 0), nir_imm_float(&b, 1.0f));
+   nir_def *mx0 = nir_mov_alu(&b, (nir_alu_src){ .src = nir_src_for_ssa(vec_mov), .swizzle = { 0 } }, 1);
+   nir_def *my = nir_mov_alu(&b, (nir_alu_src){ .src = nir_src_for_ssa(vec_mov), .swizzle = { 1 } }, 1);
+   nir_def *full_sum = nir_fadd(&b,
+                                nir_fadd(&b, nir_channel(&b, vec_full, 0),
+                                             nir_channel(&b, vec_full, 1)),
+                                nir_fadd(&b, nir_channel(&b, vec_full, 2),
+                                             nir_channel(&b, vec_full, 3)));
+   nir_def *then_out = nir_fadd(&b, nir_fadd(&b, fx, mx0), nir_fadd(&b, my, full_sum));
+   nir_push_else(&b, NULL);
+   nir_def *mx1 = nir_mov_alu(&b, (nir_alu_src){ .src = nir_src_for_ssa(vec_mov), .swizzle = { 0 } }, 1);
+   nir_def *else_out = nir_fadd(&b, mx1, nir_channel(&b, vec_fold, 0));
+   nir_pop_if(&b, NULL);
+   nir_def *res = nir_if_phi(&b, then_out, else_out);
+   nir_store_output(&b, res, nir_imm_int(&b, 0), .base = 0, .write_mask = 1,
+                    .src_type = nir_type_float32);
+
+   nir_validate_shader(b.shader, "before hoist_narrow_extracts");
+   test_check(pco_nir_hoist_narrow_extracts(b.shader),
+              "hoist_narrow_extracts reports progress");
+   nir_validate_shader(b.shader, "after hoist_narrow_extracts");
+
+   nir_block *b0 = nir_start_block(b.impl);
+   test_check(count_narrow_vec_movs_in_block(b0, vec_mov) == 2U,
+              "hoist_narrow_extracts deduplicates duplicate .x mov into b0");
+   test_check(count_narrow_vec_movs_in_block(b0, vec_fold) == 1U,
+              "hoist_narrow_extracts materializes single .x extract in b0");
+   test_check(count_narrow_vec_movs_in_block(b0, vec_full) == 0U,
+              "hoist_narrow_extracts leaves full-width vec out of b0");
+
+   /* Every hoisted extract must now reside in b0. */
+   nir_foreach_block (blk, b.impl) {
+      if (blk == b0)
+         continue;
+      nir_foreach_instr (instr, blk) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+            test_check(alu->src[i].src.ssa != vec_mov,
+                       "vec_mov has no external uses after hoist");
+            test_check(alu->src[i].src.ssa != vec_fold,
+                       "vec_fold has no external uses after hoist");
+         }
+      }
+   }
+
+   test_check(!pco_nir_hoist_narrow_extracts(b.shader),
+              "hoist_narrow_extracts is idempotent");
+
+   ralloc_free(b.shader);
+   printf("PASS: volcanic_hoist_narrow_extracts (fold, dedup, full_skip, b0_placed, idempotent)\n");
 }
 
 static unsigned
