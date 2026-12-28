@@ -21487,6 +21487,7 @@ static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
 static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
 static void test_volcanic_ld_block_guarded_span(pco_ctx *ctx);
 static void test_volcanic_cndend_w0_rename_and_add64_raw_pair(pco_ctx *ctx);
+static void test_volcanic_wgid_spill_cache_and_coalesce(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -21697,6 +21698,7 @@ int main(void)
    test_volcanic_ld_block_dyn_burst(volcanic_ctx);
    test_volcanic_ld_block_guarded_span(volcanic_ctx);
    test_volcanic_cndend_w0_rename_and_add64_raw_pair(volcanic_ctx);
+   test_volcanic_wgid_spill_cache_and_coalesce(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -35531,4 +35533,182 @@ test_volcanic_cndend_w0_rename_and_add64_raw_pair(pco_ctx *ctx)
    }
 
    printf("PASS: volcanic_cndend_w0_rename_and_add64_raw_pair\n");
+}
+
+static void
+count_wgid_spills(const uint32_t *words, unsigned ndw,
+                  unsigned *imad_out, unsigned *dma_out,
+                  unsigned *b8_out)
+{
+   unsigned imads = 0U, dmas = 0U, b8s = 0U;
+   for (unsigned off = 0U, len; off < ndw; off += len) {
+      len = pco_volcanic_packet_len(words + off, ndw - off);
+      assert(len >= 1U);
+      if (len == 4U && words[off] == 0x500042f0U &&
+          words[off + 1U] == 0x01d0ad0dU &&
+          words[off + 2U] == 0x040c0c98U &&
+          words[off + 3U] == 0x80000080U) {
+         imads++;
+      } else if (pco_volcanic_classify_w0(words[off]) == PCO_VOLCANIC_FAM_DMA) {
+         struct pco_volcanic_dma dv = { 0 };
+         assert(pco_volcanic_decode_dma(words + off, len, &dv, NULL));
+         if (dv.op == PCO_VOLCANIC_DMA_LD &&
+             dv.addr_base.bank == PCO_VOLCANIC_BANK_SH &&
+             dv.addr_base.index == 4U) {
+            dmas++;
+            if (dv.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                dv.burst_bytes.index == 8U)
+               b8s++;
+         }
+      }
+   }
+   *imad_out = imads;
+   *dma_out = dmas;
+   *b8_out = b8s;
+}
+
+static void
+test_volcanic_wgid_spill_cache_and_coalesce(pco_ctx *ctx)
+{
+   const char *old_env = getenv("PVR_VOLCANIC_WGID_BANK");
+   char *saved = old_env ? strdup(old_env) : NULL;
+   setenv("PVR_VOLCANIC_WGID_BANK", "dma_spill", 1);
+
+   pco_ref cs0 = pco_ref_hwreg(0, PCO_REG_CLASS_COEFF);
+   pco_ref cs1 = pco_ref_hwreg(1, PCO_REG_CLASS_COEFF);
+   pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+   pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+   pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+
+   /* 1. Back-to-back cs0 -> r0, cs1 -> r1 coalesces to 1 DMA.LD b8. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "wgid_coalesce_adj");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_COMPUTE;
+      sh->data.common.temps = 8U;
+      pco_instr *m0 = pco_mov(&b, r0, cs0);
+      pco_instr *m1 = pco_mov(&b, r1, cs1);
+      pco_instr *add = pco_iadd32(&b, r2, r0, r1, pco_ref_null());
+      pco_instr *end = pco_nop(&b, .end = true);
+      pco_instr *ins[] = { m0, m1, add, end };
+      for (unsigned i = 0; i < ARRAY_SIZE(ins); ++i) {
+         ins[i]->index = i;
+         ins[i]->live_temps = 8U;
+         ins[i]->live_temps_mask[0] = (i == 1) ? (1ULL << 0) :
+                                      (i == 2) ? ((1ULL << 0) | (1ULL << 1)) : 0ULL;
+      }
+      pco_end(sh);
+      test_check(pco_encode_volcanic_shader(ctx, sh), "wgid_adj encode OK");
+      const uint32_t *w = pco_shader_binary_data(sh);
+      const unsigned ndw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, ndw, NULL, NULL, NULL, NULL, NULL);
+      unsigned imads = 0U, dmas = 0U, b8s = 0U;
+      count_wgid_spills(w, ndw, &imads, &dmas, &b8s);
+      test_check(imads == 1U && dmas == 1U && b8s == 1U,
+                 "wgid_adj coalesces to 1 imad + 1 b8 DMA.LD");
+      ralloc_free(sh);
+   }
+
+   /* 2. Non-consecutive cs0 -> r0, clobber r0 (dead r1), cs1 -> r4 borrows r1. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "wgid_coalesce_borrow");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_COMPUTE;
+      sh->data.common.temps = 8U;
+      pco_instr *m0 = pco_mov(&b, r0, cs0);
+      pco_instr *use = pco_iadd32(&b, r0, r0, r2, pco_ref_null());
+      pco_instr *m1 = pco_mov(&b, r4, cs1);
+      pco_instr *use2 = pco_iadd32(&b, r5, r0, r4, pco_ref_null());
+      pco_instr *end = pco_nop(&b, .end = true);
+      pco_instr *ins[] = { m0, use, m1, use2, end };
+      for (unsigned i = 0; i < ARRAY_SIZE(ins); ++i) {
+         ins[i]->index = i;
+         ins[i]->live_temps = 8U;
+         ins[i]->live_temps_mask[0] = (1ULL << 2);
+      }
+      use->live_temps_mask[0] |= (1ULL << 0);
+      m1->live_temps_mask[0] |= (1ULL << 0);
+      use2->live_temps_mask[0] |= (1ULL << 0) | (1ULL << 4);
+      pco_end(sh);
+      test_check(pco_encode_volcanic_shader(ctx, sh), "wgid_borrow encode OK");
+      const uint32_t *w = pco_shader_binary_data(sh);
+      const unsigned ndw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, ndw, NULL, NULL, NULL, NULL, NULL);
+      unsigned imads = 0U, dmas = 0U, b8s = 0U;
+      count_wgid_spills(w, ndw, &imads, &dmas, &b8s);
+      test_check(imads == 1U && dmas == 1U && b8s == 1U,
+                 "wgid_borrow coalesces to 1 imad + 1 b8 DMA.LD");
+      ralloc_free(sh);
+   }
+
+   /* 3. Live r1 prevents borrow, but i0 is still reused across cs0 -> r0, cs1 -> r0. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "wgid_reuse_i0");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_COMPUTE;
+      sh->data.common.temps = 8U;
+      pco_instr *m0 = pco_mov(&b, r0, cs0);
+      pco_instr *use = pco_iadd32(&b, r2, r0, r1, pco_ref_null());
+      pco_instr *m1 = pco_mov(&b, r0, cs1);
+      pco_instr *use2 = pco_iadd32(&b, r4, r0, r2, pco_ref_null());
+      pco_instr *end = pco_nop(&b, .end = true);
+      pco_instr *ins[] = { m0, use, m1, use2, end };
+      for (unsigned i = 0; i < ARRAY_SIZE(ins); ++i) {
+         ins[i]->index = i;
+         ins[i]->live_temps = 8U;
+         ins[i]->live_temps_mask[0] = (1ULL << 1);
+      }
+      use->live_temps_mask[0] |= (1ULL << 0);
+      m1->live_temps_mask[0] |= (1ULL << 2);
+      use2->live_temps_mask[0] |= (1ULL << 0) | (1ULL << 2);
+      pco_end(sh);
+      test_check(pco_encode_volcanic_shader(ctx, sh), "wgid_i0 encode OK");
+      const uint32_t *w = pco_shader_binary_data(sh);
+      const unsigned ndw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, ndw, NULL, NULL, NULL, NULL, NULL);
+      unsigned imads = 0U, dmas = 0U, b8s = 0U;
+      count_wgid_spills(w, ndw, &imads, &dmas, &b8s);
+      test_check(imads == 1U && dmas == 2U && b8s == 0U,
+                 "wgid_i0 reuses i0 (1 imad, 2 b4 DMA.LD)");
+      ralloc_free(sh);
+   }
+
+   /* 4. Unmodified live cs0 -> r0 read twice emits only 1 DMA.LD. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "wgid_cache_hit");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_COMPUTE;
+      sh->data.common.temps = 8U;
+      pco_instr *m0 = pco_mov(&b, r0, cs0);
+      pco_instr *use = pco_iadd32(&b, r2, r0, r1, pco_ref_null());
+      pco_instr *m1 = pco_mov(&b, r0, cs0);
+      pco_instr *use2 = pco_iadd32(&b, r4, r0, r2, pco_ref_null());
+      pco_instr *end = pco_nop(&b, .end = true);
+      pco_instr *ins[] = { m0, use, m1, use2, end };
+      for (unsigned i = 0; i < ARRAY_SIZE(ins); ++i) {
+         ins[i]->index = i;
+         ins[i]->live_temps = 8U;
+         ins[i]->live_temps_mask[0] = (1ULL << 1);
+      }
+      pco_end(sh);
+      test_check(pco_encode_volcanic_shader(ctx, sh), "wgid_hit encode OK");
+      const uint32_t *w = pco_shader_binary_data(sh);
+      const unsigned ndw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(w, ndw, NULL, NULL, NULL, NULL, NULL);
+      unsigned imads = 0U, dmas = 0U, b8s = 0U;
+      count_wgid_spills(w, ndw, &imads, &dmas, &b8s);
+      test_check(imads == 1U && dmas == 1U && b8s == 0U,
+                 "wgid_hit reuses live cached r0 (1 imad, 1 b4 DMA.LD)");
+      ralloc_free(sh);
+   }
+
+   if (saved) {
+      setenv("PVR_VOLCANIC_WGID_BANK", saved, 1);
+      free(saved);
+   } else {
+      unsetenv("PVR_VOLCANIC_WGID_BANK");
+   }
+   printf("PASS: volcanic_wgid_spill_cache_and_coalesce\n");
 }
