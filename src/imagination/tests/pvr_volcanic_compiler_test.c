@@ -32880,8 +32880,196 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
       ralloc_free(nir.shader);
    }
 
-   /* 4) Exhaustive boundary proof of the dynamic guard predicate:
-    *    rem = (blim > max_c) ? (blim - max_c) : 0; fast = (rem > base).
+   /* 4) Last load overwriting limit/block_limit must still merge (Fix A). */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+         "ld_block_guarded_span_last_clobber");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 24U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref base = pco_ref_hwreg(10U, PCO_REG_CLASS_TEMP);
+      pco_ref off1 = pco_ref_hwreg(13U, PCO_REG_CLASS_TEMP);
+      pco_ref lim = pco_ref_hwreg(11U, PCO_REG_CLASS_TEMP);
+      pco_ref blim = pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP);
+      pco_ref dst0 = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 4U);
+      /* dst1 = r11..12 overlaps BOTH lim (r11) and blim (r12). */
+      pco_ref dst1 = pco_ref_hwreg_vec(11U, PCO_REG_CLASS_TEMP, 2U);
+
+      pco_iadd32(&b, off1, base, pco_ref_imm32(16U), pco_ref_null());
+      pco_ld_block(&b, dst0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, off1, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_iadd32(&b, base, base, pco_ref_imm32(4U), pco_ref_null());
+      pco_ld_block(&b, dst1, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(2U),
+                   sh_addr, base, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_uvsw_write_emit_endtask(&b, pco_ref_hwreg(11U, PCO_REG_CLASS_TEMP),
+                                  pco_ref_imm8(0U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "ld_block_guarded_span_last_clobber encode OK");
+      unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
+      count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
+                                &dma_em, &dma_p0, &gt, &lt);
+      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 2U,
+                 "last-ld key clobber still emits 1 guarded span diamond");
+      test_check(dma_em == 2U && dma_p0 == 4U && gt == 2U,
+                 "last-ld key clobber emits 2 fast DMAs + 4 slow DMAs");
+      ralloc_free(nir.shader);
+   }
+
+   /* 5) Multi-dynamic-base span with all bases live before first load (Fix B). */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+         "ld_block_guarded_span_multibase");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 24U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref b0 = pco_ref_hwreg(10U, PCO_REG_CLASS_TEMP);
+      pco_ref b1 = pco_ref_hwreg(14U, PCO_REG_CLASS_TEMP);
+      pco_ref off = pco_ref_hwreg(13U, PCO_REG_CLASS_TEMP);
+      pco_ref lim = pco_ref_hwreg(11U, PCO_REG_CLASS_TEMP);
+      pco_ref blim = pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP);
+      pco_ref dst0 = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 4U);
+      pco_ref dst1 = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 4U);
+
+      pco_iadd32(&b, off, b0, pco_ref_imm32(16U), pco_ref_null());
+      pco_ld_block(&b, dst0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_iadd32(&b, off, b1, pco_ref_imm32(16U), pco_ref_null());
+      pco_ld_block(&b, dst1, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_uvsw_write_emit_endtask(&b, pco_ref_hwreg(4U, PCO_REG_CLASS_TEMP),
+                                  pco_ref_imm8(0U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "ld_block_guarded_span_multibase encode OK");
+      unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
+      count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
+                                &dma_em, &dma_p0, &gt, &lt);
+      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 2U,
+                 "multi-base span emits 1 CNDST(P0_TRUE)/CNDEF and 2 slow diamonds");
+      test_check(dma_em == 2U && dma_p0 == 4U && gt == 3U,
+                 "multi-base span emits max.u32 GT + overflow-free 2x GT guard");
+      ralloc_free(nir.shader);
+   }
+
+   /* 6) Multi-base negative: second base overwritten inside span MUST NOT merge. */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+         "ld_block_guarded_span_multibase_clobber");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 24U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref b0 = pco_ref_hwreg(10U, PCO_REG_CLASS_TEMP);
+      pco_ref b1 = pco_ref_hwreg(14U, PCO_REG_CLASS_TEMP);
+      pco_ref off = pco_ref_hwreg(13U, PCO_REG_CLASS_TEMP);
+      pco_ref lim = pco_ref_hwreg(11U, PCO_REG_CLASS_TEMP);
+      pco_ref blim = pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP);
+      pco_ref dst0 = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 4U);
+      pco_ref dst1 = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 4U);
+
+      pco_iadd32(&b, off, b0, pco_ref_imm32(16U), pco_ref_null());
+      pco_ld_block(&b, dst0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_movi32(&b, b1, pco_ref_imm32(0x80U));
+      pco_iadd32(&b, off, b1, pco_ref_imm32(16U), pco_ref_null());
+      pco_ld_block(&b, dst1, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_uvsw_write_emit_endtask(&b, pco_ref_hwreg(4U, PCO_REG_CLASS_TEMP),
+                                  pco_ref_imm8(0U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "ld_block_guarded_span_multibase_clobber encode OK");
+      unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
+      count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
+                                &dma_em, &dma_p0, &gt, &lt);
+      test_check(cndst_t == 0U && cndef == 0U && cndst_f == 2U && dma_em == 0U,
+                 "clobbered second base must emit 2 separate LD_BLOCK diamonds");
+      ralloc_free(nir.shader);
+   }
+
+   /* 7) Predicated pre-span offset def must NOT be folded through (Fix C). */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+         "ld_block_guarded_span_pred_def");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 24U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref off = pco_ref_hwreg(10U, PCO_REG_CLASS_TEMP);
+      pco_ref lim = pco_ref_hwreg(11U, PCO_REG_CLASS_TEMP);
+      pco_ref blim = pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP);
+      pco_ref dst0 = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 4U);
+      pco_ref dst1 = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 4U);
+
+      pco_movi32(&b, off, pco_ref_imm32(0x10U),
+                 .exec_cnd = PCO_EXEC_CND_E1_Z1);
+      pco_ld_block(&b, dst0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_movi32(&b, off, pco_ref_imm32(0x20U));
+      pco_ld_block(&b, dst1, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_uvsw_write_emit_endtask(&b, pco_ref_hwreg(4U, PCO_REG_CLASS_TEMP),
+                                  pco_ref_imm8(0U));
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "ld_block_guarded_span_pred_def encode OK");
+      unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
+      count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
+                                &dma_em, &dma_p0, &gt, &lt);
+      test_check(cndst_t == 0U && cndef == 0U && cndst_f == 2U && dma_em == 0U,
+                 "predicated pre-span movi32 must not fold as constant offset");
+      ralloc_free(nir.shader);
+   }
+
+   /* 8) Exhaustive boundary proof of the dynamic guard predicate:
+    *    rem = (blim > max_c) ? (blim - max_c) : 0; fast = (rem > max(bases)).
     */
    {
       const uint32_t blims[] = { 0U, 4U, 15U, 16U, 17U, 32U, 64U, 0xfffffff0U, UINT32_MAX };
@@ -32899,9 +33087,27 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
             }
          }
       }
+      /* Pairwise multi-base check: fast iff BOTH bases + max_c < blim. */
+      const uint32_t mb[] = { 0U, 15U, 16U, 48U, 0xfffffff0U, UINT32_MAX };
+      for (unsigned i = 0U; i < ARRAY_SIZE(blims); i++) {
+         for (unsigned j = 0U; j < ARRAY_SIZE(mb); j++) {
+            for (unsigned l = 0U; l < ARRAY_SIZE(mb); l++) {
+               for (unsigned k = 0U; k < ARRAY_SIZE(max_cs); k++) {
+                  uint32_t blim = blims[i], b0 = mb[j], b1 = mb[l], max_c = max_cs[k];
+                  uint32_t bmax = MAX2(b0, b1);
+                  uint32_t rem = blim > max_c ? (blim - max_c) : 0U;
+                  bool fast = max_c == 0U ? (blim > bmax) : (rem > bmax);
+                  bool exact = ((uint64_t)b0 + (uint64_t)max_c < (uint64_t)blim) &&
+                               ((uint64_t)b1 + (uint64_t)max_c < (uint64_t)blim);
+                  test_check(fast == exact,
+                             "multi-base LD_BLOCK guard matches exact 64-bit bound");
+               }
+            }
+         }
+      }
    }
 
-   printf("PASS: volcanic_ld_block_guarded_span (const max_off, dyn in-place, negative skips, exact OOB boundaries)\n");
+   printf("PASS: volcanic_ld_block_guarded_span (const max_off, dyn in-place, last-ld key clobber, multi-base, pred-def skip, negative skips, exact OOB boundaries)\n");
 }
 
 static void
