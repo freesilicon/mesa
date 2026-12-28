@@ -6092,6 +6092,57 @@ static bool vshader_uses_const_pool(const struct vemit_ctx *vc)
  * back to an inline LIMM on draw stages when the pool or SH headroom is
  * exhausted or the caller unconditionally demotes SH back to CTRL.LIMM.
  */
+static bool vemit_const_pool_u32(struct vemit_ctx *vc,
+                                 uint32_t val,
+                                 bool cap_fast_draw,
+                                 struct pco_volcanic_reg *out)
+{
+   const bool is_compute = vc->shader && vc->shader->stage == MESA_SHADER_COMPUTE;
+   if (!vshader_uses_const_pool(vc))
+      return false;
+
+   pco_common_data *common = &vc->shader->data.common;
+   for (unsigned i = 0U; i < common->const_pool_count; ++i) {
+      if (common->const_pool[i] == val) {
+         *out = pco_vreg(PCO_VOLCANIC_BANK_SH,
+                         (uint16_t)(common->const_pool_sh_start + i));
+         return true;
+      }
+   }
+
+   unsigned sh_start = common->const_pool_sh_start;
+   if (common->const_pool_count == 0U) {
+      sh_start = common->shareds;
+      /* Preserve sh4..sh7 WGID spill BO layout if WorkGroupID is used. */
+      if (is_compute &&
+          common->sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U &&
+          sh_start < 8U) {
+         sh_start = 8U;
+      }
+   }
+
+   const unsigned sh_limit =
+      is_compute ? 512U
+                 : ((cap_fast_draw && sh_start <= 416U)
+                       ? 416U
+                       : (512U - PCO_VOLCANIC_CONST_POOL_HEADROOM));
+   const unsigned sh_idx = sh_start + common->const_pool_count;
+   if (common->const_pool_count >= PCO_VOLCANIC_MAX_CONST_POOL ||
+       sh_idx < common->shareds ||
+       sh_idx >= sh_limit)
+      return false;
+
+   if (common->const_pool_count == 0U)
+      common->const_pool_sh_start = sh_start;
+   const unsigned idx = common->const_pool_count++;
+   common->const_pool[idx] = val;
+   if (common->shareds <= sh_idx)
+      common->shareds = sh_idx + 1U;
+
+   *out = pco_vreg(PCO_VOLCANIC_BANK_SH, (uint16_t)sh_idx);
+   return true;
+}
+
 static bool vemit_const_u32_ex(struct vemit_ctx *vc,
                                uint32_t val,
                                bool allow_pool,
@@ -6111,49 +6162,14 @@ static bool vemit_const_u32_ex(struct vemit_ctx *vc,
       return vemit_limm(vc, val, *out);
    }
 
-   pco_common_data *common = &vc->shader->data.common;
-   for (unsigned i = 0U; i < common->const_pool_count; ++i) {
-      if (common->const_pool[i] == val) {
-         *out = pco_vreg(PCO_VOLCANIC_BANK_SH,
-                         (uint16_t)(common->const_pool_sh_start + i));
-         return true;
-      }
-   }
-
-   const unsigned sh_limit =
-      is_compute ? 512U : (512U - PCO_VOLCANIC_CONST_POOL_HEADROOM);
-   unsigned sh_start = common->const_pool_sh_start;
-   if (common->const_pool_count == 0U) {
-      sh_start = common->shareds;
-      /* Preserve sh4..sh7 WGID spill BO layout if WorkGroupID is used. */
-      if (is_compute &&
-          common->sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U &&
-          sh_start < 8U) {
-         sh_start = 8U;
-      }
-   }
-
-   const unsigned sh_idx = sh_start + common->const_pool_count;
-   if (common->const_pool_count >= PCO_VOLCANIC_MAX_CONST_POOL ||
-       sh_idx < common->shareds ||
-       sh_idx >= sh_limit) {
-      if (is_compute)
-         return false;
-      if (vemit_find_slot_const(vc, val, out))
-         return true;
-      *out = vemit_alloc_slot(vc);
-      return vemit_limm(vc, val, *out);
-   }
-
-   if (common->const_pool_count == 0U)
-      common->const_pool_sh_start = sh_start;
-   const unsigned idx = common->const_pool_count++;
-   common->const_pool[idx] = val;
-   if (common->shareds <= sh_idx)
-      common->shareds = sh_idx + 1U;
-
-   *out = pco_vreg(PCO_VOLCANIC_BANK_SH, (uint16_t)sh_idx);
-   return true;
+   if (vemit_const_pool_u32(vc, val, false, out))
+      return true;
+   if (is_compute)
+      return false;
+   if (vemit_find_slot_const(vc, val, out))
+      return true;
+   *out = vemit_alloc_slot(vc);
+   return vemit_limm(vc, val, *out);
 }
 
 static bool vemit_const_u32(struct vemit_ctx *vc,
@@ -14578,7 +14594,21 @@ imadd64_unfolded:
          if (pplod) {
             lod_reg = pco_vreg_none();
          } else if (!pco_ref_is_null(instr->src[4])) {
-            if (!vmap_ref(vc, instr->src[4], &lod_reg)) {
+            /* smp_lod_ranges allows only SH or SLOT (not SC); back scalar
+             * immediate LOD with one const_pool SH entry (capped at 416 on
+             * fast draws) and fall back to SLOT when unavailable.
+             */
+            if (pco_ref_is_imm(instr->src[4])) {
+               uint32_t lod_val = pco_ref_get_imm(instr->src[4]);
+               if (!vemit_const_pool_u32(vc, lod_val, true, &lod_reg) &&
+                   !vemit_find_slot_const(vc, lod_val, &lod_reg)) {
+                  lod_reg = vemit_alloc_slot(vc);
+                  if (!vemit_limm(vc, lod_val, lod_reg)) {
+                     mesa_loge("pco-volcanic: SMP failed to stage scalar imm lod");
+                     return false;
+                  }
+               }
+            } else if (!vmap_ref(vc, instr->src[4], &lod_reg)) {
                mesa_loge("pco-volcanic: SMP vmap_ref failed for src[4] lod (type=%u)",
                          (unsigned)instr->src[4].type);
                return false;

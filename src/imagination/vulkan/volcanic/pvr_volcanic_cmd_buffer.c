@@ -15239,8 +15239,9 @@ static void pvr_volcanic_emit_dce_draw_common(
          }
       }
       /* Spread a pipeline's draws across buckets by all active vertex buffer
-       * addresses, sizes, dynamic strides, bindings mask, and base instance so
-       * multi-VBO or repeated base-instance sequences don't evict themselves.
+       * addresses, sizes, dynamic strides, bindings mask, base vertex offset,
+       * base instance, instance flag, and draw_id so merged-VBO or multi-draw
+       * sequences don't thrash a single 4-way bucket.
        */
       const bool dyn_stride = pipe->graphics.dynamic_stride;
       uint32_t vc_base = 0U;
@@ -15264,13 +15265,21 @@ static void pvr_volcanic_emit_dce_draw_common(
                }
             }
          }
+         h ^= (uint64_t)key_vtx_offset;
+         h *= UINT64_C(0x9e3779b97f4a7c15);
+         h ^= ((uint64_t)key_first_instance << 1) | (uint64_t)(instance != 0U);
+         h *= UINT64_C(0xbf58476d1ce4e5b9);
+         if (pipe->graphics.vertex_pds_info.has_draw_id) {
+            h ^= (uint64_t)draw_id;
+            h *= UINT64_C(0x94d049bb133111eb);
+         }
          h ^= h >> 30;
          h *= UINT64_C(0xbf58476d1ce4e5b9);
          h ^= h >> 27;
          h *= UINT64_C(0x94d049bb133111eb);
          const uint32_t vb_hash = (uint32_t)(h ^ (h >> 31));
          const uint32_t vc_bucket =
-            (pvr_volcanic_ptr_hash(pipe) ^ key_first_instance ^ vb_hash) &
+            (pvr_volcanic_ptr_hash(pipe) ^ vb_hash) &
             (PVR_VOLCANIC_VBO_PDS_CACHE_BUCKETS - 1U);
          vc_base = vc_bucket * PVR_VOLCANIC_VBO_PDS_CACHE_WAYS;
          for (uint32_t w = 0U; w < PVR_VOLCANIC_VBO_PDS_CACHE_WAYS; w++) {
