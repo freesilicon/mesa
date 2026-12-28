@@ -2721,7 +2721,7 @@ remat_fs_inputs_across_peak_impl(nir_shader *nir, nir_function_impl *impl)
    }
 
    nir_block *peak_blk = NULL;
-   unsigned max_p = 72U;
+   unsigned max_p = 60U;
    nir_foreach_block (block, impl) {
       unsigned p = block_pressure(block, defs, &count, num_defs);
       if (enclosing_loop(&block->cf_node) == NULL && p > max_p) {
@@ -2734,12 +2734,119 @@ remat_fs_inputs_across_peak_impl(nir_shader *nir, nir_function_impl *impl)
       return false;
    }
 
+   const bool tight_fs_band = max_p <= 72U;
    bool progress = false;
    nir_def **blk_copy = rzalloc_array(mem_ctx, nir_def *, impl->num_blocks);
    unsigned *blk_epoch = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
    unsigned *blk_idx = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
    unsigned epoch = 0U;
    const bool has_store_preamble = lt_has_store_preamble(impl);
+
+   bool *blk_has_tex = NULL;
+   if (tight_fs_band) {
+      /* On large DOOM/W3 CFGs, fitrp shares drc0 with texture and DMA reads;
+       * require a compact CFG, skip blocks containing texture reads, and
+       * require that eligible inputs can cross the next 8-temp occupancy cliff
+       * (480 / ALIGN_POT(T, 8)).
+       */
+      if (max_p <= 48U || impl->num_blocks > 64U) {
+         ralloc_free(mem_ctx);
+         return false;
+      }
+      blk_has_tex = rzalloc_array(mem_ctx, bool, impl->num_blocks);
+      nir_foreach_block (b, impl) {
+         nir_foreach_instr (ins, b) {
+            if (ins->type == nir_instr_type_tex) {
+               blk_has_tex[b->index] = true;
+               break;
+            }
+            if (ins->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+               nir_intrinsic_op iop = intr->intrinsic;
+               if (iop == nir_intrinsic_load_ssbo ||
+                   iop == nir_intrinsic_load_global ||
+                   iop == nir_intrinsic_load_global_2x32 ||
+                   ((iop == nir_intrinsic_load_ssbo_block_pco ||
+                     iop == nir_intrinsic_load_ssbo_bounded_pco) &&
+                    !nir_src_is_const(intr->src[1]))) {
+                  blk_has_tex[b->index] = true;
+                  break;
+               }
+            }
+         }
+      }
+   }
+
+   /* For tight_fs_band, check total eligible components against the next
+    * lower 8-temp bucket ceiling before cloning anything.
+    */
+   unsigned remat_budget_goal = 0U;
+   unsigned cur_p = max_p;
+   if (tight_fs_band) {
+      /* Next lower 8-temp cliff below max_p. */
+      unsigned bucket_ceil = ((max_p - 1U) / 8U) * 8U;
+      unsigned avail_comps = 0U;
+      U_SPARSE_BITSET_FOREACH_SET (&peak_blk->live_in, idx) {
+         if (idx >= num_defs || !defs[idx] ||
+             !u_sparse_bitset_test(&peak_blk->live_out, idx))
+            continue;
+         nir_def *def = defs[idx];
+         bool uses_savmsk = false;
+         if (!lt_is_fs_pure_input(nir, def, has_discard, &uses_savmsk) ||
+             uses_savmsk)
+            continue;
+         nir_instr *instr = nir_def_instr(def);
+         if (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic !=
+                nir_intrinsic_load_interpolated_input ||
+             nir_intrinsic_io_semantics(nir_instr_as_intrinsic(instr)).location ==
+                VARYING_SLOT_POS)
+            continue;
+         bool ok = true;
+         unsigned ext_blks = 0U;
+         epoch++;
+         nir_foreach_use_including_if (use, def) {
+            nir_block *ub = nir_src_get_block(use);
+            if (ub == instr->block)
+               continue;
+            if (!nir_src_is_if(use)) {
+               nir_instr *ui = nir_src_use_instr(use);
+               if (ui->type == nir_instr_type_phi ||
+                   enclosing_loop(&ui->block->cf_node) != NULL) {
+                  ok = false;
+                  break;
+               }
+               if (ui->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_op iop = nir_instr_as_intrinsic(ui)->intrinsic;
+                  if (iop == nir_intrinsic_ddx || iop == nir_intrinsic_ddy ||
+                      iop == nir_intrinsic_ddx_coarse || iop == nir_intrinsic_ddy_coarse ||
+                      iop == nir_intrinsic_ddx_fine || iop == nir_intrinsic_ddy_fine) {
+                     if (ub->index > peak_blk->index) {
+                        ok = false;
+                        break;
+                     }
+                     continue;
+                  }
+               }
+            }
+            if (blk_has_tex[ub->index]) {
+               ok = false;
+               break;
+            }
+            if (blk_epoch[ub->index] != epoch) {
+               blk_epoch[ub->index] = epoch;
+               ext_blks++;
+            }
+         }
+         if (ok && ext_blks > 0U && ext_blks <= 2U)
+            avail_comps += def->num_components;
+      }
+      if (avail_comps < max_p - bucket_ceil) {
+         ralloc_free(mem_ctx);
+         return false;
+      }
+      remat_budget_goal = bucket_ceil;
+   }
 
    U_SPARSE_BITSET_FOREACH_SET (&peak_blk->live_in, idx) {
       if (idx >= num_defs || !defs[idx])
@@ -2765,7 +2872,10 @@ remat_fs_inputs_across_peak_impl(nir_shader *nir, nir_function_impl *impl)
        */
       bool any_deriv_after = false;
       bool any_phi_or_loop = false;
+      bool any_tex_blk = false;
       unsigned ext_uses = 0U;
+      unsigned ext_blks = 0U;
+      epoch++;
       nir_foreach_use_including_if (use, def) {
          nir_block *ub = nir_src_get_block(use);
          if (ub == instr->block)
@@ -2790,10 +2900,23 @@ remat_fs_inputs_across_peak_impl(nir_shader *nir, nir_function_impl *impl)
                }
             }
          }
+         if (tight_fs_band && blk_has_tex[ub->index])
+            any_tex_blk = true;
+         if (blk_epoch[ub->index] != epoch) {
+            blk_epoch[ub->index] = epoch;
+            ext_blks++;
+         }
          ext_uses++;
       }
       if (any_phi_or_loop || any_deriv_after || !ext_uses)
          continue;
+      if (tight_fs_band && (ext_blks > 2U || any_tex_blk))
+         continue;
+      if (tight_fs_band) {
+         if (cur_p <= remat_budget_goal)
+            break;
+         /* Do not clone more varyings than needed to cross the cliff. */
+      }
 
       /* Only rewrite uses in blocks strictly after the last derivative use
        * (or strictly after def's block if there are no derivative uses).
@@ -2858,6 +2981,8 @@ remat_fs_inputs_across_peak_impl(nir_shader *nir, nir_function_impl *impl)
          rewrote = true;
       }
       progress |= rewrote;
+      if (rewrote && tight_fs_band)
+         cur_p -= MIN2(cur_p, def->num_components);
    }
 
    ralloc_free(mem_ctx);
