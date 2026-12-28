@@ -2953,6 +2953,8 @@ struct vemit_ctx {
    bool st_cached;
    bool dma_ld_alt;
    bool dma_ld_batch;
+   bool dma_ld_defer_wait;
+   bool ld_batch_deferred_active;
    bool batch_xyz;
    unsigned dma_batch_max_bytes;
    bool dot8_fw;
@@ -3165,9 +3167,26 @@ static bool vemit_append_packet(struct vemit_ctx *vc, const uint32_t w[4], unsig
    return true;
 }
 
+static bool vemit_flush_ld_batch_d0(struct vemit_ctx *vc)
+{
+   if (!vc->ld_batch_deferred_active) {
+      vc->ld_batch_count = 0;
+      return true;
+   }
+   vc->ld_batch_deferred_active = false;
+   vc->ld_batch_count = 0;
+   uint32_t w[4];
+   unsigned len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+      .op = PCO_VOLCANIC_CTRL_NOP,
+      .fence_set = 1U,
+   }, w);
+   return vemit_append_packet(vc, w, len);
+}
+
 static bool vemit_append_words(struct vemit_ctx *vc, const uint32_t w[4], unsigned len)
 {
-   vc->ld_batch_count = 0;
+   if (!vemit_flush_ld_batch_d0(vc))
+      return false;
    return vemit_append_packet(vc, w, len);
 }
 
@@ -3190,7 +3209,78 @@ static bool vdma_ld_reads_overlap(const struct pco_volcanic_dma *ld,
           vreg_overlap(ld->addr_base, 2, dst, count);
 }
 
-static void vemit_batch_alu(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
+static bool vemit_pco_ref_overlaps_reg(pco_ref ref, struct pco_volcanic_reg reg,
+                                       unsigned count)
+{
+   if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP ||
+       reg.bank != PCO_VOLCANIC_BANK_TEMP)
+      return false;
+   unsigned start = pco_ref_get_reg_index(ref);
+   unsigned chans = pco_ref_get_chans(ref);
+   return start < reg.index + count && reg.index < start + chans;
+}
+
+static bool vemit_ld_batch_has_alu_window(const struct vemit_ctx *vc)
+{
+   pco_instr *cur = vc->cur_pco_instr;
+   if (!cur || !cur->parent_block)
+      return false;
+
+   unsigned ops = 0;
+   for (pco_instr *scan = cur;
+        scan && scan->parent_block == cur->parent_block && ops < 4U;
+        scan = pco_next_instr(scan)) {
+      if (pco_op_info[scan->op].type == PCO_OP_TYPE_PSEUDO)
+         continue;
+      if (pco_instr_get_end(scan) || pco_op_info[scan->op].has_target_cf_node)
+         break;
+      switch (scan->op) {
+      case PCO_OP_LD:
+      case PCO_OP_LD_BUFFER:
+      case PCO_OP_LD_BLOCK:
+      case PCO_OP_ST:
+      case PCO_OP_ST32:
+      case PCO_OP_ST32_BUFFER:
+      case PCO_OP_ST_LOCAL:
+      case PCO_OP_ST_TILED:
+      case PCO_OP_BR:
+      case PCO_OP_BR_SKIP_NEXT:
+      case PCO_OP_CNDST:
+      case PCO_OP_CNDEF:
+      case PCO_OP_CNDEND:
+      case PCO_OP_CNDLT:
+      case PCO_OP_CNDSM:
+      case PCO_OP_MUTEX:
+      case PCO_OP_SMP:
+      case PCO_OP_SMP_WRT:
+      case PCO_OP_IDF:
+      case PCO_OP_NOP:
+         return false;
+      default:
+         break;
+      }
+      pco_foreach_instr_dest (pdest, scan) {
+         for (unsigned i = 0; i < vc->ld_batch_count; ++i) {
+            const struct pco_volcanic_dma *ld = &vc->ld_batch[i];
+            if (vemit_pco_ref_overlaps_reg(*pdest, ld->dst, vdma_ld_dwords(ld)) ||
+                vemit_pco_ref_overlaps_reg(*pdest, ld->addr_off, 1U) ||
+                vemit_pco_ref_overlaps_reg(*pdest, ld->addr_base, 2U))
+               return false;
+         }
+      }
+      pco_foreach_instr_src (psrc, scan) {
+         for (unsigned i = 0; i < vc->ld_batch_count; ++i) {
+            const struct pco_volcanic_dma *ld = &vc->ld_batch[i];
+            if (vemit_pco_ref_overlaps_reg(*psrc, ld->dst, vdma_ld_dwords(ld)))
+               return false;
+         }
+      }
+      ops++;
+   }
+   return ops >= 4U;
+}
+
+static bool vemit_batch_alu(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
                             struct pco_volcanic_reg dst,
                             const struct pco_volcanic_reg srcs[4])
 {
@@ -3198,17 +3288,24 @@ static void vemit_batch_alu(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       const struct pco_volcanic_dma *ld = &vc->ld_batch[i];
       unsigned count = vdma_ld_dwords(ld);
       if (ld->cc != cc || vdma_ld_reads_overlap(ld, dst, 1) ||
-          vreg_overlap(ld->dst, count, dst, 1)) {
-         vc->ld_batch_count = 0;
-         return;
-      }
+          vreg_overlap(ld->dst, count, dst, 1))
+         return vemit_flush_ld_batch_d0(vc);
       for (unsigned s = 0; s < 4; ++s) {
-         if (vreg_overlap(ld->dst, count, srcs[s], 1)) {
-            vc->ld_batch_count = 0;
-            return;
-         }
+         if (vreg_overlap(ld->dst, count, srcs[s], 1))
+            return vemit_flush_ld_batch_d0(vc);
       }
    }
+   /* First independent ALU packet after a DMA.LD batch: defer FS1 into a
+    * later CTRL.NOP FS1 drain only when at least 4 non-pseudo ALU ops fit
+    * before the next hazard, avoiding extra NOP packets on tiny gaps.
+    */
+   if (vc->dma_ld_defer_wait && vc->ld_batch_count &&
+       !vc->ld_batch_deferred_active && vemit_ld_batch_has_alu_window(vc)) {
+      uint32_t *words = vc->dwords.data;
+      words[vc->ld_batch_tail] &= ~(1U << DMA_FENCE_SET_SHIFT);
+      vc->ld_batch_deferred_active = true;
+   }
+   return true;
 }
 
 static inline enum pco_volcanic_sf vemit_wf_to_std_sf(uint8_t wf)
@@ -3527,8 +3624,9 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       /* A load left at the batch tail still self-waits. Close the batch
        * before sharing its counter with a W0 signal or an inline W0 wait.
        */
-      if (*prod == 1 || (*wait & 1))
-         vc->ld_batch_count = 0;
+      if (!vc->ld_batch_deferred_active && (*prod == 1 || (*wait & 1)))
+         if (!vemit_flush_ld_batch_d0(vc))
+            return false;
       vemit_wf_issue_wait(vc, access, *wait);
       if (*prod) {
          unsigned index = *prod >> 1;
@@ -3553,8 +3651,9 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
          *wait = 0;
       }
       if (produces) {
-         if (!alu)
-            vc->ld_batch_count = 0;
+         if (!alu && !vc->ld_batch_deferred_active)
+            if (!vemit_flush_ld_batch_d0(vc))
+               return false;
          unsigned current = vc->ld_batch_count ? 1U : vc->wf_current;
          /* A packet may only set a fence it does not wait on. */
          for (unsigned n = 0; n < ARRAY_SIZE(vc->wf); n++) {
@@ -3576,8 +3675,9 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
          /* The previous load still has fset set. Closing the batch keeps
           * that self-wait ahead of any reuse of counter 0 by W0.
           */
-         if (*prod == 1U)
-            vc->ld_batch_count = 0;
+         if (*prod == 1U && !vc->ld_batch_deferred_active)
+            if (!vemit_flush_ld_batch_d0(vc))
+               return false;
       }
       vemit_wf_issue_wait(vc, access, *wait);
       if (*prod) {
@@ -4412,7 +4512,14 @@ static bool vemit_fop(struct vemit_ctx *vc, struct pco_volcanic_fop f)
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_fop(&f, w);
    vemit_wf_set_tail(vc, tail_bits, f.cc, len, prod_wf, fop_dep_ok);
-   return vemit_append_words(vc, w, len);
+   if (!vc->ld_batch_count || !vc->dma_ld_defer_wait)
+      return vemit_append_words(vc, w, len);
+   const struct pco_volcanic_reg fop_srcs[4] = { f.src0, f.src1, f.src2, pco_vreg_none() };
+   if (!vemit_batch_alu(vc, f.cc, f.dst0, fop_srcs) ||
+       (f.dst1.bank != PCO_VOLCANIC_BANK_NONE &&
+        !vemit_batch_alu(vc, f.cc, f.dst1, fop_srcs)))
+      return false;
+   return vemit_append_packet(vc, w, len);
 }
 
 static bool vemit_drain_desched_conflict(struct vemit_ctx *vc, uint8_t sf);
@@ -4544,8 +4651,9 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
        i.src1_fmt >= PCO_VOLCANIC_INT_FMT_U64 || i.src2_fmt >= PCO_VOLCANIC_INT_FMT_U64 ||
        i.src3_fmt >= PCO_VOLCANIC_INT_FMT_U64)
       return vemit_append_words(vc, w, len);
-   vemit_batch_alu(vc, i.cc, i.dst0,
-                   (struct pco_volcanic_reg[]){ i.src0, i.src1, i.src2, i.src3 });
+   if (!vemit_batch_alu(vc, i.cc, i.dst0,
+                        (struct pco_volcanic_reg[]){ i.src0, i.src1, i.src2, i.src3 }))
+      return false;
    return vemit_append_packet(vc, w, len);
 }
 
@@ -4677,8 +4785,9 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
    if (b.dst1.bank != PCO_VOLCANIC_BANK_NONE ||
        b.dst0.bank == PCO_VOLCANIC_BANK_BIT_PRED_DST)
       return vemit_append_words(vc, w, len);
-   vemit_batch_alu(vc, b.cc, b.dst0,
-                   (struct pco_volcanic_reg[]){ b.src0, b.src1, b.src2, b.src3 });
+   if (!vemit_batch_alu(vc, b.cc, b.dst0,
+                        (struct pco_volcanic_reg[]){ b.src0, b.src1, b.src2, b.src3 }))
+      return false;
    return vemit_append_packet(vc, w, len);
 }
 
@@ -4759,10 +4868,12 @@ static bool vemit_mov(struct vemit_ctx *vc, struct pco_volcanic_mov m)
  * take over. The emitted stream therefore always drains at its last load
  * before a hazard, even if independent address ALU follows that load.
  */
-static void vemit_batch_load(struct vemit_ctx *vc, const struct pco_volcanic_dma *ld)
+static bool vemit_batch_load(struct vemit_ctx *vc, const struct pco_volcanic_dma *ld)
 {
-   if (vc->ld_batch_count == ARRAY_SIZE(vc->ld_batch) || ld->burst_bytes.index == 12U)
-      vc->ld_batch_count = 0;
+   if (vc->ld_batch_count == ARRAY_SIZE(vc->ld_batch) || ld->burst_bytes.index == 12U) {
+      if (!vemit_flush_ld_batch_d0(vc))
+         return false;
+   }
    unsigned batch_bytes = ld->burst_bytes.index;
    for (unsigned i = 0; i < vc->ld_batch_count; ++i) {
       const struct pco_volcanic_dma *prev = &vc->ld_batch[i];
@@ -4774,19 +4885,24 @@ static void vemit_batch_load(struct vemit_ctx *vc, const struct pco_volcanic_dma
           vreg_overlap(prev->dst, prev_count, ld->dst, count) ||
           vdma_ld_reads_overlap(prev, ld->dst, count) ||
           vdma_ld_reads_overlap(ld, prev->dst, prev_count)) {
-         vc->ld_batch_count = 0;
+         if (!vemit_flush_ld_batch_d0(vc))
+            return false;
          break;
       }
    }
    if (vc->ld_batch_count) {
-      uint32_t *words = vc->dwords.data;
-      words[vc->ld_batch_tail] &= ~(1U << DMA_FENCE_SET_SHIFT);
+      if (!vc->ld_batch_deferred_active) {
+         uint32_t *words = vc->dwords.data;
+         words[vc->ld_batch_tail] &= ~(1U << DMA_FENCE_SET_SHIFT);
+      }
+      vc->ld_batch_deferred_active = false;
       vc->shader->data.volcanic.dma_load_waits--;
       if (vc->ld_batch[vc->ld_batch_count - 1].burst_bytes.index == 12U)
          vc->shader->data.volcanic.batched_xyz_loads++;
    }
    vc->ld_batch_tail = vemit_cur_dword(vc);
    vc->ld_batch[vc->ld_batch_count++] = *ld;
+   return true;
 }
 
 static bool vemit_can_batch_load(const struct vemit_ctx *vc,
@@ -5188,7 +5304,8 @@ static bool vemit_dma_ex(struct vemit_ctx *vc, struct pco_volcanic_dma d,
    }
    if (!batch)
       return vemit_append_words(vc, w, len);
-   vemit_batch_load(vc, &d);
+   if (!vemit_batch_load(vc, &d))
+      return false;
    return vemit_append_packet(vc, w, len);
 }
 
@@ -13999,7 +14116,8 @@ imadd64_unfolded:
           !vemit_ctrl(vc, (struct pco_volcanic_ctrl){ .op = PCO_VOLCANIC_CTRL_NOP }))
          return false;
       if (!vc->dot8_fw && vc->wf_batch_limit)
-         vc->ld_batch_count = 0;
+         if (!vemit_flush_ld_batch_d0(vc))
+            return false;
       access.dst[0] = (struct vwf_range)VWF_REG(dst);
       uint8_t fw = 0, prod_wf;
       if (!vemit_wf_issue(vc, cc, &access, true, true, false, 0, NULL, &fw, &prod_wf))
@@ -17222,7 +17340,10 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
    }
 
    const uint8_t saved_drc_mask = vc->drc_wait_fence_mask;
-   vc->ld_batch_count = 0U;
+   if (!vemit_flush_ld_batch_d0(vc)) {
+      *fatal = true;
+      return false;
+   }
 
    /* Fast path: emit every instruction in [first .. last_ld] with unguarded
     * plain DMA.LD for all matched PCO_OP_LD_BLOCK ops.
@@ -17240,6 +17361,7 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
    vc->ld_block_unguarded = false;
 
    if (!vemit_flush_all_int_promo(vc) ||
+       !vemit_flush_ld_batch_d0(vc) ||
        (vc->uvsw_d0_pending && !vemit_drain_uvsw_d0(vc))) {
       *fatal = true;
       return false;
@@ -17306,6 +17428,7 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
    }
 
    if (!vemit_flush_all_int_promo(vc) ||
+       !vemit_flush_ld_batch_d0(vc) ||
        (vc->uvsw_d0_pending && !vemit_drain_uvsw_d0(vc))) {
       *fatal = true;
       return false;
@@ -17370,6 +17493,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       .st_cached = debug_get_bool_option("PVR_VOLCANIC_ST_CACHED", true),
       .dma_ld_alt = compute && debug_get_bool_option("PVR_VOLCANIC_DMA_LD_ALT", false),
       .dma_ld_batch = compute && debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true),
+      .dma_ld_defer_wait = compute && !shader->data.cs.global_shmem,
       .batch_xyz = debug_get_bool_option("PVR_VOLCANIC_BATCH_XYZ", true),
       .dma_batch_max_bytes = (unsigned)debug_get_num_option("PVR_VOLCANIC_DMA_BATCH_MAX_BYTES", 0),
       .dot8_fw = debug_get_bool_option("PVR_VOLCANIC_DOT8_FW", true),
@@ -17622,7 +17746,8 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
             break;
 
          /* Flush any live single-BB promoted i0/i1 values before leaving the block. */
-         if (!vemit_flush_all_int_promo(&vc)) {
+         if (!vemit_flush_all_int_promo(&vc) ||
+             !vemit_flush_ld_batch_d0(&vc)) {
             ok = false;
             break;
          }

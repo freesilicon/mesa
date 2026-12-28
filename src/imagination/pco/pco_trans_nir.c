@@ -2245,7 +2245,7 @@ static pco_instr *trans_load_global(trans_ctx *tctx,
    unsigned sh_base = 0;
    const enum pco_mcu_cache_mode_ld cache = get_ld_cache_mode(intr);
    const bool allow_direct =
-      (chans <= 4 || chans == 8) && cache != PCO_MCU_CACHE_MODE_LD_BYPASS &&
+      (chans <= 4 || chans == 8 || chans == 16) && cache != PCO_MCU_CACHE_MODE_LD_BYPASS &&
       (tctx->volcanic_cached_loads ||
        (!tctx->shader->data.cs.global_shmem &&
         tctx->stage == MESA_SHADER_COMPUTE &&
