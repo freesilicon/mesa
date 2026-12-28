@@ -21481,6 +21481,7 @@ static void test_volcanic_remat_sh_const_and_fneg_csel(pco_ctx *ctx);
 static void test_volcanic_remat_fs_inputs_tight_band(pco_ctx *ctx);
 static void test_volcanic_hoist_if_else_ubo_loads(pco_ctx *ctx);
 static void test_volcanic_remat_cs_alu_gaps(pco_ctx *ctx);
+static void test_volcanic_hot_loop_nir_folds(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
 static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
@@ -21689,6 +21690,7 @@ int main(void)
    test_volcanic_remat_fs_inputs_tight_band(volcanic_ctx);
    test_volcanic_hoist_if_else_ubo_loads(volcanic_ctx);
    test_volcanic_remat_cs_alu_gaps(volcanic_ctx);
+   test_volcanic_hot_loop_nir_folds(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_ld_block_slot_const(volcanic_ctx);
    test_volcanic_ld_block_dyn_burst(volcanic_ctx);
@@ -35284,4 +35286,97 @@ test_volcanic_remat_cs_alu_gaps(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_remat_cs_alu_gaps (gap_hit, short_skip, loop_skip)\n");
+}
+
+static unsigned
+count_pco_op_in_shader(pco_shader *sh, enum pco_op op)
+{
+   unsigned n = 0U;
+   pco_foreach_func_in_shader (func, sh) {
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == op)
+            n++;
+      }
+   }
+   return n;
+}
+
+static void
+test_volcanic_hot_loop_nir_folds(pco_ctx *volcanic_ctx)
+{
+   /* 1. ((x << 2) | 3) << 4 folds to (x << 6) + 48; out-of-range mask stays.
+    * Keep sh = x << 2 multi-use so nir_opt_algebraic leaves ior inside ishl.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_nir_options(), "orshl_fold");
+      b.shader->info.internal = false;
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *sh = nir_ishl_imm(&b, x, 2);
+      nir_def *hit = nir_ishl_imm(&b, nir_ior_imm(&b, sh, 3), 4);
+      nir_def *miss = nir_ishl_imm(&b, nir_ior_imm(&b, sh, 4), 4);
+      nir_store_preamble(&b, hit, .base = 0);
+      nir_store_preamble(&b, miss, .base = 4);
+      nir_store_preamble(&b, sh, .base = 8);
+      pco_data data = { 0 };
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      test_check(count_nir_alu_op_in_shader(b.shader, nir_op_ior) == 1U,
+                 "orshl_fold folds valid mask and keeps out-of-range mask");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. ine/ieq(ineg(b2i32(cond)), 0) folds cleanly on fragment; stays on vertex
+    * when cond is defined in a different block.
+    */
+   for (unsigned is_vs = 0; is_vs < 2; is_vs++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         is_vs ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
+         pco_nir_options(), is_vs ? "bool_rt_vs" : "bool_rt_fs");
+      b.shader->info.internal = false;
+      nir_def *a = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *c = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *cond = nir_flt(&b, a, c);
+      nir_def *flag = nir_load_preamble(&b, 1, 32, .base = 8);
+      /* Keep cond anchored in the entry block across the branch. */
+      nir_store_preamble(&b, nir_bcsel(&b, cond, a, c), .base = 8);
+      nir_if *nif = nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+      nir_def *b32 = nir_ineg(&b, nir_b2i32(&b, cond));
+      nir_def *rt = nir_ine_imm(&b, b32, 0);
+      nir_def *nrt = nir_ieq_imm(&b, b32, 0);
+      nir_store_preamble(&b, nir_bcsel(&b, rt, a, c), .base = 0);
+      nir_store_preamble(&b, nir_bcsel(&b, nrt, a, c), .base = 4);
+      nir_pop_if(&b, nif);
+      pco_data data = { 0 };
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      const unsigned n_b2i = count_nir_alu_op_in_shader(b.shader, nir_op_b2i32);
+      if (is_vs)
+         test_check(n_b2i == 1U, "bool_rt_vs preserves cross-block b2i32");
+      else
+         test_check(n_b2i == 0U, "bool_rt_fs eliminates cross-block bool roundtrip");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. ineg(b2i32(cond)) lowers directly to bcsel(cond, pco_true, pco_zero)
+    * without an extra iadd32 negation.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_nir_options(), "b2b32_sel");
+      b.shader->info.internal = false;
+      nir_def *a = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *c = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *cond = nir_flt(&b, a, c);
+      nir_def *mask = nir_ineg(&b, nir_b2i32(&b, cond));
+      nir_store_preamble(&b, mask, .base = 0);
+      pco_data data = { 0 };
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      pco_shader *sh = pco_trans_nir(volcanic_ctx, b.shader, &data, b.shader);
+      test_check(sh != NULL, "b2b32_sel trans_nir succeeds");
+      test_check(count_pco_op_in_shader(sh, PCO_OP_BCSEL) >= 1U &&
+                    count_pco_op_in_shader(sh, PCO_OP_IADD32) == 0U,
+                 "b2b32_sel lowers ineg(b2i32) to single bcsel without iadd32");
+      ralloc_free(b.shader);
+   }
+
+   printf("PASS: volcanic_hot_loop_nir_folds (orshl_fold, bool_rt_fs/vs, b2b32_sel)\n");
 }
