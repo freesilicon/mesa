@@ -6689,7 +6689,7 @@ static bool hoist_volcanic_first_dma_batch(nir_shader *nir)
    return progress;
 }
 
-static bool sink_volcanic_unpack_to_use(nir_shader *nir)
+static bool sink_volcanic_unpack_to_use(nir_shader *nir, bool sink_tight)
 {
    bool progress = false;
 
@@ -6735,7 +6735,7 @@ static bool sink_volcanic_unpack_to_use(nir_shader *nir)
             if (!is_root) {
                if (!volcanic_is_unpack_sink_alu(first))
                   continue;
-            } else {
+            } else if (!sink_tight) {
                bool crosses_load = false;
                for (nir_instr *scan = nir_instr_next(instr);
                     scan && scan != first; scan = nir_instr_next(scan)) {
@@ -6761,35 +6761,20 @@ static bool sink_volcanic_unpack_to_use(nir_shader *nir)
 
 /* When a Volcanic compute block defines many unpack_unorm_4x8 results that
  * stay live across subsequent blocks (e.g. a peeled token tile keeping 64
- * unpacked weight floats live instead of 8 packed uints), clone the unpack
- * (and its pure single-use mask/shift feeding ALU) into each consuming block
- * so RA only keeps the packed source words live across the tile.
+ * unpacked weight floats live instead of packed uints), clone only the
+ * unpack_unorm_4x8 instruction into each consuming block so its masked/shifted
+ * operand stays hoisted once in the producer block instead of repeating bit
+ * ops in every consumer.
  */
-static nir_def *volcanic_clone_unpack_chain(nir_builder *b,
-                                            nir_block *def_block,
-                                            nir_def *def,
-                                            unsigned depth)
+static nir_def *volcanic_clone_unpack_to_block(nir_builder *b,
+                                               nir_alu_instr *alu)
 {
-   nir_instr *instr = nir_def_instr(def);
-   if (instr->block != def_block || instr->type != nir_instr_type_alu ||
-       depth >= 3U)
-      return def;
-
-   nir_alu_instr *alu = nir_instr_as_alu(instr);
-   if (!volcanic_is_unpack_sink_alu(instr))
-      return def;
-   if (alu->op != nir_op_unpack_unorm_4x8 && !list_is_singular(&alu->def.uses))
-      return def;
-
    nir_alu_instr *clone = nir_alu_instr_create(b->shader, alu->op);
    nir_def_init(&clone->instr, &clone->def, alu->def.num_components,
                 alu->def.bit_size);
    unsigned nsrc = nir_op_infos[alu->op].num_inputs;
    for (unsigned i = 0; i < nsrc; i++) {
-      nir_def *s = alu->src[i].src.ssa;
-      if (nir_def_instr(s)->type == nir_instr_type_alu)
-         s = volcanic_clone_unpack_chain(b, def_block, s, depth + 1U);
-      clone->src[i].src = nir_src_for_ssa(s);
+      clone->src[i].src = nir_src_for_ssa(alu->src[i].src.ssa);
       for (unsigned c = 0; c < nir_ssa_alu_instr_src_components(clone, i); c++)
          clone->src[i].swizzle[c] = alu->src[i].swizzle[c];
    }
@@ -6853,7 +6838,7 @@ static bool remat_volcanic_cross_block_unpacks(nir_shader *nir)
                         first = ui;
                   }
                   b.cursor = nir_before_instr(first);
-                  repl = volcanic_clone_unpack_chain(&b, block, &alu->def, 0U);
+                  repl = volcanic_clone_unpack_to_block(&b, alu);
                   _mesa_hash_table_insert(per_block, user->block, repl);
                }
                nir_src_rewrite(use, repl);
@@ -10297,8 +10282,15 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, pull_up_volcanic_fadd_trees);
       NIR_PASS(_, nir, sink_volcanic_readonly_loads);
       NIR_PASS(_, nir, batch_volcanic_readonly_loads);
-      NIR_PASS(_, nir, remat_volcanic_cross_block_unpacks);
-      NIR_PASS(_, nir, sink_volcanic_unpack_to_use);
+      bool remat_xblk = false;
+      NIR_PASS(remat_xblk, nir, remat_volcanic_cross_block_unpacks);
+      NIR_PASS(_, nir, sink_volcanic_unpack_to_use, remat_xblk);
+      if (remat_xblk) {
+         bool remat_inputs = false;
+         NIR_PASS(remat_inputs, nir, remat_volcanic_block_inputs);
+         if (remat_inputs)
+            NIR_PASS(_, nir, nir_opt_dce);
+      }
       NIR_PASS(_, nir, hoist_volcanic_first_dma_batch);
    }
 
