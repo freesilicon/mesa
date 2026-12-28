@@ -60941,6 +60941,37 @@ run_vtx_base_binding_map_child(void)
    p_vkCmdDraw(cb, 3U, 1U, 0U, 12U);
    assert(find_vbo_cache_entry(cmd, pipe_div0, 0, 12U) != NULL);
 
+   /* 5. Merged-VBO draws with >4 distinct vtx_offset values must spread across
+    * vbo_pds_cache buckets instead of thrashing a single 4-way set.
+    */
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_mixed);
+   p_vkCmdBindVertexBuffers(cb, 0U, 2U, vbs_big, voffs);
+   for (int64_t vo = 200; vo < 208; vo++)
+      p_vkCmdDrawIndexed(cb, 3U, 1U, 0U, (int32_t)vo, 0U);
+   uint32_t present = 0U;
+   uint32_t seen_buckets = 0U;
+   uint32_t buckets[8] = { 0 };
+   for (int64_t vo = 200; vo < 208; vo++) {
+      const struct pvr_volcanic_vbo_pds_cache *e =
+         find_vbo_cache_entry(cmd, pipe_mixed, vo, 0U);
+      if (e) {
+         present++;
+         const uint32_t idx = (uint32_t)(e - cmd->caches->vbo_pds_cache);
+         const uint32_t bucket = idx / PVR_VOLCANIC_VBO_PDS_CACHE_WAYS;
+         bool dup = false;
+         for (uint32_t j = 0U; j < seen_buckets; j++) {
+            if (buckets[j] == bucket) {
+               dup = true;
+               break;
+            }
+         }
+         if (!dup)
+            buckets[seen_buckets++] = bucket;
+      }
+   }
+   assert(present == 8U);
+   assert(seen_buckets > 1U);
+
    p_vkCmdEndRendering(cb);
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
