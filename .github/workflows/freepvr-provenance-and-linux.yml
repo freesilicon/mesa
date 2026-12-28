@@ -22,6 +22,7 @@ jobs:
   provenance-firewall:
     name: Provenance & Public Roads Firewall
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -53,6 +54,7 @@ jobs:
   changes:
     name: Path Filter (Fail-Closed)
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       run_imagination: ${{ steps.filter.outputs.run_imagination }}
       reason: ${{ steps.filter.outputs.reason }}
@@ -138,6 +140,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.run_imagination == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -163,7 +166,24 @@ jobs:
         id: deps
         run: |
           set -euo pipefail
-          sudo apt-get update
+          apt_run() {
+            local opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::ForceIPv4=true)
+            local attempt
+            for attempt in 1 2; do
+              if sudo timeout 180 apt-get "${opts[@]}" "$@"; then
+                return 0
+              fi
+              if (( attempt == 2 )); then
+                return 1
+              fi
+              echo "apt-get ${1:-} failed on attempt ${attempt}; retrying in 5s..." >&2
+              sleep 5
+              if [[ "${1:-}" == "install" ]]; then
+                sudo timeout 180 apt-get "${opts[@]}" update || true
+              fi
+            done
+          }
+          apt_run update
 
           LLVM_VER=""
           for ver in 19 20 18; do
@@ -186,7 +206,7 @@ jobs:
             fi
           done
 
-          sudo apt-get install -y --no-install-recommends \
+          apt_run install -y --no-install-recommends \
             bison \
             ccache \
             flex \
