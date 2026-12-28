@@ -5571,6 +5571,63 @@ static pco_shader *pvr_volcanic_compile_compute_pass(
    return shader;
 }
 
+/* Reject a sample-scheduled (or WAR-pinned) candidate when it keeps the exact
+ * same spill count, scratch count, temps-only occupancy bucket, and
+ * temps+vtxins occupancy bucket as the baseline while emitting strictly more
+ * CTRL.NOP instructions (wait-fence or D0-drain stalls). Higher-occupancy,
+ * lower-spill, or lower-scratch candidates are never rejected by this check.
+ */
+static bool
+pvr_volcanic_accept_sample_schedule_tight(const pco_data *baseline,
+                                          const pco_data *candidate)
+{
+   if (!pco_volcanic_accept_vs_sample_schedule(baseline, candidate))
+      return false;
+   if (candidate->common.spilled_temps == baseline->common.spilled_temps &&
+       candidate->common.scratch == baseline->common.scratch &&
+       pco_volcanic_compute_occ_bucket(candidate->common.temps) ==
+          pco_volcanic_compute_occ_bucket(baseline->common.temps) &&
+       pco_volcanic_compute_occ_bucket(candidate->common.temps +
+                                       candidate->common.vtxins) ==
+          pco_volcanic_compute_occ_bucket(baseline->common.temps +
+                                          baseline->common.vtxins) &&
+       candidate->volcanic.ctrl_nops > baseline->volcanic.ctrl_nops)
+      return false;
+   return true;
+}
+
+/* Derive a Tier 2 (SSA-only) sample-batching temp_limit when unbatched fits
+ * inside a tighter >=40-temp occupancy bucket than batched. Check both the
+ * temps-only bucket and the combined temps+vtxins bucket so a shader that sits
+ * in the same temps bucket (e.g. T=64 vs T=61) but crosses a temps+vtxins
+ * cliff (e.g. 64+1=65 -> 72 vs 61+1=62 -> 64) still receives a tight limit.
+ */
+static unsigned
+pvr_volcanic_sample_tier2_temp_limit(const pco_data *unbatched,
+                                     const pco_data *batched)
+{
+   unsigned limit = 0U;
+   const unsigned tgt =
+      pco_volcanic_next_occ_cliff_limit(batched->common.temps);
+   if (tgt >= 40U && unbatched->common.temps <= tgt)
+      limit = tgt;
+
+   const unsigned base_total =
+      unbatched->common.temps + unbatched->common.vtxins;
+   const unsigned bat_total =
+      batched->common.temps + batched->common.vtxins;
+   if (pco_volcanic_compute_occ_bucket(bat_total) <
+       pco_volcanic_compute_occ_bucket(base_total)) {
+      const unsigned tv_ceil = ALIGN_POT(MAX2(base_total, 1U), 8U);
+      if (tv_ceil > batched->common.vtxins) {
+         const unsigned tv_tgt = tv_ceil - batched->common.vtxins;
+         if (tv_tgt >= 40U && unbatched->common.temps <= tv_tgt)
+            limit = limit ? MIN2(limit, tv_tgt) : tv_tgt;
+      }
+   }
+   return limit;
+}
+
 static pco_shader *pvr_volcanic_compile_compute_ex(pco_ctx *ctx,
                                                   const struct pvr_device_info *dev_info,
                                                   nir_shader *nir,
@@ -5626,35 +5683,33 @@ static pco_shader *pvr_volcanic_compile_compute_ex(pco_ctx *ctx,
 
    if (pco_shader_encode_status(unbatched) != PCO_ENCODE_STATUS_OK ||
        (batched_ok &&
-        pco_volcanic_accept_vs_sample_schedule(pco_shader_data(unbatched),
-                                               pco_shader_data(shader)))) {
+        pvr_volcanic_accept_sample_schedule_tight(pco_shader_data(unbatched),
+                                                  pco_shader_data(shader)))) {
       ralloc_free(unbatched);
       return shader;
    }
 
    /* Tier 2: retry SSA-only sample batching before falling back to unbatched.
-    * When unbatched sits inside a tighter >=40-temp occupancy bucket, pass that
-    * bucket ceiling as temp_limit so RA can hold the tighter bucket instead of
-    * forcing an early fallback.
+    * When unbatched sits inside a tighter >=40-temp occupancy bucket (by temps
+    * or temps+vtxins), pass that bucket ceiling as temp_limit so RA can hold
+    * the tighter bucket instead of forcing an early fallback.
     */
    pco_data ssa_data = post_data;
    ssa_data.volcanic.disable_sample_schedule = false;
    ssa_data.volcanic.disable_sample_vreg_alias = true;
    ssa_data.volcanic.sample_schedule_applied = false;
-   if (!ssa_data.volcanic.temp_limit) {
-      const unsigned tgt =
-         pco_volcanic_next_occ_cliff_limit(pco_shader_data(shader)->common.temps);
-      if (tgt >= 40U && pco_shader_data(unbatched)->common.temps <= tgt)
-         ssa_data.volcanic.temp_limit = tgt;
-   }
+   if (!ssa_data.volcanic.temp_limit)
+      ssa_data.volcanic.temp_limit =
+         pvr_volcanic_sample_tier2_temp_limit(pco_shader_data(unbatched),
+                                              pco_shader_data(shader));
    pco_shader *ssa_only =
       pvr_volcanic_compile_compute_pass(ctx, dev_info, nir, ssa_data,
                                         layout, mem_ctx);
    if (ssa_only) {
       if (pco_shader_encode_status(ssa_only) == PCO_ENCODE_STATUS_OK &&
           pco_shader_data(ssa_only)->volcanic.sample_schedule_applied &&
-          pco_volcanic_accept_vs_sample_schedule(pco_shader_data(unbatched),
-                                                 pco_shader_data(ssa_only))) {
+          pvr_volcanic_accept_sample_schedule_tight(pco_shader_data(unbatched),
+                                                    pco_shader_data(ssa_only))) {
          ralloc_free(shader);
          ralloc_free(unbatched);
          return ssa_only;
@@ -8032,8 +8087,8 @@ pvr_volcanic_compile_smp_war_gated(pco_ctx *ctx,
       return shader;
    }
    if (ok &&
-       pco_volcanic_accept_vs_sample_schedule(pco_shader_data(fallback),
-                                              sdata)) {
+       pvr_volcanic_accept_sample_schedule_tight(pco_shader_data(fallback),
+                                                 sdata)) {
       ralloc_free(fallback);
       return shader;
    }
@@ -8089,7 +8144,8 @@ pvr_volcanic_compile_sample_gated_ex(pco_ctx *ctx,
          return bat_pin;
       if (pco_shader_encode_status(bat_fb) != PCO_ENCODE_STATUS_OK ||
           (bp_ok &&
-           pco_volcanic_accept_vs_sample_schedule(pco_shader_data(bat_fb), bp))) {
+           pvr_volcanic_accept_sample_schedule_tight(pco_shader_data(bat_fb),
+                                                     bp))) {
          ralloc_free(bat_fb);
          return bat_pin;
       }
@@ -8109,7 +8165,8 @@ pvr_volcanic_compile_sample_gated_ex(pco_ctx *ctx,
    const bool unb_fb_ok = pco_shader_encode_status(unb_fb) == PCO_ENCODE_STATUS_OK;
    if (bp_ok &&
        (!unb_fb_ok ||
-        pco_volcanic_accept_vs_sample_schedule(pco_shader_data(unb_fb), bp))) {
+        pvr_volcanic_accept_sample_schedule_tight(pco_shader_data(unb_fb),
+                                                  bp))) {
       ralloc_free(unb_fb);
       return bat_pin;
    }
@@ -8124,7 +8181,8 @@ pvr_volcanic_compile_sample_gated_ex(pco_ctx *ctx,
       if (bat_fb) {
          if (pco_shader_encode_status(bat_fb) == PCO_ENCODE_STATUS_OK &&
              (!bp_ok ||
-              !pco_volcanic_accept_vs_sample_schedule(pco_shader_data(bat_fb), bp))) {
+              !pvr_volcanic_accept_sample_schedule_tight(pco_shader_data(bat_fb),
+                                                         bp))) {
             ralloc_free(bat_pin);
             shader = bat_fb;
          } else {
@@ -8140,8 +8198,8 @@ pvr_volcanic_compile_sample_gated_ex(pco_ctx *ctx,
 
    const bool batched_ok = pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK;
    if (batched_ok &&
-       pco_volcanic_accept_vs_sample_schedule(pco_shader_data(unb_fb),
-                                              pco_shader_data(shader))) {
+       pvr_volcanic_accept_sample_schedule_tight(pco_shader_data(unb_fb),
+                                                 pco_shader_data(shader))) {
       ralloc_free(unb_fb);
       return shader;
    }
@@ -8151,8 +8209,8 @@ pvr_volcanic_compile_sample_gated_ex(pco_ctx *ctx,
       pvr_volcanic_compile_raw(ctx, nir, data, true, false, false, mem_ctx);
    if (unb_pin) {
       if (pco_shader_encode_status(unb_pin) == PCO_ENCODE_STATUS_OK &&
-          pco_volcanic_accept_vs_sample_schedule(pco_shader_data(unb_fb),
-                                                 pco_shader_data(unb_pin))) {
+          pvr_volcanic_accept_sample_schedule_tight(pco_shader_data(unb_fb),
+                                                    pco_shader_data(unb_pin))) {
          ralloc_free(unb_fb);
          unbatched = unb_pin;
       } else {
@@ -8161,34 +8219,33 @@ pvr_volcanic_compile_sample_gated_ex(pco_ctx *ctx,
    }
 
    if (batched_ok &&
-       pco_volcanic_accept_vs_sample_schedule(pco_shader_data(unbatched),
-                                              pco_shader_data(shader))) {
+       pvr_volcanic_accept_sample_schedule_tight(pco_shader_data(unbatched),
+                                                 pco_shader_data(shader))) {
       ralloc_free(unbatched);
       return shader;
    }
 
    /* Tier 2: retry SSA-only sample batching before falling back to unbatched.
-    * When unbatched sits inside a tighter >=40-temp occupancy bucket, pass that
-    * bucket ceiling as temp_limit so RA can hold the tighter bucket instead of
-    * forcing an early fallback before the outer retry pass runs.
+    * When unbatched sits inside a tighter >=40-temp occupancy bucket (by temps
+    * or temps+vtxins), pass that bucket ceiling as temp_limit so RA can hold
+    * the tighter bucket instead of forcing an early fallback before the outer
+    * retry pass runs.
     */
    pco_data ssa_data = *data;
    ssa_data.volcanic.disable_sample_schedule = false;
    ssa_data.volcanic.disable_sample_vreg_alias = true;
    ssa_data.volcanic.sample_schedule_applied = false;
-   if (!ssa_data.volcanic.temp_limit) {
-      const unsigned tgt =
-         pco_volcanic_next_occ_cliff_limit(pco_shader_data(shader)->common.temps);
-      if (tgt >= 40U && pco_shader_data(unbatched)->common.temps <= tgt)
-         ssa_data.volcanic.temp_limit = tgt;
-   }
+   if (!ssa_data.volcanic.temp_limit)
+      ssa_data.volcanic.temp_limit =
+         pvr_volcanic_sample_tier2_temp_limit(pco_shader_data(unbatched),
+                                              pco_shader_data(shader));
    pco_shader *ssa_only =
       pvr_volcanic_compile_smp_war_gated(ctx, nir, &ssa_data, mem_ctx);
    if (ssa_only) {
       if (pco_shader_encode_status(ssa_only) == PCO_ENCODE_STATUS_OK &&
           pco_shader_data(ssa_only)->volcanic.sample_schedule_applied &&
-          pco_volcanic_accept_vs_sample_schedule(pco_shader_data(unbatched),
-                                                 pco_shader_data(ssa_only))) {
+          pvr_volcanic_accept_sample_schedule_tight(pco_shader_data(unbatched),
+                                                    pco_shader_data(ssa_only))) {
          ralloc_free(shader);
          ralloc_free(unbatched);
          return ssa_only;
