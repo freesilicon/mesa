@@ -251,7 +251,7 @@ pco_nir_reduce_loop_pressure(nir_shader *nir, pco_data *data)
    bool progress = false;
    nir_foreach_function_impl (impl, nir) {
       nir_metadata_require(impl, nir_metadata_live_defs | nir_metadata_dominance |
-                                 nir_metadata_block_index);
+                                 nir_metadata_block_index | nir_metadata_instr_index);
       /* Pick one pressure peak, not every nested loop. Live SSA values are
        * a heuristic, not a count of physical TEMPs or resident slots.
        */
@@ -2463,6 +2463,423 @@ pco_nir_remat_live_through(nir_shader *nir, unsigned threshold)
                                  nir_metadata_block_index);
       progress |= nir_progress(remat_live_through_impl(nir, impl, threshold),
                                impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
+static bool
+is_sh_const_remat_op(nir_op op)
+{
+   switch (op) {
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_ishl:
+   case nir_op_ishr:
+   case nir_op_ushr:
+   case nir_op_uge:
+   case nir_op_ult:
+   case nir_op_ige:
+   case nir_op_ilt:
+   case nir_op_ieq:
+   case nir_op_ine:
+   case nir_op_fneg:
+   case nir_op_fabs:
+   case nir_op_inot:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_guaranteed_sh_src(nir_def *def, bool has_store_preamble)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_preamble:
+      return !has_store_preamble;
+   case nir_intrinsic_get_ubo_size:
+   case nir_intrinsic_get_ssbo_size:
+      return nir_src_is_const(intr->src[0]);
+   default:
+      return false;
+   }
+}
+
+/* Rematerialize pure 1-op scalar ALU expressions whose operands are all
+ * constants or guaranteed shared-register sources (buffer sizes / read-only
+ * preamble) at their out-of-block use sites when they would otherwise stay
+ * pinned across a high-pressure block. Uses zero extra TEMP pins.
+ */
+static bool
+remat_sh_const_alu_impl(nir_shader *nir, nir_function_impl *impl)
+{
+   const unsigned num_defs = impl->ssa_alloc;
+   if (!num_defs)
+      return false;
+
+   void *mem_ctx = ralloc_context(NULL);
+   nir_def **defs = rzalloc_array(mem_ctx, nir_def *, num_defs);
+   struct live_count count = {
+      .live = BITSET_RZALLOC(mem_ctx, num_defs),
+   };
+   bool *high_blk = rzalloc_array(mem_ctx, bool, impl->num_blocks);
+   bool any_high = false;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block)
+         nir_foreach_def(instr, record_def, defs);
+   }
+
+   nir_foreach_block (block, impl) {
+      if (block_pressure(block, defs, &count, num_defs) > 52U) {
+         high_blk[block->index] = true;
+         any_high = true;
+      }
+   }
+   if (!any_high) {
+      ralloc_free(mem_ctx);
+      return false;
+   }
+
+   const bool has_store_preamble = lt_has_store_preamble(impl);
+   nir_def **blk_copy = rzalloc_array(mem_ctx, nir_def *, impl->num_blocks);
+   unsigned *blk_epoch = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
+   unsigned *blk_idx = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
+   unsigned epoch = 0U;
+   bool progress = false;
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->def.num_components != 1U ||
+             (alu->def.bit_size != 32U && alu->def.bit_size != 1U))
+            continue;
+         if (!is_sh_const_remat_op(alu->op))
+            continue;
+
+         const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+         bool has_sh = false;
+         bool all_ok = true;
+         for (unsigned k = 0; k < nsrc; k++) {
+            nir_def *s = alu->src[k].src.ssa;
+            if (!is_guaranteed_sh_src(s, has_store_preamble)) {
+               all_ok = false;
+               break;
+            }
+            nir_instr_type st = nir_def_instr(s)->type;
+            if (st != nir_instr_type_load_const && st != nir_instr_type_undef)
+               has_sh = true;
+         }
+         if (!all_ok || !has_sh)
+            continue;
+
+         bool has_phi = false;
+         bool crosses_high = false;
+         bool any_in_loop = false;
+         unsigned n_ext_blks = 0U;
+         epoch++;
+         nir_foreach_use_including_if (use, &alu->def) {
+            if (!nir_src_is_if(use) &&
+                nir_src_use_instr(use)->type == nir_instr_type_phi) {
+               has_phi = true;
+               break;
+            }
+            nir_block *ub = nir_src_get_block(use);
+            if (enclosing_loop(&ub->cf_node) != NULL) {
+               any_in_loop = true;
+               break;
+            }
+            if (ub != block && blk_epoch[ub->index] != epoch) {
+               blk_epoch[ub->index] = epoch;
+               n_ext_blks++;
+            }
+         }
+         if (has_phi || any_in_loop || !n_ext_blks || n_ext_blks > 16U)
+            continue;
+
+         nir_foreach_block (hb, impl) {
+            if (!high_blk[hb->index])
+               continue;
+            if (u_sparse_bitset_test(&hb->live_in, alu->def.index) &&
+                u_sparse_bitset_test(&hb->live_out, alu->def.index)) {
+               crosses_high = true;
+               break;
+            }
+         }
+         if (!crosses_high)
+            continue;
+
+         epoch++;
+         nir_foreach_use_including_if_safe (use, &alu->def) {
+            nir_block *ub = nir_src_get_block(use);
+            if (ub == block)
+               continue;
+            unsigned uidx = nir_src_is_if(use) ? UINT_MAX
+                                               : nir_src_use_instr(use)->index;
+            nir_def *rep;
+            if (blk_epoch[ub->index] == epoch) {
+               rep = blk_copy[ub->index];
+               if (uidx < blk_idx[ub->index]) {
+                  nir_instr *ci = nir_def_instr(rep);
+                  nir_instr *ui = nir_src_use_instr(use);
+                  nir_instr_move(nir_before_instr(ui), ci);
+                  /* Move local constant operands directly before ci as well. */
+                  nir_alu_instr *calu = nir_instr_as_alu(ci);
+                  for (unsigned k = 0; k < nsrc; k++) {
+                     nir_instr *si = nir_def_instr(calu->src[k].src.ssa);
+                     if (si->type == nir_instr_type_load_const && si->block == ub)
+                        nir_instr_move(nir_before_instr(ci), si);
+                  }
+                  blk_idx[ub->index] = uidx;
+               }
+            } else {
+               nir_instr *clone = nir_instr_clone(nir, instr);
+               if (nir_src_is_if(use)) {
+                  nir_instr_insert(nir_before_cf_node(&nir_src_use_if(use)->cf_node), clone);
+               } else {
+                  nir_instr_insert(nir_before_instr(nir_src_use_instr(use)), clone);
+               }
+               /* Rewrite any load_const operands to local constants so we don't
+                * extend constant lifetimes either.
+                */
+               nir_alu_instr *calu = nir_instr_as_alu(clone);
+               for (unsigned k = 0; k < nsrc; k++) {
+                  nir_def *orig = calu->src[k].src.ssa;
+                  if (nir_def_instr(orig)->type == nir_instr_type_load_const) {
+                     nir_instr *cc = nir_instr_clone(nir, nir_def_instr(orig));
+                     nir_instr_insert_before(clone, cc);
+                     nir_src_rewrite(&calu->src[k].src, nir_instr_def(cc));
+                  }
+               }
+               rep = nir_instr_def(clone);
+               blk_epoch[ub->index] = epoch;
+               blk_copy[ub->index] = rep;
+               blk_idx[ub->index] = uidx;
+            }
+            nir_src_rewrite(use, rep);
+         }
+         progress = true;
+      }
+   }
+
+   ralloc_free(mem_ctx);
+   return progress;
+}
+
+static bool
+lt_has_terminate(nir_function_impl *impl)
+{
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op == nir_intrinsic_terminate || op == nir_intrinsic_terminate_if)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+remat_fs_inputs_across_peak_impl(nir_shader *nir, nir_function_impl *impl)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   if (lt_has_terminate(impl))
+      return false;
+   /* Note: fitrp.pixel reads immutable cf* coeff regs, so non-derivative
+    * rematerialization stays safe across demote (helper lanes stay alive).
+    */
+   const bool has_discard = false;
+
+   const unsigned num_defs = impl->ssa_alloc;
+   if (!num_defs)
+      return false;
+
+   void *mem_ctx = ralloc_context(NULL);
+   nir_def **defs = rzalloc_array(mem_ctx, nir_def *, num_defs);
+   struct live_count count = {
+      .live = BITSET_RZALLOC(mem_ctx, num_defs),
+   };
+
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block)
+         nir_foreach_def(instr, record_def, defs);
+   }
+
+   nir_block *peak_blk = NULL;
+   unsigned max_p = 72U;
+   nir_foreach_block (block, impl) {
+      unsigned p = block_pressure(block, defs, &count, num_defs);
+      if (enclosing_loop(&block->cf_node) == NULL && p > max_p) {
+         max_p = p;
+         peak_blk = block;
+      }
+   }
+   if (!peak_blk) {
+      ralloc_free(mem_ctx);
+      return false;
+   }
+
+   bool progress = false;
+   nir_def **blk_copy = rzalloc_array(mem_ctx, nir_def *, impl->num_blocks);
+   unsigned *blk_epoch = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
+   unsigned *blk_idx = rzalloc_array(mem_ctx, unsigned, impl->num_blocks);
+   unsigned epoch = 0U;
+   const bool has_store_preamble = lt_has_store_preamble(impl);
+
+   U_SPARSE_BITSET_FOREACH_SET (&peak_blk->live_in, idx) {
+      if (idx >= num_defs || !defs[idx])
+         continue;
+      if (!u_sparse_bitset_test(&peak_blk->live_out, idx))
+         continue;
+      nir_def *def = defs[idx];
+      bool uses_savmsk = false;
+      if (!lt_is_fs_pure_input(nir, def, has_discard, &uses_savmsk) ||
+          uses_savmsk)
+         continue;
+      nir_instr *instr = nir_def_instr(def);
+      if (instr->type != nir_instr_type_intrinsic ||
+          nir_instr_as_intrinsic(instr)->intrinsic !=
+             nir_intrinsic_load_interpolated_input ||
+          nir_intrinsic_io_semantics(nir_instr_as_intrinsic(instr)).location ==
+             VARYING_SLOT_POS)
+         continue;
+
+      /* Keep early/derivative uses untouched; rematerialize only
+       * non-derivative out-of-block uses after def's block so the varying
+       * stops staying live across the peak block.
+       */
+      bool any_deriv_after = false;
+      bool any_phi_or_loop = false;
+      unsigned ext_uses = 0U;
+      nir_foreach_use_including_if (use, def) {
+         nir_block *ub = nir_src_get_block(use);
+         if (ub == instr->block)
+            continue;
+         if (!nir_src_is_if(use)) {
+            nir_instr *ui = nir_src_use_instr(use);
+            if (ui->type == nir_instr_type_phi ||
+                enclosing_loop(&ui->block->cf_node) != NULL) {
+               any_phi_or_loop = true;
+               break;
+            }
+            if (ui->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_op iop = nir_instr_as_intrinsic(ui)->intrinsic;
+               if (iop == nir_intrinsic_ddx || iop == nir_intrinsic_ddy ||
+                   iop == nir_intrinsic_ddx_coarse || iop == nir_intrinsic_ddy_coarse ||
+                   iop == nir_intrinsic_ddx_fine || iop == nir_intrinsic_ddy_fine) {
+                  if (ub->index > peak_blk->index) {
+                     any_deriv_after = true;
+                     break;
+                  }
+                  continue;
+               }
+            }
+         }
+         ext_uses++;
+      }
+      if (any_phi_or_loop || any_deriv_after || !ext_uses)
+         continue;
+
+      /* Only rewrite uses in blocks strictly after the last derivative use
+       * (or strictly after def's block if there are no derivative uses).
+       */
+      unsigned last_deriv_blk = instr->block->index;
+      nir_foreach_use_including_if (use, def) {
+         if (nir_src_is_if(use))
+            continue;
+         nir_instr *ui = nir_src_use_instr(use);
+         if (ui->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_op iop = nir_instr_as_intrinsic(ui)->intrinsic;
+            if (iop == nir_intrinsic_ddx || iop == nir_intrinsic_ddy ||
+                iop == nir_intrinsic_ddx_coarse || iop == nir_intrinsic_ddy_coarse ||
+                iop == nir_intrinsic_ddx_fine || iop == nir_intrinsic_ddy_fine)
+               last_deriv_blk = MAX2(last_deriv_blk, ui->block->index);
+         }
+      }
+
+      /* Uses at or before last_deriv_blk stay on the original def so
+       * derivatives remain valid; all later uses are rematerialized.
+       */
+      epoch++;
+      bool rewrote = false;
+      nir_foreach_use_including_if_safe (use, def) {
+         nir_block *ub = nir_src_get_block(use);
+         if (ub->index <= last_deriv_blk)
+            continue;
+         unsigned uidx = nir_src_is_if(use) ? UINT_MAX
+                                            : nir_src_use_instr(use)->index;
+         nir_def *rep;
+         if (blk_epoch[ub->index] == epoch) {
+            rep = blk_copy[ub->index];
+            if (uidx < blk_idx[ub->index]) {
+               nir_instr *ci = nir_def_instr(rep);
+               nir_instr *ui = nir_src_use_instr(use);
+               nir_instr_move(nir_before_instr(ui), ci);
+               nir_intrinsic_instr *cint = nir_instr_as_intrinsic(ci);
+               nir_instr *bary = nir_def_instr(cint->src[0].ssa);
+               if (bary->block == ub &&
+                   list_is_singular(&cint->src[0].ssa->uses))
+                  nir_instr_move(nir_before_instr(ci), bary);
+               nir_instr *off = nir_def_instr(cint->src[1].ssa);
+               if (off->type == nir_instr_type_load_const && off->block == ub &&
+                   list_is_singular(&cint->src[1].ssa->uses))
+                  nir_instr_move(nir_before_instr(ci), off);
+               blk_idx[ub->index] = uidx;
+            }
+         } else {
+            nir_instr *clone = nir_instr_clone(nir, instr);
+            if (nir_src_is_if(use))
+               nir_instr_insert(nir_before_cf_node(&nir_src_use_if(use)->cf_node), clone);
+            else
+               nir_instr_insert(nir_before_instr(nir_src_use_instr(use)), clone);
+            lt_clone_fs_input_srcs(nir, clone, peak_blk, has_store_preamble,
+                                   has_discard, 0U);
+            rep = nir_instr_def(clone);
+            blk_epoch[ub->index] = epoch;
+            blk_copy[ub->index] = rep;
+            blk_idx[ub->index] = uidx;
+         }
+         nir_src_rewrite(use, rep);
+         rewrote = true;
+      }
+      progress |= rewrote;
+   }
+
+   ralloc_free(mem_ctx);
+   return progress;
+}
+
+bool
+pco_nir_remat_sh_const_alu(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_live_defs | nir_metadata_dominance |
+                                 nir_metadata_block_index | nir_metadata_instr_index);
+      bool p1 = nir_progress(remat_sh_const_alu_impl(nir, impl),
+                             impl, nir_metadata_control_flow);
+      if (p1) {
+         nir_metadata_require(impl, nir_metadata_live_defs | nir_metadata_dominance |
+                                    nir_metadata_block_index | nir_metadata_instr_index);
+      }
+      bool p2 = nir_progress(remat_fs_inputs_across_peak_impl(nir, impl),
+                             impl, nir_metadata_control_flow);
+      progress |= p1 || p2;
    }
    return progress;
 }

@@ -72,6 +72,31 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
             continue;
 
          pco_foreach_instr_in_func_from (instr, mod) {
+            if (volcanic && mod->op == PCO_OP_FNEG &&
+                instr->op == PCO_OP_CSEL &&
+                !pco_ref_has_mods_set(mod->src[0]) &&
+                pco_ref_is_ssa(instr->src[0]) &&
+                instr->src[0].val == mod->dest[0].val &&
+                !pco_ref_has_mods_set(instr->src[0]) &&
+                pco_instr_get_tst_type_main(instr) == PCO_TST_TYPE_MAIN_F32) {
+               enum pco_tst_op_main tst_op = pco_instr_get_tst_op_main(instr);
+               enum pco_tst_op_main new_op = tst_op;
+               if (tst_op == PCO_TST_OP_MAIN_GZERO)
+                  new_op = PCO_TST_OP_MAIN_LESS;
+               else if (tst_op == PCO_TST_OP_MAIN_GEZERO)
+                  new_op = PCO_TST_OP_MAIN_LEQUAL;
+               else if (tst_op != PCO_TST_OP_MAIN_ZERO)
+                  continue;
+
+               /* (-x > 0) == (x < 0), (-x >= 0) == (x <= 0), (-x == 0) == (x == 0)
+                * across all IEEE-754 values including NaN, +/-0.0, and +/-inf.
+                */
+               pco_instr_set_tst_op_main(instr, new_op);
+               instr->src[0] = mod->src[0];
+               progress = true;
+               continue;
+            }
+
             if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL)
                continue;
 

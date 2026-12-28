@@ -21443,6 +21443,7 @@ static void test_volcanic_opt_cse_vecs(pco_ctx *ctx);
 static void test_volcanic_hoist_narrow_extracts(pco_ctx *ctx);
 static void test_volcanic_schedule_pressure_monotone(pco_ctx *ctx);
 static void test_volcanic_fold_trivial_and_deriv_neg(pco_ctx *ctx);
+static void test_volcanic_remat_sh_const_and_fneg_csel(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
 static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
@@ -21646,6 +21647,7 @@ int main(void)
    test_volcanic_hoist_narrow_extracts(volcanic_ctx);
    test_volcanic_schedule_pressure_monotone(volcanic_ctx);
    test_volcanic_fold_trivial_and_deriv_neg(volcanic_ctx);
+   test_volcanic_remat_sh_const_and_fneg_csel(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_ld_block_slot_const(volcanic_ctx);
    test_volcanic_ld_block_dyn_burst(volcanic_ctx);
@@ -34417,4 +34419,106 @@ test_volcanic_fold_trivial_and_deriv_neg(pco_ctx *volcanic_ctx)
 
    ralloc_free(b.shader);
    printf("PASS: volcanic_fold_trivial_and_deriv_neg (bcsel, logic_rhs, ddx_ddy_neg_cse, idempotent)\n");
+}
+
+static unsigned
+count_nir_op_in_block(nir_block *block, nir_op op)
+{
+   unsigned n = 0U;
+   nir_foreach_instr (instr, block) {
+      if (instr->type == nir_instr_type_alu &&
+          nir_instr_as_alu(instr)->op == op)
+         n++;
+   }
+   return n;
+}
+
+static void
+test_volcanic_remat_sh_const_and_fneg_csel(pco_ctx *volcanic_ctx)
+{
+   /* 1. Pure sh+const ALU (iand of get_ubo_size) crossing a >52-live block
+    * must be rematerialized into its non-loop consumer block.
+    */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "volcanic_remat_sh_const");
+   nir_def *desc = nir_imm_int(&b, 0);
+   nir_def *sz = nir_get_ubo_size(&b, 32, desc);
+   nir_def *aligned = nir_iand_imm(&b, sz, -16);
+   nir_def *cond = nir_load_input(&b, 1, 1, nir_imm_int(&b, 0),
+                                  .base = 0, .dest_type = nir_type_bool1);
+
+   /* Keep 56 independent values live across the intervening if-block. */
+   nir_def *live[56];
+   for (unsigned i = 0; i < ARRAY_SIZE(live); i++) {
+      live[i] = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                               .base = i + 1U, .dest_type = nir_type_float32);
+   }
+
+   nir_push_if(&b, cond);
+   nir_def *dummy = nir_fadd(&b, live[0], live[1]);
+   nir_store_output(&b, dummy, nir_imm_int(&b, 0),
+                    .base = 0, .write_mask = 0x1, .src_type = nir_type_float32);
+   nir_pop_if(&b, NULL);
+
+   /* Consumer block after the high-pressure if-block. */
+   nir_def *acc = nir_u2f32(&b, aligned);
+   for (unsigned i = 0; i < ARRAY_SIZE(live); i++)
+      acc = nir_fadd(&b, acc, live[i]);
+   nir_store_output(&b, acc, nir_imm_int(&b, 0),
+                    .base = 1, .write_mask = 0x1, .src_type = nir_type_float32);
+
+   nir_block *start_blk = nir_start_block(b.impl);
+   nir_block *end_blk = nir_impl_last_block(b.impl);
+   test_check(count_nir_op_in_block(start_blk, nir_op_iand) == 1U,
+              "iand(get_ubo_size, -16) starts in entry block");
+   test_check(count_nir_op_in_block(end_blk, nir_op_iand) == 0U,
+              "consumer block has no iand before pass");
+
+   test_check(pco_nir_remat_sh_const_alu(b.shader),
+              "remat_sh_const_alu reports progress");
+   nir_opt_dce(b.shader);
+   test_check(count_nir_op_in_block(start_blk, nir_op_iand) == 0U,
+              "original iand removed from entry block after remat + dce");
+   test_check(count_nir_op_in_block(end_blk, nir_op_iand) == 1U,
+              "iand cloned into consumer block");
+   ralloc_free(b.shader);
+
+   /* 2. fcsel_gt(fneg(x), a, b) folds into csel.f32.l(x, a, b) in pco_opt. */
+   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                   pco_ctx_nir_options(volcanic_ctx),
+                                                   "volcanic_fneg_csel");
+   pco_shader *shader = pco_shader_create(volcanic_ctx, nb.shader, nb.shader);
+   pco_builder pb = volcanic_test_entrypoint(shader);
+   pco_func *func = pb.func;
+
+   pco_ref x = pco_ref_hwreg(0U, PCO_REG_CLASS_COEFF);
+   pco_ref a = pco_ref_hwreg(1U, PCO_REG_CLASS_COEFF);
+   pco_ref c = pco_ref_hwreg(2U, PCO_REG_CLASS_COEFF);
+   pco_ref neg_x = pco_ref_new_ssa32(func);
+   pco_ref res = pco_ref_new_ssa32(func);
+
+   pco_fneg(&pb, neg_x, x);
+   pco_instr *csel = pco_csel(&pb, res, neg_x, a, c,
+                              .tst_op_main = PCO_TST_OP_MAIN_GZERO,
+                              .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+   pco_mov(&pb, pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP), res);
+   pco_end(shader);
+
+   test_check(pco_opt(shader), "pco_opt reports progress on fneg -> csel");
+   pco_dce(shader);
+   test_check(pco_instr_get_tst_op_main(csel) == PCO_TST_OP_MAIN_LESS,
+              "csel GZERO(fneg(x)) flipped to LESS(x)");
+   test_check(pco_refs_are_equal(csel->src[0], x, false) &&
+                 !pco_ref_has_mods_set(csel->src[0]),
+              "csel src0 replaced with unnegated x");
+   unsigned n_mbyp = 0U;
+   pco_foreach_instr_in_func (instr, func) {
+      if (instr->op == PCO_OP_MBYP || instr->op == PCO_OP_FNEG)
+         n_mbyp++;
+   }
+   test_check(n_mbyp == 0U, "dead fneg/mbyp eliminated after csel flip");
+   ralloc_free(shader->nir);
+
+   printf("PASS: volcanic_remat_sh_const_and_fneg_csel (sh_const_remat, fneg_csel_flip)\n");
 }

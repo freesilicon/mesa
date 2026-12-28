@@ -8679,6 +8679,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       if (nir->info.stage != MESA_SHADER_COMPUTE) {
          NIR_PASS(_, nir, pco_nir_sink_to_lca);
          NIR_PASS(_, nir, pco_nir_schedule_pressure_monotone);
+         NIR_PASS(_, nir, pco_nir_remat_sh_const_alu);
       }
    }
 
