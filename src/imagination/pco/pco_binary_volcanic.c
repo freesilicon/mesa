@@ -4893,8 +4893,20 @@ static bool vemit_mov_ex(struct vemit_ctx *vc, struct pco_volcanic_mov m,
                VWF_REG(m.conv_fmt), VWF_REG(m.idx_addr), VWF_REG(m.idx_mod) },
       .dst = { { m.dst, store && m.cs_mem_en ? 0 : dst_count } },
    };
+   const bool is_upck_mov =
+      m.mov_mode == PCO_VOLCANIC_MOV_NORMAL &&
+      m.idx_addr.bank == PCO_VOLCANIC_BANK_IMM &&
+      (m.idx_addr.index == 6U || m.idx_addr.index == 70U ||
+       m.idx_addr.index == 78U || m.idx_addr.index == 82U ||
+       m.idx_addr.index == 90U || m.idx_addr.index == 93U ||
+       m.idx_addr.index == 95U);
+   /* Compute MOV(UPCK) packets with sf=0 inside a wf_tail-coalesced run are not
+    * ordered under the tail packet's sf4/sf5 fence on Volcanic compute silicon,
+    * causing non-deterministic read races in consuming FOP waves. Keep each
+    * compute MOV(UPCK) individually fenced.
+    */
    const bool mov_tail_ok =
-      vc->wf_tail_enabled && is_wf && !store && !load &&
+      vc->wf_tail_enabled && is_wf && !store && !load && !is_upck_mov &&
       m.mov_mode == PCO_VOLCANIC_MOV_NORMAL && !m.fence_set &&
       vc->shader->stage == MESA_SHADER_COMPUTE;
    const struct vbit_pos *tail_bits = mov_tail_ok ? mov_sf_bits : NULL;

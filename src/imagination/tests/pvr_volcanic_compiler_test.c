@@ -8311,9 +8311,14 @@ static void test_volcanic_gfx_wait_and_f16_tail(pco_ctx *ctx)
             EXPECT_PACKET(&stream, mov, mov);
             assert(mov.idx_addr.index == mov_fmts[i]);
             if (mov_wf && compute) {
-               /* Compute MOV(NORMAL) unpacks coalesce onto a single W0 tail. */
-               assert(mov.sf == (i == 2 ? 5 : 0) && mov.fence_set == 0 &&
-                      mov.fence_wait == 0);
+               /* Scalar S32/U32 (66/84) coalesce onto W0 (sf=4), while packed
+                * rpt4 U8888/S8888 (70) keeps its own fence (W1, sf=5) after
+                * waiting W1 (fw=1); sf=0 tail coalescing on MOV(UPCK) races on
+                * Volcanic compute.
+                */
+               assert(mov.sf == (i == 0 ? 0 : i == 1 ? 4 : 5) &&
+                      mov.fence_set == 0 &&
+                      mov.fence_wait == (i == 2 ? 1 : 0));
             } else if (mov_wf) {
                assert(mov.sf == (i == 1 ? 4 : 5) && mov.fence_set == 0 &&
                       mov.fence_wait == (i == 0 ? 0 : i == 1 ? 2 : 1));
@@ -8595,6 +8600,158 @@ static void test_volcanic_dma_defer_rpt4_upck(pco_ctx *ctx)
       assert(setenv("PVR_VOLCANIC_WF_MODE", saved, 1) == 0);
       free(saved);
    }
+}
+
+static void test_volcanic_upck_mov_no_tail_coalesce(pco_ctx *ctx)
+{
+   const char *mode = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved = mode ? strdup(mode) : NULL;
+   assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
+
+   nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                    pco_ctx_nir_options(ctx),
+                                                    "volcanic_upck_mov_no_tail_coalesce");
+   pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   shader->data.common.temps = 32;
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *block = pco_block_create(func);
+   block->cf_node.parent = &func->cf_node;
+   list_addtail(&block->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+   pco_ref r8 = pco_ref_hwreg_vec(8, PCO_REG_CLASS_TEMP, 4);
+   pco_ref r12 = pco_ref_hwreg_vec(12, PCO_REG_CLASS_TEMP, 4);
+   pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_ref r20 = pco_ref_hwreg(20, PCO_REG_CLASS_TEMP);
+
+   pco_unpck(&b, r8, r0, .pck_fmt = PCO_PCK_FMT_U8888, .scale = true, .rpt = 4);
+   pco_unpck(&b, r12, r1, .pck_fmt = PCO_PCK_FMT_U8888, .scale = true, .rpt = 4);
+   pco_fmul(&b, r20, pco_ref_hwreg(8, PCO_REG_CLASS_TEMP),
+            pco_ref_hwreg(12, PCO_REG_CLASS_TEMP));
+   pco_nop(&b, .end = true);
+
+   assert(pco_encode_volcanic_shader(ctx, shader));
+   struct volcanic_test_stream stream = {
+      .words = shader->binary.data, .count = shader->binary.size / sizeof(uint32_t),
+   };
+
+   struct pco_volcanic_mov mov0, mov1;
+   EXPECT_PACKET(&stream, mov, mov0);
+   EXPECT_PACKET(&stream, mov, mov1);
+   test_check(mov0.sf == 4U || mov0.sf == 5U,
+              "first compute MOV(UPCK) keeps its own wait-fence signal");
+   test_check(mov1.sf == 4U || mov1.sf == 5U,
+              "second compute MOV(UPCK) keeps its own wait-fence signal");
+   test_check(mov0.sf != mov1.sf,
+              "consecutive compute MOV(UPCK) alternate wait fences");
+   ralloc_free(nir.shader);
+
+   if (saved) {
+      assert(setenv("PVR_VOLCANIC_WF_MODE", saved, 1) == 0);
+      free(saved);
+   }
+   printf("PASS: volcanic_upck_mov_no_tail_coalesce\n");
+}
+
+static void test_volcanic_upck_dma_cover_defers_fs1(pco_ctx *ctx)
+{
+   const char *mode = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved = mode ? strdup(mode) : NULL;
+   assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
+
+   nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                    pco_ctx_nir_options(ctx),
+                                                    "volcanic_upck_dma_cover_defers_fs1");
+   pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *pre = pco_block_create(func);
+   pre->cf_node.parent = &func->cf_node;
+   list_addtail(&pre->cf_node.link, &func->body);
+   pco_builder bpre = pco_builder_create(func, pco_cursor_after_block(pre));
+   pco_ref off = pco_ref_new_ssa32(func);
+   pco_mbyp(&bpre, off, pco_ref_hwreg(10, PCO_REG_CLASS_SHARED));
+   pco_ref packed0 = pco_ref_new_ssa32(func);
+   pco_ref packed1 = pco_ref_new_ssa32(func);
+   pco_mbyp(&bpre, packed0, pco_ref_hwreg(12, PCO_REG_CLASS_SHARED));
+   pco_mbyp(&bpre, packed1, pco_ref_hwreg(13, PCO_REG_CLASS_SHARED));
+
+   pco_loop *loop = pco_loop_create(func);
+   loop->cf_node.parent = &func->cf_node;
+   list_addtail(&loop->cf_node.link, &func->body);
+   pco_block *lp = pco_block_create(func);
+   lp->cf_node.parent = &loop->cf_node;
+   lp->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+   list_addtail(&lp->cf_node.link, &loop->prologue);
+   pco_builder blp = pco_builder_create(func, pco_cursor_after_block(lp));
+   pco_nop(&blp);
+   pco_block *block = pco_block_create(func);
+   block->cf_node.parent = &loop->cf_node;
+   block->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+   list_addtail(&block->cf_node.link, &loop->body);
+   pco_block *le = pco_block_create(func);
+   le->cf_node.parent = &loop->cf_node;
+   le->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+   list_addtail(&le->cf_node.link, &loop->epilogue);
+   pco_builder ble = pco_builder_create(func, pco_cursor_after_block(le));
+   pco_nop(&ble, .end = true);
+
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+
+   pco_ref base = pco_ref_hwreg_vec(8, PCO_REG_CLASS_SHARED, 2);
+   pco_ref ld_dst = pco_ref_new_ssa(func, 32, 8);
+   pco_ld_buffer(&b, ld_dst, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(8), base, off);
+   pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+   /* Pure address arithmetic between load and UNPCK wave (Case A). */
+   pco_ref next_off = pco_ref_new_ssa32(func);
+   pco_iadd32(&b, next_off, off, pco_ref_imm32(32), pco_ref_null());
+
+   pco_ref u_dst[2];
+   u_dst[0] = pco_ref_new_ssa(func, 32, 4);
+   pco_unpck(&b, u_dst[0], packed0, .pck_fmt = PCO_PCK_FMT_U8888,
+             .scale = true, .rpt = 4);
+   u_dst[1] = pco_ref_new_ssa(func, 32, 4);
+   pco_unpck(&b, u_dst[1], packed1, .pck_fmt = PCO_PCK_FMT_U8888,
+             .scale = true, .rpt = 4);
+
+   pco_ref c0 = pco_ref_new_ssa32(func);
+   pco_ref c1 = pco_ref_new_ssa32(func);
+   pco_comp(&b, c0, u_dst[0], pco_ref_val16(0));
+   pco_comp(&b, c1, u_dst[1], pco_ref_val16(0));
+   pco_ref sum = pco_ref_new_ssa32(func);
+   pco_fadd(&b, sum, c0, c1);
+   pco_ref keep = pco_ref_new_ssa32(func);
+   pco_iadd32(&b, keep, next_off, pco_ref_imm32(4), pco_ref_null());
+   pco_nop(&b);
+
+   pco_block *exit = pco_block_create(func);
+   exit->cf_node.parent = &func->cf_node;
+   list_addtail(&exit->cf_node.link, &func->body);
+   pco_builder bexit = pco_builder_create(func, pco_cursor_after_block(exit));
+   pco_nop(&bexit, .end = true);
+
+   pco_schedule(shader);
+   int pos_iadd = -1, pos_u0 = -1, pos_u1 = -1, idx = 0;
+   pco_foreach_instr_in_block (it, block) {
+      if (it->op == PCO_OP_IADD32 && pos_iadd < 0)
+         pos_iadd = idx;
+      if (it->op == PCO_OP_UNPCK) {
+         if (pos_u0 < 0) pos_u0 = idx;
+         else pos_u1 = idx;
+      }
+      idx++;
+   }
+   test_check(pos_u0 >= 0 && pos_u1 > pos_u0 && pos_iadd > pos_u1,
+              "upck_dma_cover Case A sinks addr arith past UNPCK wave");
+   ralloc_free(nir.shader);
+
+   if (saved) {
+      assert(setenv("PVR_VOLCANIC_WF_MODE", saved, 1) == 0);
+      free(saved);
+   }
+   printf("PASS: volcanic_upck_dma_cover_defers_fs1\n");
 }
 
 static void test_volcanic_single_fence_tail(pco_ctx *ctx)
@@ -21689,6 +21846,8 @@ int main(void)
    test_volcanic_cs_common_store_shmem(volcanic_ctx);
    test_volcanic_single_fence_tail(volcanic_ctx);
    test_volcanic_dma_defer_rpt4_upck(volcanic_ctx);
+   test_volcanic_upck_mov_no_tail_coalesce(volcanic_ctx);
+   test_volcanic_upck_dma_cover_defers_fs1(volcanic_ctx);
    test_volcanic_gfx_wait_and_f16_tail(volcanic_ctx);
    test_volcanic_unpack_access(volcanic_ctx);
    test_volcanic_wait_scoreboard(volcanic_ctx);

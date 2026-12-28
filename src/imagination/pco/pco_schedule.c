@@ -2356,6 +2356,173 @@ out:
    return changed;
 }
 
+static bool is_pure_upck_quad(const pco_instr *in)
+{
+   return is_upck_quad(in) && in->num_dests == 1 &&
+          pco_ref_is_ssa(in->dest[0]) &&
+          pco_instr_has_default_exec(in) &&
+          (!pco_instr_has_atom(in) || !pco_instr_get_atom(in)) &&
+          (!pco_instr_has_end(in) || !pco_instr_get_end(in));
+}
+
+static bool is_pure_addr_arith_op(const pco_instr *in)
+{
+   if (in->num_dests != 1 || !pco_ref_is_ssa(in->dest[0]) ||
+       pco_ref_get_chans(in->dest[0]) != 1U ||
+       (pco_instr_has_rpt(in) && pco_instr_get_rpt(in) != 1U) ||
+       (pco_instr_has_exec_cnd(in) && !pco_instr_has_default_exec(in)) ||
+       (pco_instr_has_atom(in) && pco_instr_get_atom(in)) ||
+       (pco_instr_has_end(in) && pco_instr_get_end(in)))
+      return false;
+   pco_foreach_instr_src (sr, in) {
+      if (pco_ref_is_drc(*sr) || pco_ref_is_pred(*sr))
+         return false;
+   }
+   switch (in->op) {
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+   case PCO_OP_SHIFT:
+   case PCO_OP_LOGICAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool is_cover_load_op(const pco_instr *in)
+{
+   return in->op == PCO_OP_LD_BUFFER || in->op == PCO_OP_LD_BOUNDED ||
+          in->op == PCO_OP_LD_BLOCK;
+}
+
+/* Position a batched rpt4 UNPCK wave immediately after a DMA load (+ WDF and
+ * COMP/VEC pseudos) so the DMA FS1 drain can defer past the wave instead of
+ * stalling immediately on an in-place address update (Case A) or dependent
+ * FOP consumer (Case B).
+ */
+static bool schedule_volcanic_upck_dma_cover(pco_shader *shader)
+{
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      if (shader->stage != MESA_SHADER_COMPUTE || shader->data.common.uses.barriers)
+         continue;
+      pco_foreach_block_in_func (block, func) {
+         if (!block_in_loop(block))
+            continue;
+         pco_instr *it = pco_first_instr(block);
+         while (it && it->parent_block == block) {
+            if (!is_cover_load_op(it)) {
+               it = pco_next_instr(it);
+               continue;
+            }
+            pco_instr *ld = it;
+            pco_instr *anchor = pco_next_instr(ld);
+            while (anchor && anchor->parent_block == block &&
+                   (anchor->op == PCO_OP_WDF || anchor->op == PCO_OP_COMP ||
+                    anchor->op == PCO_OP_VEC))
+               anchor = pco_next_instr(anchor);
+            if (!anchor || anchor->parent_block != block) {
+               it = pco_next_instr(ld);
+               continue;
+            }
+
+            /* Case A: ld -> [1..4 pure scalar addr arith] -> UNPCK wave. */
+            unsigned n_addr = 0;
+            pco_instr *sc = anchor;
+            while (sc && sc->parent_block == block && n_addr < 4U &&
+                   is_pure_addr_arith_op(sc)) {
+               if (instr_depends_on_range(sc, ld, anchor))
+                  break;
+               n_addr++;
+               sc = pco_next_instr(sc);
+            }
+            if (n_addr > 0U && sc && sc->parent_block == block &&
+                is_pure_upck_quad(sc)) {
+               pco_instr *u_first = sc;
+               pco_instr *u_last = sc;
+               pco_instr *nx = pco_next_instr(sc);
+               while (nx && nx->parent_block == block && is_pure_upck_quad(nx)) {
+                  u_last = nx;
+                  nx = pco_next_instr(nx);
+               }
+               pco_instr *addr_last = pco_prev_instr(u_first);
+               bool dep = false;
+               for (pco_instr *u = u_first; u; u = pco_next_instr(u)) {
+                  if (instr_depends_on_range(u, anchor, addr_last)) {
+                     dep = true;
+                     break;
+                  }
+                  if (u == u_last)
+                     break;
+               }
+               if (!dep) {
+                  pco_instr *insert_before = pco_next_instr(u_last);
+                  struct list_head *ins_lh =
+                     insert_before ? &insert_before->link : &block->instrs;
+                  pco_instr *mv = anchor;
+                  while (mv) {
+                     pco_instr *next_mv =
+                        (mv == addr_last) ? NULL : pco_next_instr(mv);
+                     list_del(&mv->link);
+                     list_addtail(&mv->link, ins_lh);
+                     mv = next_mv;
+                  }
+                  progress = true;
+                  it = insert_before;
+                  continue;
+               }
+            }
+
+            /* Case B: ld -> [pure FOPs (+COMP/VEC)] -> UNPCK wave. */
+            pco_instr *f_scan = anchor;
+            unsigned n_fop = 0;
+            while (f_scan && f_scan->parent_block == block &&
+                   (is_upck_fop_op(f_scan->op) || f_scan->op == PCO_OP_COMP ||
+                    f_scan->op == PCO_OP_VEC)) {
+               if (is_upck_fop_op(f_scan->op))
+                  n_fop++;
+               f_scan = pco_next_instr(f_scan);
+            }
+            if (n_fop > 0U && f_scan && f_scan->parent_block == block &&
+                is_pure_upck_quad(f_scan)) {
+               pco_instr *u_first = f_scan;
+               pco_instr *u_last = f_scan;
+               pco_instr *nx = pco_next_instr(f_scan);
+               while (nx && nx->parent_block == block && is_pure_upck_quad(nx)) {
+                  u_last = nx;
+                  nx = pco_next_instr(nx);
+               }
+               pco_instr *gap_end = pco_prev_instr(u_first);
+               bool dep = false;
+               for (pco_instr *u = u_first; u; u = pco_next_instr(u)) {
+                  if (instr_depends_on_range(u, ld, gap_end)) {
+                     dep = true;
+                     break;
+                  }
+                  if (u == u_last)
+                     break;
+               }
+               if (!dep) {
+                  pco_instr *mv = u_first;
+                  while (mv) {
+                     pco_instr *next_mv =
+                        (mv == u_last) ? NULL : pco_next_instr(mv);
+                     list_del(&mv->link);
+                     list_addtail(&mv->link, &anchor->link);
+                     mv = next_mv;
+                  }
+                  progress = true;
+                  it = nx;
+                  continue;
+               }
+            }
+            it = pco_next_instr(ld);
+         }
+      }
+   }
+   return progress;
+}
+
 static bool schedule_volcanic_fop_ilp(pco_shader *shader, unsigned min_dist,
                                       unsigned max_extra)
 {
@@ -2363,6 +2530,16 @@ static bool schedule_volcanic_fop_ilp(pco_shader *shader, unsigned min_dist,
    pco_foreach_func_in_shader (func, shader) {
       if (shader->stage != MESA_SHADER_COMPUTE || shader->data.common.uses.barriers)
          continue;
+      unsigned n_unpck = 0;
+      pco_foreach_instr_in_func (ui, func) {
+         if (is_upck_quad(ui))
+            n_unpck++;
+      }
+      /* When batching 8 rpt4 UNPCK quads per wave in large compute kernels,
+       * cap ILP distance at 2 so the live FOP tree stays within the 128T
+       * occupancy bucket (oW=4) instead of spilling to 130T/oW=3.
+       */
+      unsigned func_dist = (n_unpck >= 32U) ? MIN2(min_dist, 2U) : min_dist;
       pco_foreach_block_in_func (block, func) {
          if (!block_in_loop(block))
             continue;
@@ -2382,8 +2559,10 @@ static bool schedule_volcanic_fop_ilp(pco_shader *shader, unsigned min_dist,
                   last = nx;
                nx = pco_next_instr(nx);
             }
-            unsigned blk_dist = block_has_upck_prefetch_headroom_margin(func, block, 4U)
-                                   ? min_dist : MIN2(min_dist, 2U);
+            unsigned blk_dist = (n_unpck >= 32U)
+                                   ? func_dist
+                                   : (block_has_upck_prefetch_headroom_margin(func, block, 4U)
+                                         ? min_dist : MIN2(min_dist, 2U));
             progress |= volcanic_fop_ilp_run(func, block, first, last,
                                              blk_dist, max_extra);
             it = pco_next_instr(last);
@@ -2413,9 +2592,20 @@ static bool schedule_volcanic_upck_batch(pco_shader *shader, unsigned max_k)
       pco_foreach_block_in_func (block, func) {
          if (!block_in_loop(block))
             continue;
-         unsigned blk_k = MIN2(max_k, 4U);
-         if (!block_has_upck_prefetch_headroom_margin(func, block, 8U))
-            blk_k = 1U;
+         /* Large batched kernels (n_unpck >= 32) already sit in the 128T
+          * (oW=4) bucket where pre-coalesce block_has_upck_prefetch_headroom
+          * under-estimates live vector loads; batch up to max_k (8) to hide
+          * b128 DMAs and merge FOP reduction runs. Smaller kernels keep the
+          * 96T (oW=5) cap at 4 (or 1 when tight against an occupancy cliff).
+          */
+         unsigned blk_k;
+         if (n_unpck >= 32U) {
+            blk_k = MIN2(max_k, 8U);
+         } else {
+            blk_k = MIN2(max_k, 4U);
+            if (!block_has_upck_prefetch_headroom_margin(func, block, 8U))
+               blk_k = 1U;
+         }
 
          /* Walk block collecting consecutive pure (pre[0..2], UNPCK) runs
           * separated only by COMP/VEC pseudos and independent FOPs.
@@ -2592,6 +2782,7 @@ bool pco_schedule(pco_shader *shader)
       progress |= schedule_volcanic_alu_waves(shader);
       progress |= schedule_volcanic_upck_prefetch(shader);
       progress |= schedule_volcanic_upck_batch(shader, 8U);
+      progress |= schedule_volcanic_upck_dma_cover(shader);
       progress |= schedule_volcanic_fop_ilp(shader, 3U, 0U);
    }
    if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
