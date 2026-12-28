@@ -567,8 +567,8 @@ struct pco_volcanic_smp {
    struct pco_volcanic_reg coord;    /* TEMP/VI */
    struct pco_volcanic_reg dst;      /* TEMP/VI */
    struct pco_volcanic_reg lod;      /* SH (0..511), SLOT (0..15), or NONE (0x300) */
-   uint8_t lod_mode;                 /* decoded W0[25:24]: 0=SH, 1=SLOT, 3=NONE */
-   bool lod_high;                    /* decoded W0[24] */
+   uint8_t lod_mode;                 /* decoded W0[25:24]: 0=SH[0..255], 1=SLOT, 2=SH[256..511], 3=NONE */
+   bool lod_high;                    /* decoded W0[25] */
    uint8_t img_off[4];
    uint8_t smp_off[3];
 };

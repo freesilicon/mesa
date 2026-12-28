@@ -1987,8 +1987,12 @@ static const struct vbit_pos smp_coord_bits[8] = {
    {1,2}, {0,16}, {0,18}, {1,1}, {1,16}, {1,29}, {2,11}, {2,29} };
 static const struct vbit_pos smp_dst_bits[8]   = {
    {1,0}, {0,22}, {0,26}, {1,4}, {1,17}, {1,26}, {2,10}, {2,22} };
+/* W0[25:24] selects the SMP LOD bank: 00=SH[0..255], 01=SLOT[0..15],
+ * 10=SH[256..511], 11=NONE. Low bit (range bit 8) lives at W0[25], high bit
+ * (range bit 9) at W0[24].
+ */
 static const struct vbit_pos smp_lod_bits[10]  = {
-   {1,10}, {1,8}, {1,11}, {1,6}, {1,12}, {1,13}, {1,20}, {2,3}, {0,24}, {0,25} };
+   {1,10}, {1,8}, {1,11}, {1,6}, {1,12}, {1,13}, {1,20}, {2,3}, {0,25}, {0,24} };
 static const struct vbit_pos smp_imgoff_bits[4] = { {2,4}, {2,23}, {2,26}, {2,30} };
 static const struct vbit_pos smp_smpoff_bits[3] = { {2,16}, {2,24}, {2,27} };
 
@@ -2074,7 +2078,7 @@ bool pco_volcanic_decode_smp(const uint32_t *words,
    out->dref = vbit_get(w, 2, 7) != 0;
    out->cache_bypass = vbit_get(w, 1, 24) != 0;
    out->lod_mode = (uint8_t)((w[0] >> 24) & 3U);
-   out->lod_high = vbit_get(w, 0, 24) != 0;
+   out->lod_high = vbit_get(w, 0, 25) != 0;
 
    uint32_t im, sm, co, ds, lo;
    im = vbits_get(w, smp_img_bits, 10);

@@ -4951,6 +4951,40 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       assert(smp_rt[0] == smp_out[0] && smp_rt[1] == smp_out[1] &&
              smp_rt[2] == smp_out[2]);
 
+      /* Verify SMP LOD bank bits W0[25:24] (00=SH0..255, 01=SLOT, 10=SH256..511,
+       * 11=NONE) so SH>=256 and SLOT do not cross-decode on Volcanic hardware.
+       */
+      static const struct {
+         enum pco_volcanic_bank bank;
+         uint16_t index;
+         uint8_t expect_lod_mode;
+         bool expect_lod_high;
+      } lod_cases[] = {
+         { PCO_VOLCANIC_BANK_SH,   4U,   0U, false },
+         { PCO_VOLCANIC_BANK_SH,   255U, 0U, false },
+         { PCO_VOLCANIC_BANK_SH,   256U, 2U, true  },
+         { PCO_VOLCANIC_BANK_SH,   306U, 2U, true  },
+         { PCO_VOLCANIC_BANK_SH,   511U, 2U, true  },
+         { PCO_VOLCANIC_BANK_SLOT, 0U,   1U, false },
+         { PCO_VOLCANIC_BANK_SLOT, 3U,   1U, false },
+         { PCO_VOLCANIC_BANK_SLOT, 15U,  1U, false },
+         { PCO_VOLCANIC_BANK_NONE, 0U,   3U, true  },
+      };
+      for (unsigned li = 0U; li < ARRAY_SIZE(lod_cases); li++) {
+         struct pco_volcanic_smp lin = smp_in;
+         lin.lodm = (lod_cases[li].bank == PCO_VOLCANIC_BANK_NONE) ? 3U : 1U;
+         lin.lod = pco_vreg(lod_cases[li].bank, lod_cases[li].index);
+         uint32_t lw[4] = { 0 };
+         assert(pco_volcanic_encode_smp(&lin, lw) == 3U);
+         assert(((lw[0] >> 24) & 3U) == lod_cases[li].expect_lod_mode);
+         struct pco_volcanic_smp ldec;
+         assert(pco_volcanic_decode_smp(lw, 3U, &ldec, &dlen) && dlen == 3U);
+         assert(ldec.lod.bank == lod_cases[li].bank);
+         assert(ldec.lod.index == lod_cases[li].index);
+         assert(ldec.lod_mode == lod_cases[li].expect_lod_mode);
+         assert(ldec.lod_high == lod_cases[li].expect_lod_high);
+      }
+
       /* Packet 54: explicit-LOD REPLACE with scalar SH lod (sh4), raw 1-dw,
        * img_off[0]=1 (+0x20), plus nncoords+pplod and int_coords+lod_imm_zero.
        */
