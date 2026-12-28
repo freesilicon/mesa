@@ -8160,7 +8160,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
         volcanic_draw_pressure_retry)) {
       NIR_PASS(_, nir, pco_nir_sink_to_lca);
       NIR_PASS(_, nir, pco_nir_schedule_high_pressure_blocks);
-      if (!volcanic_draw_pressure_retry) {
+      if (!volcanic_draw_pressure_retry || nir->info.stage == MESA_SHADER_VERTEX) {
          bool rematerialized = false;
          NIR_PASS(rematerialized, nir, pco_nir_remat_loop_inputs);
          if (rematerialized) {
