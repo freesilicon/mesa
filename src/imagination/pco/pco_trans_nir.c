@@ -2150,9 +2150,12 @@ static bool single_slot_workgroup(trans_ctx *tctx)
  * both halves still have SSA provenance. The encoder may subsequently copy
  * the pair through TEMPs and across block boundaries.
  */
-static nir_alu_instr *volcanic_shared_addr(trans_ctx *tctx, nir_def *addr)
+static pco_ref volcanic_push_const_sh_ref(const trans_ctx *tctx, nir_def *def);
+
+static nir_alu_instr *volcanic_shared_addr(trans_ctx *tctx, nir_def *addr,
+                                           unsigned *sh_base_out)
 {
-   if (tctx->stage != MESA_SHADER_COMPUTE || !tctx->shader->data.cs.global_shmem ||
+   if (tctx->stage != MESA_SHADER_COMPUTE ||
        !tctx->pco_ctx->dev_info ||
        tctx->pco_ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC)
       return NULL;
@@ -2166,10 +2169,21 @@ static nir_alu_instr *volcanic_shared_addr(trans_ctx *tctx, nir_def *addr)
    nir_alu_instr *add = nir_instr_as_alu(nir_def_instr(lo.def));
    lo = nir_scalar_chase_alu_src(lo, 0);
    hi = nir_scalar_chase_alu_src(hi, 1);
-   if (lo.def == hi.def && lo.comp == 0 && hi.comp == 1 &&
+   if (tctx->shader->data.cs.global_shmem &&
+       lo.def == hi.def && lo.comp == 0 && hi.comp == 1 &&
        nir_scalar_is_intrinsic(lo) &&
-       nir_scalar_intrinsic_op(lo) == nir_intrinsic_load_shared_base_ptr)
+       nir_scalar_intrinsic_op(lo) == nir_intrinsic_load_shared_base_ptr) {
+      *sh_base_out = tctx->shader->data.cs.shmem.start;
       return add;
+   }
+
+   pco_ref sh0 = volcanic_push_const_sh_ref(tctx, add->src[0].src.ssa);
+   pco_ref sh1 = volcanic_push_const_sh_ref(tctx, add->src[1].src.ssa);
+   if (!pco_ref_is_null(sh0) && !pco_ref_is_null(sh1) &&
+       (sh0.val & 1U) == 0U && sh1.val == sh0.val + 1U) {
+      *sh_base_out = sh0.val;
+      return add;
+   }
 
    return NULL;
 }
@@ -2228,16 +2242,24 @@ static pco_instr *trans_load_global(trans_ctx *tctx,
    ASSERTED unsigned bits = pco_ref_get_bits(dest);
    assert(bits == 32);
 
+   unsigned sh_base = 0;
    const enum pco_mcu_cache_mode_ld cache = get_ld_cache_mode(intr);
-   nir_alu_instr *add = (chans <= 4 || chans == 8) && tctx->volcanic_cached_loads &&
-                      cache != PCO_MCU_CACHE_MODE_LD_BYPASS
-      ? volcanic_shared_addr(tctx, intr->src[0].ssa)
+   const bool allow_direct =
+      (chans <= 4 || chans == 8) && cache != PCO_MCU_CACHE_MODE_LD_BYPASS &&
+      (tctx->volcanic_cached_loads ||
+       (!tctx->shader->data.cs.global_shmem &&
+        tctx->stage == MESA_SHADER_COMPUTE &&
+        tctx->pco_ctx->dev_info &&
+        tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+        debug_get_bool_option("PVR_VOLCANIC_CACHED_LD", true)));
+   nir_alu_instr *add = allow_direct
+      ? volcanic_shared_addr(tctx, intr->src[0].ssa, &sh_base)
       : NULL;
    if (add) {
-      const unsigned sh_base = tctx->shader->data.cs.shmem.start;
       assert(!(sh_base & 1U));
-      /* A cluster/slot offset into global shared memory fits the signed
-       * DMA byte offset. Keep the SH base out of RA.
+      /* A cluster/slot offset into global shared memory or a push-constant
+       * buffer pointer pair fits the DMA byte offset. Keep the SH base out
+       * of RA.
        */
       return pco_ld_buffer(&tctx->b,
                            dest,
@@ -2265,14 +2287,15 @@ static pco_instr *trans_store_global(trans_ctx *tctx,
    unsigned bits = pco_ref_get_bits(data_src);
    assert(bits == 32 && chans >= 1 && chans <= 4);
 
-   nir_alu_instr *add = volcanic_shared_addr(tctx, intr->src[1].ssa);
+   unsigned base = 0;
+   nir_alu_instr *add = volcanic_shared_addr(tctx, intr->src[1].ssa, &base);
    const bool single_slot = single_slot_workgroup(tctx);
    if (add && bits == 32 && (chans == 1 || pco_ref_is_ssa(data_src))) {
-      /* A cluster/slot offset into global shared memory fits DMA's signed
-       * offset. Keep both words of the backing BO address in SH through RA,
-       * and restrict workgroup_local caching to single-slot workgroups.
+      /* A cluster/slot offset into global shared memory or a push-constant
+       * buffer pointer pair fits DMA's offset. Keep both words of the base
+       * address in SH through RA, and restrict workgroup_local caching to
+       * single-slot workgroups in global shared memory.
        */
-      unsigned base = tctx->shader->data.cs.shmem.start;
       assert(!(base & 1U));
       if (chans == 1)
          data_src = scalar_reg_src(tctx, intr->src[0].ssa, data_src);
@@ -2280,7 +2303,7 @@ static pco_instr *trans_store_global(trans_ctx *tctx,
                              pco_ref_imm8(chans),
                              pco_ref_hwreg_vec(base, PCO_REG_CLASS_SHARED, 2),
                              pco_ref_nir_alu_src_t(add, 2, tctx),
-                             .workgroup_local = single_slot,
+                             .workgroup_local = tctx->shader->data.cs.global_shmem && single_slot,
                              .mcu_cache_mode_st = get_st_cache_mode(intr, tctx));
    }
 

@@ -211,6 +211,101 @@ static bool keep_dma_load_offsets(pco_shader *shader, unsigned width, bool batch
    return progress;
 }
 
+/* Find the SSA byte offset of a folded SH-based PCO_OP_ADD64_32 feeding ld. */
+static pco_ref find_ld_add64_offset(const pco_block *block, pco_ref addr)
+{
+   if (!pco_ref_is_ssa(addr))
+      return pco_ref_null();
+
+   pco_ref lo = pco_ref_null();
+   pco_foreach_instr_in_block_rev (it, block) {
+      if (it->op == PCO_OP_VEC && it->num_dests == 1 &&
+          pco_ref_is_ssa(it->dest[0]) && it->dest[0].val == addr.val &&
+          it->num_srcs >= 2) {
+         lo = it->src[0];
+         break;
+      }
+   }
+   if (!pco_ref_is_ssa(lo))
+      return pco_ref_null();
+
+   pco_foreach_instr_in_block_rev (it, block) {
+      if (it->op == PCO_OP_ADD64_32 && it->num_dests >= 2 &&
+          pco_ref_is_ssa(it->dest[0]) && it->dest[0].val == lo.val &&
+          pco_ref_is_reg(it->src[0]) &&
+          pco_ref_get_reg_class(it->src[0]) == PCO_REG_CLASS_SHARED &&
+          pco_ref_is_reg(it->src[1]) &&
+          pco_ref_get_reg_class(it->src[1]) == PCO_REG_CLASS_SHARED &&
+          pco_ref_is_ssa(it->src[2]))
+         return it->src[2];
+   }
+
+   return pco_ref_null();
+}
+
+/* Keep byte offsets live across consecutive BDA PCO_OP_LD bursts so RA cannot
+ * overwrite an earlier load's address offset with a later load's destination,
+ * which would force vemit_batch_load() to split the D0 deschedule.
+ */
+static bool is_bda_batch_ld(const pco_instr *instr)
+{
+   return (instr->op == PCO_OP_LD || instr->op == PCO_OP_LD_BUFFER) &&
+          pco_instr_get_mcu_cache_mode_ld(instr) == PCO_MCU_CACHE_MODE_LD_NORMAL &&
+          pco_ref_is_imm(instr->src[1]) &&
+          pco_ref_get_imm(instr->src[1]) != 0U &&
+          pco_ref_get_imm(instr->src[1]) <= 8U &&
+          pco_ref_get_imm(instr->src[1]) != 3U;
+}
+
+static bool keep_consecutive_ld_offsets(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         for (pco_instr *instr = pco_first_instr(block);
+              instr && instr->parent_block == block;
+              instr = pco_next_instr(instr)) {
+            if (!is_bda_batch_ld(instr))
+               continue;
+
+            pco_instr *loads[6] = { instr };
+            unsigned count = 1;
+            unsigned words = pco_ref_get_imm(instr->src[1]);
+            for (pco_instr *next = pco_next_instr(instr);
+                 next && next->parent_block == block && count < ARRAY_SIZE(loads);
+                 next = pco_next_instr(next)) {
+               if (next->op == PCO_OP_COMP || next->op == PCO_OP_VEC)
+                  continue;
+               if (!is_bda_batch_ld(next))
+                  break;
+               unsigned nw = pco_ref_get_imm(next->src[1]);
+               if (words + nw > 24U)
+                  break;
+               words += nw;
+               loads[count++] = next;
+            }
+            if (count < 2U)
+               continue;
+
+            instr = loads[count - 1];
+            pco_builder b = pco_builder_create(func, pco_cursor_after_instr(instr));
+            for (unsigned i = 0; i + 1 < count; i++) {
+               pco_ref off = loads[i]->op == PCO_OP_LD_BUFFER
+                  ? loads[i]->src[3]
+                  : find_ld_add64_offset(block, loads[i]->src[2]);
+               if (pco_ref_is_ssa(off)) {
+                  pco_keep_dma_offset(&b, off);
+                  progress = true;
+               }
+            }
+         }
+      }
+   }
+
+   return progress;
+}
+
 static bool is_volcanic_fmad(const pco_instr *instr, const pco_block *block)
 {
    return instr && instr->parent_block == block && instr->op == PCO_OP_FMAD &&
@@ -1395,14 +1490,18 @@ bool pco_schedule(pco_shader *shader)
     * the two addresses independent without retaining extra TEMPs.
     */
    if (shader->stage == MESA_SHADER_COMPUTE &&
-       ((shader->data.cs.global_shmem && shader->data.cs.shmem.count) ||
-        shader->data.cs.local_shmem) &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-       (width > 2 || shader->data.volcanic.schedule_for_pressure ||
-        shader->data.volcanic.batch_staging_loads || shader->data.volcanic.matvec_dual_batch) &&
-       debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true))
-      progress |= keep_dma_load_offsets(shader, width,
-         debug_get_bool_option("PVR_VOLCANIC_BATCH_XYZ", true));
+       debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true)) {
+      if ((shader->data.cs.global_shmem && shader->data.cs.shmem.count) ||
+          shader->data.cs.local_shmem) {
+         if (width > 2 || shader->data.volcanic.schedule_for_pressure ||
+             shader->data.volcanic.batch_staging_loads || shader->data.volcanic.matvec_dual_batch)
+            progress |= keep_dma_load_offsets(shader, width,
+               debug_get_bool_option("PVR_VOLCANIC_BATCH_XYZ", true));
+      } else {
+         progress |= keep_consecutive_ld_offsets(shader);
+      }
+   }
 
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_instr_in_func_safe (instr, func) {
