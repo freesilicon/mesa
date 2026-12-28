@@ -8482,6 +8482,203 @@ bool pco_nir_hoist_if_else_ubo_loads(nir_shader *nir)
    return progress;
 }
 
+static bool
+cs_is_gap_remat_alu(nir_op op)
+{
+   switch (op) {
+   case nir_op_ffloor:
+   case nir_op_fceil:
+   case nir_op_ftrunc:
+   case nir_op_fneg:
+   case nir_op_fabs:
+   case nir_op_inot:
+   case nir_op_i2f32:
+   case nir_op_u2f32:
+   case nir_op_f2i32:
+   case nir_op_f2u32:
+   case nir_op_f2f16:
+   case nir_op_f2f32:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_fadd:
+   case nir_op_fsub:
+   case nir_op_fmul:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_loop *
+cs_enclosing_loop(nir_block *blk)
+{
+   for (nir_cf_node *n = blk->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return nir_cf_node_as_loop(n);
+   }
+   return NULL;
+}
+
+/* Split long-lived pure scalar ALU instructions across high-pressure regions
+ * in compute shaders by rematerializing them right before distant uses
+ * whenever every non-constant source SSA is already live at those uses (zero
+ * extra register pins, zero memory/barrier side effects).
+ */
+bool
+pco_nir_remat_cs_alu_gaps(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_live_defs |
+                                 nir_metadata_dominance |
+                                 nir_metadata_instr_index |
+                                 nir_metadata_block_index);
+      const unsigned orig_defs = impl->ssa_alloc;
+      if (!orig_defs)
+         continue;
+
+      /* Pre-collect candidates so inserting clones never triggers revisits. */
+      struct util_dynarray cands = UTIL_DYNARRAY_INIT;
+      nir_foreach_block (blk, impl) {
+         nir_foreach_instr (instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->def.num_components != 1U ||
+                !cs_is_gap_remat_alu(alu->op))
+               continue;
+            if (alu->def.bit_size != 32U && alu->def.bit_size != 16U &&
+                alu->def.bit_size != 1U)
+               continue;
+            const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+            bool ok_srcs = (nsrc >= 1U && nsrc <= 2U);
+            bool any_nonconst = false;
+            for (unsigned k = 0; k < nsrc && ok_srcs; k++) {
+               nir_def *sk = alu->src[k].src.ssa;
+               if (sk->num_components != 1U ||
+                   (sk->bit_size != 32U && sk->bit_size != 16U &&
+                    sk->bit_size != 1U)) {
+                  ok_srcs = false;
+                  break;
+               }
+               nir_instr *sik = nir_def_instr(sk);
+               if (sik->type != nir_instr_type_load_const &&
+                   sik->type != nir_instr_type_undef)
+                  any_nonconst = true;
+            }
+            if (!ok_srcs || !any_nonconst)
+               continue;
+            util_dynarray_append_typed(&cands, nir_alu_instr *, alu);
+         }
+      }
+
+      bool impl_prog = false;
+      util_dynarray_foreach (&cands, nir_alu_instr *, p_alu) {
+         nir_alu_instr *alu = *p_alu;
+         nir_instr *instr = &alu->instr;
+         nir_block *blk = instr->block;
+         nir_loop *def_loop = cs_enclosing_loop(blk);
+         const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+         unsigned max_ok_ip = UINT_MAX;
+         bool bad_src = false;
+         for (unsigned k = 0; k < nsrc; k++) {
+            nir_def *sk = alu->src[k].src.ssa;
+            nir_instr *sik = nir_def_instr(sk);
+            if (sik->type == nir_instr_type_load_const ||
+                sik->type == nir_instr_type_undef)
+               continue;
+            if (sk->index >= orig_defs) {
+               bad_src = true;
+               break;
+            }
+            if (!u_sparse_bitset_test(&blk->live_out, sk->index)) {
+               unsigned last_src_ip = 0U;
+               nir_foreach_use_including_if (su, sk) {
+                  if (nir_src_is_if(su)) {
+                     if (nir_src_get_block(su) == blk)
+                        last_src_ip = blk->end_ip;
+                     continue;
+                  }
+                  nir_instr *sui = nir_src_use_instr(su);
+                  if (sui == instr)
+                     continue;
+                  if (sui->block == blk && sui->index > last_src_ip)
+                     last_src_ip = sui->index;
+               }
+               if (last_src_ip < max_ok_ip)
+                  max_ok_ip = last_src_ip;
+            }
+         }
+         if (bad_src)
+            continue;
+
+         bool ok = true;
+         unsigned late_count = 0U;
+         nir_foreach_use_including_if (use, &alu->def) {
+            if (nir_src_is_if(use)) {
+               ok = false;
+               break;
+            }
+            nir_instr *ui = nir_src_use_instr(use);
+            if (ui->type == nir_instr_type_phi) {
+               ok = false;
+               break;
+            }
+            if (ui->block == blk) {
+               if (ui->index > instr->index + 128U) {
+                  if (ui->index > max_ok_ip) {
+                     ok = false;
+                     break;
+                  }
+                  late_count++;
+               }
+            } else {
+               if (cs_enclosing_loop(ui->block) != def_loop ||
+                   !nir_block_dominates(blk, ui->block)) {
+                  ok = false;
+                  break;
+               }
+               for (unsigned k = 0; k < nsrc; k++) {
+                  nir_def *sk = alu->src[k].src.ssa;
+                  nir_instr *sik = nir_def_instr(sk);
+                  if (sik->type == nir_instr_type_load_const ||
+                      sik->type == nir_instr_type_undef)
+                     continue;
+                  if (!u_sparse_bitset_test(&ui->block->live_in, sk->index)) {
+                     ok = false;
+                     break;
+                  }
+               }
+               if (!ok)
+                  break;
+               late_count++;
+            }
+         }
+         if (!ok || late_count == 0U || late_count > (nsrc == 1U ? 6U : 2U))
+            continue;
+
+         nir_foreach_use_including_if_safe (use, &alu->def) {
+            nir_instr *ui = nir_src_use_instr(use);
+            bool distant = (ui->block != blk) || (ui->index > instr->index + 128U);
+            if (!distant)
+               continue;
+            nir_instr *c = nir_instr_clone(nir, instr);
+            nir_instr_insert(nir_before_instr(ui), c);
+            nir_src_rewrite(use, nir_instr_def(c));
+         }
+         if (nir_def_is_unused(&alu->def))
+            nir_instr_remove(instr);
+         impl_prog = true;
+      }
+      util_dynarray_fini(&cands);
+      if (impl_prog) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      }
+   }
+   return progress;
+}
+
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_POSTPROCESS);
@@ -8867,6 +9064,16 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, pco_nir_schedule_pressure_monotone);
          NIR_PASS(_, nir, pco_nir_remat_sh_const_alu);
       }
+   }
+
+   if (volcanic_compute && !internal &&
+       !data->volcanic.stream_shared_loads &&
+       !data->volcanic.stream_packed_mma &&
+       pco_nir_has_high_reg_pressure(nir, 56U)) {
+      bool remat_gaps = false;
+      NIR_PASS(remat_gaps, nir, pco_nir_remat_cs_alu_gaps);
+      if (remat_gaps)
+         NIR_PASS(_, nir, nir_opt_dce);
    }
 
    NIR_PASS(_, nir, nir_convert_from_ssa, true, false);

@@ -1873,6 +1873,7 @@ bool pco_nir_has_high_reg_pressure(nir_shader *nir, unsigned threshold);
 bool pco_nir_remat_loop_inputs(nir_shader *nir);
 bool pco_nir_remat_live_through(nir_shader *nir, unsigned threshold);
 bool pco_nir_remat_sh_const_alu(nir_shader *nir);
+bool pco_nir_remat_cs_alu_gaps(nir_shader *nir);
 bool pco_nir_share_image_desc_loads(nir_shader *shader);
 bool pco_nir_batch_image_desc_loads(nir_shader *shader, const pco_data *data);
 bool pco_nir_link_clip_cull_vars(nir_shader *producer, nir_shader *consumer);
