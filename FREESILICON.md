@@ -22,7 +22,7 @@ Machine-readable release metadata and compatibility claims live in [`docs/freepv
 
 Before advancing `main` and cutting a new `freepvr-v*` tag, the exact candidate SHA must satisfy:
 
-1. **Clean-Room & Public Roads Firewall (`0` findings):** `python3 bin/freepvr-provenance-firewall.py --repo-root .` (`0` `[V-BIN]`, `0` `[V-ROUNDTRIP]`, allowlisted generated SPIR-V SHA-256 verified, zero secrets/host paths).
+1. **Clean-Room & Public Roads Firewall (`0` findings):** `python3 bin/freepvr-provenance-firewall.py --repo-root .` (zero binary-derived or round-trip provenance markers, allowlisted generated SPIR-V SHA-256 verified, zero secrets or host paths).
 2. **Linux PowerVR Vulkan CI (`X11 + Wayland`):** release build (`-D vulkan-drivers=imagination -D imagination-srv=false -D platforms=x11,wayland`) staging `libvulkan_powervr_mesa.so` + `powervr_mesa_icd.json` and passing `45/45` `meson test --suite imagination`.
 3. **Android ARM64 API 35 LL-NDK ICD CI:** green build, symbol/packaging gates, and feed verification.
 4. **Live Hardware Vulkan Smoke:** verified `vkCreateDevice` + live compute dispatch (`0` mismatches, `0` GPU faults) on retail PowerVR Volcanic silicon (`DXT-48-1536` / `CXTP-48-1536`).
@@ -51,4 +51,4 @@ Before advancing `main` and cutting a new `freepvr-v*` tag, the exact candidate 
 
 ## Clean-Room & License
 
-All FreeSilicon additions under `src/imagination/` are strictly clean-room (zero vendor binaries, zero proprietary headers, zero `[V-BIN]`/`[V-ROUNDTRIP]` provenance markers) and follow Mesa's MIT license (see [`docs/license.rst`](docs/license.rst)).
+All FreeSilicon additions under `src/imagination/` are strictly clean-room (zero vendor binaries, zero proprietary headers, zero binary-derived or round-trip provenance markers) and follow Mesa's MIT license (see [`docs/license.rst`](docs/license.rst)).
