@@ -1467,6 +1467,324 @@ static bool volcanic_loop_indexes_ubo(nir_loop *loop)
  * budget. Count the final iteration too: a bottom-tested loop executes
  * its body once more than it takes the back edge.
  */
+
+static bool
+volcanic_instr_is_pure_for_if_fuse(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+   case nir_instr_type_phi:
+      return true;
+   case nir_instr_type_tex: {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      /* Only allow explicit-LOD / non-implicit-derivative fetches. */
+      return tex->op == nir_texop_txd || tex->op == nir_texop_txl ||
+             tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms ||
+             tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
+             tex->op == nir_texop_tg4;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_input:
+      case nir_intrinsic_load_interpolated_input:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_barycentric_pixel:
+      case nir_intrinsic_load_barycentric_centroid:
+      case nir_intrinsic_load_barycentric_sample:
+      case nir_intrinsic_load_barycentric_at_offset:
+      case nir_intrinsic_load_barycentric_at_sample:
+      case nir_intrinsic_load_frag_coord:
+      case nir_intrinsic_load_front_face:
+      case nir_intrinsic_load_sample_id:
+      case nir_intrinsic_load_sample_mask_in:
+      case nir_intrinsic_load_layer_id:
+      case nir_intrinsic_load_primitive_id:
+      case nir_intrinsic_load_subgroup_id:
+      case nir_intrinsic_load_vulkan_descriptor:
+      case nir_intrinsic_vulkan_resource_index:
+      case nir_intrinsic_vulkan_resource_reindex:
+         return true;
+      case nir_intrinsic_load_deref: {
+         nir_variable *v = nir_intrinsic_get_var(intr, 0);
+         return v && (v->data.mode == nir_var_shader_in ||
+                      v->data.mode == nir_var_uniform ||
+                      v->data.mode == nir_var_mem_ubo ||
+                      v->data.mode == nir_var_mem_push_const);
+      }
+      default:
+         return false;
+      }
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+volcanic_cf_list_is_pure_for_if_fuse(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, cf, node, list) {
+      if (cf->type == nir_cf_node_block) {
+         nir_block *b = nir_cf_node_as_block(cf);
+         if (nir_block_ends_in_jump(b))
+            return false;
+         nir_foreach_instr(instr, b) {
+            if (!volcanic_instr_is_pure_for_if_fuse(instr))
+               return false;
+         }
+      } else if (cf->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(cf);
+         if (!volcanic_cf_list_is_pure_for_if_fuse(&nif->then_list) ||
+             !volcanic_cf_list_is_pure_for_if_fuse(&nif->else_list))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
+struct if_fuse_def_set {
+   struct set *defs;
+   bool conflict;
+};
+
+static bool
+if_fuse_check_src(nir_src *src, void *state)
+{
+   struct if_fuse_def_set *s = state;
+   if (_mesa_set_search(s->defs, src->ssa)) {
+      s->conflict = true;
+      return false;
+   }
+   return true;
+}
+
+static bool
+if_fuse_collect_def(nir_def *def, void *state)
+{
+   _mesa_set_add(state, def);
+   return true;
+}
+
+static bool
+volcanic_if_uses_defs(nir_if *nif, struct set *defs)
+{
+   struct if_fuse_def_set state = { .defs = defs, .conflict = false };
+   nir_foreach_block_in_cf_node(b, &nif->cf_node) {
+      nir_foreach_instr(instr, b) {
+         if (!nir_foreach_src(instr, if_fuse_check_src, &state))
+            return true;
+      }
+      nir_if *sub = nir_block_get_following_if(b);
+      if (sub && _mesa_set_search(defs, sub->condition.ssa))
+         return true;
+   }
+   return state.conflict;
+}
+
+static bool
+volcanic_def_is_phi_in_block(nir_def *def, nir_block *block)
+{
+   nir_instr *parent = nir_def_instr(def);
+   return parent->type == nir_instr_type_phi && parent->block == block;
+}
+
+static bool
+volcanic_if_uses_any_phi(nir_if *nif, nir_block *after1)
+{
+   nir_foreach_phi(phi, after1) {
+      nir_foreach_use_including_if(use, &phi->def) {
+         nir_cf_node *n = &nir_src_get_block(use)->cf_node;
+         while (n) {
+            if (n == &nif->cf_node)
+               return true;
+            n = n->parent;
+         }
+      }
+   }
+   return false;
+}
+
+/* Fuse pure same-condition nir_if pairs separated only by pure, independent
+ * CF nodes.  Recreates the second if's merge-block phis at the head of the
+ * first if's merge block using exact then/else predecessors after reinsert.
+ */
+static bool
+volcanic_fuse_same_cond_ifs_in_list(nir_shader *nir, struct exec_list *list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, cf, node, list) {
+      if (cf->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(cf);
+         progress |= volcanic_fuse_same_cond_ifs_in_list(nir, &nif->then_list);
+         progress |= volcanic_fuse_same_cond_ifs_in_list(nir, &nif->else_list);
+      } else if (cf->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(cf);
+         progress |= volcanic_fuse_same_cond_ifs_in_list(nir, &loop->body);
+         if (nir_loop_has_continue_construct(loop))
+            progress |= volcanic_fuse_same_cond_ifs_in_list(nir, &loop->continue_list);
+      }
+   }
+
+   struct set *mid_defs = _mesa_pointer_set_create(NULL);
+   bool local_prog;
+   do {
+      local_prog = false;
+      foreach_list_typed(nir_cf_node, cf1, node, list) {
+         if (cf1->type != nir_cf_node_if)
+            continue;
+         nir_if *first = nir_cf_node_as_if(cf1);
+         if (!volcanic_cf_list_is_pure_for_if_fuse(&first->then_list) ||
+             !volcanic_cf_list_is_pure_for_if_fuse(&first->else_list))
+            continue;
+
+         nir_block *after1 = nir_cf_node_as_block(nir_cf_node_next(cf1));
+         if (nir_block_ends_in_jump(after1))
+            continue;
+         _mesa_set_clear(mid_defs, NULL);
+         bool mid_ok = true;
+         nir_foreach_instr(instr, after1) {
+            if (instr->type == nir_instr_type_phi)
+               continue;
+            if (!volcanic_instr_is_pure_for_if_fuse(instr)) {
+               mid_ok = false;
+               break;
+            }
+            nir_foreach_def(instr, if_fuse_collect_def, mid_defs);
+         }
+         if (!mid_ok)
+            continue;
+
+         nir_cf_node *cur = nir_cf_node_next(&after1->cf_node);
+         while (cur) {
+            if (cur->type == nir_cf_node_if) {
+               nir_if *cand = nir_cf_node_as_if(cur);
+               if (cand->condition.ssa == first->condition.ssa &&
+                   volcanic_cf_list_is_pure_for_if_fuse(&cand->then_list) &&
+                   volcanic_cf_list_is_pure_for_if_fuse(&cand->else_list) &&
+                   !volcanic_if_uses_defs(cand, mid_defs) &&
+                   !volcanic_if_uses_any_phi(cand, after1)) {
+                  nir_block *after2 = nir_cf_node_as_block(nir_cf_node_next(cur));
+                  nir_block *t1_last = nir_if_last_then_block(first);
+                  nir_block *e1_last = nir_if_last_else_block(first);
+                  nir_block *t2_last = nir_if_last_then_block(cand);
+                  nir_block *e2_last = nir_if_last_else_block(cand);
+
+                  struct saved_phi {
+                     nir_phi_instr *phi;
+                     nir_def *then_val;
+                     nir_def *else_val;
+                  };
+                  struct util_dynarray phis = UTIL_DYNARRAY_INIT;
+                  bool phis_ok = true;
+                  nir_foreach_phi(phi, after2) {
+                     nir_phi_src *ts = nir_phi_get_src_from_block(phi, t2_last);
+                     nir_phi_src *es = nir_phi_get_src_from_block(phi, e2_last);
+                     if (!ts || !es ||
+                         _mesa_set_search(mid_defs, ts->src.ssa) ||
+                         _mesa_set_search(mid_defs, es->src.ssa) ||
+                         volcanic_def_is_phi_in_block(ts->src.ssa, after1) ||
+                         volcanic_def_is_phi_in_block(es->src.ssa, after1)) {
+                        phis_ok = false;
+                        break;
+                     }
+                     struct saved_phi sp = {
+                        .phi = phi,
+                        .then_val = ts->src.ssa,
+                        .else_val = es->src.ssa,
+                     };
+                     util_dynarray_append(&phis, sp);
+                  }
+                  if (!phis_ok) {
+                     util_dynarray_fini(&phis);
+                     break;
+                  }
+
+                  nir_cf_list t_list, e_list;
+                  nir_cf_extract(&t_list, nir_before_cf_list(&cand->then_list),
+                                 nir_after_cf_list(&cand->then_list));
+                  nir_cf_extract(&e_list, nir_before_cf_list(&cand->else_list),
+                                 nir_after_cf_list(&cand->else_list));
+
+                  nir_cf_reinsert(&t_list, nir_after_block(t1_last));
+                  nir_cf_reinsert(&e_list, nir_after_block(e1_last));
+
+                  nir_block *new_t_last = nir_if_last_then_block(first);
+                  nir_block *new_e_last = nir_if_last_else_block(first);
+
+                  util_dynarray_foreach(&phis, struct saved_phi, sp) {
+                     nir_phi_instr *np = nir_phi_instr_create(nir);
+                     nir_def_init(&np->instr, &np->def,
+                                  sp->phi->def.num_components,
+                                  sp->phi->def.bit_size);
+                     nir_phi_instr_add_src(np, new_t_last, sp->then_val);
+                     nir_phi_instr_add_src(np, new_e_last, sp->else_val);
+                     nir_instr_insert(nir_before_block(after1), &np->instr);
+                     nir_def_rewrite_uses(&sp->phi->def, &np->def);
+                     nir_instr_remove(&sp->phi->instr);
+                  }
+                  util_dynarray_fini(&phis);
+
+                  nir_cf_node_remove(&cand->cf_node);
+                  local_prog = true;
+                  progress = true;
+                  break;
+               }
+               if (!volcanic_cf_list_is_pure_for_if_fuse(&cand->then_list) ||
+                   !volcanic_cf_list_is_pure_for_if_fuse(&cand->else_list))
+                  break;
+               nir_foreach_block_in_cf_node(b, cur) {
+                  nir_foreach_instr(instr, b)
+                     nir_foreach_def(instr, if_fuse_collect_def, mid_defs);
+               }
+            } else if (cur->type == nir_cf_node_block) {
+               nir_block *b = nir_cf_node_as_block(cur);
+               if (nir_block_ends_in_jump(b))
+                  break;
+               bool ok = true;
+               nir_foreach_instr(instr, b) {
+                  if (!volcanic_instr_is_pure_for_if_fuse(instr)) {
+                     ok = false;
+                     break;
+                  }
+                  nir_foreach_def(instr, if_fuse_collect_def, mid_defs);
+               }
+               if (!ok)
+                  break;
+            } else {
+               break;
+            }
+            cur = nir_cf_node_next(cur);
+         }
+         if (local_prog)
+            break;
+      }
+   } while (local_prog);
+
+   _mesa_set_destroy(mid_defs, NULL);
+   return progress;
+}
+
+static bool
+volcanic_fuse_same_cond_ifs(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      if (volcanic_fuse_same_cond_ifs_in_list(nir, &impl->body)) {
+         nir_progress(true, impl, nir_metadata_none);
+         progress = true;
+      } else {
+         nir_no_progress(impl);
+      }
+   }
+   return progress;
+}
+
 static bool volcanic_unroll_fragment_ubo_loop(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -1979,6 +2297,12 @@ void pco_preprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             UINT32_MAX);
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   if (is_volcanic && !internal && nir->info.stage == MESA_SHADER_FRAGMENT) {
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, volcanic_fuse_same_cond_ifs);
+      NIR_PASS(_, nir, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      NIR_PASS(_, nir, nir_opt_cse);
+   }
 
    if (is_volcanic && !internal && nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, pco_nir_opt_dead_quads);
