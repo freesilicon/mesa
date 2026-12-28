@@ -1700,3 +1700,114 @@ bool pco_volcanic_opt_s8888(pco_shader *shader)
    shader->data.volcanic.uses_s8888_unpck = progress;
    return progress;
 }
+
+static bool volcanic_ref_exact_eq(pco_ref a, pco_ref b)
+{
+   return a.val == b.val && a.type == b.type && a.chans == b.chans &&
+          a.bits == b.bits && a.elem == b.elem && a.dtype == b.dtype &&
+          a.neg == b.neg && a.abs == b.abs && a.flr == b.flr &&
+          a.oneminus == b.oneminus && a.clamp == b.clamp &&
+          a.reg_class == b.reg_class;
+}
+
+static bool volcanic_vecs_exact_eq(const pco_instr *a, const pco_instr *b)
+{
+   if (a->op != PCO_OP_VEC || b->op != PCO_OP_VEC ||
+       a->num_dests != 1 || b->num_dests != 1 ||
+       a->num_srcs != b->num_srcs ||
+       !pco_ref_is_ssa(a->dest[0]) || !pco_ref_is_ssa(b->dest[0]) ||
+       !pco_instr_has_default_exec(a) || !pco_instr_has_default_exec(b))
+      return false;
+   if (a->dest[0].chans != b->dest[0].chans ||
+       a->dest[0].bits != b->dest[0].bits ||
+       a->dest[0].dtype != b->dest[0].dtype ||
+       a->dest[0].elem != b->dest[0].elem)
+      return false;
+   for (unsigned i = 0; i < a->num_srcs; i++) {
+      if (!volcanic_ref_exact_eq(a->src[i], b->src[i]))
+         return false;
+   }
+   return true;
+}
+
+/**
+ * \brief Reuses an earlier identical SSA PCO_OP_VEC in the same basic block.
+ *
+ * Paired texture samples sharing coordinates and gradients emit separate
+ * vector assemblies after padding is trimmed by pco_shrink_vecs. Sharing the
+ * earlier vector eliminates redundant coordinate copies and prevents D0 SMP
+ * batch breaks from clobbered copies.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_volcanic_opt_cse_vecs(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      bool func_progress = false;
+      pco_ref *repl = rzalloc_array(NULL, pco_ref, func->next_ssa);
+
+      pco_foreach_block_in_func (block, func) {
+         pco_instr *recent[16] = { 0 };
+         unsigned count = 0;
+
+         pco_foreach_instr_in_block_safe (instr, block) {
+            if (instr->op != PCO_OP_VEC || instr->num_dests != 1 ||
+                !pco_ref_is_ssa(instr->dest[0]) ||
+                instr->dest[0].chans < 2 ||
+                !pco_instr_has_default_exec(instr) ||
+                (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) ||
+                (pco_instr_has_end(instr) && pco_instr_get_end(instr)) ||
+                (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) > 1))
+               continue;
+
+            bool all_ssa_or_imm = true;
+            for (unsigned i = 0; i < instr->num_srcs; i++) {
+               if (!pco_ref_is_ssa(instr->src[i]) &&
+                   !pco_ref_is_imm(instr->src[i])) {
+                  all_ssa_or_imm = false;
+                  break;
+               }
+            }
+            if (!all_ssa_or_imm)
+               continue;
+
+            pco_instr *same = NULL;
+            for (unsigned i = 0; i < ARRAY_SIZE(recent); i++) {
+               if (recent[i] && volcanic_vecs_exact_eq(recent[i], instr)) {
+                  same = recent[i];
+                  break;
+               }
+            }
+
+            if (same) {
+               repl[instr->dest[0].val] = same->dest[0];
+               pco_instr_delete(instr);
+               func_progress = true;
+               continue;
+            }
+
+            recent[count] = instr;
+            count = (count + 1) % ARRAY_SIZE(recent);
+         }
+      }
+
+      if (func_progress) {
+         pco_foreach_instr_in_func (instr, func) {
+            pco_foreach_instr_src_ssa (psrc, instr) {
+               unsigned v = psrc->val;
+               while (v < func->next_ssa && pco_ref_is_ssa(repl[v]))
+                  v = repl[v].val;
+               psrc->val = v;
+            }
+         }
+         progress = true;
+      }
+
+      ralloc_free(repl);
+   }
+
+   return progress;
+}
