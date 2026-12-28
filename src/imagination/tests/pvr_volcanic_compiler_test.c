@@ -21440,6 +21440,7 @@ static void test_volcanic_loop_break_pred(pco_ctx *ctx);
 static void test_volcanic_ctrl_brlt(pco_ctx *ctx);
 static void test_volcanic_fuse_same_cond_ifs(pco_ctx *ctx);
 static void test_volcanic_opt_cse_vecs(pco_ctx *ctx);
+static void test_volcanic_schedule_pressure_monotone(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
 static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
@@ -21640,6 +21641,7 @@ int main(void)
    test_volcanic_ctrl_brlt(volcanic_ctx);
    test_volcanic_fuse_same_cond_ifs(volcanic_ctx);
    test_volcanic_opt_cse_vecs(volcanic_ctx);
+   test_volcanic_schedule_pressure_monotone(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_ld_block_slot_const(volcanic_ctx);
    test_volcanic_ld_block_dyn_burst(volcanic_ctx);
@@ -34157,4 +34159,69 @@ test_volcanic_opt_cse_vecs(pco_ctx *volcanic_ctx)
 
    ralloc_free(mem_ctx);
    printf("PASS: volcanic_opt_cse_vecs (collapse, rewrite, diff_op, hw_src, idempotent)\n");
+}
+
+static unsigned
+instr_pos_in_block(nir_block *blk, const nir_instr *target)
+{
+   unsigned pos = 0U;
+   nir_foreach_instr (instr, blk) {
+      if (instr == target)
+         return pos;
+      pos++;
+   }
+   return UINT_MAX;
+}
+
+static void
+test_volcanic_schedule_pressure_monotone(pco_ctx *volcanic_ctx)
+{
+   (void)volcanic_ctx;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "volcanic_schedule_pressure_monotone");
+   nir_def *a = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                               .base = 0, .dest_type = nir_type_float32);
+   nir_def *c = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                               .base = 1, .dest_type = nir_type_float32);
+   nir_def *d = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                               .base = 2, .dest_type = nir_type_float32);
+   /* Early wide result created before independent chain that kills d. */
+   nir_def *wide = nir_vec4(&b, a, c, d, a);
+   nir_def *k1 = nir_imm_float(&b, 2.0f);
+   nir_def *k2 = nir_imm_float(&b, 3.0f);
+   nir_def *t0 = nir_fadd(&b, a, k1);
+   nir_def *t1 = nir_fmul(&b, c, k2);
+   nir_def *t2 = nir_fadd(&b, t0, t1);
+   nir_def *use_wide = nir_fadd(&b, nir_channel(&b, wide, 0),
+                                    nir_channel(&b, wide, 1));
+   nir_def *mid_bar = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                   nir_imm_int(&b, 0),
+                                   .align_mul = 4, .range = 4);
+   nir_def *after = nir_fadd(&b, mid_bar, nir_fadd(&b, t2, use_wide));
+   nir_store_output(&b, after, nir_imm_int(&b, 0), .base = 0, .write_mask = 1,
+                    .src_type = nir_type_float32);
+
+   nir_validate_shader(b.shader, "before schedule_pressure_monotone");
+   bool prog = pco_nir_schedule_pressure_monotone(b.shader);
+   nir_validate_shader(b.shader, "after schedule_pressure_monotone");
+
+   nir_block *b0 = nir_start_block(b.impl);
+   unsigned bar_pos = instr_pos_in_block(b0, nir_def_instr(mid_bar));
+   unsigned wide_pos = instr_pos_in_block(b0, nir_def_instr(wide));
+   unsigned after_pos = instr_pos_in_block(b0, nir_def_instr(after));
+   test_check(wide_pos < bar_pos,
+              "schedule_pressure_monotone does not cross load_ubo barrier");
+   test_check(bar_pos < after_pos,
+              "schedule_pressure_monotone preserves barrier before consumer");
+   test_check(prog, "schedule_pressure_monotone sinks early wide vec / consts");
+   /* Run a second time: must remain valid and preserve barrier ordering. */
+   pco_nir_schedule_pressure_monotone(b.shader);
+   nir_validate_shader(b.shader, "after 2nd schedule_pressure_monotone");
+   test_check(instr_pos_in_block(b0, nir_def_instr(wide)) <
+              instr_pos_in_block(b0, nir_def_instr(mid_bar)),
+              "2nd pass keeps wide vec before load_ubo barrier");
+
+   ralloc_free(b.shader);
+   printf("PASS: volcanic_schedule_pressure_monotone (sink, barrier, 2nd_pass_valid)\n");
 }

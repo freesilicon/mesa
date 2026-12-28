@@ -2466,3 +2466,850 @@ pco_nir_remat_live_through(nir_shader *nir, unsigned threshold)
    }
    return progress;
 }
+
+static unsigned
+mono_def_width(nir_def *def)
+{
+   if (!def)
+      return 0U;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef)
+      return 0U;
+   if (def->bit_size == 1U)
+      return 1U;
+   return def->num_components * (def->bit_size > 32U ? 2U : 1U);
+}
+
+/* Strict monotone non-increasing peak-pressure bidirectional intra-block
+ * scheduler. Splits each basic block into maximal segments separated by hard
+ * barriers and only moves side-effect-free instructions when peak register
+ * pressure never increases at any position in the segment.
+ */
+#define MONO_MAX_SEGMENT 4096U
+#define MONO_MAX_ROUNDS 2U
+#define MONO_LIVE_AFTER INT_MAX
+
+enum mono_instr_kind {
+   MONO_BARRIER = 0,
+   MONO_CROSSABLE,
+   MONO_MOVABLE,
+};
+
+static enum mono_instr_kind
+mono_classify_instr(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+   case nir_instr_type_alu:
+      return MONO_MOVABLE;
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_input:
+      case nir_intrinsic_load_interpolated_input:
+      case nir_intrinsic_load_per_vertex_input:
+      case nir_intrinsic_load_tex_state_pco:
+      case nir_intrinsic_load_tex_meta_pco:
+      case nir_intrinsic_load_smp_state_pco:
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_barycentric_pixel:
+      case nir_intrinsic_load_barycentric_centroid:
+      case nir_intrinsic_load_barycentric_sample:
+      case nir_intrinsic_load_barycentric_at_offset:
+      case nir_intrinsic_load_barycentric_at_sample:
+      case nir_intrinsic_load_frag_coord:
+      case nir_intrinsic_load_point_coord:
+      case nir_intrinsic_load_front_face:
+      case nir_intrinsic_load_sample_id:
+      case nir_intrinsic_load_sample_pos:
+      case nir_intrinsic_load_sample_mask_in:
+      case nir_intrinsic_load_vertex_id:
+      case nir_intrinsic_load_vertex_id_zero_base:
+      case nir_intrinsic_load_instance_id:
+      case nir_intrinsic_load_base_vertex:
+      case nir_intrinsic_load_base_instance:
+      case nir_intrinsic_load_workgroup_id:
+      case nir_intrinsic_load_local_invocation_id:
+      case nir_intrinsic_load_local_invocation_index:
+      case nir_intrinsic_load_global_invocation_id:
+      case nir_intrinsic_load_num_workgroups:
+      case nir_intrinsic_load_subgroup_invocation:
+      case nir_intrinsic_load_subgroup_size:
+      case nir_intrinsic_get_ubo_size:
+      case nir_intrinsic_get_ssbo_size:
+         return MONO_CROSSABLE;
+      default:
+         return MONO_BARRIER;
+      }
+   }
+   default:
+      return MONO_BARRIER;
+   }
+}
+
+struct mono_node {
+   nir_instr *instr;
+   int result_val;
+   unsigned op_begin, op_end;
+   unsigned dep_begin, dep_end;
+   unsigned user_begin, user_end;
+   bool movable;
+};
+
+struct mono_value {
+   unsigned width;
+   bool live_after;
+   int def_pos;
+   unsigned user_begin, user_end;
+   int last_use;
+   int prev_use;
+};
+
+struct mono_op_use {
+   int other_last;
+   unsigned width;
+};
+
+struct mono_move {
+   int64_t delta;
+   int target;
+};
+
+struct mono_sched {
+   struct mono_node *nodes;
+   unsigned num_nodes;
+   struct mono_value *values;
+   unsigned num_values;
+   unsigned *op_pool;
+   unsigned *dep_pool;
+   unsigned *user_pool;
+   unsigned *val_user_pool;
+   unsigned *order;
+   int *pos;
+   int64_t *live_weight;
+   int64_t *pressure;
+   int64_t live_weight_in;
+   int64_t max_pressure;
+   unsigned *val_stamp;
+   unsigned stamp;
+   struct mono_op_use *op_uses;
+   unsigned num_op_uses;
+};
+
+struct mono_collect_ctx {
+   struct mono_sched *s;
+   int *ssa_to_val;
+   int *ssa_to_node;
+   unsigned num_defs;
+   unsigned cur_node;
+   unsigned *ops;
+   unsigned num_ops;
+   unsigned cap_ops;
+   unsigned *deps;
+   unsigned num_deps;
+   unsigned cap_deps;
+};
+
+static bool
+mono_collect_src_cb(nir_src *src, void *data)
+{
+   struct mono_collect_ctx *c = data;
+   nir_def *def = src->ssa;
+   if (!def || def->index >= c->num_defs)
+      return true;
+
+   int dn = c->ssa_to_node[def->index];
+   if (dn >= 0) {
+      bool dup = false;
+      for (unsigned i = 0; i < c->num_deps; i++) {
+         if (c->deps[i] == (unsigned)dn) {
+            dup = true;
+            break;
+         }
+      }
+      if (!dup && c->num_deps < c->cap_deps)
+         c->deps[c->num_deps++] = (unsigned)dn;
+   }
+
+   int v = c->ssa_to_val[def->index];
+   if (v >= 0) {
+      bool dup = false;
+      for (unsigned i = 0; i < c->num_ops; i++) {
+         if (c->ops[i] == (unsigned)v) {
+            dup = true;
+            break;
+         }
+      }
+      if (!dup && c->num_ops < c->cap_ops)
+         c->ops[c->num_ops++] = (unsigned)v;
+   }
+   return true;
+}
+
+static bool
+mono_mark_live_after_cb(nir_src *src, void *data)
+{
+   BITSET_WORD *live_after = data;
+   if (src->ssa)
+      BITSET_SET(live_after, src->ssa->index);
+   return true;
+}
+
+static void
+mono_recompute_uses(struct mono_sched *s, struct mono_value *v)
+{
+   v->last_use = -1;
+   v->prev_use = -1;
+   for (unsigned i = v->user_begin; i < v->user_end; i++) {
+      int p = s->pos[s->val_user_pool[i]];
+      if (p > v->last_use) {
+         v->prev_use = v->last_use;
+         v->last_use = p;
+      } else if (p > v->prev_use) {
+         v->prev_use = p;
+      }
+   }
+}
+
+static int
+mono_other_last_use(const struct mono_sched *s, unsigned vidx, int p)
+{
+   const struct mono_value *v = &s->values[vidx];
+   if (v->live_after)
+      return MONO_LIVE_AFTER;
+   return v->last_use == p ? v->prev_use : v->last_use;
+}
+
+static void
+mono_collect_op_uses(struct mono_sched *s, unsigned k)
+{
+   const struct mono_node *node = &s->nodes[k];
+   const int p = s->pos[k];
+   s->num_op_uses = 0U;
+   for (unsigned i = node->op_begin; i < node->op_end; i++) {
+      unsigned vidx = s->op_pool[i];
+      int u = mono_other_last_use(s, vidx, p);
+      if (u != MONO_LIVE_AFTER) {
+         s->op_uses[s->num_op_uses].other_last = u;
+         s->op_uses[s->num_op_uses].width = s->values[vidx].width;
+         s->num_op_uses++;
+      }
+   }
+}
+
+static int64_t
+mono_sink_delta_at(const struct mono_sched *s, int64_t rw, int j)
+{
+   int64_t d = -rw;
+   for (unsigned i = 0; i < s->num_op_uses; i++) {
+      if (s->op_uses[i].other_last <= j)
+         d += (int64_t)s->op_uses[i].width;
+   }
+   return d;
+}
+
+static int64_t
+mono_hoist_delta_at(const struct mono_sched *s, int64_t rw, int j)
+{
+   int64_t d = rw;
+   for (unsigned i = 0; i < s->num_op_uses; i++) {
+      if (s->op_uses[i].other_last <= j)
+         d -= (int64_t)s->op_uses[i].width;
+   }
+   return d;
+}
+
+static void
+mono_try_sink_target(struct mono_sched *s, int p, int last_target,
+                     int64_t rw, int t, struct mono_move *best)
+{
+   if (t <= p || t > last_target)
+      return;
+   const int64_t new_p = s->live_weight[t];
+   if (new_p > s->max_pressure)
+      return;
+   int64_t delta = -(int64_t)(t - p) * rw;
+   for (unsigned i = 0; i < s->num_op_uses; i++) {
+      int first = MAX2(p + 1, s->op_uses[i].other_last);
+      if (first <= t)
+         delta += (int64_t)(t - first + 1) * (int64_t)s->op_uses[i].width;
+   }
+   delta += new_p - s->pressure[p];
+   if (delta > 0 || (best->target >= 0 && delta >= best->delta))
+      return;
+   if (mono_sink_delta_at(s, rw, t) > 0) {
+      for (int j = p + 1; j <= t; j++) {
+         if (s->pressure[j] + mono_sink_delta_at(s, rw, j) > s->max_pressure)
+            return;
+      }
+   }
+   best->delta = delta;
+   best->target = t;
+}
+
+static struct mono_move
+mono_eval_sink(struct mono_sched *s, unsigned k)
+{
+   struct mono_move best = { .delta = 0, .target = -1 };
+   const struct mono_node *node = &s->nodes[k];
+   const int p = s->pos[k];
+   const int64_t rw =
+      node->result_val >= 0 ? (int64_t)s->values[node->result_val].width : 0;
+
+   int last_target = (int)s->num_nodes - 1;
+   for (unsigned i = node->user_begin; i < node->user_end; i++)
+      last_target = MIN2(last_target, s->pos[s->user_pool[i]] - 1);
+   if (last_target <= p)
+      return best;
+
+   mono_collect_op_uses(s, k);
+   mono_try_sink_target(s, p, last_target, rw, last_target, &best);
+   for (unsigned i = 0; i < s->num_op_uses; i++)
+      mono_try_sink_target(s, p, last_target, rw,
+                           s->op_uses[i].other_last - 1, &best);
+   return best;
+}
+
+static void
+mono_try_hoist_target(struct mono_sched *s, int p, int first_target,
+                      int64_t rw, int t, struct mono_move *best)
+{
+   if (t < first_target || t >= p)
+      return;
+   int64_t new_p = (t == 0 ? s->live_weight_in : s->live_weight[t - 1]) + rw;
+   int64_t delta = (int64_t)(p - t) * rw;
+   for (unsigned i = 0; i < s->num_op_uses; i++) {
+      int first = MAX2(t, s->op_uses[i].other_last);
+      if (first < p)
+         delta -= (int64_t)(p - first) * (int64_t)s->op_uses[i].width;
+      if (s->op_uses[i].other_last < t)
+         new_p -= (int64_t)s->op_uses[i].width;
+   }
+   if (new_p > s->max_pressure)
+      return;
+   delta += new_p - s->pressure[p];
+   if (delta >= 0 || (best->target >= 0 && delta >= best->delta))
+      return;
+   if (mono_hoist_delta_at(s, rw, t) > 0) {
+      for (int j = t; j < p; j++) {
+         if (s->pressure[j] + mono_hoist_delta_at(s, rw, j) > s->max_pressure)
+            return;
+      }
+   }
+   best->delta = delta;
+   best->target = t;
+}
+
+static struct mono_move
+mono_eval_hoist(struct mono_sched *s, unsigned k)
+{
+   struct mono_move best = { .delta = 0, .target = -1 };
+   const struct mono_node *node = &s->nodes[k];
+   const int p = s->pos[k];
+   const int64_t rw =
+      node->result_val >= 0 ? (int64_t)s->values[node->result_val].width : 0;
+
+   int first_target = 0;
+   for (unsigned i = node->dep_begin; i < node->dep_end; i++)
+      first_target = MAX2(first_target, s->pos[s->dep_pool[i]] + 1);
+   if (first_target >= p)
+      return best;
+
+   mono_collect_op_uses(s, k);
+   mono_try_hoist_target(s, p, first_target, rw, first_target, &best);
+   for (unsigned i = 0; i < s->num_op_uses; i++)
+      mono_try_hoist_target(s, p, first_target, rw,
+                            s->op_uses[i].other_last, &best);
+   return best;
+}
+
+static void
+mono_shift_positions(struct mono_sched *s, int first, int last, int shift,
+                     unsigned moved)
+{
+   s->stamp++;
+   const int old_first = first - shift;
+   const int old_last = last - shift;
+   for (int q = first; q <= last; q++) {
+      const struct mono_node *node = &s->nodes[s->order[q]];
+      if (node->result_val >= 0)
+         s->values[node->result_val].def_pos += shift;
+      for (unsigned i = node->op_begin; i < node->op_end; i++) {
+         unsigned vidx = s->op_pool[i];
+         if (s->val_stamp[vidx] == s->stamp)
+            continue;
+         s->val_stamp[vidx] = s->stamp;
+         struct mono_value *v = &s->values[vidx];
+         if (v->last_use >= old_first && v->last_use <= old_last)
+            v->last_use += shift;
+         if (v->prev_use >= old_first && v->prev_use <= old_last)
+            v->prev_use += shift;
+      }
+   }
+   const struct mono_node *m = &s->nodes[moved];
+   if (m->result_val >= 0)
+      s->values[m->result_val].def_pos = s->pos[moved];
+   for (unsigned i = m->op_begin; i < m->op_end; i++)
+      mono_recompute_uses(s, &s->values[s->op_pool[i]]);
+}
+
+static void
+mono_apply_sink(struct mono_sched *s, unsigned k, int target)
+{
+   const struct mono_node *node = &s->nodes[k];
+   const int p = s->pos[k];
+   const int64_t rw =
+      node->result_val >= 0 ? (int64_t)s->values[node->result_val].width : 0;
+   mono_collect_op_uses(s, k);
+   for (int j = p + 1; j <= target; j++) {
+      int64_t d = mono_sink_delta_at(s, rw, j);
+      s->live_weight[j - 1] = s->live_weight[j] + d;
+      s->pressure[j - 1] = s->pressure[j] + d;
+      s->order[j - 1] = s->order[j];
+      s->pos[s->order[j - 1]] = j - 1;
+   }
+   s->pressure[target] = s->live_weight[target];
+   s->order[target] = k;
+   s->pos[k] = target;
+   mono_shift_positions(s, p, target - 1, -1, k);
+}
+
+static void
+mono_apply_hoist(struct mono_sched *s, unsigned k, int target)
+{
+   const struct mono_node *node = &s->nodes[k];
+   const int p = s->pos[k];
+   const int64_t rw =
+      node->result_val >= 0 ? (int64_t)s->values[node->result_val].width : 0;
+   mono_collect_op_uses(s, k);
+   int64_t new_w =
+      (target == 0 ? s->live_weight_in : s->live_weight[target - 1]) + rw;
+   for (unsigned i = 0; i < s->num_op_uses; i++) {
+      if (s->op_uses[i].other_last < target)
+         new_w -= (int64_t)s->op_uses[i].width;
+   }
+   for (int j = p - 1; j >= target; j--) {
+      int64_t d = mono_hoist_delta_at(s, rw, j);
+      s->live_weight[j + 1] = s->live_weight[j] + d;
+      s->pressure[j + 1] = s->pressure[j] + d;
+      s->order[j + 1] = s->order[j];
+      s->pos[s->order[j + 1]] = j + 1;
+   }
+   s->live_weight[target] = new_w;
+   s->pressure[target] = new_w;
+   s->order[target] = k;
+   s->pos[k] = target;
+   mono_shift_positions(s, target + 1, p, 1, k);
+}
+
+struct mono_ext_ctx {
+   void *seg_ctx;
+   struct mono_sched *s;
+   int *ssa_to_node;
+   int *ssa_to_val;
+   unsigned num_defs;
+   BITSET_WORD *live_after;
+   unsigned *val_cap;
+   int **touched_ssa;
+   unsigned *num_touched;
+   unsigned *touched_cap;
+};
+
+static bool
+mono_collect_ext_val_cb(nir_src *src, void *data)
+{
+   struct mono_ext_ctx *c = data;
+   nir_def *def = src->ssa;
+   if (!def || def->index >= c->num_defs)
+      return true;
+   if (c->ssa_to_val[def->index] >= 0 || c->ssa_to_node[def->index] >= 0)
+      return true;
+   unsigned w = mono_def_width(def);
+   if (w == 0U)
+      return true;
+   if (c->s->num_values >= *c->val_cap) {
+      *c->val_cap *= 2U;
+      c->s->values = reralloc(c->seg_ctx, c->s->values, struct mono_value,
+                              *c->val_cap);
+   }
+   unsigned vidx = c->s->num_values++;
+   c->s->values[vidx].width = w;
+   c->s->values[vidx].live_after = BITSET_TEST(c->live_after, def->index);
+   c->s->values[vidx].def_pos = -1;
+   c->ssa_to_val[def->index] = (int)vidx;
+   if (*c->num_touched >= *c->touched_cap) {
+      *c->touched_cap *= 2U;
+      *c->touched_ssa = reralloc(c->seg_ctx, *c->touched_ssa, int,
+                                 *c->touched_cap);
+   }
+   (*c->touched_ssa)[(*c->num_touched)++] = (int)def->index;
+   return true;
+}
+
+static bool
+mono_schedule_segment(nir_block *block, nir_instr **seg, unsigned n,
+                      nir_instr *after_seg, unsigned num_defs,
+                      int *ssa_to_node, int *ssa_to_val,
+                      BITSET_WORD *live_after, void *mem_ctx)
+{
+   if (n < 2U || n > MONO_MAX_SEGMENT)
+      return false;
+
+   /* Mark values live after the segment. */
+   memset(live_after, 0, BITSET_BYTES(num_defs));
+   U_SPARSE_BITSET_FOREACH_SET (&block->live_out, idx)
+      BITSET_SET(live_after, idx);
+   nir_if *nif = nir_block_get_following_if(block);
+   if (nif && nif->condition.ssa)
+      BITSET_SET(live_after, nif->condition.ssa->index);
+   for (nir_instr *it = after_seg; it; it = nir_instr_next(it))
+      nir_foreach_src(it, mono_mark_live_after_cb, live_after);
+
+   void *seg_ctx = ralloc_context(mem_ctx);
+   struct mono_sched s = { 0 };
+   s.num_nodes = n;
+   s.nodes = rzalloc_array(seg_ctx, struct mono_node, n);
+
+   /* First pass: register node indices and nonzero-width values defined in
+    * or entering the segment.
+    */
+   unsigned val_cap = n * 2U + 16U;
+   unsigned touched_cap = val_cap + n;
+   s.values = rzalloc_array(seg_ctx, struct mono_value, val_cap);
+   int *touched_ssa = ralloc_array(seg_ctx, int, touched_cap);
+   unsigned num_touched = 0U;
+
+   for (unsigned i = 0; i < n; i++) {
+      s.nodes[i].instr = seg[i];
+      s.nodes[i].movable = mono_classify_instr(seg[i]) == MONO_MOVABLE;
+      s.nodes[i].result_val = -1;
+      nir_def *d = nir_instr_def(seg[i]);
+      if (!d || d->index >= num_defs)
+         continue;
+      ssa_to_node[d->index] = (int)i;
+      touched_ssa[num_touched++] = (int)d->index;
+      unsigned w = mono_def_width(d);
+      if (w > 0U) {
+         if (s.num_values >= val_cap) {
+            val_cap *= 2U;
+            s.values = reralloc(seg_ctx, s.values, struct mono_value, val_cap);
+         }
+         unsigned vidx = s.num_values++;
+         s.values[vidx].width = w;
+         s.values[vidx].live_after = BITSET_TEST(live_after, d->index);
+         s.values[vidx].def_pos = (int)i;
+         ssa_to_val[d->index] = (int)vidx;
+         s.nodes[i].result_val = (int)vidx;
+      }
+   }
+
+   /* Collect external nonzero-width operands. */
+   struct mono_ext_ctx ext_ctx = {
+      .seg_ctx = seg_ctx,
+      .s = &s,
+      .ssa_to_node = ssa_to_node,
+      .ssa_to_val = ssa_to_val,
+      .num_defs = num_defs,
+      .live_after = live_after,
+      .val_cap = &val_cap,
+      .touched_ssa = &touched_ssa,
+      .num_touched = &num_touched,
+      .touched_cap = &touched_cap,
+   };
+   for (unsigned i = 0; i < n; i++)
+      nir_foreach_src(seg[i], mono_collect_ext_val_cb, &ext_ctx);
+
+   /* Build per-node operand/dep pools. */
+   unsigned op_cap = n * 4U + 32U;
+   unsigned dep_cap = n * 4U + 32U;
+   s.op_pool = ralloc_array(seg_ctx, unsigned, op_cap);
+   s.dep_pool = ralloc_array(seg_ctx, unsigned, dep_cap);
+   unsigned op_total = 0U, dep_total = 0U;
+   unsigned max_node_ops = 0U;
+   unsigned tmp_ops[128], tmp_deps[128];
+
+   for (unsigned i = 0; i < n; i++) {
+      struct mono_collect_ctx col = {
+         .s = &s,
+         .ssa_to_val = ssa_to_val,
+         .ssa_to_node = ssa_to_node,
+         .num_defs = num_defs,
+         .cur_node = i,
+         .ops = tmp_ops,
+         .cap_ops = ARRAY_SIZE(tmp_ops),
+         .deps = tmp_deps,
+         .cap_deps = ARRAY_SIZE(tmp_deps),
+      };
+      nir_foreach_src(seg[i], mono_collect_src_cb, &col);
+      if (op_total + col.num_ops > op_cap) {
+         op_cap = (op_total + col.num_ops) * 2U;
+         s.op_pool = reralloc(seg_ctx, s.op_pool, unsigned, op_cap);
+      }
+      if (dep_total + col.num_deps > dep_cap) {
+         dep_cap = (dep_total + col.num_deps) * 2U;
+         s.dep_pool = reralloc(seg_ctx, s.dep_pool, unsigned, dep_cap);
+      }
+      s.nodes[i].op_begin = op_total;
+      memcpy(&s.op_pool[op_total], tmp_ops, col.num_ops * sizeof(unsigned));
+      op_total += col.num_ops;
+      s.nodes[i].op_end = op_total;
+      if (col.num_ops > max_node_ops)
+         max_node_ops = col.num_ops;
+
+      s.nodes[i].dep_begin = dep_total;
+      memcpy(&s.dep_pool[dep_total], tmp_deps, col.num_deps * sizeof(unsigned));
+      dep_total += col.num_deps;
+      s.nodes[i].dep_end = dep_total;
+   }
+
+   /* Invert deps -> node users, and ops -> value users. */
+   unsigned *user_cnt = rzalloc_array(seg_ctx, unsigned, n);
+   for (unsigned i = 0; i < dep_total; i++)
+      user_cnt[s.dep_pool[i]]++;
+   unsigned u_off = 0U;
+   for (unsigned i = 0; i < n; i++) {
+      s.nodes[i].user_begin = u_off;
+      s.nodes[i].user_end = u_off;
+      u_off += user_cnt[i];
+   }
+   s.user_pool = ralloc_array(seg_ctx, unsigned, dep_total + 1U);
+   for (unsigned i = 0; i < n; i++) {
+      for (unsigned e = s.nodes[i].dep_begin; e < s.nodes[i].dep_end; e++) {
+         unsigned d = s.dep_pool[e];
+         s.user_pool[s.nodes[d].user_end++] = i;
+      }
+   }
+
+   unsigned *vu_cnt = rzalloc_array(seg_ctx, unsigned, s.num_values + 1U);
+   for (unsigned i = 0; i < op_total; i++)
+      vu_cnt[s.op_pool[i]]++;
+   unsigned vu_off = 0U;
+   for (unsigned v = 0; v < s.num_values; v++) {
+      s.values[v].user_begin = vu_off;
+      s.values[v].user_end = vu_off;
+      vu_off += vu_cnt[v];
+   }
+   s.val_user_pool = ralloc_array(seg_ctx, unsigned, op_total + 1U);
+   for (unsigned i = 0; i < n; i++) {
+      for (unsigned e = s.nodes[i].op_begin; e < s.nodes[i].op_end; e++) {
+         unsigned v = s.op_pool[e];
+         s.val_user_pool[s.values[v].user_end++] = i;
+      }
+   }
+
+   /* Initialize order, positions, use positions, and pressure profile. */
+   s.order = ralloc_array(seg_ctx, unsigned, n);
+   s.pos = ralloc_array(seg_ctx, int, n);
+   s.live_weight = rzalloc_array(seg_ctx, int64_t, n);
+   s.pressure = rzalloc_array(seg_ctx, int64_t, n);
+   s.val_stamp = rzalloc_array(seg_ctx, unsigned, s.num_values + 1U);
+   s.op_uses = ralloc_array(seg_ctx, struct mono_op_use, max_node_ops + 1U);
+
+   for (unsigned i = 0; i < n; i++) {
+      s.order[i] = i;
+      s.pos[i] = (int)i;
+   }
+   for (unsigned v = 0; v < s.num_values; v++)
+      mono_recompute_uses(&s, &s.values[v]);
+
+   bool *live = rzalloc_array(seg_ctx, bool, s.num_values + 1U);
+   int64_t weight = 0;
+   for (unsigned v = 0; v < s.num_values; v++) {
+      if (s.values[v].live_after) {
+         live[v] = true;
+         weight += (int64_t)s.values[v].width;
+      }
+   }
+   s.max_pressure = weight;
+   for (int p = (int)n - 1; p >= 0; p--) {
+      const struct mono_node *node = &s.nodes[s.order[p]];
+      s.live_weight[p] = weight;
+      s.pressure[p] = weight;
+      if (node->result_val >= 0) {
+         unsigned rv = (unsigned)node->result_val;
+         if (live[rv]) {
+            live[rv] = false;
+            weight -= (int64_t)s.values[rv].width;
+         } else {
+            s.pressure[p] += (int64_t)s.values[rv].width;
+         }
+      }
+      if (s.pressure[p] > s.max_pressure)
+         s.max_pressure = s.pressure[p];
+      for (unsigned e = node->op_begin; e < node->op_end; e++) {
+         unsigned ov = s.op_pool[e];
+         if (!live[ov]) {
+            live[ov] = true;
+            weight += (int64_t)s.values[ov].width;
+         }
+      }
+   }
+   s.live_weight_in = weight;
+   if (weight > s.max_pressure)
+      s.max_pressure = weight;
+
+   bool changed = false;
+   for (unsigned round = 0U; round < MONO_MAX_ROUNDS; round++) {
+      bool round_changed = false;
+      for (unsigned i = 0; i < n; i++) {
+         const unsigned k = (round % 2U == 0U) ? n - 1U - i : i;
+         const struct mono_node *node = &s.nodes[k];
+         if (!node->movable)
+            continue;
+         bool res_live =
+            node->result_val >= 0
+               ? (s.values[node->result_val].live_after ||
+                  s.values[node->result_val].user_begin !=
+                     s.values[node->result_val].user_end)
+               : (node->user_begin != node->user_end);
+         if (!res_live)
+            continue;
+
+         struct mono_move sink = mono_eval_sink(&s, k);
+         struct mono_move hoist = mono_eval_hoist(&s, k);
+         if (sink.target >= 0 &&
+             (hoist.target < 0 || sink.delta <= hoist.delta)) {
+            mono_apply_sink(&s, k, sink.target);
+            round_changed = true;
+         } else if (hoist.target >= 0) {
+            mono_apply_hoist(&s, k, hoist.target);
+            round_changed = true;
+         }
+      }
+      if (!round_changed)
+         break;
+      changed = true;
+   }
+
+   /* Sink zero-width movable defs right before their first user without
+    * extending any nonzero-width operand lifetime.
+    */
+   for (int q = (int)n - 1; q >= 0; q--) {
+      const unsigned k = s.order[q];
+      const struct mono_node *node = &s.nodes[k];
+      if (!node->movable || node->user_begin == node->user_end ||
+          (node->result_val >= 0 && s.values[node->result_val].width != 0U))
+         continue;
+      int target = (int)n - 1;
+      for (unsigned i = node->user_begin; i < node->user_end; i++)
+         target = MIN2(target, s.pos[s.user_pool[i]] - 1);
+      for (unsigned i = node->op_begin; i < node->op_end; i++) {
+         int u = mono_other_last_use(&s, s.op_pool[i], q);
+         if (u != MONO_LIVE_AFTER)
+            target = MIN2(target, u);
+      }
+      if (target <= q)
+         continue;
+      for (int j = q + 1; j <= target; j++) {
+         s.order[j - 1] = s.order[j];
+         s.pos[s.order[j - 1]] = j - 1;
+      }
+      s.order[target] = k;
+      s.pos[k] = target;
+      s.stamp++;
+      for (int j = q; j < target; j++) {
+         const struct mono_node *sn = &s.nodes[s.order[j]];
+         for (unsigned i = sn->op_begin; i < sn->op_end; i++) {
+            unsigned vidx = s.op_pool[i];
+            if (s.val_stamp[vidx] == s.stamp)
+               continue;
+            s.val_stamp[vidx] = s.stamp;
+            mono_recompute_uses(&s, &s.values[vidx]);
+         }
+      }
+      for (unsigned i = node->op_begin; i < node->op_end; i++)
+         mono_recompute_uses(&s, &s.values[s.op_pool[i]]);
+      changed = true;
+   }
+
+   /* Clear mapping tables for next segment. */
+   for (unsigned i = 0; i < num_touched; i++) {
+      ssa_to_node[touched_ssa[i]] = -1;
+      ssa_to_val[touched_ssa[i]] = -1;
+   }
+
+   if (changed) {
+      bool reordered = false;
+      for (unsigned i = 0; i < n; i++) {
+         if (s.order[i] != i) {
+            reordered = true;
+            break;
+         }
+      }
+      changed = reordered;
+   }
+
+   if (changed) {
+      nir_cursor cur_pos = after_seg ? nir_before_instr(after_seg)
+                                     : nir_after_block_before_jump(block);
+      for (unsigned i = 0; i < n; i++)
+         nir_instr_move(cur_pos, s.nodes[s.order[i]].instr);
+   }
+
+   ralloc_free(seg_ctx);
+   return changed;
+}
+
+static bool
+schedule_pressure_monotone_impl(nir_function_impl *impl)
+{
+   const unsigned num_defs = impl->ssa_alloc;
+   if (!num_defs)
+      return false;
+
+   void *mem_ctx = ralloc_context(NULL);
+   int *ssa_to_node = ralloc_array(mem_ctx, int, num_defs);
+   int *ssa_to_val = ralloc_array(mem_ctx, int, num_defs);
+   BITSET_WORD *live_after = BITSET_RZALLOC(mem_ctx, num_defs);
+   for (unsigned i = 0; i < num_defs; i++) {
+      ssa_to_node[i] = -1;
+      ssa_to_val[i] = -1;
+   }
+
+   bool progress = false;
+   nir_instr **seg = ralloc_array(mem_ctx, nir_instr *, MONO_MAX_SEGMENT);
+
+   nir_foreach_block (block, impl) {
+      unsigned n = 0U;
+      nir_foreach_instr_safe (instr, block) {
+         if (instr->type == nir_instr_type_phi)
+            continue;
+         enum mono_instr_kind kind = mono_classify_instr(instr);
+         if (kind != MONO_BARRIER && n < MONO_MAX_SEGMENT) {
+            seg[n++] = instr;
+         } else {
+            if (n >= 2U)
+               progress |= mono_schedule_segment(block, seg, n, instr, num_defs,
+                                                 ssa_to_node, ssa_to_val,
+                                                 live_after, mem_ctx);
+            n = 0U;
+            if (kind != MONO_BARRIER && n < MONO_MAX_SEGMENT)
+               seg[n++] = instr;
+         }
+      }
+      if (n >= 2U)
+         progress |= mono_schedule_segment(block, seg, n, NULL, num_defs,
+                                           ssa_to_node, ssa_to_val,
+                                           live_after, mem_ctx);
+   }
+
+   ralloc_free(mem_ctx);
+   return progress;
+}
+
+bool
+pco_nir_schedule_pressure_monotone(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_live_defs |
+                                 nir_metadata_block_index);
+      progress |= nir_progress(schedule_pressure_monotone_impl(impl), impl,
+                               nir_metadata_control_flow);
+   }
+   return progress;
+}
