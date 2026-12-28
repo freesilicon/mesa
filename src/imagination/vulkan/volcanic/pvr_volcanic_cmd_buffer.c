@@ -6196,7 +6196,12 @@ emit_cdm_kernel:;
          break;
       }
       if (can_wait_on_usc(device, sub_cmd) && !global_shmem_conflict) {
-         sd_type = VOLCANIC_CDMCTRL_SD_TYPE_USC;
+         const bool can_elide_usc_wait =
+            !sub_cmd->has_transfer_dispatch &&
+            !pipeline->compute.scratch_info.count &&
+            !need_reg_spill;
+         sd_type = can_elide_usc_wait ? VOLCANIC_CDMCTRL_SD_TYPE_NONE
+                                      : VOLCANIC_CDMCTRL_SD_TYPE_USC;
          break;
       }
       emit_usc_drain = prior_dispatch && pvr_volcanic_can_fuse_dispatch_fence(device);

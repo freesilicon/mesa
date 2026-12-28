@@ -1997,8 +1997,8 @@ static void check_compute_packets(FILE *log, enum fence_mode mode, bool keep_fen
          switch (mode) {
          case LEGACY:
             if (stream == 1) {
-               /* Unbarriered consecutive dispatches use SD_TYPE_USC on CSF5. */
-               load_sd = SD_USC;
+               /* Unbarriered independent compute dispatches elide SD_TYPE_USC on CSF5. */
+               load_sd = SD_NONE;
             } else {
                check_kernel(&packets, USC_DRAIN, false, SD_USC);
                if (keep_fence)
@@ -19580,7 +19580,7 @@ static int run_ext_wait_and_csf5_cdm_child(void)
    p_vkDestroyDevice(device, NULL);
    p_vkDestroyInstance(instance, NULL);
    dlclose(vk_lib);
-   printf("PASS: deferred ext wait, CSF5 unbarriered SD_TYPE_USC, compute_release_needs_split\n");
+   printf("PASS: deferred ext wait, CSF5 unbarriered SD_TYPE_NONE, compute_release_needs_split\n");
    return 0;
 }
 
