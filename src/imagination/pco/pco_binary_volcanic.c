@@ -2979,6 +2979,7 @@ struct vemit_ctx {
    bool mcu_idf_deferred; /* DMA.IDF(sh) skipped; next CSF5 WGBARRIER emits MEMBARRIER3. */
    uint8_t limm_min_words;
    bool limm_nop;
+   bool ld_block_unguarded;
    bool failed;
 };
 
@@ -13641,6 +13642,16 @@ imadd64_unfolded:
          .aux_state = pco_vreg_none(),
       };
       if (block) {
+         if (vc->ld_block_unguarded) {
+            /* Caller guarded this span with max_off < block_limit on a
+             * P0_TRUE branch; all lanes here are strictly in-bounds.
+             */
+            vemit_flip_load_fence(vc, &ld);
+            if (!vemit_dma(vc, ld))
+               return false;
+            vc->drc_wait_fence_mask &= (uint8_t)~(1U << (drc & 1U));
+            break;
+         }
          struct pco_volcanic_reg offset = addr_off, limit, block_limit;
          if (cc != PCO_VOLCANIC_CC_EXEC_MASK || dwords > 4U ||
              (!direct && !vemit_buffer_temp(vc, cc, instr->src[3], &offset)) ||
@@ -16047,6 +16058,635 @@ static bool vbrlt_emit_prologue_load(struct vemit_ctx *vc)
                         false, false);
 }
 
+static bool vreg_overlaps_ref(const pco_instr *instr, pco_ref target,
+                              unsigned target_chans);
+
+/* Resolve a compile-time offset decomposition (optional TEMP/SHARED base +
+ * uint32 constant add) by scanning backwards within the current basic block
+ * across MOVI32 / MOV / MBYP / simple carry-free IADD32 definitions.
+ * When `has_base` is true and `def` is a TEMP base, verifies `base` is not
+ * overwritten between `def` and `before`.
+ */
+static bool vresolve_block_offset(const pco_block *block,
+                                  const pco_instr *before,
+                                  pco_ref ref,
+                                  bool allow_in_place_def,
+                                  bool *has_base,
+                                  pco_ref *base_out,
+                                  uint32_t *const_out,
+                                  const pco_instr **def_out)
+{
+   *has_base = false;
+   *base_out = pco_ref_null();
+   *const_out = 0U;
+   if (def_out)
+      *def_out = NULL;
+   const pco_instr *const orig_before = before;
+   uint32_t accum = 0U;
+
+   for (unsigned depth = 0U; depth < 8U; ++depth) {
+      uint32_t c = 0U;
+      if (vref_const_val(ref, &c)) {
+         if ((uint64_t)accum + c > UINT32_MAX)
+            return false;
+         *const_out = accum + c;
+         return true;
+      }
+      if (!block || !before || !pco_ref_is_reg(ref))
+         return false;
+      const enum pco_reg_class cls = pco_ref_get_reg_class(ref);
+      if (cls != PCO_REG_CLASS_TEMP) {
+         if (cls == PCO_REG_CLASS_SHARED && !pco_ref_has_mods_set(ref)) {
+            *has_base = true;
+            *base_out = ref;
+            *const_out = accum;
+            return true;
+         }
+         return false;
+      }
+      const pco_instr *def = NULL;
+      for (struct list_head *n = before->link.prev;
+           n != &block->instrs;
+           n = n->prev) {
+         const pco_instr *prev = list_entry(n, pco_instr, link);
+         if (vreg_overlaps_ref(prev, ref, 1U)) {
+            def = prev;
+            break;
+         }
+      }
+      if (!def) {
+         if (depth == 0U && !pco_ref_has_mods_set(ref)) {
+            *has_base = true;
+            *base_out = ref;
+            *const_out = accum;
+            return true;
+         }
+         return false;
+      }
+      if (def->op == PCO_OP_MOVI32 || def->op == PCO_OP_MOV ||
+          def->op == PCO_OP_MBYP) {
+         if (pco_ref_has_mods_set(def->src[0]))
+            return false;
+         ref = def->src[0];
+         before = def;
+         continue;
+      }
+      if (def->op == PCO_OP_IADD32 &&
+          pco_ref_is_null(def->src[2]) &&
+          !pco_ref_has_mods_set(def->src[0]) &&
+          !pco_ref_has_mods_set(def->src[1])) {
+         uint32_t imm = 0U;
+         pco_ref b = pco_ref_null();
+         if (vref_const_val(def->src[1], &imm)) {
+            b = def->src[0];
+         } else if (vref_const_val(def->src[0], &imm)) {
+            b = def->src[1];
+         } else {
+            return false;
+         }
+         if (!pco_ref_is_reg(b))
+            return false;
+         const enum pco_reg_class bcls = pco_ref_get_reg_class(b);
+         if (bcls != PCO_REG_CLASS_TEMP && bcls != PCO_REG_CLASS_SHARED)
+            return false;
+         if ((uint64_t)accum + imm > UINT32_MAX)
+            return false;
+         if (bcls == PCO_REG_CLASS_TEMP) {
+            for (struct list_head *n = orig_before->link.prev;
+                 n != &def->link;
+                 n = n->prev) {
+               const pco_instr *mid = list_entry(n, pco_instr, link);
+               if (vreg_overlaps_ref(mid, b, 1U))
+                  return false;
+            }
+            if (!allow_in_place_def && vreg_overlaps_ref(def, b, 1U))
+               return false;
+         }
+         *has_base = true;
+         *base_out = b;
+         *const_out = accum + imm;
+         if (def_out)
+            *def_out = def;
+         return true;
+      }
+      if (depth == 0U && !pco_ref_has_mods_set(ref)) {
+         *has_base = true;
+         *base_out = ref;
+         *const_out = accum;
+         return true;
+      }
+      return false;
+   }
+   return false;
+}
+
+static bool vreg_scalar_equal(pco_ref a, pco_ref b)
+{
+   return pco_ref_is_reg(a) && pco_ref_is_reg(b) &&
+          pco_ref_get_reg_class(a) == pco_ref_get_reg_class(b) &&
+          a.val == b.val;
+}
+
+static bool vreg_overlaps_ref(const pco_instr *instr, pco_ref target,
+                              unsigned target_chans)
+{
+   if (!pco_ref_is_reg(target))
+      return false;
+   const enum pco_reg_class tcls = pco_ref_get_reg_class(target);
+   const unsigned t0 = target.val;
+   const unsigned t1 = t0 + target_chans;
+   pco_foreach_instr_dest (pdest, instr) {
+      if (!pco_ref_is_reg(*pdest) || pco_ref_get_reg_class(*pdest) != tcls)
+         continue;
+      const unsigned d0 = pdest->val;
+      const unsigned d1 = d0 + MAX2(pco_ref_get_chans(*pdest), 1U);
+      if (d0 < t1 && t0 < d1)
+         return true;
+   }
+   return false;
+}
+
+static bool vld_block_is_eligible(const pco_instr *instr)
+{
+   if (instr->op != PCO_OP_LD_BLOCK)
+      return false;
+   if (pco_instr_has_exec_cnd(instr) &&
+       vmap_exec_cnd(pco_instr_get_exec_cnd(instr)) != PCO_VOLCANIC_CC_EXEC_MASK)
+      return false;
+   if (!pco_ref_is_imm(instr->src[1]))
+      return false;
+   const unsigned dwords = pco_ref_get_imm(instr->src[1]);
+   if (dwords == 0U || dwords > 4U)
+      return false;
+   /* Require a direct SHARED 64-bit buffer base pair and scalar limit/blim. */
+   if (!pco_ref_is_hwreg(instr->src[2]) ||
+       pco_ref_get_reg_class(instr->src[2]) != PCO_REG_CLASS_SHARED)
+      return false;
+   if (!pco_ref_is_reg(instr->src[4]) || !pco_ref_is_reg(instr->src[5]))
+      return false;
+   const enum pco_reg_class lcls = pco_ref_get_reg_class(instr->src[4]);
+   const enum pco_reg_class bcls = pco_ref_get_reg_class(instr->src[5]);
+   if ((lcls != PCO_REG_CLASS_TEMP && lcls != PCO_REG_CLASS_SHARED) ||
+       (bcls != PCO_REG_CLASS_TEMP && bcls != PCO_REG_CLASS_SHARED))
+      return false;
+   return true;
+}
+
+static bool vld_block_key_match(const pco_instr *a, const pco_instr *b)
+{
+   return vreg_scalar_equal(a->src[2], b->src[2]) &&
+          vreg_scalar_equal(a->src[4], b->src[4]) &&
+          vreg_scalar_equal(a->src[5], b->src[5]);
+}
+
+/* Fail-closed allowlist of pure per-lane ops safe to duplicate into a
+ * mutually-exclusive CNDST(P0_TRUE) fast-path / CNDEF slow-path diamond.
+ */
+static bool vld_block_span_op_safe(const pco_instr *in, bool *pred_live)
+{
+   if (pco_instr_has_exec_cnd(in)) {
+      const enum pco_volcanic_cc cc = vmap_exec_cnd(pco_instr_get_exec_cnd(in));
+      if (cc != PCO_VOLCANIC_CC_EXEC_MASK && cc != PCO_VOLCANIC_CC_ALWAYS)
+         return false;
+   }
+   pco_foreach_instr_dest (pdest, in) {
+      if (pco_ref_is_null(*pdest))
+         continue;
+      if (pco_ref_is_pred(*pdest))
+         continue;
+      if (!pco_ref_is_reg(*pdest))
+         return false;
+      const enum pco_reg_class cls = pco_ref_get_reg_class(*pdest);
+      if (cls != PCO_REG_CLASS_TEMP && cls != PCO_REG_CLASS_INTERN)
+         return false;
+   }
+   /* Reject reads of pre-span predicates (only allow if written inside span). */
+   pco_foreach_instr_src (psrc, in) {
+      if (pco_ref_is_pred(*psrc) && !*pred_live)
+         return false;
+   }
+   switch (in->op) {
+   case PCO_OP_MOV:
+   case PCO_OP_MOVI32:
+   case PCO_OP_MOVS1:
+   case PCO_OP_MBYP:
+   case PCO_OP_MBYP2:
+   case PCO_OP_FABS:
+   case PCO_OP_FNEG:
+   case PCO_OP_FADD:
+   case PCO_OP_FADD_HALF:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_PACKED_FADD:
+   case PCO_OP_PACKED_FMUL:
+   case PCO_OP_PACKED_FMAD:
+   case PCO_OP_PACK_HALF:
+   case PCO_OP_PACK_HALF_MUL:
+   case PCO_OP_MERGE_HALVES:
+   case PCO_OP_PCK:
+   case PCO_OP_PCK_PROG:
+   case PCO_OP_UNPCK:
+   case PCO_OP_FCEIL:
+   case PCO_OP_FFLR:
+   case PCO_OP_FRCP:
+   case PCO_OP_FRED:
+   case PCO_OP_FRSQ:
+   case PCO_OP_FSQRT:
+   case PCO_OP_FSIN:
+   case PCO_OP_FCOS:
+   case PCO_OP_FSINC:
+   case PCO_OP_FEXP:
+   case PCO_OP_FLOG:
+   case PCO_OP_FLOGCN:
+   case PCO_OP_FSIGN:
+   case PCO_OP_COPYSIGN:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+   case PCO_OP_IMADD32:
+   case PCO_OP_UADD_CARRY:
+   case PCO_OP_UADD_SAT:
+   case PCO_OP_ISIGN:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_SHIFT:
+   case PCO_OP_BFI:
+   case PCO_OP_IBFE:
+   case PCO_OP_UBFE:
+   case PCO_OP_SEXT_BYTE:
+   case PCO_OP_ALIGN_DOWN:
+   case PCO_OP_UDOT8:
+   case PCO_OP_BCMP:
+   case PCO_OP_BCSEL:
+   case PCO_OP_CSEL:
+   case PCO_OP_SCMP:
+   case PCO_OP_TSTZ:
+   case PCO_OP_PSEL:
+   case PCO_OP_PSEL_TRIG:
+   case PCO_OP_WDF:
+   case PCO_OP_KEEP_DMA_OFFSET:
+   case PCO_OP_LD_BOUNDED:
+   case PCO_OP_LD_BUFFER:
+   case PCO_OP_LD_BLOCK:
+      break;
+   default:
+      return false;
+   }
+   pco_foreach_instr_dest (pdest, in) {
+      if (pco_ref_is_pred(*pdest))
+         *pred_live = true;
+   }
+   return true;
+}
+
+/* Guard a pure straight-line span of >= 2 PCO_OP_LD_BLOCK ops sharing the
+ * exact same (base_sh, limit, block_limit) and either:
+ *   - constant offsets off_i -> check (block_limit > max_off), OR
+ *   - same dynamic base + constant c_i -> overflow-free check
+ *     (block_limit > max_c && base < block_limit - max_c),
+ * with a single CNDST(P0_TRUE) -> BR -> fast -> CNDEF -> BR -> slow -> CNDEND
+ * diamond.
+ *
+ * Strictly preserves robustBufferAccess / robustBufferAccess2:
+ *   - Constant case: off_i <= max_off < block_limit implies off_i < block_limit.
+ *   - Dynamic case: block_limit > max_c && base < block_limit - max_c implies
+ *     base + c_i <= base + max_c < block_limit <= UINT32_MAX (zero overflow).
+ *   - Failing lanes run the exact original per-access vemit_ld_block() path.
+ */
+static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
+                                            pco_block *block,
+                                            pco_instr *first,
+                                            pco_instr **skip_to,
+                                            bool *fatal)
+{
+   *fatal = false;
+   if (vc->ld_block_unguarded || vc->brlt_depth ||
+       !vld_block_is_eligible(first))
+      return false;
+
+   bool has_base = false;
+   pco_ref base_ref = pco_ref_null();
+   uint32_t max_off = 0U;
+   if (!vresolve_block_offset(block, first, first->src[3], false,
+                              &has_base, &base_ref, &max_off, NULL))
+      return false;
+
+   pco_instr *last_ld = first;
+   unsigned ld_count = 1U;
+   unsigned span_len = 1U;
+   bool pred_live = false;
+   /* Also verify `first` doesn't clobber limit/block_limit. */
+   if (vreg_overlaps_ref(first, first->src[4], 1U) ||
+       vreg_overlaps_ref(first, first->src[5], 1U))
+      return false;
+   bool base_clobbered = has_base && vreg_overlaps_ref(first, base_ref, 1U);
+
+   for (pco_instr *cur = pco_next_instr(first);
+        cur && cur->parent_block == block && span_len < 256U;
+        cur = pco_next_instr(cur), span_len++) {
+      if (!vld_block_span_op_safe(cur, &pred_live))
+         break;
+      if (cur->op == PCO_OP_LD_BLOCK) {
+         bool cur_has_base = false;
+         pco_ref cur_base = pco_ref_null();
+         uint32_t off_i = 0U;
+         const pco_instr *cur_def = NULL;
+         if (!vld_block_is_eligible(cur) ||
+             !vld_block_key_match(first, cur) ||
+             !vresolve_block_offset(block, cur, cur->src[3], true,
+                                    &cur_has_base, &cur_base, &off_i,
+                                    &cur_def))
+            break;
+         if (cur_has_base != has_base ||
+             (has_base && !vreg_scalar_equal(base_ref, cur_base)))
+            break;
+         if (has_base && base_clobbered) {
+            /* If base_ref was only overwritten by cur_def itself (in-place
+             * `iadd32 base, base, imm`), verify nothing in [first .. cur_def)
+             * touched base_ref.
+             */
+            bool ok_in_place = cur_def && cur_def != first &&
+                               vreg_overlaps_ref(cur_def, base_ref, 1U);
+            if (ok_in_place) {
+               bool saw_def = false;
+               for (pco_instr *m = first; m && m != cur; m = pco_next_instr(m)) {
+                  if (m == cur_def) {
+                     saw_def = true;
+                     break;
+                  }
+                  if (vreg_overlaps_ref(m, base_ref, 1U)) {
+                     ok_in_place = false;
+                     break;
+                  }
+               }
+               if (!saw_def)
+                  ok_in_place = false;
+            }
+            if (!ok_in_place)
+               break;
+         }
+         if (vreg_overlaps_ref(cur, first->src[4], 1U) ||
+             vreg_overlaps_ref(cur, first->src[5], 1U))
+            break;
+         if (off_i > max_off)
+            max_off = off_i;
+         ld_count++;
+         last_ld = cur;
+         if (has_base && vreg_overlaps_ref(cur, base_ref, 1U))
+            base_clobbered = true;
+         continue;
+      }
+      if (vreg_overlaps_ref(cur, first->src[2], 2U) ||
+          vreg_overlaps_ref(cur, first->src[4], 1U) ||
+          vreg_overlaps_ref(cur, first->src[5], 1U))
+         break;
+      if (has_base && vreg_overlaps_ref(cur, base_ref, 1U))
+         base_clobbered = true;
+   }
+
+   if (ld_count < 2U)
+      return false;
+   /* Two loads sharing the exact same dynamic offset gain little from a
+    * fast/slow diamond once CNDEF resets SLOT caches; require >= 3 or a
+    * non-zero constant offset delta.
+    */
+   if (has_base && max_off == 0U && ld_count < 3U)
+      return false;
+
+   /* Populate live_temps_mask from `first` before any scratch allocation. */
+   vc->live_temps = first->live_temps;
+   vc->live_temps_mask[0] = first->live_temps_mask[0];
+   vc->live_temps_mask[1] = first->live_temps_mask[1];
+   if (vc->live_temps) {
+      if (pco_ref_is_temp(first->src[5]))
+         vemit_mark_temp_busy(vc->live_temps_mask, first->src[5].val);
+      if (has_base && pco_ref_is_temp(base_ref))
+         vemit_mark_temp_busy(vc->live_temps_mask, base_ref.val);
+   }
+
+   struct pco_volcanic_reg blim_reg, max_reg;
+   if (!vemit_flush_all_int_promo(vc)) {
+      *fatal = true;
+      return false;
+   }
+   if (vc->uvsw_d0_pending && !vemit_drain_uvsw_d0(vc)) {
+      *fatal = true;
+      return false;
+   }
+   if (!vmap_ref(vc, first->src[5], &blim_reg)) {
+      *fatal = true;
+      return false;
+   }
+   if (!has_base) {
+      if (!vemit_const_u32_ex(vc, max_off, false, &max_reg) ||
+          !vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_EXEC_MASK,
+                               PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GREATER,
+                               blim_reg, false, false,
+                               max_reg, false, false)) {
+         *fatal = true;
+         return false;
+      }
+   } else {
+      struct pco_volcanic_reg base_reg;
+      if (!vmap_ref(vc, base_ref, &base_reg)) {
+         *fatal = true;
+         return false;
+      }
+      if (max_off == 0U) {
+         if (!vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_EXEC_MASK,
+                                  PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GREATER,
+                                  blim_reg, false, false,
+                                  base_reg, false, false)) {
+            *fatal = true;
+            return false;
+         }
+      } else {
+         /* Overflow-free check: rem = (blim > max_off) ? (blim - max_off) : 0;
+          * p0 = (rem > base). When blim <= max_off, 0 > base is always false.
+          */
+         const struct pco_volcanic_reg zero = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+         struct pco_volcanic_reg rem;
+         if (!vemit_alloc_scratch_temp(vc, &rem)) {
+            *fatal = true;
+            return false;
+         }
+         if (vreg_overlap(rem, 1, blim_reg, 1) ||
+             vreg_overlap(rem, 1, base_reg, 1))
+            return false;
+         if (!vemit_const_u32_ex(vc, max_off, false, &max_reg) ||
+             !vemit_int_add(vc, PCO_VOLCANIC_CC_EXEC_MASK,
+                            PCO_VOLCANIC_INT_FMT_U32, rem,
+                            blim_reg, false, false, max_reg, true, false) ||
+             !vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_EXEC_MASK,
+                                  PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GREATER,
+                                  blim_reg, false, false,
+                                  max_reg, false, false) ||
+             !vemit_fmov_raw(vc, PCO_VOLCANIC_CC_NOT_P0, rem, zero,
+                             false, false, false) ||
+             !vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_EXEC_MASK,
+                                  PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GREATER,
+                                  rem, false, false,
+                                  base_reg, false, false)) {
+            *fatal = true;
+            return false;
+         }
+      }
+   }
+
+   /* CNDST(P0_TRUE): keep lanes where block_limit > max_off (i.e. all loads
+    * in this span are strictly in-bounds).
+    */
+   if (!vemit_cond(vc, (struct pco_volcanic_cond){
+          .op = PCO_VOLCANIC_COND_CNDST,
+          .cc = PCO_VOLCANIC_CC_ALWAYS,
+          .cc2 = 1, /* P0_TRUE */
+          .sf = 4,
+          .p0 = 1,
+       })) {
+      *fatal = true;
+      return false;
+   }
+   struct pco_volcanic_ctrl br_fast = {
+      .op = PCO_VOLCANIC_CTRL_BR,
+      .bcc = 2, /* ALLINST: skip fast path if no lane passed */
+      .fence_wait = vemit_consume_wait(vc),
+      .min_words = 2,
+   };
+   if (!vemit_wf_split_wait(vc, &br_fast.fence_wait)) {
+      *fatal = true;
+      return false;
+   }
+   const unsigned br_fast_dw = vemit_cur_dword(vc);
+   if (!vemit_ctrl(vc, br_fast)) {
+      *fatal = true;
+      return false;
+   }
+
+   const uint8_t saved_drc_mask = vc->drc_wait_fence_mask;
+   vc->ld_batch_count = 0U;
+
+   /* Fast path: emit every instruction in [first .. last_ld] with unguarded
+    * plain DMA.LD for all matched PCO_OP_LD_BLOCK ops.
+    */
+   vc->ld_block_unguarded = true;
+   for (pco_instr *cur = first; ; cur = pco_next_instr(cur)) {
+      if (!vemit_pco_instr(vc, cur)) {
+         vc->ld_block_unguarded = false;
+         *fatal = true;
+         return false;
+      }
+      if (cur == last_ld)
+         break;
+   }
+   vc->ld_block_unguarded = false;
+
+   if (!vemit_flush_all_int_promo(vc) ||
+       (vc->uvsw_d0_pending && !vemit_drain_uvsw_d0(vc))) {
+      *fatal = true;
+      return false;
+   }
+   if (vc->optimize_waits && !vc->wf0_from_mov_d0) {
+      if (!vcond_fold_slot_wait(vc)) {
+         *fatal = true;
+         return false;
+      }
+   } else {
+      const uint8_t wait = vc->active_wf | vemit_slot_ctrl_fence_mask(vc);
+      if (wait && !vemit_wf_nop(vc, wait)) {
+         *fatal = true;
+         return false;
+      }
+   }
+   uint32_t w[4];
+   br_fast.imm = vemit_cur_dword(vc) - br_fast_dw;
+   if (pco_volcanic_encode_ctrl(&br_fast, w) != 2U) {
+      *fatal = true;
+      return false;
+   }
+   memcpy((uint32_t *)vc->dwords.data + br_fast_dw, w, 2U * sizeof(*w));
+   vc->wf_tail.fence = 0;
+   vc->wf_chain_start = UINT32_MAX;
+   vc->ld_batch_count = 0U;
+
+   /* Switch to slow-path lanes (block_limit <= max_off). */
+   if (!vemit_cond(vc, (struct pco_volcanic_cond){
+          .op = PCO_VOLCANIC_COND_CNDEF,
+          .cc = PCO_VOLCANIC_CC_ALWAYS,
+          .cc2 = 0,
+          .sf = 4,
+          .p0 = 1,
+       })) {
+      *fatal = true;
+      return false;
+   }
+   struct pco_volcanic_ctrl br_slow = {
+      .op = PCO_VOLCANIC_CTRL_BR,
+      .bcc = 2, /* ALLINST: skip entire slow path when all lanes in bounds */
+      .fence_wait = vemit_consume_wait(vc),
+      .min_words = 2,
+   };
+   if (!vemit_wf_split_wait(vc, &br_slow.fence_wait)) {
+      *fatal = true;
+      return false;
+   }
+   const unsigned br_slow_dw = vemit_cur_dword(vc);
+   if (!vemit_ctrl(vc, br_slow)) {
+      *fatal = true;
+      return false;
+   }
+
+   /* Slow path: exact per-access bounds checks and partial-block zero fill. */
+   vc->drc_wait_fence_mask = saved_drc_mask;
+   for (pco_instr *cur = first; ; cur = pco_next_instr(cur)) {
+      if (!vemit_pco_instr(vc, cur)) {
+         *fatal = true;
+         return false;
+      }
+      if (cur == last_ld)
+         break;
+   }
+
+   if (!vemit_flush_all_int_promo(vc) ||
+       (vc->uvsw_d0_pending && !vemit_drain_uvsw_d0(vc))) {
+      *fatal = true;
+      return false;
+   }
+   if (vc->optimize_waits && !vc->wf0_from_mov_d0) {
+      if (!vcond_fold_slot_wait(vc)) {
+         *fatal = true;
+         return false;
+      }
+   } else {
+      const uint8_t wait = vc->active_wf | vemit_slot_ctrl_fence_mask(vc);
+      if (wait && !vemit_wf_nop(vc, wait)) {
+         *fatal = true;
+         return false;
+      }
+   }
+   br_slow.imm = vemit_cur_dword(vc) - br_slow_dw;
+   if (pco_volcanic_encode_ctrl(&br_slow, w) != 2U) {
+      *fatal = true;
+      return false;
+   }
+   memcpy((uint32_t *)vc->dwords.data + br_slow_dw, w, 2U * sizeof(*w));
+   vc->wf_tail.fence = 0;
+   vc->wf_chain_start = UINT32_MAX;
+   vc->ld_batch_count = 0U;
+
+   if (!vemit_cond(vc, (struct pco_volcanic_cond){
+          .op = PCO_VOLCANIC_COND_CNDEND,
+          .cc = PCO_VOLCANIC_CC_ALWAYS,
+          .cc2 = 0,
+          .sf = 4,
+          .p0 = 1,
+       })) {
+      *fatal = true;
+      return false;
+   }
+   *skip_to = last_ld;
+   return true;
+}
+
 bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
 {
    assert(!shader->is_grouped);
@@ -16266,6 +16906,19 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
                   continue;
                }
                if (tap_fatal) {
+                  ok = false;
+                  break;
+               }
+            }
+            if (instr->op == PCO_OP_LD_BLOCK) {
+               bool ld_fatal = false;
+               if (vtry_emit_ld_block_guarded_span(&vc, block, instr, &skip_to,
+                                                   &ld_fatal)) {
+                  if (skip_to)
+                     instr = skip_to;
+                  continue;
+               }
+               if (ld_fatal) {
                   ok = false;
                   break;
                }
