@@ -5501,13 +5501,28 @@ place_spans:
       data->common.shareds += dw;
    }
 
-   if ((nir->info.stage == MESA_SHADER_VERTEX ||
-        nir->info.stage == MESA_SHADER_FRAGMENT) &&
-       pvr_volcanic_draw_should_trim_ubo_sh(base_shareds, data->common.shareds)) {
-      max_ubo_sh_end = PVR_VOLCANIC_FAST_DRAW_SHAREDS;
-      data->common.shareds = base_shareds;
-      *count = 0;
-      goto place_spans;
+   if (nir->info.stage == MESA_SHADER_VERTEX ||
+       nir->info.stage == MESA_SHADER_FRAGMENT) {
+      unsigned trim_limit = 0U;
+      if (pvr_volcanic_draw_should_trim_ubo_sh(base_shareds, data->common.shareds)) {
+         trim_limit = PVR_VOLCANIC_FAST_DRAW_SHAREDS;
+      } else if (data->common.shareds > PVR_VOLCANIC_MAX_DRAW_SHAREDS &&
+                 pvr_volcanic_draw_desc_promoted(data)) {
+         /* Keep promoted descriptors in SH by trimming UBO copies instead of
+          * letting them overflow PVR_VOLCANIC_MAX_DRAW_SHAREDS and demote the
+          * whole stage back to in-memory descriptors.
+          */
+         if (base_shareds <= PVR_VOLCANIC_FAST_DRAW_SHAREDS)
+            trim_limit = PVR_VOLCANIC_FAST_DRAW_SHAREDS;
+         else if (base_shareds <= PVR_VOLCANIC_MAX_DRAW_SHAREDS)
+            trim_limit = PVR_VOLCANIC_MAX_DRAW_SHAREDS;
+      }
+      if (trim_limit && trim_limit < max_ubo_sh_end) {
+         max_ubo_sh_end = trim_limit;
+         data->common.shareds = base_shareds;
+         *count = 0;
+         goto place_spans;
+      }
    }
 }
 
