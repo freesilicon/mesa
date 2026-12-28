@@ -6605,21 +6605,22 @@ static bool vwgid_op_safe_to_scan(const pco_instr *in)
    }
 }
 
-static bool vwgid_temp_is_free_for_pin(const struct vemit_ctx *vc, uint16_t idx)
+static void vemit_mark_persistent_busy(struct vemit_ctx *vc, uint64_t busy[2]);
+
+static bool vwgid_temp_is_free_for_pin(struct vemit_ctx *vc, uint16_t idx)
 {
    if (idx >= vc->ra_temps || idx >= 128U)
       return false;
-   const uint64_t bit = 1ULL << (idx & 63U);
-   if ((vc->scratch_used_mask[idx >> 6] & bit) ||
-       (vc->pinned_temps_mask[idx >> 6] & bit) ||
-       (vc->wgid_pin_mask[idx >> 6] & bit))
-      return false;
-   const unsigned track_lim = MIN2(vc->ra_temps, 128U);
-   if (vc->uvsw_d0_pending && idx < track_lim &&
-       (BITSET_TEST(vc->uvsw_d0_reads, VWF_TEMP + idx) ||
-        BITSET_TEST(vc->smp_d0_writes, VWF_TEMP + idx)))
-      return false;
-   return true;
+   uint64_t busy[2] = {
+      vc->scratch_used_mask[0] | vc->pinned_temps_mask[0] | vc->wgid_pin_mask[0],
+      vc->scratch_used_mask[1] | vc->pinned_temps_mask[1] | vc->wgid_pin_mask[1],
+   };
+   vemit_mark_persistent_busy(vc, busy);
+   if (vc->int_promo[0].valid && vc->int_promo[0].temp_idx < 128U)
+      vemit_mark_temp_busy(busy, vc->int_promo[0].temp_idx);
+   if (vc->int_promo[1].valid && vc->int_promo[1].temp_idx < 128U)
+      vemit_mark_temp_busy(busy, vc->int_promo[1].temp_idx);
+   return (busy[idx >> 6] & (1ULL << (idx & 63U))) == 0ULL;
 }
 
 static unsigned vwgid_coalesce_chans(struct vemit_ctx *vc,
