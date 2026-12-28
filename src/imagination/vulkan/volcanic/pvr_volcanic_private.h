@@ -1470,6 +1470,12 @@ struct pvr_volcanic_sub_cmd {
    uint32_t prof_frag_hash[2];
    uint32_t prof_origins;
    bool prof_tess;
+   /* The part of a render which is split at shader changes, from 1. 0 is before
+    * the first draw, or not split.
+    */
+   uint32_t prof_part;
+   uint32_t prof_part_hash;
+   bool prof_started;
 
    /* Opt-in host-side draw/dispatch/barrier attribution (only set when enabled). */
    uint32_t da_sub_id;

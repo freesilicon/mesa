@@ -5445,6 +5445,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          .width = sub_cmd->fb_width,
          .height = sub_cmd->fb_height,
          .samples = sub_cmd->samples,
+         .part = sub_cmd->prof_part,
          .kind = PVR_KICK_GEOM,
          /* volcanic_geom_wait_sync is the prior geometry or compute pre-pass. */
          .deps = pvr_kick_geom_deps(wait_frag_in_geom,
