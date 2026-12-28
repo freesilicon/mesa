@@ -21480,6 +21480,7 @@ static void test_volcanic_fold_trivial_and_deriv_neg(pco_ctx *ctx);
 static void test_volcanic_remat_sh_const_and_fneg_csel(pco_ctx *ctx);
 static void test_volcanic_remat_fs_inputs_tight_band(pco_ctx *ctx);
 static void test_volcanic_hoist_if_else_ubo_loads(pco_ctx *ctx);
+static void test_volcanic_remat_cs_alu_gaps(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
 static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
@@ -21686,6 +21687,7 @@ int main(void)
    test_volcanic_remat_sh_const_and_fneg_csel(volcanic_ctx);
    test_volcanic_remat_fs_inputs_tight_band(volcanic_ctx);
    test_volcanic_hoist_if_else_ubo_loads(volcanic_ctx);
+   test_volcanic_remat_cs_alu_gaps(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_ld_block_slot_const(volcanic_ctx);
    test_volcanic_ld_block_dyn_burst(volcanic_ctx);
@@ -34751,4 +34753,93 @@ test_volcanic_hoist_if_else_ubo_loads(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_hoist_if_else_ubo_loads (hoist_hit, off_skip, store_skip)\n");
+}
+
+static unsigned
+count_nir_alu_op_in_shader(nir_shader *nir, nir_op op)
+{
+   unsigned n = 0U;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == op)
+            n++;
+      }
+   }
+   return n;
+}
+
+static nir_shader *
+build_cs_alu_gap_shader(const char *name, unsigned gap_len, bool late_in_loop)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_nir_options(), "%s", name);
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *x = nir_u2f32(&b, nir_load_local_invocation_index(&b));
+   nir_def *flr = nir_ffloor(&b, x);
+   nir_def *early = nir_fadd(&b, flr, nir_imm_float(&b, 1.0f));
+   nir_def *acc = early;
+   for (unsigned i = 0; i < gap_len; i++)
+      acc = nir_fadd(&b, acc, nir_imm_float(&b, 0.25f));
+
+   nir_def *late_src = acc;
+   if (late_in_loop) {
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *t = nir_fadd(&b, flr, x);
+      nir_store_preamble(&b, t, .base = 0);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, loop);
+      nir_store_preamble(&b, late_src, .base = 4);
+   } else {
+      nir_def *late = nir_fadd(&b, flr, x);
+      nir_store_preamble(&b, nir_fadd(&b, late_src, late), .base = 0);
+   }
+   return b.shader;
+}
+
+static void
+test_volcanic_remat_cs_alu_gaps(pco_ctx *volcanic_ctx)
+{
+   (void)volcanic_ctx;
+
+   /* 1. Pure scalar unary ALU spanning >128 instructions with source still
+    * live at the distant use must clone before the late use.
+    */
+   {
+      nir_shader *s = build_cs_alu_gap_shader("cs_gap_hit", 140U, false);
+      test_check(count_nir_alu_op_in_shader(s, nir_op_ffloor) == 1U,
+                 "cs_gap_hit starts with 1 ffloor");
+      test_check(pco_nir_remat_cs_alu_gaps(s),
+                 "cs_gap_hit rematerializes ffloor across long gap");
+      nir_opt_dce(s);
+      test_check(count_nir_alu_op_in_shader(s, nir_op_ffloor) == 2U,
+                 "cs_gap_hit splits ffloor into early + late instances");
+      ralloc_free(s);
+   }
+
+   /* 2. Short gaps (<128 instructions) must not clone. */
+   {
+      nir_shader *s = build_cs_alu_gap_shader("cs_gap_short", 16U, false);
+      test_check(!pco_nir_remat_cs_alu_gaps(s),
+                 "cs_gap_short skips short gap");
+      test_check(count_nir_alu_op_in_shader(s, nir_op_ffloor) == 1U,
+                 "cs_gap_short preserves single ffloor");
+      ralloc_free(s);
+   }
+
+   /* 3. Never clone an outer-block ALU into an inner loop. */
+   {
+      nir_shader *s = build_cs_alu_gap_shader("cs_gap_loop", 16U, true);
+      test_check(!pco_nir_remat_cs_alu_gaps(s),
+                 "cs_gap_loop skips remat into inner loop");
+      test_check(count_nir_alu_op_in_shader(s, nir_op_ffloor) == 1U,
+                 "cs_gap_loop preserves single ffloor");
+      ralloc_free(s);
+   }
+
+   printf("PASS: volcanic_remat_cs_alu_gaps (gap_hit, short_skip, loop_skip)\n");
 }
