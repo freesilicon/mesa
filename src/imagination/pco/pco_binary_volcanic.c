@@ -7058,7 +7058,7 @@ static bool vemit_mov_convert_ex(struct vemit_ctx *vc,
 
    const bool int_to_float = conv_fmt_imm == 66U || conv_fmt_imm == 67U ||
                              conv_fmt_imm == 70U || conv_fmt_imm == 84U ||
-                             conv_fmt_imm == 85U;
+                             conv_fmt_imm == 85U || conv_fmt_imm == 95U;
    const bool use_w0 =
       (int_to_float && vc->mov_wf && src.bank == PCO_VOLCANIC_BANK_TEMP &&
        dst.bank == PCO_VOLCANIC_BANK_TEMP) ||

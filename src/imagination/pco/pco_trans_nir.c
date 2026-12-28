@@ -5553,6 +5553,27 @@ static bool fminmax_swap_srcs(const trans_ctx *tctx, const nir_alu_instr *alu)
  * \param[in] alu The nir alu instruction.
  * \return The PCO instruction.
  */
+static pco_ref volcanic_push_const_sh_ref(const trans_ctx *tctx, nir_def *def)
+{
+   if (tctx->stage != MESA_SHADER_COMPUTE || !tctx->pco_ctx->dev_info ||
+       tctx->pco_ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC ||
+       !nir_def_is_intrinsic(def))
+      return pco_ref_null();
+
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic(def);
+   const pco_range *range = &tctx->shader->data.common.push_consts.range;
+   if (intr->intrinsic != nir_intrinsic_load_push_constant ||
+       intr->def.num_components != 1 || intr->def.bit_size != 32 ||
+       !range->count || !nir_src_is_const(intr->src[0]))
+      return pco_ref_null();
+
+   unsigned offset = nir_src_as_uint(intr->src[0]);
+   if (offset >= range->count)
+      return pco_ref_null();
+
+   return pco_ref_hwreg(range->start + offset, PCO_REG_CLASS_SHARED);
+}
+
 static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
 {
    const nir_op_info *info = &nir_op_infos[alu->op];
@@ -5769,6 +5790,14 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
          [0] = pco_ref_new_ssa32(tctx->func),
          [1] = pco_ref_new_ssa32(tctx->func),
       };
+
+      pco_ref sh0 = volcanic_push_const_sh_ref(tctx, alu->src[0].src.ssa);
+      pco_ref sh1 = volcanic_push_const_sh_ref(tctx, alu->src[1].src.ssa);
+      if (!pco_ref_is_null(sh0) && !pco_ref_is_null(sh1) &&
+          (sh0.val & 1U) == 0U && sh1.val == sh0.val + 1U) {
+         src[0] = sh0;
+         src[1] = sh1;
+      }
 
       pco_add64_32(&tctx->b,
                    dest_comps[0],
