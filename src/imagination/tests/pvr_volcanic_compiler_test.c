@@ -21479,6 +21479,7 @@ static void test_volcanic_schedule_pressure_monotone(pco_ctx *ctx);
 static void test_volcanic_fold_trivial_and_deriv_neg(pco_ctx *ctx);
 static void test_volcanic_remat_sh_const_and_fneg_csel(pco_ctx *ctx);
 static void test_volcanic_remat_fs_inputs_tight_band(pco_ctx *ctx);
+static void test_volcanic_hoist_if_else_ubo_loads(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
 static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
@@ -21684,6 +21685,7 @@ int main(void)
    test_volcanic_fold_trivial_and_deriv_neg(volcanic_ctx);
    test_volcanic_remat_sh_const_and_fneg_csel(volcanic_ctx);
    test_volcanic_remat_fs_inputs_tight_band(volcanic_ctx);
+   test_volcanic_hoist_if_else_ubo_loads(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_ld_block_slot_const(volcanic_ctx);
    test_volcanic_ld_block_dyn_burst(volcanic_ctx);
@@ -34665,4 +34667,88 @@ test_volcanic_remat_fs_inputs_tight_band(pco_ctx *volcanic_ctx)
    ralloc_free(s_tex);
 
    printf("PASS: volcanic_remat_fs_inputs_tight_band (cliff_remat, tex_skip)\n");
+}
+
+static nir_shader *
+build_if_else_pco_load_fs(const char *name,
+                          uint32_t else_off,
+                          bool store_before_else_load)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "%s", name);
+   nir_def *cond = nir_load_input(&b, 1, 1, nir_imm_int(&b, 0),
+                                  .base = 0, .dest_type = nir_type_bool1);
+   nir_def *desc0 = nir_imm_ivec2(&b, 0x40000, 0);
+   nir_def *size = nir_get_ubo_size(&b, 32, desc0);
+   nir_def *limit = nir_iand_imm(&b, size, -4);
+
+   nir_push_if(&b, cond);
+   nir_def *lt = nir_load_ssbo_bounded_pco(
+      &b, 1, nir_imm_ivec2(&b, 0x40000, 0),
+      nir_imm_int(&b, 0x320), nir_imm_int(&b, 0x320), limit);
+   nir_store_output(&b, lt, nir_imm_int(&b, 0),
+                    .base = 0, .write_mask = 0x1, .src_type = nir_type_float32);
+   nir_push_else(&b, NULL);
+   if (store_before_else_load) {
+      nir_store_output(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                       .base = 1, .write_mask = 0x1, .src_type = nir_type_float32);
+   }
+   nir_def *le = nir_load_ssbo_bounded_pco(
+      &b, 1, nir_imm_ivec2(&b, 0x40000, 0),
+      nir_imm_int(&b, else_off), nir_imm_int(&b, else_off), limit);
+   nir_store_output(&b, le, nir_imm_int(&b, 0),
+                    .base = 0, .write_mask = 0x1, .src_type = nir_type_float32);
+   nir_pop_if(&b, NULL);
+   return b.shader;
+}
+
+static unsigned
+count_nir_intr_in_shader(nir_shader *nir, nir_intrinsic_op op)
+{
+   unsigned n = 0U;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block (block, impl)
+      n += count_nir_intr_in_block(block, op);
+   return n;
+}
+
+static void
+test_volcanic_hoist_if_else_ubo_loads(pco_ctx *volcanic_ctx)
+{
+   (void)volcanic_ctx;
+
+   /* 1. Identical pure load_ssbo_bounded_pco in both then/else prefixes must
+    * hoist into the preceding block and eliminate the duplicate load.
+    */
+   {
+      nir_shader *s = build_if_else_pco_load_fs("if_hoist_hit", 0x320, false);
+      test_check(count_nir_intr_in_shader(s, nir_intrinsic_load_ssbo_bounded_pco) == 2U,
+                 "if_hoist_hit starts with 2 loads");
+      test_check(pco_nir_hoist_if_else_ubo_loads(s),
+                 "if_hoist_hit hoists identical loads");
+      nir_opt_dce(s);
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      test_check(count_nir_intr_in_shader(s, nir_intrinsic_load_ssbo_bounded_pco) == 1U,
+                 "if_hoist_hit keeps exactly 1 load");
+      test_check(count_nir_intr_in_block(nir_start_block(impl),
+                                         nir_intrinsic_load_ssbo_bounded_pco) == 1U,
+                 "if_hoist_hit places hoisted load in predecessor block");
+      ralloc_free(s);
+   }
+
+   /* 2. Differing offset or store barrier before else load must not hoist. */
+   {
+      nir_shader *s_off = build_if_else_pco_load_fs("if_hoist_off", 0x340, false);
+      test_check(!pco_nir_hoist_if_else_ubo_loads(s_off),
+                 "if_hoist_off skips differing offsets");
+      ralloc_free(s_off);
+
+      nir_shader *s_st = build_if_else_pco_load_fs("if_hoist_store", 0x320, true);
+      test_check(!pco_nir_hoist_if_else_ubo_loads(s_st),
+                 "if_hoist_store skips load after store");
+      ralloc_free(s_st);
+   }
+
+   printf("PASS: volcanic_hoist_if_else_ubo_loads (hoist_hit, off_skip, store_skip)\n");
 }

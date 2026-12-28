@@ -1864,6 +1864,7 @@ bool pco_opt_comp_only_vecs(pco_shader *shader);
 bool pco_nir_compute_instance_check(nir_shader *shader);
 bool pco_nir_reduce_loop_pressure(nir_shader *nir, pco_data *data);
 bool pco_nir_sink_to_lca(nir_shader *nir);
+bool pco_nir_hoist_if_else_ubo_loads(nir_shader *nir);
 bool pco_nir_hoist_narrow_extracts(nir_shader *nir);
 bool pco_nir_fold_trivial_and_deriv_neg(nir_shader *nir);
 bool pco_nir_schedule_high_pressure_blocks(nir_shader *nir);
