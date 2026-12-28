@@ -2775,9 +2775,10 @@ struct vnode_offset {
 
 struct vssbo_addr {
    bool valid;
-   uint16_t sh_base; /* even SH pair index (sh0, sh2, ...) */
-   uint16_t off_reg; /* TEMP index holding 32-bit byte offset */
-   uint16_t hi_reg;  /* TEMP index holding paired high-32 register */
+   bool raw_pair;    /* sh_base holds a quad-aligned TEMP pair (no addr_off) */
+   uint16_t sh_base; /* even SH pair index (sh0, sh2, ...) or raw TEMP pair */
+   uint16_t off_reg; /* TEMP index holding 32-bit byte offset (or raw lo) */
+   uint16_t hi_reg;  /* TEMP index holding paired high-32 register (or raw hi) */
 };
 
 struct vsh_copy {
@@ -5591,9 +5592,13 @@ static unsigned vemit_scratch_temp_base(struct vemit_ctx *vc)
        * use. Keep these deferred reads outside the scratch region too.
        */
       if (vc->live_temps) {
-         for (unsigned i = 0; i < MIN2(vc->ra_temps, ARRAY_SIZE(vc->ssbo_addr)); i++)
-            if (vc->ssbo_addr[i].valid)
+         for (unsigned i = 0; i < MIN2(vc->ra_temps, ARRAY_SIZE(vc->ssbo_addr)); i++) {
+            if (vc->ssbo_addr[i].valid) {
                temps = MAX2(temps, vc->ssbo_addr[i].off_reg + 1U);
+               if (vc->ssbo_addr[i].raw_pair)
+                  temps = MAX2(temps, vc->ssbo_addr[i].hi_reg + 1U);
+            }
+         }
       }
       if (vc->pinned_temps_mask[0])
          temps = MAX2(temps, (unsigned)util_last_bit64(vc->pinned_temps_mask[0]));
@@ -7880,6 +7885,12 @@ static bool vemit_resolve_dma_addr(struct vemit_ctx *vc,
    if (addr->bank == PCO_VOLCANIC_BANK_TEMP &&
        addr->index < ARRAY_SIZE(vc->ssbo_addr) &&
        vc->ssbo_addr[addr->index].valid) {
+      if (vc->ssbo_addr[addr->index].raw_pair) {
+         *addr_off = pco_vreg_none();
+         *addr = pco_vreg(PCO_VOLCANIC_BANK_TEMP,
+                          vc->ssbo_addr[addr->index].sh_base);
+         return true;
+      }
       *addr_off = pco_vreg(PCO_VOLCANIC_BANK_TEMP,
                            vc->ssbo_addr[addr->index].off_reg);
       *addr = pco_vreg(PCO_VOLCANIC_BANK_SH,
@@ -8735,6 +8746,92 @@ static bool vssbo_can_fold_add64(const pco_instr *instr,
    return true;
 }
 
+
+static bool vssbo_only_dma_addr_consumers(const pco_instr *instr,
+                                          uint16_t d0_idx,
+                                          uint16_t d1_idx)
+{
+   if (d1_idx != d0_idx + 1U || !instr->parent_block)
+      return false;
+
+   bool d0_alive = true, d1_alive = true, saw_consumer = false;
+   bool past_self = false;
+   const pco_instr *last_consumer = NULL;
+
+   pco_foreach_instr_in_block (next, instr->parent_block) {
+      if (!past_self) {
+         if (next == instr)
+            past_self = true;
+         continue;
+      }
+      if (!d0_alive && !d1_alive)
+         break;
+
+      if (next->op == PCO_OP_LD || next->op == PCO_OP_ST32 ||
+          next->op == PCO_OP_ST_TILED || next->op == PCO_OP_IDF ||
+          next->op == PCO_OP_ATOMIC) {
+         unsigned addr_src = (next->op == PCO_OP_LD)       ? 2U :
+                             (next->op == PCO_OP_ST32)     ? 3U :
+                             (next->op == PCO_OP_ST_TILED) ? 4U : 1U;
+         for (unsigned s = 0; s < next->num_srcs; ++s) {
+            if (s == addr_src)
+               continue;
+            unsigned sc = vinstr_src_chans(next, s);
+            if ((d0_alive && vref_touches_temp(next->src[s], d0_idx, sc)) ||
+                (d1_alive && vref_touches_temp(next->src[s], d1_idx, sc)))
+               return false;
+         }
+         pco_ref aref = next->src[addr_src];
+         if (pco_ref_is_reg(aref) &&
+             pco_ref_get_reg_class(aref) == PCO_REG_CLASS_TEMP) {
+            if (aref.val == d0_idx && d0_alive && d1_alive) {
+               saw_consumer = true;
+               last_consumer = next;
+            } else {
+               unsigned ac = vinstr_src_chans(next, addr_src);
+               if ((d0_alive && vref_touches_temp(aref, d0_idx, ac)) ||
+                   (d1_alive && vref_touches_temp(aref, d1_idx, ac)))
+                  return false;
+            }
+         }
+      } else {
+         for (unsigned s = 0; s < next->num_srcs; ++s) {
+            unsigned sc = vinstr_src_chans(next, s);
+            if ((d0_alive && vref_touches_temp(next->src[s], d0_idx, sc)) ||
+                (d1_alive && vref_touches_temp(next->src[s], d1_idx, sc)))
+               return false;
+         }
+      }
+
+      for (unsigned d = 0; d < next->num_dests; ++d) {
+         unsigned dc = vinstr_dest_chans(next, d);
+         if (vref_touches_temp(next->dest[d], d0_idx, dc))
+            d0_alive = false;
+         if (vref_touches_temp(next->dest[d], d1_idx, dc))
+            d1_alive = false;
+      }
+   }
+
+   if (!saw_consumer)
+      return false;
+
+   const pco_instr *after = last_consumer ? pco_next_instr((pco_instr *)last_consumer) : NULL;
+   if (d0_alive) {
+      bool dead = (after && after->live_temps &&
+                   !vint_promo_is_temp_live(after->live_temps_mask, d0_idx)) ||
+                  vssbo_reg_dead_after_block(instr->parent_block, d0_idx);
+      if (!dead)
+         return false;
+   }
+   if (d1_alive) {
+      bool dead = (after && after->live_temps &&
+                   !vint_promo_is_temp_live(after->live_temps_mask, d1_idx)) ||
+                  vssbo_reg_dead_after_block(instr->parent_block, d1_idx);
+      if (!dead)
+         return false;
+   }
+   return true;
+}
 
 /* Verify that a TEMP offset register `off_reg` stays unmodified until every
  * consumer of a folded ADD64_32 pair (d0_idx, d1_idx) in the same block has
@@ -12551,6 +12648,27 @@ imadd64_unfolded:
                return false;
 
             if (!direct_dst) {
+               if (d0.index < ARRAY_SIZE(vc->ssbo_addr) &&
+                   dst_pair.bank == PCO_VOLCANIC_BANK_TEMP &&
+                   dst_pair.index < 127U &&
+                   (dst_pair.index & 3U) == 0U &&
+                   dst_pair.index != d0.index && dst_pair.index != d1.index &&
+                   dst_pair.index + 1U != d0.index &&
+                   dst_pair.index + 1U != d1.index &&
+                   vssbo_only_dma_addr_consumers(instr, d0.index, d1.index) &&
+                   vssbo_can_defer_off_reg(instr, d0.index, d1.index, dst_pair.index) &&
+                   vssbo_can_defer_off_reg(instr, d0.index, d1.index,
+                                           (uint16_t)(dst_pair.index + 1U))) {
+                  vssbo_invalidate_instr_dests(vc, instr);
+                  vc->ssbo_addr[d0.index] = (struct vssbo_addr){
+                     .valid = true,
+                     .raw_pair = true,
+                     .sh_base = dst_pair.index,
+                     .off_reg = dst_pair.index,
+                     .hi_reg = (uint16_t)(dst_pair.index + 1U),
+                  };
+                  return true;
+               }
                struct pco_volcanic_reg dst_hi =
                   pco_vreg(PCO_VOLCANIC_BANK_TEMP, (uint16_t)(dst_pair.index + 1U));
                if (!vemit_reg_copy(vc, cc, d0, dst_pair, false, false, false) ||
@@ -17120,8 +17238,14 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
                           vcond_absorbs_wait(pco_first_instr(following))) {
                   /* CNDEF/CNDEND wait the incoming fence, including a
                    * DMA.ST wait and a leftover slot/EMC fence after DMA.LD.
-                   * A combined W0+W1 wait drains W0 here and leaves W1.
+                   * When active_wf is only W0 and the leftover fence is W1,
+                   * try renaming W0->W1 so the join absorbs both without a
+                   * CTRL.NOP(W0).
                    */
+                  if (bwait == 3U && vc.active_wf == 1U &&
+                      vemit_slot_ctrl_fence_mask(&vc) == 2U &&
+                      vemit_try_rename_w0_to_w1(&vc))
+                     bwait = vc.active_wf | vemit_slot_ctrl_fence_mask(&vc);
                   if (bwait == 3U && !vemit_wf_nop(&vc, 1U)) {
                      ok = false;
                      break;

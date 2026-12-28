@@ -21485,6 +21485,7 @@ static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
 static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
 static void test_volcanic_ld_block_guarded_span(pco_ctx *ctx);
+static void test_volcanic_cndend_w0_rename_and_add64_raw_pair(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -21693,6 +21694,7 @@ int main(void)
    test_volcanic_ld_block_slot_const(volcanic_ctx);
    test_volcanic_ld_block_dyn_burst(volcanic_ctx);
    test_volcanic_ld_block_guarded_span(volcanic_ctx);
+   test_volcanic_cndend_w0_rename_and_add64_raw_pair(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -35284,4 +35286,154 @@ test_volcanic_remat_cs_alu_gaps(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_remat_cs_alu_gaps (gap_hit, short_skip, loop_skip)\n");
+}
+
+static void
+test_volcanic_cndend_w0_rename_and_add64_raw_pair(pco_ctx *ctx)
+{
+   /* 1. CNDEF/CNDEND join with active_wf==W0 and leftover slot/EMC fence==W1
+    *    must rename the W0 chain to W1 instead of emitting CTRL.NOP(fw=1).
+    */
+   {
+      pco_builder b0 = volcanic_schedule_test_builder(ctx, "volcanic_cndend_w0_rename");
+      pco_shader *sh = b0.func->parent_shader;
+      sh->data.common.temps = 16U;
+      sh->data.cs.global_shmem = false;
+      pco_func *func = b0.func;
+
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+      pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+      pco_ref r6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+      pco_ref emc = pco_ref_hwreg(14, PCO_REG_CLASS_TEMP);
+      pco_ref one = pco_ref_imm8(1U);
+
+      pco_block *pro = pco_block_create(func);
+      pro->cf_node.parent = &func->cf_node;
+      list_addtail(&pro->cf_node.link, &func->body);
+
+      pco_block *then_b = pco_block_create(func);
+      then_b->cf_node.parent = &func->cf_node;
+      list_addtail(&then_b->cf_node.link, &func->body);
+
+      pco_block *epi = pco_block_create(func);
+      epi->cf_node.parent = &func->cf_node;
+      list_addtail(&epi->cf_node.link, &func->body);
+
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(pro));
+      pco_bcmp(&b, pco_p0, r0, r1, .tst_type_main = PCO_TST_TYPE_MAIN_U32,
+               .tst_op_main = PCO_TST_OP_MAIN_LESS);
+      pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), emc, emc, one,
+                .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_TRUE);
+      pco_br(&b, &epi->cf_node, .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+      b = pco_builder_create(func, pco_cursor_after_block(then_b));
+      pco_frcp(&b, r1, r2);
+      pco_fadd(&b, r4, r1, r5);
+      pco_fadd(&b, r2, r4, r5);
+      pco_fadd(&b, r4, r2, r6);
+
+      b = pco_builder_create(func, pco_cursor_after_block(epi));
+      pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), emc, emc, one,
+                 .exec_cnd = PCO_EXEC_CND_EX_ZX);
+      pco_nop(&b, .end = true);
+      pco_end(sh);
+
+      test_check(pco_encode_volcanic_shader(ctx, sh),
+                 "cndend_w0_rename encode OK");
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned ndw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(words, ndw, NULL, NULL, NULL, NULL, NULL);
+      for (unsigned off = 0U, len; off < ndw; off += len) {
+         len = pco_volcanic_packet_len(words + off, ndw - off);
+         assert(len >= 1U);
+         if (pco_volcanic_classify_w0(words[off]) == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl c = { 0 };
+            assert(pco_volcanic_decode_ctrl(words + off, len, &c, NULL));
+            test_check(!(c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait == 1U),
+                       "cndend_w0_rename avoids CTRL.NOP(fw=1) before CNDEND");
+         }
+      }
+      ralloc_free(sh);
+   }
+
+   /* 2. Global shmem odd-aligned ADD64_32 consumed exclusively by DMA.ATOM32
+    *    must forward the quad-aligned scratch pair directly with zero
+    *    round-trip INT copy pairs.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "volcanic_add64_raw_pair");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_COMPUTE;
+      sh->data.common.temps = 16U;
+      sh->data.cs.global_shmem = true;
+      sh->data.cs.shmem.start = 8U;
+
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+      pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+      pco_ref r234 = pco_ref_hwreg_vec(2, PCO_REG_CLASS_TEMP, 3);
+      pco_ref sh8 = pco_ref_hwreg(8, PCO_REG_CLASS_SHARED);
+      pco_ref sh9 = pco_ref_hwreg(9, PCO_REG_CLASS_SHARED);
+      pco_ref sc33 = pco_ref_hwreg(33, PCO_REG_CLASS_VOLCANIC_CONST);
+
+      pco_instr *mb1 = pco_mbyp(&b, r2, sh9);
+      pco_instr *add = pco_add64_32(&b, r2, r3, sh8, r2, r1, pco_ref_null());
+      pco_instr *mb2 = pco_mbyp(&b, r4, sc33);
+      pco_instr *at = pco_atomic(&b, r1, pco_ref_drc(PCO_DRC_0), r234,
+                                 .atom_op = PCO_ATOM_OP_ADD);
+      pco_instr *end = pco_nop(&b, .end = true);
+      pco_instr *ins[] = { mb1, add, mb2, at, end };
+      for (unsigned i = 0; i < ARRAY_SIZE(ins); ++i) {
+         ins[i]->index = i;
+         ins[i]->live_temps = 16U;
+         ins[i]->live_temps_mask[0] = (1ULL << 1) | (1ULL << 4) | (1ULL << 5);
+      }
+      /* Mark r2, r3 dead right after atomic.add (only r1 live). */
+      at->live_temps_mask[0] |= (1ULL << 2) | (1ULL << 3);
+      end->live_temps_mask[0] = (1ULL << 1);
+      pco_end(sh);
+
+      test_check(pco_encode_volcanic_shader(ctx, sh),
+                 "add64_raw_pair encode OK");
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned ndw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(words, ndw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned int_copies = 0U, dma_atoms = 0U;
+      for (unsigned off = 0U, len; off < ndw; off += len) {
+         len = pco_volcanic_packet_len(words + off, ndw - off);
+         assert(len >= 1U);
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+         if (fam == PCO_VOLCANIC_FAM_INT) {
+            struct pco_volcanic_int iv = { 0 };
+            assert(pco_volcanic_decode_int(words + off, len, &iv, NULL));
+            if (iv.alu_mode == PCO_VOLCANIC_INT_MODE_ALU &&
+                iv.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+                iv.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                iv.src1.bank == PCO_VOLCANIC_BANK_SC && iv.src1.index == 0U &&
+                iv.src2.bank == PCO_VOLCANIC_BANK_SC && iv.src2.index == 0U &&
+                iv.dst0.bank == PCO_VOLCANIC_BANK_TEMP)
+               int_copies++;
+         } else if (fam == PCO_VOLCANIC_FAM_DMA) {
+            struct pco_volcanic_dma dv = { 0 };
+            assert(pco_volcanic_decode_dma(words + off, len, &dv, NULL));
+            if (dv.op == PCO_VOLCANIC_DMA_ATOM32) {
+               dma_atoms++;
+               test_check(dv.addr_base.bank == PCO_VOLCANIC_BANK_TEMP &&
+                             (dv.addr_base.index & 3U) == 0U,
+                          "add64_raw_pair DMA.ATOM32 uses quad-aligned TEMP pair");
+            }
+         }
+      }
+      test_check(dma_atoms == 1U, "add64_raw_pair emits 1 DMA.ATOM32");
+      test_check(int_copies == 0U,
+                 "add64_raw_pair emits zero round-trip INT copies");
+      ralloc_free(sh);
+   }
+
+   printf("PASS: volcanic_cndend_w0_rename_and_add64_raw_pair\n");
 }
