@@ -21488,6 +21488,7 @@ static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
 static void test_volcanic_ld_block_guarded_span(pco_ctx *ctx);
 static void test_volcanic_cndend_w0_rename_and_add64_raw_pair(pco_ctx *ctx);
 static void test_volcanic_wgid_spill_cache_and_coalesce(pco_ctx *ctx);
+static void test_volcanic_vec_no_extend_long_lived_src(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -21699,6 +21700,7 @@ int main(void)
    test_volcanic_ld_block_guarded_span(volcanic_ctx);
    test_volcanic_cndend_w0_rename_and_add64_raw_pair(volcanic_ctx);
    test_volcanic_wgid_spill_cache_and_coalesce(volcanic_ctx);
+   test_volcanic_vec_no_extend_long_lived_src(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -35711,4 +35713,82 @@ test_volcanic_wgid_spill_cache_and_coalesce(pco_ctx *ctx)
       unsetenv("PVR_VOLCANIC_WGID_BANK");
    }
    printf("PASS: volcanic_wgid_spill_cache_and_coalesce\n");
+}
+
+static void
+test_volcanic_vec_no_extend_long_lived_src(pco_ctx *ctx)
+{
+   /* Wide vec4 in B1 consumes %long defined in B0 and also used in B2 more
+    * than 16 instructions past B1's vec last use. Skipping coalescing keeps
+    * the 3 dead vector channels from inflating peak register usage across B2.
+    */
+   pco_builder b0 = volcanic_schedule_test_builder(ctx, "vec_no_extend_long_src");
+   pco_func *func = b0.func;
+   pco_shader *sh = func->parent_shader;
+   sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+   pco_block *blk0 = pco_cf_node_as_block(pco_cf_node_head(&func->body));
+   pco_block *blk1 = pco_block_create(func);
+   blk1->cf_node.parent = &func->cf_node;
+   list_addtail(&blk1->cf_node.link, &func->body);
+   pco_block *blk2 = pco_block_create(func);
+   blk2->cf_node.parent = &func->cf_node;
+   list_addtail(&blk2->cf_node.link, &func->body);
+
+   pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+   pco_ref long_s = pco_ref_new_ssa32(func);
+   pco_mbyp(&b0, long_s, sh0);
+   pco_br(&b0, &blk1->cf_node);
+
+   pco_builder b1 = pco_builder_create(func, pco_cursor_after_block(blk1));
+   pco_ref a = pco_ref_new_ssa32(func);
+   pco_ref c = pco_ref_new_ssa32(func);
+   pco_ref d = pco_ref_new_ssa32(func);
+   pco_mbyp(&b1, a, pco_ref_hwreg(1, PCO_REG_CLASS_SHARED));
+   pco_mbyp(&b1, c, pco_ref_hwreg(2, PCO_REG_CLASS_SHARED));
+   pco_mbyp(&b1, d, pco_ref_hwreg(3, PCO_REG_CLASS_SHARED));
+   pco_ref vec = pco_ref_new_ssa(func, 32, 4);
+   pco_ref vsrcs[4] = { long_s, a, c, d };
+   pco_vec(&b1, vec, 4, vsrcs);
+   pco_ref smp_dst = pco_ref_new_ssa(func, 32, 4);
+   pco_smp(&b1, smp_dst, pco_ref_drc(0),
+           pco_ref_hwreg_vec(4, PCO_REG_CLASS_SHARED, 4),
+           vec,
+           pco_ref_hwreg_vec(8, PCO_REG_CLASS_SHARED, 4),
+           pco_ref_imm32(0),
+           pco_ref_val16(4),
+           .dim = PCO_DIM_2D,
+           .fcnorm = true);
+   pco_wdf(&b1, pco_ref_drc(0));
+   pco_ref out0 = pco_ref_new_ssa32(func);
+   pco_comp(&b1, out0, smp_dst, pco_ref_val16(0));
+   pco_mbyp(&b1, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), out0);
+   pco_br(&b1, &blk2->cf_node);
+
+   /* B2: 20 independent live values spanning past >16 instrs before reading %long.
+    * Without the fix, vec's 3 dead channels overlap all 20 (24 regs); with the
+    * fix, only %long stays live across B2 (21 regs).
+    */
+   pco_builder b2 = pco_builder_create(func, pco_cursor_after_block(blk2));
+   pco_ref live[20];
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i) {
+      live[i] = pco_ref_new_ssa32(func);
+      pco_mbyp(&b2, live[i], pco_ref_hwreg(16 + i, PCO_REG_CLASS_SHARED));
+   }
+   pco_ref acc = long_s;
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i) {
+      pco_ref nxt = pco_ref_new_ssa32(func);
+      pco_fadd(&b2, nxt, acc, live[i]);
+      acc = nxt;
+   }
+   pco_mbyp(&b2, pco_ref_hwreg(1, PCO_REG_CLASS_PIXOUT), acc, .end = true);
+
+   pco_index(sh, false);
+   pco_ra(sh);
+
+   test_check(sh->data.common.spilled_temps == 0U &&
+                 sh->data.common.temps <= 22U,
+              "volcanic_vec_no_extend_long_lived_src avoids extending dead vec channels");
+   ralloc_free(sh);
+   printf("PASS: volcanic_vec_no_extend_long_lived_src\n");
 }
