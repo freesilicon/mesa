@@ -1,0 +1,70 @@
+{
+  "schema": "freesilicon.freepvr.release-manifest.v1",
+  "release_tag": "freepvr-v0.3.0",
+  "release_date": "2026-12-28",
+  "repository": "freesilicon/mesa",
+  "upstream_mesa_base": {
+    "tag": "upstream-base",
+    "commit": "cff2896e3297f2d21d4d846d5c42a59e7d46506b"
+  },
+  "branches": {
+    "verified_release": "main",
+    "active_development": "feat/pvr-volcanic-dxt-48-1536"
+  },
+  "provenance": {
+    "firewall_script": "bin/freepvr-provenance-firewall.py",
+    "allowlist": "bin/freepvr-provenance-allowlist.json",
+    "v_bin_count": 0,
+    "v_roundtrip_count": 0,
+    "firewall_findings": 0,
+    "license": "MIT"
+  },
+  "targets": {
+    "android_arm64_pvrsrvkm": {
+      "status": "verified",
+      "gpus": [
+        {
+          "bvnc": "DXT-48-1536",
+          "soc": "Google Tensor G5 (Pixel 10)",
+          "vulkan_api": "1.4.368",
+          "verified_features": [
+            "textureCompressionBC",
+            "geometryShader",
+            "shaderInt16",
+            "shaderFloat16",
+            "bufferDeviceAddress"
+          ],
+          "live_smoke": "compute_fma_1024 1024/1024 exact (0 mismatches, 0 GPU faults)"
+        },
+        {
+          "bvnc": "CXTP-48-1536",
+          "soc": "Google Tensor G6 (Pixel 11)",
+          "vulkan_api": "1.4.368",
+          "live_smoke": "verified in active CI/hardware suite"
+        }
+      ],
+      "winsys": "pvrsrvkm (Android API 35 LL-NDK ICD)"
+    },
+    "linux_arm64_drm_imagination": {
+      "status": "ci_and_unit_verified",
+      "platforms": [
+        "x11",
+        "wayland"
+      ],
+      "winsys": "drm/imagination (-D imagination-srv=false)",
+      "meson_imagination_tests": "45/45 pass (--buildtype=release -Db_ndebug=true)",
+      "staged_artifacts": [
+        "libvulkan_powervr_mesa.so",
+        "powervr_mesa_icd.json"
+      ],
+      "kernel_tracking": "omamobile/linux-omamobile#487 (DDK 25.3 / FW ABI 0x21 guard; external Pixel 10 Linux Fold/XL verification tracked on #487 and omamobile/omamobile#1455)"
+    }
+  },
+  "weekly_promotion_gates": [
+    "provenance_firewall_zero_findings",
+    "linux_x11_wayland_icd_build_and_45_imagination_tests",
+    "android_arm64_llndk_icd_build_and_packaging",
+    "live_hardware_vulkan_smoke",
+    "llama_cpp_vulkan_compute_regression_check"
+  ]
+}
