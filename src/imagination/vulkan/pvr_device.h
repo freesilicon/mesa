@@ -339,6 +339,12 @@ struct pvr_device {
       /* Append-only until device destroy; acquire/release published count. */
       uint32_t bgnd_mrt_cache_count;
 
+      /* The kick profiler times the shaders of renders which start with this
+       * fragment shader separately, in every second one. 0 is off.
+       */
+      uint32_t prof_split_hash;
+      uint32_t prof_split_count;
+
       /* Opt-in host-side draw/dispatch/barrier attribution (NULL when off). */
       struct pvr_volcanic_draw_attr *draw_attr;
    } volcanic;
