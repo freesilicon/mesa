@@ -1672,11 +1672,11 @@ static unsigned volcanic_occ_bucket(unsigned temps)
    return 256U;
 }
 
-static bool block_has_upck_prefetch_headroom_margin(pco_func *func, pco_block *block, unsigned margin)
+static unsigned volcanic_block_headroom(pco_func *func, pco_block *block)
 {
    unsigned n = func->next_ssa;
    if (!n)
-      return true;
+      return 0U;
    bool *def_in = rzalloc_array_size(func, sizeof(bool), n);
    bool *used_in = rzalloc_array_size(func, sizeof(bool), n);
    bool *used_out = rzalloc_array_size(func, sizeof(bool), n);
@@ -1760,7 +1760,12 @@ static bool block_has_upck_prefetch_headroom_margin(pco_func *func, pco_block *b
    ralloc_free(ddelta);
 
    unsigned bucket = volcanic_occ_bucket(peak);
-   return peak + margin <= bucket;
+   return (bucket > peak) ? (bucket - peak) : 0U;
+}
+
+static bool block_has_upck_prefetch_headroom_margin(pco_func *func, pco_block *block, unsigned margin)
+{
+   return volcanic_block_headroom(func, block) >= margin;
 }
 
 static bool instr_depends_on_range(const pco_instr *cand, pco_instr *first,
@@ -2159,13 +2164,16 @@ static bool is_upck_quad(const pco_instr *in)
 
 static bool is_volcanic_fop_ilp_op(const pco_instr *in, const pco_block *block)
 {
-   return is_volcanic_compute_fop(in, block) && pco_ref_is_ssa(in->dest[0]);
+   return is_volcanic_compute_fop(in, block);
 }
 
-/* Interleave independent SSA FOP chains inside compute loops without
- * reassociating arithmetic or exceeding the run's original intra-run live
- * SSA peak, breaking distance-1 RAW stalls between consecutive dot/reduction
- * chains while preserving occupancy buckets.
+/* Interleave independent SSA and VREG-accumulator FOP chains inside compute
+ * loops without reassociating arithmetic or exceeding the run's live SSA
+ * budget (orig_peak + max_extra_live, capped strictly inside the block's
+ * occupancy bucket). Tracking VREG RAW/WAR/WAW edges keeps per-token
+ * accumulators inside the same run so serial dot chains interleave 1:1 with
+ * independent reduction trees, using critical-path height as a tie-breaker
+ * when distance is satisfied.
  */
 static bool volcanic_fop_ilp_run(pco_func *func, pco_block *block,
                                  pco_instr *first, pco_instr *last,
@@ -2197,18 +2205,24 @@ static bool volcanic_fop_ilp_run(pco_func *func, pco_block *block,
    }
 
    bool changed = false;
+   bool *is_ssa = NULL;
    bool *dep = NULL;
    unsigned *in_deg = NULL;
    bool *done = NULL;
    unsigned *order = NULL;
    unsigned *ext_use = NULL;
    unsigned *rem_uses = NULL;
+   unsigned *height = NULL;
 
-   /* Bail if any COMP/VEC pseudo reads a FOP defined inside this run. */
+   is_ssa = rzalloc_array_size(func, sizeof(bool), cap);
+   for (unsigned i = 0; i < cap; ++i)
+      is_ssa[i] = pco_ref_is_ssa(ins[i]->dest[0]);
+
+   /* Bail if any COMP/VEC pseudo reads an SSA FOP defined inside this run. */
    for (unsigned c = 0; c < n_comp; ++c) {
       pco_foreach_instr_src_ssa (sr, comps[c]) {
          for (unsigned i = 0; i < cap; ++i) {
-            if (sr->val == ins[i]->dest[0].val)
+            if (is_ssa[i] && sr->val == ins[i]->dest[0].val)
                goto out;
          }
       }
@@ -2220,29 +2234,65 @@ static bool volcanic_fop_ilp_run(pco_func *func, pco_block *block,
    order = rzalloc_array_size(func, sizeof(unsigned), cap);
    ext_use = rzalloc_array_size(func, sizeof(unsigned), cap);
    rem_uses = rzalloc_array_size(func, sizeof(unsigned), cap);
+   height = rzalloc_array_size(func, sizeof(unsigned), cap);
 
    for (unsigned j = 0; j < cap; ++j) {
       for (unsigned i = 0; i < j; ++i) {
-         unsigned dval = ins[i]->dest[0].val;
          bool has = false;
-         pco_foreach_instr_src_ssa (sr, ins[j]) {
-            if (sr->val == dval) {
+         if (is_ssa[i]) {
+            unsigned dval = ins[i]->dest[0].val;
+            pco_foreach_instr_src_ssa (sr, ins[j]) {
+               if (sr->val == dval) {
+                  has = true;
+                  break;
+               }
+            }
+            if (has)
+               rem_uses[i]++;
+         } else {
+            /* VREG dest: preserve RAW and WAW ordering. */
+            unsigned dval = ins[i]->dest[0].val;
+            if (!is_ssa[j] && ins[j]->dest[0].val == dval) {
                has = true;
-               break;
+            } else {
+               pco_foreach_instr_src (sr, ins[j]) {
+                  if (pco_ref_is_vreg(*sr) && sr->val == dval) {
+                     has = true;
+                     break;
+                  }
+               }
+            }
+         }
+         if (!has && !is_ssa[j]) {
+            /* VREG dest on j: preserve WAR ordering against reads in i. */
+            unsigned dval = ins[j]->dest[0].val;
+            pco_foreach_instr_src (sr, ins[i]) {
+               if (pco_ref_is_vreg(*sr) && sr->val == dval) {
+                  has = true;
+                  break;
+               }
             }
          }
          if (has) {
             dep[i * cap + j] = true;
             in_deg[j]++;
-            rem_uses[i]++;
          }
       }
+   }
+
+   for (int i = (int)cap - 1; i >= 0; --i) {
+      unsigned h = 1U;
+      for (unsigned j = (unsigned)i + 1U; j < cap; ++j) {
+         if (dep[(unsigned)i * cap + j] && height[j] + 1U > h)
+            h = height[j] + 1U;
+      }
+      height[i] = h;
    }
 
    for (pco_instr *sc = pco_next_instr(last); sc; sc = pco_next_instr(sc)) {
       pco_foreach_instr_src_ssa (sr, sc) {
          for (unsigned i = 0; i < cap; ++i) {
-            if (sr->val == ins[i]->dest[0].val)
+            if (is_ssa[i] && sr->val == ins[i]->dest[0].val)
                ext_use[i] = 1U;
          }
       }
@@ -2253,18 +2303,24 @@ static bool volcanic_fop_ilp_run(pco_func *func, pco_block *block,
    memcpy(orig_rem, rem_uses, cap * sizeof(unsigned));
    for (unsigned i = 0; i < cap; ++i) {
       for (unsigned k = 0; k < i; ++k) {
-         if (dep[k * cap + i]) {
+         if (is_ssa[k] && dep[k * cap + i]) {
             orig_rem[k]--;
             if (orig_rem[k] == 0U && !ext_use[k])
                orig_live--;
          }
       }
-      orig_live++;
+      if (is_ssa[i])
+         orig_live++;
       if (orig_live > orig_peak)
          orig_peak = orig_live;
    }
    ralloc_free(orig_rem);
 
+   /* For large dual-chain runs (>= 60 FOPs, e.g. 32 serial FMAs + 31 reduction
+    * FADDs), cap target distance at 2 so the pair interleaves 1:1 instead of
+    * exhausting the tree 2:1 halfway through the serial chain.
+    */
+   unsigned eff_dist = (cap >= 60U) ? MIN2(min_dist, 2U) : min_dist;
    int live_cap = orig_peak + (int)max_extra_live;
    int cur_live = 0;
    unsigned out_n = 0;
@@ -2278,14 +2334,14 @@ static bool volcanic_fop_ilp_run(pco_func *func, pco_block *block,
             continue;
          int kills = 0;
          for (unsigned k = 0; k < i; ++k) {
-            if (dep[k * cap + i] && rem_uses[k] == 1U && !ext_use[k])
+            if (is_ssa[k] && dep[k * cap + i] && rem_uses[k] == 1U && !ext_use[k])
                kills++;
          }
-         int next_live = cur_live + 1 - kills;
+         int next_live = cur_live + (is_ssa[i] ? 1 : 0) - kills;
          if (next_live > live_cap)
             continue;
 
-         unsigned dist = min_dist;
+         unsigned dist = eff_dist;
          for (unsigned d = 0; d < 4U && d < out_n; ++d) {
             int p = last_def[d];
             if (p >= 0 && dep[(unsigned)p * cap + i]) {
@@ -2293,7 +2349,8 @@ static bool volcanic_fop_ilp_run(pco_func *func, pco_block *block,
                break;
             }
          }
-         int score = (int)(MIN2(dist, min_dist) * 100U) + kills * 50 - (int)i;
+         int score = (int)(MIN2(dist, eff_dist) * 1000U) + kills * 50 +
+                     (int)height[i] * 10 - (int)i;
          if (best < 0 || score > best_score) {
             best = (int)i;
             best_score = score;
@@ -2306,13 +2363,14 @@ static bool volcanic_fop_ilp_run(pco_func *func, pco_block *block,
       done[u] = true;
       order[out_n++] = u;
       for (unsigned k = 0; k < u; ++k) {
-         if (dep[k * cap + u]) {
+         if (is_ssa[k] && dep[k * cap + u]) {
             rem_uses[k]--;
             if (rem_uses[k] == 0U && !ext_use[k])
                cur_live--;
          }
       }
-      cur_live++;
+      if (is_ssa[u])
+         cur_live++;
       for (unsigned j = 0; j < cap; ++j) {
          if (dep[u * cap + j])
             in_deg[j]--;
@@ -2346,6 +2404,8 @@ static bool volcanic_fop_ilp_run(pco_func *func, pco_block *block,
 
 out:
    ralloc_free(ins);
+   ralloc_free(is_ssa);
+   ralloc_free(height);
    ralloc_free(comps);
    ralloc_free(dep);
    ralloc_free(in_deg);
@@ -2543,6 +2603,8 @@ static bool schedule_volcanic_fop_ilp(pco_shader *shader, unsigned min_dist,
       pco_foreach_block_in_func (block, func) {
          if (!block_in_loop(block))
             continue;
+         unsigned hr = volcanic_block_headroom(func, block);
+         unsigned blk_extra = MAX2(max_extra, MIN2(4U, hr));
          pco_instr *it = pco_first_instr(block);
          while (it && it->parent_block == block) {
             if (!is_volcanic_fop_ilp_op(it, block)) {
@@ -2561,10 +2623,9 @@ static bool schedule_volcanic_fop_ilp(pco_shader *shader, unsigned min_dist,
             }
             unsigned blk_dist = (n_unpck >= 32U)
                                    ? func_dist
-                                   : (block_has_upck_prefetch_headroom_margin(func, block, 4U)
-                                         ? min_dist : MIN2(min_dist, 2U));
+                                   : ((hr >= 4U) ? min_dist : MIN2(min_dist, 2U));
             progress |= volcanic_fop_ilp_run(func, block, first, last,
-                                             blk_dist, max_extra);
+                                             blk_dist, blk_extra);
             it = pco_next_instr(last);
          }
       }

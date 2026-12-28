@@ -8754,6 +8754,130 @@ static void test_volcanic_upck_dma_cover_defers_fs1(pco_ctx *ctx)
    printf("PASS: volcanic_upck_dma_cover_defers_fs1\n");
 }
 
+static void test_volcanic_fop_ilp_vreg_accumulator(pco_ctx *ctx)
+{
+   const char *mode = getenv("PVR_VOLCANIC_WF_MODE");
+   char *saved = mode ? strdup(mode) : NULL;
+   assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
+
+   nir_builder nir = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                    pco_ctx_nir_options(ctx),
+                                                    "volcanic_fop_ilp_vreg_acc");
+   pco_shader *shader = pco_shader_create(ctx, nir.shader, nir.shader);
+   util_dynarray_init(&shader->binary, shader);
+   shader->data.common.temps = 112;
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+
+   pco_block *pre = pco_block_create(func);
+   pre->cf_node.parent = &func->cf_node;
+   list_addtail(&pre->cf_node.link, &func->body);
+   pco_builder bpre = pco_builder_create(func, pco_cursor_after_block(pre));
+   pco_ref w[32], x[32];
+   for (unsigned i = 0; i < 32U; ++i) {
+      w[i] = pco_ref_new_ssa32(func);
+      x[i] = pco_ref_new_ssa32(func);
+      pco_mbyp(&bpre, w[i], pco_ref_hwreg(i, PCO_REG_CLASS_SHARED));
+      pco_mbyp(&bpre, x[i], pco_ref_hwreg(32U + i, PCO_REG_CLASS_SHARED));
+   }
+   pco_ref scale_d = pco_ref_new_ssa32(func);
+   pco_ref scale_dm = pco_ref_new_ssa32(func);
+   pco_mbyp(&bpre, scale_d, pco_ref_hwreg(64U, PCO_REG_CLASS_SHARED));
+   pco_mbyp(&bpre, scale_dm, pco_ref_hwreg(65U, PCO_REG_CLASS_SHARED));
+   pco_ref acc_s = pco_ref_new_vreg(func);
+   pco_ref acc_m = pco_ref_new_vreg(func);
+   pco_mbyp(&bpre, acc_s, pco_ref_imm32(0));
+   pco_mbyp(&bpre, acc_m, pco_ref_imm32(0));
+
+   pco_loop *loop = pco_loop_create(func);
+   loop->cf_node.parent = &func->cf_node;
+   list_addtail(&loop->cf_node.link, &func->body);
+   pco_block *lp = pco_block_create(func);
+   lp->cf_node.parent = &loop->cf_node;
+   lp->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+   list_addtail(&lp->cf_node.link, &loop->prologue);
+   pco_builder blp = pco_builder_create(func, pco_cursor_after_block(lp));
+   pco_nop(&blp);
+   pco_block *block = pco_block_create(func);
+   block->cf_node.parent = &loop->cf_node;
+   block->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+   list_addtail(&block->cf_node.link, &loop->body);
+   pco_block *le = pco_block_create(func);
+   le->cf_node.parent = &loop->cf_node;
+   le->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+   list_addtail(&le->cf_node.link, &loop->epilogue);
+   pco_builder ble = pco_builder_create(func, pco_cursor_after_block(le));
+   pco_nop(&ble, .end = true);
+
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(block));
+   pco_ref sl = pco_ref_new_ssa32(func);
+   pco_fmul(&b, sl, w[0], x[0]);
+   for (unsigned i = 1; i < 32U; ++i) {
+      pco_ref next = pco_ref_new_ssa32(func);
+      pco_fmad(&b, next, w[i], x[i], sl);
+      sl = next;
+   }
+   pco_fmad(&b, acc_s, scale_d, sl, acc_s);
+
+   pco_ref lvl[32];
+   for (unsigned i = 0; i < 32U; ++i)
+      lvl[i] = x[i];
+   for (unsigned width = 32U; width > 1U; width /= 2U) {
+      for (unsigned i = 0; i < width / 2U; ++i) {
+         pco_ref s = pco_ref_new_ssa32(func);
+         pco_fadd(&b, s, lvl[2U * i], lvl[2U * i + 1U]);
+         lvl[i] = s;
+      }
+   }
+   pco_ref ml = lvl[0];
+   pco_fmad(&b, acc_m, scale_dm, ml, acc_m);
+   pco_nop(&b);
+
+   pco_block *exit = pco_block_create(func);
+   exit->cf_node.parent = &func->cf_node;
+   list_addtail(&exit->cf_node.link, &func->body);
+   pco_builder bexit = pco_builder_create(func, pco_cursor_after_block(exit));
+   pco_nop(&bexit, .end = true);
+
+   pco_schedule(shader);
+
+   unsigned raw1 = 0, pos = 0, pos_sl = 0, pos_acc_s = 0, pos_ml = 0, pos_acc_m = 0;
+   pco_ref prev_dest = pco_ref_null();
+   pco_foreach_instr_in_block (it, block) {
+      if (it->op == PCO_OP_FADD || it->op == PCO_OP_FMUL || it->op == PCO_OP_FMAD) {
+         if (!pco_ref_is_null(prev_dest)) {
+            pco_foreach_instr_src (sr, it) {
+               if (pco_ref_is_ssa(prev_dest) && pco_ref_is_ssa(*sr) &&
+                   sr->val == prev_dest.val) {
+                  raw1++;
+                  break;
+               }
+            }
+         }
+         if (pco_ref_is_ssa(it->dest[0]) && it->dest[0].val == sl.val)
+            pos_sl = pos;
+         if (pco_ref_is_vreg(it->dest[0]) && it->dest[0].val == acc_s.val)
+            pos_acc_s = pos;
+         if (pco_ref_is_ssa(it->dest[0]) && it->dest[0].val == ml.val)
+            pos_ml = pos;
+         if (pco_ref_is_vreg(it->dest[0]) && it->dest[0].val == acc_m.val)
+            pos_acc_m = pos;
+         prev_dest = it->dest[0];
+      }
+      pos++;
+   }
+   test_check(pos_acc_s > pos_sl && pos_acc_m > pos_ml,
+              "vreg accumulators stay ordered after their chain roots");
+   test_check(raw1 == 0U,
+              "sl FMA chain and ml FADD tree interleave across vreg accumulator with 0 RAW dist=1 stalls");
+
+   ralloc_free(nir.shader);
+   if (saved) {
+      assert(setenv("PVR_VOLCANIC_WF_MODE", saved, 1) == 0);
+      free(saved);
+   }
+   printf("PASS: volcanic_fop_ilp_vreg_accumulator\n");
+}
+
 static void test_volcanic_single_fence_tail(pco_ctx *ctx)
 {
    const char *mode = getenv("PVR_VOLCANIC_WF_MODE");
@@ -21848,6 +21972,7 @@ int main(void)
    test_volcanic_dma_defer_rpt4_upck(volcanic_ctx);
    test_volcanic_upck_mov_no_tail_coalesce(volcanic_ctx);
    test_volcanic_upck_dma_cover_defers_fs1(volcanic_ctx);
+   test_volcanic_fop_ilp_vreg_accumulator(volcanic_ctx);
    test_volcanic_gfx_wait_and_f16_tail(volcanic_ctx);
    test_volcanic_unpack_access(volcanic_ctx);
    test_volcanic_wait_scoreboard(volcanic_ctx);
