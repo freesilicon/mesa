@@ -21480,6 +21480,7 @@ static void test_volcanic_fold_trivial_and_deriv_neg(pco_ctx *ctx);
 static void test_volcanic_remat_sh_const_and_fneg_csel(pco_ctx *ctx);
 static void test_volcanic_remat_fs_inputs_tight_band(pco_ctx *ctx);
 static void test_volcanic_hoist_if_else_ubo_loads(pco_ctx *ctx);
+static void test_volcanic_cse_antisym_fadd(pco_ctx *ctx);
 static void test_volcanic_remat_cs_alu_gaps(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
@@ -21687,6 +21688,7 @@ int main(void)
    test_volcanic_remat_sh_const_and_fneg_csel(volcanic_ctx);
    test_volcanic_remat_fs_inputs_tight_band(volcanic_ctx);
    test_volcanic_hoist_if_else_ubo_loads(volcanic_ctx);
+   test_volcanic_cse_antisym_fadd(volcanic_ctx);
    test_volcanic_remat_cs_alu_gaps(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_ld_block_slot_const(volcanic_ctx);
@@ -34842,4 +34844,96 @@ test_volcanic_remat_cs_alu_gaps(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_remat_cs_alu_gaps (gap_hit, short_skip, loop_skip)\n");
+}
+
+static nir_shader *
+build_antisym_fadd_shader(const char *name, uint32_t second_ctrl)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  pco_nir_options(), "%s", name);
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *a = nir_load_local_invocation_index(&b);
+   nir_def *af = nir_u2f32(&b, a);
+   nir_def *bf = nir_fadd_imm(&b, af, 3.0f);
+   nir_def *cond = nir_ugt_imm(&b, a, 0);
+
+   nir_def *d0 = nir_fadd(&b, af, nir_fneg(&b, bf));
+   nir_def *out0 = nir_imm_float(&b, 0.0f);
+   nir_def *out1 = nir_imm_float(&b, 0.0f);
+
+   nir_push_if(&b, cond);
+   {
+      uint32_t old_ctrl = b.fp_math_ctrl;
+      b.fp_math_ctrl = second_ctrl;
+      nir_def *d1 = nir_fadd(&b, bf, nir_fneg(&b, af));
+      b.fp_math_ctrl = old_ctrl;
+      out0 = nir_fmul(&b, d1, d1);
+   }
+   nir_push_else(&b, NULL);
+   {
+      out1 = nir_fmul(&b, d0, d0);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_def *res = nir_fadd(&b, out0, out1);
+   nir_store_preamble(&b, res, .base = 0);
+   return b.shader;
+}
+
+static void
+test_volcanic_cse_antisym_fadd(pco_ctx *volcanic_ctx)
+{
+   (void)volcanic_ctx;
+
+   /* 1. Dominating a - b live across sibling branch rewrites b - a -> -d0. */
+   {
+      nir_shader *s = build_antisym_fadd_shader("antisym_hit", 0U);
+      const unsigned before = count_nir_alu_op_in_shader(s, nir_op_fadd);
+      test_check(pco_nir_cse_antisym_fadd(s),
+                 "antisym_hit rewrites b - a to fneg(a - b)");
+      nir_opt_dce(s);
+      test_check(count_nir_alu_op_in_shader(s, nir_op_fadd) == before - 1U,
+                 "antisym_hit eliminates one fadd");
+      ralloc_free(s);
+   }
+
+   /* 2. Dead dominating a - b must not be reused. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_nir_options(),
+                                                     "antisym_dead");
+      nir_def *a = nir_load_local_invocation_index(&b);
+      nir_def *af = nir_u2f32(&b, a);
+      nir_def *bf = nir_fadd_imm(&b, af, 3.0f);
+      nir_def *d0 = nir_fadd(&b, af, nir_fneg(&b, bf));
+      nir_store_preamble(&b, d0, .base = 0);
+      nir_def *d1 = nir_fadd(&b, bf, nir_fneg(&b, af));
+      nir_store_preamble(&b, d1, .base = 4);
+      test_check(!pco_nir_cse_antisym_fadd(b.shader),
+                 "antisym_dead skips dead dominating fadd");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. preserve_signed_zero must skip rewrite. */
+   {
+      nir_shader *s = build_antisym_fadd_shader("antisym_sz",
+                                                nir_fp_preserve_signed_zero);
+      test_check(!pco_nir_cse_antisym_fadd(s),
+                 "antisym_sz skips preserve_signed_zero");
+      ralloc_free(s);
+   }
+
+   /* 4. preserve_nan must skip rewrite. */
+   {
+      nir_shader *s = build_antisym_fadd_shader("antisym_nan",
+                                                nir_fp_preserve_nan);
+      test_check(!pco_nir_cse_antisym_fadd(s),
+                 "antisym_nan skips preserve_nan");
+      ralloc_free(s);
+   }
+
+   printf("PASS: volcanic_cse_antisym_fadd (hit, dead_skip, sz_skip, nan_skip)\n");
 }

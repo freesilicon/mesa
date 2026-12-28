@@ -20,6 +20,7 @@
 #include "pco.h"
 #include "pco_internal.h"
 #include "pvr_limits.h"
+#include "util/hash_table.h"
 #include "util/set.h"
 #include "util/u_dynarray.h"
 
@@ -8482,6 +8483,210 @@ bool pco_nir_hoist_if_else_ubo_loads(nir_shader *nir)
    return progress;
 }
 
+struct antisym_fadd_key {
+   nir_def *pos_def;
+   nir_def *neg_def;
+   uint8_t pos_swiz;
+   uint8_t neg_swiz;
+   uint8_t bit_size;
+};
+
+struct antisym_fadd_entry {
+   struct antisym_fadd_key key;
+   nir_def *res;
+};
+
+static uint32_t
+antisym_fadd_key_hash(const void *p)
+{
+   const struct antisym_fadd_key *k = p;
+   uint32_t h = _mesa_hash_data(&k->pos_def, sizeof(k->pos_def));
+   h = _mesa_hash_data_with_seed(&k->neg_def, sizeof(k->neg_def), h);
+   uint32_t meta = ((uint32_t)k->pos_swiz) | ((uint32_t)k->neg_swiz << 8) |
+                   ((uint32_t)k->bit_size << 16);
+   return _mesa_hash_data_with_seed(&meta, sizeof(meta), h);
+}
+
+static bool
+antisym_fadd_key_eq(const void *pa, const void *pb)
+{
+   const struct antisym_fadd_key *a = pa;
+   const struct antisym_fadd_key *b = pb;
+   return a->pos_def == b->pos_def && a->neg_def == b->neg_def &&
+          a->pos_swiz == b->pos_swiz && a->neg_swiz == b->neg_swiz &&
+          a->bit_size == b->bit_size;
+}
+
+static bool
+antisym_unwrap_signed_src(const nir_alu_src *s,
+                          nir_def **out_def,
+                          uint8_t *out_swiz,
+                          bool *out_neg)
+{
+   nir_def *def = s->src.ssa;
+   uint8_t swiz = s->swizzle[0];
+   bool neg = false;
+   while (true) {
+      nir_instr *si = nir_def_instr(def);
+      if (si->type == nir_instr_type_load_const ||
+          si->type == nir_instr_type_undef)
+         return false;
+      if (si->type != nir_instr_type_alu)
+         break;
+      nir_alu_instr *sa = nir_instr_as_alu(si);
+      if (sa->op != nir_op_fneg || sa->def.num_components != 1U || swiz != 0U)
+         break;
+      neg = !neg;
+      def = sa->src[0].src.ssa;
+      swiz = sa->src[0].swizzle[0];
+   }
+   *out_def = def;
+   *out_swiz = swiz;
+   *out_neg = neg;
+   return true;
+}
+
+static bool
+antisym_def_live_past(nir_def *def, nir_block *blk, unsigned use_ip)
+{
+   nir_foreach_use_including_if (u, def) {
+      if (nir_src_is_if(u)) {
+         nir_block *ub = nir_src_get_block(u);
+         if (ub->index >= blk->index)
+            return true;
+         continue;
+      }
+      nir_instr *ui = nir_src_use_instr(u);
+      if (ui->type == nir_instr_type_phi) {
+         nir_phi_instr *phi = nir_instr_as_phi(ui);
+         nir_foreach_phi_src (ps, phi) {
+            if (ps->src.ssa == def && ps->pred->index >= blk->index)
+               return true;
+         }
+         continue;
+      }
+      if (ui->block->index > blk->index ||
+          (ui->block == blk && ui->index > use_ip))
+         return true;
+   }
+   return false;
+}
+
+static bool
+antisym_fadd_block(nir_builder *b,
+                   nir_block *blk,
+                   struct hash_table *ht,
+                   struct util_dynarray *added,
+                   void *mem_ctx)
+{
+   bool progress = false;
+   const unsigned saved_len = util_dynarray_num_elements(added, struct antisym_fadd_entry *);
+
+   nir_foreach_instr_safe (instr, blk) {
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op != nir_op_fadd || alu->def.num_components != 1U)
+         continue;
+      if (alu->def.bit_size != 16U && alu->def.bit_size != 32U)
+         continue;
+      if (alu->fp_math_ctrl & (nir_fp_preserve_signed_zero | nir_fp_preserve_nan))
+         continue;
+
+      nir_def *d0, *d1;
+      uint8_t sw0, sw1;
+      bool n0, n1;
+      if (!antisym_unwrap_signed_src(&alu->src[0], &d0, &sw0, &n0) ||
+          !antisym_unwrap_signed_src(&alu->src[1], &d1, &sw1, &n1))
+         continue;
+      if (d0 == d1 && sw0 == sw1)
+         continue;
+      if (n0 == n1)
+         continue;
+
+      /* Antisymmetric: pos - neg == -(neg - pos). */
+      nir_def *pos_d = n1 ? d0 : d1;
+      uint8_t pos_sw = n1 ? sw0 : sw1;
+      nir_def *neg_d = n1 ? d1 : d0;
+      uint8_t neg_sw = n1 ? sw1 : sw0;
+      struct antisym_fadd_key key = {
+         .pos_def = pos_d,
+         .neg_def = neg_d,
+         .pos_swiz = pos_sw,
+         .neg_swiz = neg_sw,
+         .bit_size = (uint8_t)alu->def.bit_size,
+      };
+      struct antisym_fadd_key lookup = {
+         .pos_def = neg_d,
+         .neg_def = pos_d,
+         .pos_swiz = neg_sw,
+         .neg_swiz = pos_sw,
+         .bit_size = (uint8_t)alu->def.bit_size,
+      };
+
+      struct hash_entry *he = _mesa_hash_table_search(ht, &lookup);
+      if (he) {
+         struct antisym_fadd_entry *e = he->data;
+         if (!antisym_def_live_past(e->res, blk, instr->index))
+            continue;
+         b->cursor = nir_before_instr(instr);
+         b->fp_math_ctrl = alu->fp_math_ctrl;
+         nir_def *repl = nir_fneg(b, e->res);
+         nir_def_replace(&alu->def, repl);
+         progress = true;
+         continue;
+      }
+
+      if (_mesa_hash_table_search(ht, &key))
+         continue;
+
+      struct antisym_fadd_entry *e = rzalloc(mem_ctx, struct antisym_fadd_entry);
+      e->key = key;
+      e->res = &alu->def;
+      _mesa_hash_table_insert(ht, &e->key, e);
+      util_dynarray_append_typed(added, struct antisym_fadd_entry *, e);
+   }
+
+   for (unsigned i = 0; i < blk->num_dom_children; i++)
+      progress |= antisym_fadd_block(b, blk->dom_children[i], ht, added, mem_ctx);
+
+   while (util_dynarray_num_elements(added, struct antisym_fadd_entry *) > saved_len) {
+      struct antisym_fadd_entry *e = util_dynarray_pop(added, struct antisym_fadd_entry *);
+      _mesa_hash_table_remove_key(ht, &e->key);
+   }
+   return progress;
+}
+
+/* Reuse dominating scalar fadd(a, -b) as fneg(dom) for fadd(b, -a) when
+ * signed-zero/NaN preservation is not requested and dom is already live past
+ * the rewritten instruction in linear block order (so the reuse cannot extend
+ * dom's live range). On Volcanic PCO, fneg folds into ALU source modifiers.
+ */
+bool pco_nir_cse_antisym_fadd(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      nir_metadata_require(impl, nir_metadata_dominance |
+                                 nir_metadata_block_index |
+                                 nir_metadata_instr_index);
+      void *mem_ctx = ralloc_context(NULL);
+      struct hash_table *ht =
+         _mesa_hash_table_create(mem_ctx, antisym_fadd_key_hash,
+                                 antisym_fadd_key_eq);
+      struct util_dynarray added = UTIL_DYNARRAY_INIT;
+      nir_builder b = nir_builder_create(impl);
+      bool impl_prog =
+         antisym_fadd_block(&b, nir_start_block(impl), ht, &added, mem_ctx);
+      util_dynarray_fini(&added);
+      ralloc_free(mem_ctx);
+      if (impl_prog) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      }
+   }
+   return progress;
+}
+
 static bool
 cs_is_gap_remat_alu(nir_op op)
 {
@@ -9057,6 +9262,10 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       bool hoisted_if_loads = false;
       NIR_PASS(hoisted_if_loads, nir, pco_nir_hoist_if_else_ubo_loads);
       if (hoisted_if_loads)
+         NIR_PASS(_, nir, nir_opt_dce);
+      bool cse_antisym = false;
+      NIR_PASS(cse_antisym, nir, pco_nir_cse_antisym_fadd);
+      if (cse_antisym)
          NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, pco_nir_hoist_narrow_extracts);
       if (nir->info.stage != MESA_SHADER_COMPUTE) {
