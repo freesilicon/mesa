@@ -138,6 +138,52 @@ test_kick_prof_disabled(void)
 }
 
 static void
+test_kick_prof_split(void)
+{
+   static const char *const no_hash[] = { "1", "0", "00000000", "36fb854", "36fb854dd", "0x36fb85" };
+   for (uint32_t i = 0U; i < ARRAY_SIZE(no_hash); i++) {
+      setenv("FREEPVR_KICK_PROFILE", no_hash[i], 1);
+      CHECK(pvr_kick_prof_split_hash() == 0U);
+   }
+   setenv("FREEPVR_KICK_PROFILE", "36Fb854d", 1);
+   CHECK(pvr_kick_prof_split_hash() == 0x36fb854dU);
+
+   struct pvr_kick_prof *prof = pvr_kick_prof_create();
+   CHECK(prof != NULL);
+   pvr_kick_prof_begin_submit(prof);
+   struct pvr_kick_info info = {
+      .submit_ns = 100U * MS, .draws = 5U, .width = 1280U, .height = 720U,
+      .samples = 1U, .geom_hash = { 1U, 1U }, .frag_hash = { 0xaU, 0xcU },
+   };
+   uint64_t end_ns = 100U * MS;
+   /* The whole render, then two parts with the same shader. */
+   for (uint32_t part = 0U; part < 3U; part++) {
+      info.part = part;
+      if (part != 0U)
+         info.frag_hash[1] = 0xaU;
+      info.kind = PVR_KICK_GEOM;
+      info.deps = PVR_KICK_DEP_ALL;
+      pvr_kick_prof_track(prof, &info, fake_fence_fd(1, end_ns += 2U * MS));
+      info.kind = PVR_KICK_FRAG_DRAW;
+      pvr_kick_prof_track(prof, &info, fake_fence_fd(1, end_ns += (3U + part) * MS));
+   }
+   static char text[16384];
+   read_log(prof, text, sizeof(text));
+   CHECK(strstr(text, " fls frag.draw ld=- st=- ms=12.000 n=3 "));
+   CHECK(strstr(text, " fs frag.draw ms=3.000 n=1 first=00000001/0000000a"
+                      " last=00000001/0000000c rt=1280x720x1 draws=5 ld=- st=-"
+                      " tb=0 ld_mb=0.000 st_mb=0.000\n"));
+   CHECK(strstr(text, " fs frag.draw ms=4.000 n=1 ") && strstr(text, " part=1\n"));
+   CHECK(strstr(text, " fs frag.draw ms=5.000 n=1 ") && strstr(text, " part=2\n"));
+   uint32_t geom_lines = 0U;
+   for (const char *at = text; (at = strstr(at, " fs geom ms=2.000 n=1 ")); at++)
+      geom_lines++;
+   CHECK(geom_lines == 2U);
+   pvr_kick_prof_destroy(prof);
+   unsetenv("FREEPVR_KICK_PROFILE");
+}
+
+static void
 test_kick_prof_deps(void)
 {
    /* Explicit wait_all or firmware prevent_all_overlap waits on all engines. */
@@ -1416,6 +1462,7 @@ main(void)
    g_null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
    CHECK(g_null_fd >= 0);
    test_kick_prof_disabled();
+   test_kick_prof_split();
    test_kick_prof_deps();
    test_kick_prof_geom_deps();
    test_kick_prof_histogram();
