@@ -16535,6 +16535,149 @@ static void test_volcanic_ra_read_bank(pco_ctx *ctx)
                  "ra_read_bank_4 eliminates simultaneous FOP TEMP read-bank conflicts");
       ralloc_free(shader->nir);
    }
+
+   /* Fragment shader combining an active SMP WAR-avoidance batch with
+    * simultaneous FOP TEMP source reads: verify war_attempts preserves a single
+    * D0 batch while eliminating simultaneous read-bank conflicts.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "ra_frag_read_bank_war");
+      pco_shader *shader = b.func->parent_shader;
+      shader->stage = MESA_SHADER_FRAGMENT;
+      const pco_ref drc = pco_ref_drc(PCO_DRC_0);
+      const pco_ref sh_img = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4U);
+      const pco_ref sh_smp = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_SHARED, 4U);
+
+      pco_ref c0 = pco_ref_new_ssa(b.func, 32U, 2U);
+      pco_ref u0 = pco_ref_new_ssa32(b.func);
+      pco_ref v0 = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, u0, pco_ref_hwreg(8U, PCO_REG_CLASS_SHARED),
+               pco_ref_hwreg(9U, PCO_REG_CLASS_SHARED));
+      pco_fadd(&b, v0, pco_ref_hwreg(10U, PCO_REG_CLASS_SHARED),
+               pco_ref_hwreg(11U, PCO_REG_CLASS_SHARED));
+      pco_ref c0_srcs[2] = { u0, v0 };
+      pco_vec(&b, c0, 2U, c0_srcs);
+
+      pco_ref c1 = pco_ref_new_ssa(b.func, 32U, 2U);
+      pco_ref u1 = pco_ref_new_ssa32(b.func);
+      pco_ref v1 = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, u1, pco_ref_hwreg(12U, PCO_REG_CLASS_SHARED),
+               pco_ref_hwreg(13U, PCO_REG_CLASS_SHARED));
+      pco_fadd(&b, v1, pco_ref_hwreg(14U, PCO_REG_CLASS_SHARED),
+               pco_ref_hwreg(15U, PCO_REG_CLASS_SHARED));
+      pco_ref c1_srcs[2] = { u1, v1 };
+      pco_vec(&b, c1, 2U, c1_srcs);
+
+      pco_ref s0 = pco_ref_new_ssa(b.func, 32U, 4U);
+      pco_ref s1 = pco_ref_new_ssa(b.func, 32U, 4U);
+      pco_smp(&b, s0, drc, sh_img, c0, sh_smp, pco_ref_null(), pco_ref_imm8(4U),
+              .dim = PCO_DIM_2D, .fcnorm = true,
+              .lod_mode = PCO_LOD_MODE_NORMAL);
+      pco_ref a[4];
+      for (unsigned i = 0U; i < ARRAY_SIZE(a); ++i) {
+         a[i] = pco_ref_new_ssa32(b.func);
+         pco_fadd(&b, a[i], pco_ref_hwreg(16U + i, PCO_REG_CLASS_SHARED),
+                  pco_ref_hwreg(20U + i, PCO_REG_CLASS_SHARED));
+      }
+      pco_smp(&b, s1, drc, sh_img, c1, sh_smp, pco_ref_null(), pco_ref_imm8(4U),
+              .dim = PCO_DIM_2D, .fcnorm = true,
+              .lod_mode = PCO_LOD_MODE_NORMAL);
+      pco_wdf(&b, drc);
+
+      for (unsigned step = 0U; step < 3U; ++step) {
+         pco_ref m0 = pco_ref_hwreg(24U + step * 2U, PCO_REG_CLASS_SHARED);
+         pco_ref m1 = pco_ref_hwreg(25U + step * 2U, PCO_REG_CLASS_SHARED);
+         pco_ref n0 = pco_ref_new_ssa32(b.func);
+         pco_ref n1 = pco_ref_new_ssa32(b.func);
+         pco_ref n2 = pco_ref_new_ssa32(b.func);
+         pco_ref n3 = pco_ref_new_ssa32(b.func);
+         pco_fmad(&b, n0, a[0], m0, a[2]);
+         pco_fmad(&b, n1, a[1], m1, a[3]);
+         pco_fmad(&b, n2, a[2], m1, a[0]);
+         pco_fmad(&b, n3, a[3], m0, a[1]);
+         a[0] = n0;
+         a[1] = n1;
+         a[2] = n2;
+         a[3] = n3;
+      }
+
+      pco_ref s0x = pco_ref_new_ssa32(b.func);
+      pco_ref s1x = pco_ref_new_ssa32(b.func);
+      pco_comp(&b, s0x, s0, pco_ref_imm8(0U));
+      pco_comp(&b, s1x, s1, pco_ref_imm8(0U));
+      pco_ref o0 = pco_ref_new_ssa32(b.func);
+      pco_ref o1 = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, o0, a[0], a[2]);
+      pco_fadd(&b, o1, a[1], a[3]);
+      pco_ref r0 = pco_ref_new_ssa32(b.func);
+      pco_ref r1 = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, r0, o0, s0x);
+      pco_fadd(&b, r1, o1, s1x);
+      pco_mbyp(&b, pco_ref_hwreg(0U, PCO_REG_CLASS_PIXOUT), r0);
+      pco_mbyp(&b, pco_ref_hwreg(1U, PCO_REG_CLASS_PIXOUT), r1);
+      pco_nop(&b, .end = true);
+
+      pco_ra(shader);
+      test_check(pco_encode_volcanic_shader(ctx, shader),
+                 "ra_frag_read_bank_war encode ok");
+
+      unsigned smp_cnt = 0U, drains = 0U;
+      count_volcanic_smp_drains(shader, &smp_cnt, &drains, NULL, NULL);
+      const pco_data *sdata = pco_shader_data(shader);
+      const uint32_t *words = (const uint32_t *)shader->binary.data;
+      const unsigned num_words = shader->binary.size / sizeof(uint32_t);
+      unsigned fop_cnt = 0U, sr2_conflicts = 0U, sr4_conflicts = 0U;
+      for (unsigned i = 0U; i < num_words;) {
+         const unsigned len = pco_volcanic_packet_len(words + i, num_words - i);
+         test_check(len > 0U, "ra_frag_read_bank_war valid packet len");
+         enum pco_volcanic_family fam;
+         uint32_t u[4];
+         unsigned ulen = 0U;
+         if (pco_volcanic_unpack_words(words + i, len, &fam, u, &ulen) &&
+             fam == PCO_VOLCANIC_FAM_FOP) {
+            struct pco_volcanic_fop f;
+            if (pco_volcanic_decode_fop(words + i, len, &f, NULL)) {
+               fop_cnt++;
+               const struct pco_volcanic_reg srcs[3] = {
+                  f.src0, f.src1, f.src2
+               };
+               bool hit2 = false, hit4 = false;
+               for (unsigned p = 0U; p < ARRAY_SIZE(srcs); ++p) {
+                  if (srcs[p].bank != PCO_VOLCANIC_BANK_TEMP)
+                     continue;
+                  for (unsigned q = p + 1U; q < ARRAY_SIZE(srcs); ++q) {
+                     if (srcs[q].bank != PCO_VOLCANIC_BANK_TEMP ||
+                         srcs[p].index == srcs[q].index)
+                        continue;
+                     if ((srcs[p].index & 1U) == (srcs[q].index & 1U))
+                        hit2 = true;
+                     if ((srcs[p].index & 3U) == (srcs[q].index & 3U))
+                        hit4 = true;
+                  }
+               }
+               if (hit2)
+                  sr2_conflicts++;
+               if (hit4)
+                  sr4_conflicts++;
+            }
+         }
+         i += len;
+      }
+
+      fprintf(stderr,
+              "ra_frag_read_bank_war: smp=%u drains=%u applied=%u fops=%u sr2=%u sr4=%u temps=%u spill=%u scratch=%u\n",
+              smp_cnt, drains, sdata->volcanic.smp_war_pin_applied,
+              fop_cnt, sr2_conflicts, sr4_conflicts, sdata->common.temps,
+              sdata->common.spilled_temps, sdata->common.scratch);
+      test_check(smp_cnt == 2U && drains == 1U,
+                 "ra_frag_read_bank_war keeps both SMPs in a single D0 batch");
+      test_check(sdata->common.spilled_temps == 0U && !sdata->common.scratch,
+                 "ra_frag_read_bank_war has zero spill/scratch");
+      test_check(fop_cnt >= 16U, "ra_frag_read_bank_war emits expected FOPs");
+      test_check(sr2_conflicts == 0U && sr4_conflicts == 0U,
+                 "ra_frag_read_bank_war eliminates simultaneous FOP TEMP read-bank conflicts");
+      ralloc_free(shader->nir);
+   }
 }
 
 static pco_instr *emit_test_smp(pco_builder *b, pco_ref dst, pco_ref coords)
