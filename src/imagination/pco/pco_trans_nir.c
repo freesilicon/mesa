@@ -3239,12 +3239,20 @@ static pco_instr *lower_smp(trans_ctx *tctx,
       }
    }
 
-   pco_ref shared_lod = pco_ref_null();
-
    bool is_dyn = is_dynidx_tex_state || is_dynidx_smp_state;
    assert(!is_dyn || (nir_tex_state->intrinsic != nir_intrinsic_load_preamble));
 
    const bool wrt = intr->intrinsic == nir_intrinsic_smp_write_pco;
+   pco_ref shared_lod = pco_ref_null();
+   if (!wrt &&
+       tctx->pco_ctx->dev_info &&
+       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
+       smp_flags.lod_mode == PCO_LOD_MODE_REPLACE &&
+       !smp_flags.pplod &&
+       !smp_flags.tao) {
+      shared_lod = pco_ref_imm32(0U);
+   }
+
    pco_instr *smp = pco_instr_create(tctx->func, !wrt, is_dyn ? 10u : 6u);
 
    smp->op = wrt ? (is_dyn ? PCO_OP_SMP_WRT_DYNIDX : PCO_OP_SMP_WRT)
