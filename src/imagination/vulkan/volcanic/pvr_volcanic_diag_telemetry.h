@@ -218,6 +218,32 @@ pvr_kick_compute_deps(bool waited_all,
    return PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(COMP);
 }
 
+/* Engine dependency mask for a geometry kick.
+ *
+ * When wait_frag_in_geom is true, geometry waits on volcanic_gfx_sync while
+ * lanes are open (excluding the concurrent compute lane) or on
+ * volcanic_wait_sync when joined (all engines). When wait_frag_in_geom is
+ * false, geometry waits on volcanic_geom_wait_sync (prior GEOM or COMP_PRE)
+ * plus same-context GEOM FIFO; it does not wait on FRAG via syncobj, and it
+ * still waits on COMP when volcanic_geom_wait_sync holds a compute pre-pass
+ * even while lanes are open.
+ */
+static inline uint32_t
+pvr_kick_geom_deps(bool wait_frag_in_geom,
+                   bool gfx_sync_open,
+                   bool has_geom_wait_sync,
+                   bool geom_wait_is_comp)
+{
+   if (wait_frag_in_geom) {
+      if (!gfx_sync_open)
+         return PVR_KICK_DEP_ALL;
+      return PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(FRAG);
+   }
+   if (has_geom_wait_sync && geom_wait_is_comp)
+      return PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(COMP);
+   return PVR_KICK_DEP(GEOM);
+}
+
 enum pvr_kick_kind {
    PVR_KICK_GEOM = 0,
    PVR_KICK_FRAG_DRAW = 1,
@@ -366,6 +392,16 @@ void
 pvr_volcanic_diag_telemetry_tess_ovf_expand(uint64_t tot_v,
                                             uint64_t tot_i,
                                             uint64_t reg_draws);
+void
+pvr_volcanic_diag_telemetry_tess_cdm_ready(void);
+void
+pvr_volcanic_diag_telemetry_tess_cdm_blocked(uint64_t wait_ns);
+void
+pvr_volcanic_diag_telemetry_tess_ovf_true(void);
+void
+pvr_volcanic_diag_telemetry_tess_replay(void);
+void
+pvr_volcanic_diag_telemetry_tess_cdm_fallback(void);
 
 void pvr_volcanic_diag_telemetry_present(void);
 void pvr_volcanic_diag_telemetry_compile_begin(enum pvr_diag_compile_stage stage,
@@ -396,6 +432,8 @@ void pvr_kick_prof_destroy(struct pvr_kick_prof *prof);
 void pvr_kick_prof_set_reset_status(struct pvr_kick_prof *prof,
                                     enum pvr_kick_ctx ctx,
                                     void *status);
+void pvr_kick_prof_set_geom_wait_comp(struct pvr_kick_prof *prof, bool is_comp);
+bool pvr_kick_prof_geom_wait_is_comp(const struct pvr_kick_prof *prof);
 void pvr_kick_prof_begin_submit(struct pvr_kick_prof *prof);
 /* Takes ownership of sync_fd. Pass -1 if the kick has no fence to time. */
 void pvr_kick_prof_track(struct pvr_kick_prof *prof,
@@ -502,6 +540,36 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
       if (pvr_volcanic_diag_telemetry_is_enabled()) \
          pvr_volcanic_diag_telemetry_tess_ovf_expand((_tot_v), (_tot_i), \
                                                      (_reg_draws)); \
+   } while (0)
+
+#define PVR_DIAG_TESS_CDM_READY_ADD() \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_tess_cdm_ready(); \
+   } while (0)
+
+#define PVR_DIAG_TESS_CDM_BLOCKED_ADD(_wait_ns) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_tess_cdm_blocked((_wait_ns)); \
+   } while (0)
+
+#define PVR_DIAG_TESS_OVF_TRUE_ADD() \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_tess_ovf_true(); \
+   } while (0)
+
+#define PVR_DIAG_TESS_REPLAY_ADD() \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_tess_replay(); \
+   } while (0)
+
+#define PVR_DIAG_TESS_CDM_FALLBACK_ADD() \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_tess_cdm_fallback(); \
    } while (0)
 
 #define PVR_DIAG_ACQUIRE() pvr_volcanic_diag_telemetry_acquire()
@@ -639,6 +707,11 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
    ((void)(_patches), (void)(_lvl))
 #define PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(_tot_v, _tot_i, _reg_draws) \
    ((void)(_tot_v), (void)(_tot_i), (void)(_reg_draws))
+#define PVR_DIAG_TESS_CDM_READY_ADD() ((void)0)
+#define PVR_DIAG_TESS_CDM_BLOCKED_ADD(_wait_ns) ((void)(_wait_ns))
+#define PVR_DIAG_TESS_OVF_TRUE_ADD() ((void)0)
+#define PVR_DIAG_TESS_REPLAY_ADD() ((void)0)
+#define PVR_DIAG_TESS_CDM_FALLBACK_ADD() ((void)0)
 
 static inline struct pvr_kick_prof *pvr_kick_prof_create(void)
 {
@@ -657,6 +730,20 @@ static inline void pvr_kick_prof_set_reset_status(struct pvr_kick_prof *prof,
    (void)prof;
    (void)ctx;
    (void)status;
+}
+
+static inline void pvr_kick_prof_set_geom_wait_comp(struct pvr_kick_prof *prof,
+                                                    bool is_comp)
+{
+   (void)prof;
+   (void)is_comp;
+}
+
+static inline bool
+pvr_kick_prof_geom_wait_is_comp(const struct pvr_kick_prof *prof)
+{
+   (void)prof;
+   return false;
 }
 
 static inline void pvr_kick_prof_begin_submit(struct pvr_kick_prof *prof)

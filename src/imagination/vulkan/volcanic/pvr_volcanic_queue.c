@@ -2474,6 +2474,7 @@ static void pvr_volcanic_clear_geom_wait_sync(struct pvr_device *device,
       pvr_volcanic_queue_release_sync(device, queue, queue->volcanic_geom_wait_sync);
       queue->volcanic_geom_wait_sync = NULL;
    }
+   pvr_kick_prof_set_geom_wait_comp(queue->kick_prof, false);
 }
 
 /* Makes the next jobs of these lanes wait for everything before them. */
@@ -3133,6 +3134,7 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
                __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_RELAXED);
             pvr_volcanic_clear_geom_wait_sync(device, queue);
             queue->volcanic_geom_wait_sync = signal_sync;
+            pvr_kick_prof_set_geom_wait_comp(queue->kick_prof, true);
             struct vk_sync *old_wait =
                pvr_volcanic_queue_set_wait_sync(queue, merged_wait, cur_seq);
             if (old_wait)
@@ -5434,8 +5436,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       *kicked_out = true;
 
    if (unlikely(prof)) {
-      const uint32_t skipped_deps =
-         queue->volcanic_gfx_sync ? PVR_KICK_DEP(COMP) : 0U;
+      const bool gfx_sync_open = queue->volcanic_gfx_sync != NULL;
+      const uint32_t skipped_deps = gfx_sync_open ? PVR_KICK_DEP(COMP) : 0U;
       struct pvr_kick_info info = {
          .submit_ns = kick_ns,
          .job_num = submit_info.job_num,
@@ -5444,10 +5446,11 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          .height = sub_cmd->fb_height,
          .samples = sub_cmd->samples,
          .kind = PVR_KICK_GEOM,
-         /* volcanic_geom_wait_sync is the prior geometry or compute kick. */
-         .deps = (wait_frag_in_geom ? PVR_KICK_DEP_ALL
-                                    : PVR_KICK_DEP(GEOM) | PVR_KICK_DEP(COMP)) &
-                 ~skipped_deps,
+         /* volcanic_geom_wait_sync is the prior geometry or compute pre-pass. */
+         .deps = pvr_kick_geom_deps(wait_frag_in_geom,
+                                    gfx_sync_open,
+                                    submit_info.geometry.wait != NULL,
+                                    pvr_kick_prof_geom_wait_is_comp(prof)),
          .flags =
             (effective_geom_wait_frag ? PVR_KICK_FLAG_GEOM_WAIT_FRAG : 0U) |
             (sub_cmd->uses_barrier ? PVR_KICK_FLAG_BARRIER : 0U) |
@@ -6895,6 +6898,7 @@ pvr_volcanic_wait_geom_sync_complete(struct pvr_queue *queue)
        geom_sync != NULL) {
       pvr_volcanic_queue_release_sync(device, queue, geom_sync);
       queue->volcanic_geom_wait_sync = NULL;
+      pvr_kick_prof_set_geom_wait_comp(queue->kick_prof, false);
    }
    return res;
 }
@@ -7653,6 +7657,7 @@ struct pvr_volcanic_tess_ovf_guard {
    struct pvr_volcanic_deferred_bo_batch *recorded_batch;
    int cdm_sync_fd;
    int done_sync_fd;
+   bool cdm_sync_is_fallback;
    uint32_t draw_cmd_count;
    struct pvr_volcanic_tess_draw_cmd **draw_cmds;
 };
@@ -7752,8 +7757,10 @@ pvr_volcanic_replay_tess_guard(struct pvr_queue *queue,
                                       &imp_wait_pending,
                                       NULL,
                                       &accepted);
-   if (res == VK_SUCCESS)
+   if (res == VK_SUCCESS) {
+      PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
       res = pvr_volcanic_wait_queue_sync_complete(queue);
+   }
    return res;
 }
 
@@ -7801,10 +7808,26 @@ pvr_volcanic_queue_resolve_tess_guards_ex(struct pvr_queue *queue,
          if (result == VK_SUCCESS) {
             if (wait) {
                const int fd = cdm_only ? guard->cdm_sync_fd : guard->done_sync_fd;
-               result = pvr_volcanic_wait_sync_fd_blocking(device, fd);
+               if (cdm_only && PVR_DIAG_ENABLED()) {
+                  if (guard->cdm_sync_is_fallback)
+                     PVR_DIAG_TESS_CDM_FALLBACK_ADD();
+                  const bool ready = pvr_volcanic_sync_fd_is_ready(fd);
+                  const uint64_t t0 = ready ? 0U : (uint64_t)os_time_get_nano();
+                  result = pvr_volcanic_wait_sync_fd_blocking(device, fd);
+                  if (ready) {
+                     PVR_DIAG_TESS_CDM_READY_ADD();
+                  } else {
+                     const uint64_t t1 = (uint64_t)os_time_get_nano();
+                     PVR_DIAG_TESS_CDM_BLOCKED_ADD(t1 > t0 ? t1 - t0 : 0U);
+                  }
+               } else {
+                  result = pvr_volcanic_wait_sync_fd_blocking(device, fd);
+               }
             }
             if (result == VK_SUCCESS &&
                 pvr_volcanic_tess_guard_overflowed(guard)) {
+               PVR_DIAG_TESS_OVF_TRUE_ADD();
+               PVR_DIAG_TESS_REPLAY_ADD();
                result = pvr_volcanic_replay_tess_guard(queue, guard);
             }
          }
@@ -7877,6 +7900,7 @@ pvr_volcanic_submit_speculative_tess(struct pvr_queue *queue,
     * PVR_SUB_CMD_TYPE_COMPUTE loop iteration. Capture its completion fence.
     */
    int cdm_sync_fd = -1;
+   const bool cdm_sync_is_fallback = (queue->volcanic_geom_wait_sync == NULL);
    struct vk_sync *cdm_sync =
       queue->volcanic_geom_wait_sync ? queue->volcanic_geom_wait_sync
                                      : queue->volcanic_wait_sync;
@@ -7970,6 +7994,7 @@ pvr_volcanic_submit_speculative_tess(struct pvr_queue *queue,
       .recorded_batch = recorded_batch,
       .cdm_sync_fd = cdm_sync_fd,
       .done_sync_fd = done_sync_fd,
+      .cdm_sync_is_fallback = cdm_sync_is_fallback,
       .draw_cmd_count = n_cmds,
       .draw_cmds = draw_cmds,
    };
