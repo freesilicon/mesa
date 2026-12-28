@@ -43462,7 +43462,10 @@ static void check_draw_desc_shared_regs(const char *bvnc, bool game)
       { "UBO copies fit", 0, 0, false, false, 25, 401, 416 },
       /* 416 dwords and the descriptor. The shortest copy is left out. */
       { "UBO copies trimmed", 0, 0, false, false, 26, 385, 416 },
-      { "UBO copies too large", 0, 0, false, true, 28, 0, 64 },
+      /* 448 dwords and the descriptor would pass 448; trim UBO copies instead
+       * of demoting the descriptor set back to memory.
+       */
+      { "UBO copies too large", 0, 0, false, false, 28, 385, 416 },
    };
 
    for (unsigned t = 0; t < ARRAY_SIZE(cases); t++) {
@@ -49933,7 +49936,8 @@ run_depth_vs_strip_sh_cache_child(void)
    } vs_sh_cases[] = {
       { 25, false, 401U, 416U },
       { 26, false, 385U, 416U },
-      { 28, true,  0U,   64U  },
+      /* 28 mat4s would exceed 448; trim UBO copies instead of demoting. */
+      { 28, false, 385U, 416U },
    };
    for (unsigned c = 0U; c < ARRAY_SIZE(vs_sh_cases); c++) {
       const VkSpecializationMapEntry me = { 0U, 0U, sizeof(int) };
