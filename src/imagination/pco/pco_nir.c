@@ -8471,6 +8471,109 @@ static bool pco_hoist_if_else_loads_list(nir_shader *nir, struct exec_list *cf_l
    return progress;
 }
 
+static bool
+pco_nir_fold_orshl_cb(nir_builder *b, nir_alu_instr *alu, UNUSED void *cb_data)
+{
+   if (alu->op != nir_op_ishl || alu->def.bit_size != 32U ||
+       alu->def.num_components != 1U || !nir_src_is_const(alu->src[1].src))
+      return false;
+
+   const unsigned c2 =
+      nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0]) & 31U;
+   if (!c2)
+      return false;
+
+   nir_def *src0 = alu->src[0].src.ssa;
+   if (src0->num_components != 1U || !nir_def_is_alu(src0))
+      return false;
+
+   nir_alu_instr *ora = nir_def_as_alu(src0);
+   if (ora->op != nir_op_ior)
+      return false;
+
+   for (unsigned i = 0; i < 2U; i++) {
+      if (!nir_src_is_const(ora->src[1 - i].src))
+         continue;
+      const uint32_t k =
+         nir_src_comp_as_uint(ora->src[1 - i].src, ora->src[1 - i].swizzle[0]);
+      nir_def *sh_def = ora->src[i].src.ssa;
+      if (sh_def->num_components != 1U || !nir_def_is_alu(sh_def))
+         continue;
+      nir_alu_instr *sh = nir_def_as_alu(sh_def);
+      if (sh->op != nir_op_ishl || !nir_src_is_const(sh->src[1].src))
+         continue;
+      const unsigned c1 =
+         nir_src_comp_as_uint(sh->src[1].src, sh->src[1].swizzle[0]) & 31U;
+      if (!c1 || c1 + c2 >= 32U || (k & ~((1U << c1) - 1U)) != 0U)
+         continue;
+
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *x = nir_channel(b, sh->src[0].src.ssa, sh->src[0].swizzle[0]);
+      nir_def *res = nir_iadd_imm(b, nir_ishl_imm(b, x, c1 + c2), k << c2);
+      nir_def_replace(&alu->def, res);
+      return true;
+   }
+   return false;
+}
+
+static bool
+pco_nir_fold_orshl(nir_shader *nir)
+{
+   return nir_shader_alu_pass(nir, pco_nir_fold_orshl_cb,
+                              nir_metadata_control_flow, NULL);
+}
+
+static bool
+pco_nir_fold_bool_roundtrip_cb(nir_builder *b, nir_alu_instr *alu, void *cb_data)
+{
+   const bool same_block_only = *(const bool *)cb_data;
+   if ((alu->op != nir_op_ine && alu->op != nir_op_ieq) ||
+       alu->def.num_components != 1U)
+      return false;
+
+   nir_def *x = NULL;
+   for (unsigned i = 0; i < 2U; i++) {
+      if (nir_src_is_const(alu->src[1 - i].src) &&
+          nir_src_comp_as_uint(alu->src[1 - i].src,
+                               alu->src[1 - i].swizzle[0]) == 0U &&
+          alu->src[i].swizzle[0] == 0U) {
+         x = alu->src[i].src.ssa;
+         break;
+      }
+   }
+   if (!x || x->num_components != 1U || !nir_def_is_alu(x))
+      return false;
+
+   nir_alu_instr *xa = nir_def_as_alu(x);
+   if (xa->op == nir_op_ineg) {
+      if (xa->src[0].swizzle[0] != 0U || xa->src[0].src.ssa->num_components != 1U ||
+          !nir_def_is_alu(xa->src[0].src.ssa))
+         return false;
+      xa = nir_def_as_alu(xa->src[0].src.ssa);
+   }
+   if (xa->op != nir_op_b2i32)
+      return false;
+
+   nir_def *orig_def = xa->src[0].src.ssa;
+   if (orig_def->bit_size != alu->def.bit_size)
+      return false;
+   if (same_block_only && nir_def_instr(orig_def)->block != alu->instr.block)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *orig = nir_channel(b, orig_def, xa->src[0].swizzle[0]);
+   nir_def *res = alu->op == nir_op_ine ? orig : nir_inot(b, orig);
+   nir_def_replace(&alu->def, res);
+   return true;
+}
+
+static bool
+pco_nir_fold_bool_roundtrip(nir_shader *nir, bool same_block_only)
+{
+   return nir_shader_alu_pass(nir, pco_nir_fold_bool_roundtrip_cb,
+                              nir_metadata_control_flow, &same_block_only);
+}
+
 bool pco_nir_hoist_if_else_ubo_loads(nir_shader *nir)
 {
    bool progress = false;
@@ -8707,6 +8810,8 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          move_options |= nir_move_load_input;
       }
 
+      NIR_PASS(_, nir, pco_nir_opt_volcanic_licm);
+   } else if (volcanic_compute && !internal) {
       NIR_PASS(_, nir, pco_nir_opt_volcanic_licm);
    }
 
@@ -9054,6 +9159,17 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                nir_metadata_control_flow, NULL);
 
    if (volcanic && !internal) {
+      bool folded_orshl = false;
+      NIR_PASS(folded_orshl, nir, pco_nir_fold_orshl);
+      if (folded_orshl) {
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      bool folded_bool = false;
+      NIR_PASS(folded_bool, nir, pco_nir_fold_bool_roundtrip,
+               nir->info.stage == MESA_SHADER_VERTEX);
+      if (folded_bool)
+         NIR_PASS(_, nir, nir_opt_dce);
       bool hoisted_if_loads = false;
       NIR_PASS(hoisted_if_loads, nir, pco_nir_hoist_if_else_ubo_loads);
       if (hoisted_if_loads)

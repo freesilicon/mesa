@@ -5687,6 +5687,15 @@ static pco_instr *trans_alu(trans_ctx *tctx, nir_alu_instr *alu)
       break;
 
    case nir_op_ineg:
+      if (volcanic && alu->def.bit_size == 32 && alu->def.num_components == 1 &&
+          alu->src[0].swizzle[0] == 0 && alu->src[0].src.ssa->num_components == 1 &&
+          nir_def_is_alu(alu->src[0].src.ssa) &&
+          nir_def_as_alu(alu->src[0].src.ssa)->op == nir_op_b2i32) {
+         nir_alu_instr *b2i = nir_def_as_alu(alu->src[0].src.ssa);
+         pco_ref cond = pco_ref_nir_alu_src_t(b2i, 0, tctx);
+         instr = pco_bcsel(&tctx->b, dest, cond, pco_true, pco_zero);
+         break;
+      }
       instr = pco_iadd32(&tctx->b,
                          dest,
                          pco_ref_neg(src[0]),
