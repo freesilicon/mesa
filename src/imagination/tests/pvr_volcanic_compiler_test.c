@@ -21442,6 +21442,7 @@ static void test_volcanic_fuse_same_cond_ifs(pco_ctx *ctx);
 static void test_volcanic_opt_cse_vecs(pco_ctx *ctx);
 static void test_volcanic_hoist_narrow_extracts(pco_ctx *ctx);
 static void test_volcanic_schedule_pressure_monotone(pco_ctx *ctx);
+static void test_volcanic_fold_trivial_and_deriv_neg(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
 static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
@@ -21644,6 +21645,7 @@ int main(void)
    test_volcanic_opt_cse_vecs(volcanic_ctx);
    test_volcanic_hoist_narrow_extracts(volcanic_ctx);
    test_volcanic_schedule_pressure_monotone(volcanic_ctx);
+   test_volcanic_fold_trivial_and_deriv_neg(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_ld_block_slot_const(volcanic_ctx);
    test_volcanic_ld_block_dyn_burst(volcanic_ctx);
@@ -34317,4 +34319,102 @@ test_volcanic_schedule_pressure_monotone(pco_ctx *volcanic_ctx)
 
    ralloc_free(b.shader);
    printf("PASS: volcanic_schedule_pressure_monotone (sink, barrier, 2nd_pass_valid)\n");
+}
+
+static unsigned
+count_alu_op(nir_function_impl *impl, nir_op op)
+{
+   unsigned n = 0U;
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == op)
+            n++;
+      }
+   }
+   return n;
+}
+
+static unsigned
+count_intr_op(nir_function_impl *impl, nir_intrinsic_op op)
+{
+   unsigned n = 0U;
+   nir_foreach_block (blk, impl) {
+      nir_foreach_instr (instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == op)
+            n++;
+      }
+   }
+   return n;
+}
+
+static void
+test_volcanic_fold_trivial_and_deriv_neg(pco_ctx *volcanic_ctx)
+{
+   (void)volcanic_ctx;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  pco_nir_options(),
+                                                  "volcanic_fold_trivial_and_deriv_neg");
+   nir_def *u = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                               .base = 0, .dest_type = nir_type_float32);
+   nir_def *x = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                               .base = 1, .dest_type = nir_type_uint32);
+   nir_def *y = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                               .base = 2, .dest_type = nir_type_uint32);
+
+   /* Constant-condition bcsel + trivial iand/ior/ixor, including non-zero lhs. */
+   nir_def *sel_t = nir_bcsel(&b, nir_imm_true(&b), x, y);
+   nir_def *sel_f = nir_bcsel(&b, nir_imm_false(&b), x, y);
+   nir_def *a_zero = nir_iand(&b, nir_iand(&b, x, nir_imm_int(&b, 7)),
+                              nir_imm_int(&b, 0));
+   nir_def *a_all = nir_iand(&b, x, nir_imm_int(&b, ~0u));
+   nir_def *o_zero = nir_ior(&b, a_zero, sel_t);
+   nir_def *o_all = nir_ior(&b, nir_ior(&b, y, nir_imm_int(&b, 7)),
+                            nir_imm_int(&b, ~0u));
+   nir_def *xr_zero = nir_ixor(&b, sel_f, nir_imm_int(&b, 0));
+   nir_def *iout = nir_iadd(&b, nir_iadd(&b, o_zero, a_all),
+                            nir_iadd(&b, o_all, xr_zero));
+
+   /* ddx_coarse(-u) and ddy_coarse(-u) must pull fneg out and CSE with +u. */
+   nir_def *dx_pos = nir_ddx_coarse(&b, u);
+   nir_def *neg_u = nir_fneg(&b, u);
+   nir_def *dx_neg = nir_ddx_coarse(&b, neg_u);
+   nir_def *dy_pos = nir_ddy_coarse(&b, u);
+   nir_def *dy_neg = nir_ddy_coarse(&b, neg_u);
+   nir_def *fout = nir_fadd(&b, nir_fadd(&b, dx_pos, dx_neg),
+                            nir_fadd(&b, dy_pos, dy_neg));
+
+   nir_store_output(&b, nir_fadd(&b, fout, nir_u2f32(&b, iout)),
+                    nir_imm_int(&b, 0), .base = 0, .write_mask = 1,
+                    .src_type = nir_type_float32);
+
+   nir_validate_shader(b.shader, "before fold_trivial_and_deriv_neg");
+   for (unsigned i = 0; i < 4U; i++) {
+      if (!pco_nir_fold_trivial_and_deriv_neg(b.shader))
+         break;
+      nir_opt_copy_prop(b.shader);
+      nir_opt_constant_folding(b.shader);
+      nir_opt_cse(b.shader);
+      nir_opt_dce(b.shader);
+   }
+   nir_validate_shader(b.shader, "after fold_trivial_and_deriv_neg");
+
+   test_check(count_alu_op(b.impl, nir_op_bcsel) == 0U,
+              "const bcsel folded");
+   test_check(count_alu_op(b.impl, nir_op_iand) == 0U,
+              "trivial iand folded (including rhs zero)");
+   test_check(count_alu_op(b.impl, nir_op_ior) == 0U,
+              "trivial ior folded (including rhs all-ones)");
+   test_check(count_alu_op(b.impl, nir_op_ixor) == 0U,
+              "trivial ixor folded");
+   test_check(count_intr_op(b.impl, nir_intrinsic_ddx_coarse) == 1U,
+              "ddx_coarse(-u) pulled fneg out and CSE'd with ddx_coarse(u)");
+   test_check(count_intr_op(b.impl, nir_intrinsic_ddy_coarse) == 1U,
+              "ddy_coarse(-u) pulled fneg out and CSE'd with ddy_coarse(u)");
+   test_check(!pco_nir_fold_trivial_and_deriv_neg(b.shader),
+              "fold_trivial_and_deriv_neg is idempotent");
+
+   ralloc_free(b.shader);
+   printf("PASS: volcanic_fold_trivial_and_deriv_neg (bcsel, logic_rhs, ddx_ddy_neg_cse, idempotent)\n");
 }

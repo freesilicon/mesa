@@ -4794,6 +4794,143 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 }
 
 static bool
+fold_trivial_and_deriv_neg_cb(nir_builder *b, nir_instr *instr, UNUSED void *cb_data)
+{
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.num_components != 1U)
+         return false;
+
+      const unsigned bit_size = alu->def.bit_size;
+      const uint64_t all_ones =
+         bit_size == 64U ? ~0ULL : ((1ULL << bit_size) - 1ULL);
+
+      nir_def *repl = NULL;
+      switch (alu->op) {
+      case nir_op_bcsel:
+         if (nir_src_is_const(alu->src[0].src)) {
+            unsigned idx = nir_src_comp_as_bool(alu->src[0].src,
+                                                alu->src[0].swizzle[0])
+                              ? 1U
+                              : 2U;
+            b->cursor = nir_before_instr(instr);
+            repl = nir_mov_alu(b, alu->src[idx], 1U);
+         }
+         break;
+
+      case nir_op_iand:
+         for (unsigned i = 0; i < 2U; i++) {
+            if (!nir_src_is_const(alu->src[i].src))
+               continue;
+            uint64_t c = nir_src_comp_as_uint(alu->src[i].src,
+                                              alu->src[i].swizzle[0]);
+            if (c == 0U) {
+               b->cursor = nir_before_instr(instr);
+               repl = nir_imm_intN_t(b, 0, bit_size);
+               break;
+            }
+            if (c == all_ones) {
+               b->cursor = nir_before_instr(instr);
+               repl = nir_mov_alu(b, alu->src[1U - i], 1U);
+               break;
+            }
+         }
+         break;
+
+      case nir_op_ior:
+         for (unsigned i = 0; i < 2U; i++) {
+            if (!nir_src_is_const(alu->src[i].src))
+               continue;
+            uint64_t c = nir_src_comp_as_uint(alu->src[i].src,
+                                              alu->src[i].swizzle[0]);
+            if (c == 0U) {
+               b->cursor = nir_before_instr(instr);
+               repl = nir_mov_alu(b, alu->src[1U - i], 1U);
+               break;
+            }
+            if (c == all_ones) {
+               b->cursor = nir_before_instr(instr);
+               repl = nir_imm_intN_t(b, all_ones, bit_size);
+               break;
+            }
+         }
+         break;
+
+      case nir_op_ixor:
+         for (unsigned i = 0; i < 2U; i++) {
+            if (!nir_src_is_const(alu->src[i].src))
+               continue;
+            uint64_t c = nir_src_comp_as_uint(alu->src[i].src,
+                                              alu->src[i].swizzle[0]);
+            if (c == 0U) {
+               b->cursor = nir_before_instr(instr);
+               repl = nir_mov_alu(b, alu->src[1U - i], 1U);
+               break;
+            }
+         }
+         break;
+
+      default:
+         break;
+      }
+
+      if (!repl)
+         return false;
+
+      nir_def_rewrite_uses(&alu->def, repl);
+      nir_instr_remove(instr);
+      return true;
+   }
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_ddx:
+      case nir_intrinsic_ddx_coarse:
+      case nir_intrinsic_ddx_fine:
+      case nir_intrinsic_ddy:
+      case nir_intrinsic_ddy_coarse:
+      case nir_intrinsic_ddy_fine:
+         break;
+      default:
+         return false;
+      }
+
+      if (intr->def.num_components != 1U || intr->def.bit_size != 32U)
+         return false;
+
+      nir_instr *src_instr = nir_def_instr(intr->src[0].ssa);
+      if (src_instr->type != nir_instr_type_alu)
+         return false;
+
+      nir_alu_instr *src_alu = nir_instr_as_alu(src_instr);
+      if (src_alu->op != nir_op_fneg || src_alu->def.num_components != 1U ||
+          src_alu->def.bit_size != 32U)
+         return false;
+
+      b->cursor = nir_before_instr(instr);
+      nir_def *inner = nir_mov_alu(b, src_alu->src[0], 1U);
+      nir_src_rewrite(&intr->src[0], inner);
+
+      b->cursor = nir_after_instr(instr);
+      nir_def *neg = nir_fneg(b, &intr->def);
+      nir_def_rewrite_uses_after(&intr->def, neg);
+      return true;
+   }
+
+   return false;
+}
+
+bool
+pco_nir_fold_trivial_and_deriv_neg(nir_shader *nir)
+{
+   return nir_shader_instructions_pass(nir,
+                                       fold_trivial_and_deriv_neg_cb,
+                                       nir_metadata_control_flow,
+                                       NULL);
+}
+
+static bool
 lower_phi_with_undefs(nir_builder *b, nir_phi_instr *phi, UNUSED void *cb_data)
 {
    bool progress = false;
@@ -8240,6 +8377,19 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                        lower_phi_with_undefs,
                        nir_metadata_control_flow,
                        NULL);
+
+   if (volcanic && !internal) {
+      for (unsigned iter = 0; iter < 4U; iter++) {
+         bool folded = false;
+         NIR_PASS(folded, nir, pco_nir_fold_trivial_and_deriv_neg);
+         if (!folded)
+            break;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
 
    if (ctx->dev_info && ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
       pco_nir_lower_volcanic_sub32(nir);
