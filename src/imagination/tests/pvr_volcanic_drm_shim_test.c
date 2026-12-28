@@ -67028,6 +67028,10 @@ run_cs_sh_tmpl_cache_child(void)
    assert(dp[CP_MAIN]->compute.num_workgroups_range.count == 3U);
    assert(dp[CP_MAIN]->compute.dynamic_desc_set_ranges[0].count >= 4U);
    assert(dp[CP_SHMEM]->compute.global_shmem);
+   assert(dp[CP_SHMEM]->compute.binary_size > 0U);
+   assert(dp[CP_SHMEM]->compute.binary_copy != NULL);
+   assert(dp[CP_SHMEM]->compute.spill_size == 0U);
+   assert(dp[CP_SHMEM]->compute.scratch_size == 0U);
 
    VkCommandPool cp = VK_NULL_HANDLE;
    assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){

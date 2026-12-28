@@ -5571,12 +5571,13 @@ static pco_shader *pvr_volcanic_compile_compute_pass(
    return shader;
 }
 
-static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
-                                               const struct pvr_device_info *dev_info,
-                                               nir_shader *nir,
-                                               pco_data data,
-                                               struct vk_pipeline_layout *layout,
-                                               void *mem_ctx)
+static pco_shader *pvr_volcanic_compile_compute_ex(pco_ctx *ctx,
+                                                  const struct pvr_device_info *dev_info,
+                                                  nir_shader *nir,
+                                                  pco_data data,
+                                                  struct vk_pipeline_layout *layout,
+                                                  bool skip_sample_fallback,
+                                                  void *mem_ctx)
 {
    pco_postprocess_nir(ctx, nir, &data);
    pco_data post_data = data;
@@ -5591,11 +5592,24 @@ static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
        !pco_shader_data(shader)->volcanic.sample_schedule_applied)
       return shader;
 
+   const pco_data *sdata = pco_shader_data(shader);
    if (post_data.volcanic.temp_limit > 0U &&
        pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK &&
-       pco_shader_data(shader)->common.spilled_temps == 0U &&
-       !pco_shader_data(shader)->common.scratch &&
-       pco_shader_data(shader)->common.temps <= post_data.volcanic.temp_limit)
+       sdata->common.spilled_temps == 0U &&
+       !sdata->common.scratch &&
+       sdata->common.temps <= post_data.volcanic.temp_limit)
+      return shader;
+
+   /* During speculative scheduled-compute probes, defer the unbatched sample
+    * fallback until a winning variant is chosen (or skip it when batched
+    * already misses an occupancy temp_limit by more than 6 registers).
+    */
+   if (skip_sample_fallback &&
+       pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK &&
+       sdata->common.spilled_temps == 0U &&
+       !sdata->common.scratch &&
+       (post_data.volcanic.temp_limit == 0U ||
+        sdata->common.temps > post_data.volcanic.temp_limit + 6U))
       return shader;
 
    const bool batched_ok =
@@ -5652,6 +5666,36 @@ static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
    return unbatched;
 }
 
+static pco_shader *pvr_volcanic_compile_compute(pco_ctx *ctx,
+                                               const struct pvr_device_info *dev_info,
+                                               nir_shader *nir,
+                                               pco_data data,
+                                               struct vk_pipeline_layout *layout,
+                                               void *mem_ctx)
+{
+   return pvr_volcanic_compile_compute_ex(ctx, dev_info, nir, data, layout,
+                                          false, mem_ctx);
+}
+
+static bool pvr_volcanic_compute_same_outcome(pco_shader *a, unsigned waves_a,
+                                              pco_shader *b, unsigned waves_b)
+{
+   if (!a || !b)
+      return a == b;
+   if (pco_shader_encode_status(a) != pco_shader_encode_status(b) ||
+       waves_a != waves_b ||
+       pco_shader_binary_size(a) != pco_shader_binary_size(b))
+      return false;
+   const pco_data *da = pco_shader_data(a);
+   const pco_data *db = pco_shader_data(b);
+   return da->common.temps == db->common.temps &&
+          da->common.vtxins == db->common.vtxins &&
+          da->common.spilled_temps == db->common.spilled_temps &&
+          da->common.scratch == db->common.scratch &&
+          da->volcanic.dma_loads == db->volcanic.dma_loads &&
+          da->volcanic.dma_load_waits == db->volcanic.dma_load_waits;
+}
+
 static unsigned pvr_volcanic_compute_waves(const struct pvr_device *device,
                                           pco_shader *shader)
 {
@@ -5697,26 +5741,38 @@ static void pvr_volcanic_free_compute_variant(struct pvr_volcanic_compute_varian
    ralloc_free(variant.nir);
 }
 
-static bool pvr_volcanic_try_compute_variant(
+static bool pvr_volcanic_try_compute_variant_ex(
    struct pvr_device *device,
    const nir_shader *nir,
    pco_data options,
    struct vk_pipeline_layout *layout,
    void *mem_ctx,
    unsigned min_waves,
-   struct pvr_volcanic_compute_variant *best)
+   bool skip_sample_fallback,
+   struct pvr_volcanic_compute_variant *best,
+   bool *same_as_best_out,
+   bool *accepted_out)
 {
+   if (same_as_best_out)
+      *same_as_best_out = false;
+   if (accepted_out)
+      *accepted_out = false;
    struct pvr_volcanic_compute_variant trial = {
       .nir = nir_shader_clone(mem_ctx, nir),
       .options = options,
    };
    if (!trial.nir)
       return false;
-   trial.shader = pvr_volcanic_compile_compute(device->pdevice->pco_ctx,
-                                             &device->pdevice->dev_info,
-                                             trial.nir,
-                                             options, layout, mem_ctx);
+   trial.shader = pvr_volcanic_compile_compute_ex(device->pdevice->pco_ctx,
+                                                &device->pdevice->dev_info,
+                                                trial.nir,
+                                                options, layout,
+                                                skip_sample_fallback, mem_ctx);
    trial.waves = pvr_volcanic_compute_waves(device, trial.shader);
+   if (same_as_best_out &&
+       pvr_volcanic_compute_same_outcome(trial.shader, trial.waves,
+                                         best->shader, best->waves))
+      *same_as_best_out = true;
    const pco_data *compiled = trial.shader ? pco_shader_data(trial.shader) : NULL;
    const pco_data *prior = best->shader ? pco_shader_data(best->shader) : NULL;
    bool coalesced = compiled && compiled->volcanic.shared_loads_coalesced;
@@ -5781,11 +5837,27 @@ static bool pvr_volcanic_try_compute_variant(
    if (accept) {
       pvr_volcanic_free_compute_variant(*best);
       *best = trial;
+      if (accepted_out)
+         *accepted_out = true;
    } else {
       pvr_volcanic_free_compute_variant(trial);
    }
    best->coalesced_waves = coalesced_waves;
    return applied;
+}
+
+static bool pvr_volcanic_try_compute_variant(
+   struct pvr_device *device,
+   const nir_shader *nir,
+   pco_data options,
+   struct vk_pipeline_layout *layout,
+   void *mem_ctx,
+   unsigned min_waves,
+   struct pvr_volcanic_compute_variant *best)
+{
+   return pvr_volcanic_try_compute_variant_ex(device, nir, options, layout,
+                                              mem_ctx, min_waves, false,
+                                              best, NULL, NULL);
 }
 
 static void pvr_volcanic_try_packed_compute_variants(
@@ -5869,9 +5941,30 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
       data = best.options;
    }
    unsigned base_waves = best.waves;
+   const bool skip_speculative_sample =
+      best.shader &&
+      pco_shader_encode_status(best.shader) == PCO_ENCODE_STATUS_OK &&
+      pco_shader_data(best.shader)->common.spilled_temps == 0U &&
+      !pco_shader_data(best.shader)->common.scratch &&
+      pco_shader_data(best.shader)->volcanic.sample_schedule_applied;
+   bool best_deferred_sample = false;
+   bool dma_widths_inert = false;
    for (unsigned i = 0; i + 1 < ARRAY_SIZE(widths); ++i) {
       data.volcanic.dma_batch_width = widths[i];
-      pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, base_waves, &best);
+      bool same = false;
+      bool accepted = false;
+      pvr_volcanic_try_compute_variant_ex(device, *nir, data, layout, mem_ctx,
+                                          base_waves, skip_speculative_sample,
+                                          &best, &same, &accepted);
+      if (accepted)
+         best_deferred_sample = skip_speculative_sample;
+      /* dma_batch_width=5 is the widest batching bound; if it produces the
+       * exact same outcome as width=1, narrower widths (3, 2) are redundant.
+       */
+      if (i == 0 && same) {
+         dma_widths_inert = true;
+         break;
+      }
    }
 
    if (base_waves >= 11) {
@@ -5879,7 +5972,12 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
       if (best.waves == 11) {
          data = best.options;
          data.volcanic.temp_limit = 26;
-         pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, 12, &best);
+         bool accepted = false;
+         pvr_volcanic_try_compute_variant_ex(device, *nir, data, layout, mem_ctx,
+                                             12, skip_speculative_sample,
+                                             &best, NULL, &accepted);
+         if (accepted)
+            best_deferred_sample = false;
       }
       /* Try keeping the lane displacement across the unrolled body
        * without losing another resident wave. */
@@ -5887,9 +5985,15 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
       data.volcanic.keep_lane_inputs = true;
       data.volcanic.temp_limit = best.waves >= 12 ? 26 : 30;
       for (unsigned i = 0; i < ARRAY_SIZE(widths); ++i) {
+         if (dma_widths_inert && (widths[i] == 3 || widths[i] == 2))
+            continue;
          data.volcanic.dma_batch_width = widths[i];
-         pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx,
-                                         best.waves, &best);
+         bool accepted = false;
+         pvr_volcanic_try_compute_variant_ex(device, *nir, data, layout, mem_ctx,
+                                             best.waves, skip_speculative_sample,
+                                             &best, NULL, &accepted);
+         if (accepted)
+            best_deferred_sample = false;
       }
       data = best.options;
       unsigned min_waves = MIN2(best.waves, 12);
@@ -6086,11 +6190,23 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
       pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, best.waves, &best);
       if (data.volcanic.temp_limit <= 30) {
          for (unsigned i = 0; i < ARRAY_SIZE(widths); i++) {
+            if (dma_widths_inert && (widths[i] == 3 || widths[i] == 2))
+               continue;
             data.volcanic.dma_batch_width = widths[i];
             data.volcanic.remat_pooled_constants = true;
-            pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, best.waves, &best);
+            bool accepted = false;
+            pvr_volcanic_try_compute_variant_ex(device, *nir, data, layout, mem_ctx,
+                                                best.waves, skip_speculative_sample,
+                                                &best, NULL, &accepted);
+            if (accepted)
+               best_deferred_sample = false;
             data.volcanic.remat_pooled_constants = false;
-            pvr_volcanic_try_compute_variant(device, *nir, data, layout, mem_ctx, best.waves, &best);
+            accepted = false;
+            pvr_volcanic_try_compute_variant_ex(device, *nir, data, layout, mem_ctx,
+                                                best.waves, skip_speculative_sample,
+                                                &best, NULL, &accepted);
+            if (accepted)
+               best_deferred_sample = false;
          }
       }
    }
@@ -6145,8 +6261,9 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
                .options = data,
             };
             cand.shader = cand.nir
-               ? pvr_volcanic_compile_compute(ctx, &device->pdevice->dev_info,
-                                              cand.nir, cand.options, layout, mem_ctx)
+               ? pvr_volcanic_compile_compute_ex(ctx, &device->pdevice->dev_info,
+                                                 cand.nir, cand.options, layout,
+                                                 skip_speculative_sample, mem_ctx)
                : NULL;
             if (cand.shader)
                cand.waves = pvr_volcanic_compute_waves(device, cand.shader);
@@ -6158,6 +6275,7 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
                 cd->common.temps <= occ_tiers[t].temp_limit) {
                pvr_volcanic_free_compute_variant(best);
                best = cand;
+               best_deferred_sample = false;
                break;
             }
             pvr_volcanic_free_compute_variant(cand);
@@ -6173,6 +6291,27 @@ static pco_shader *pvr_volcanic_compile_scheduled_compute(
       best.options.volcanic.quiet = false;
       return pvr_volcanic_compile_compute(ctx, &device->pdevice->dev_info,
                                           *nir, best.options, layout, mem_ctx);
+   }
+
+   /* If a speculative variant replaced base without running the unbatched
+    * sample-schedule fallback, finalize that check once on the winner.
+    */
+   if (best_deferred_sample && best.shader &&
+       pco_shader_data(best.shader)->volcanic.sample_schedule_applied) {
+      nir_shader *final_nir = nir_shader_clone(mem_ctx, *nir);
+      if (final_nir) {
+         pco_shader *final_shader =
+            pvr_volcanic_compile_compute(ctx, &device->pdevice->dev_info,
+                                         final_nir, best.options, layout,
+                                         mem_ctx);
+         if (final_shader) {
+            pvr_volcanic_free_compute_variant(best);
+            best.nir = final_nir;
+            best.shader = final_shader;
+         } else {
+            ralloc_free(final_nir);
+         }
+      }
    }
 
    ralloc_free(*nir);
@@ -7924,13 +8063,16 @@ pvr_volcanic_compile_sample_gated_ex(pco_ctx *ctx,
    const bool bp_smp = bp->volcanic.sample_schedule_applied;
 
    /* If an occupancy-cliff retry already reached its target bucket with zero
-    * spills and zero scratch, skip redundant fallback compiles.
+    * spills and zero scratch, skip redundant fallback compiles. Also skip
+    * unbatched fallback when batched misses the target by more than 6
+    * registers (unbatched did not recover a target miss past 6 regs).
     */
    if (occ_retry_tgt > 0U && bp_ok &&
        bp->common.spilled_temps == 0U && !bp->common.scratch &&
-       bp->common.temps <= occ_retry_tgt &&
-       pco_volcanic_compute_occ_bucket(bp->common.temps + bp->common.vtxins) >=
-          pco_volcanic_compute_occ_bucket(occ_retry_base_total))
+       ((bp->common.temps <= occ_retry_tgt &&
+         pco_volcanic_compute_occ_bucket(bp->common.temps + bp->common.vtxins) >=
+            pco_volcanic_compute_occ_bucket(occ_retry_base_total)) ||
+        bp->common.temps > occ_retry_tgt + 6U))
       return bat_pin;
 
    /* Maximum occupancy bucket (T+VI <= 8 => bucket 60) cannot be beaten. */
