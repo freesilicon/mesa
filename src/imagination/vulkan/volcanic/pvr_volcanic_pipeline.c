@@ -5279,6 +5279,7 @@ struct pvr_ubo_sh_cand {
    uint16_t start_dw;
    uint16_t end_dw;
    uint32_t weight;
+   uint32_t loads;
 };
 
 static int cmp_ubo_sh_cand_pos(const void *a, const void *b)
@@ -5433,6 +5434,7 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
                .start_dw = (uint16_t)dw_off,
                .end_dw = (uint16_t)end_dw,
                .weight = weight * intr->def.num_components,
+               .loads = weight,
             };
          }
          if (cand_count >= ARRAY_SIZE(cands))
@@ -5453,53 +5455,143 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
    /* On register-heavy hybrid loops the same SH budget also feeds the
     * constant pool. Don't spend a whole vec4 of it on a gap: bridge only
     * single-word holes (e.g. padded vec3s) and let the existing burst and
-    * density checks select the runs. Other stages keep their old layout.
+    * density checks select the runs. Other stages start with the old layout
+    * and only try alternative merge profiles when a span is dropped.
     */
    const bool tight = !gfx && data->cs.global_shmem && data->cs.local_shmem &&
                       data->volcanic.loop_pressure &&
                       data->common.shareds + requested_dw > max_ubo_sh_end;
-   const unsigned gap = tight ? 1U : 4U;
-   unsigned merged = 0U;
-   for (unsigned i = 0U; i < cand_count; i++) {
-      struct pvr_ubo_sh_cand c = cands[i];
-      if (merged > 0U &&
-          cands[merged - 1U].set == c.set &&
-          cands[merged - 1U].binding == c.binding &&
-          c.start_dw <= cands[merged - 1U].end_dw + gap &&
-          MAX2(cands[merged - 1U].end_dw, c.end_dw) -
-                cands[merged - 1U].start_dw <= 64U) {
-         cands[merged - 1U].end_dw = MAX2(cands[merged - 1U].end_dw, c.end_dw);
-         cands[merged - 1U].weight += c.weight;
-      } else {
-         cands[merged++] = c;
-      }
-   }
-
-   qsort(cands, merged, sizeof(cands[0]), cmp_ubo_sh_cand_score);
-
    const unsigned base_shareds = data->common.shareds;
+   const unsigned orig_bursts_left = bursts_left;
+   const struct {
+      uint8_t gap;
+      uint8_t max_len;
+   } profiles[] = {
+      { tight ? 1U : 4U, 64U },
+      { 2U, 64U },
+      { 1U, 64U },
+      { 0U, 64U },
+      { 8U, 128U },
+   };
+
 place_spans:
-   for (unsigned i = 0U; i < merged && *count < max_spans; i++) {
-      const unsigned dw = cands[i].end_dw - cands[i].start_dw;
-      if (data->common.shareds + dw > max_ubo_sh_end)
-         continue;
-      const pco_descriptor_set_data *ds = &data->common.desc_sets[cands[i].set];
-      const pco_ubo_sh_span span = {
-         .desc_sh = ds->bindings[cands[i].binding].range.start,
-         .set = cands[i].set,
-         .binding = cands[i].binding,
-         .ubo_dword_offset = cands[i].start_dw,
-         .dword_count = (uint16_t)dw,
-         .sh_start = (uint16_t)data->common.shareds,
-      };
-      if (!gfx) {
-         const unsigned bursts = pvr_volcanic_ubo_span_bursts(spans, *count, &span);
-         if (bursts > bursts_left)
+   {
+      struct pvr_ubo_sh_cand merged_cands[512];
+      pco_ubo_sh_span best_spans[PCO_VOLCANIC_MAX_UBO_SH_SPANS];
+      unsigned best_count = 0U;
+      unsigned best_shareds = base_shareds;
+      uint64_t best_weight = 0ULL;
+      uint64_t best_loads = 0ULL;
+      uint64_t base_loads = 0ULL;
+      bool have_best = false;
+
+      for (unsigned p = 0U; p < ARRAY_SIZE(profiles); p++) {
+         const unsigned gap = profiles[p].gap;
+         const unsigned max_len = profiles[p].max_len;
+         unsigned merged = 0U;
+         for (unsigned i = 0U; i < cand_count; i++) {
+            struct pvr_ubo_sh_cand c = cands[i];
+            if (merged > 0U &&
+                merged_cands[merged - 1U].set == c.set &&
+                merged_cands[merged - 1U].binding == c.binding &&
+                c.start_dw <= merged_cands[merged - 1U].end_dw + gap &&
+                MAX2(merged_cands[merged - 1U].end_dw, c.end_dw) -
+                      merged_cands[merged - 1U].start_dw <= max_len) {
+               merged_cands[merged - 1U].end_dw =
+                  MAX2(merged_cands[merged - 1U].end_dw, c.end_dw);
+               merged_cands[merged - 1U].weight += c.weight;
+               merged_cands[merged - 1U].loads += c.loads;
+            } else {
+               merged_cands[merged++] = c;
+            }
+         }
+
+         qsort(merged_cands, merged, sizeof(merged_cands[0]),
+               cmp_ubo_sh_cand_score);
+
+         pco_ubo_sh_span cur_spans[PCO_VOLCANIC_MAX_UBO_SH_SPANS];
+         unsigned cur_count = 0U;
+         unsigned cur_shareds = base_shareds;
+         unsigned cur_bursts_left = orig_bursts_left;
+         uint64_t cur_weight = 0ULL;
+         uint64_t cur_loads = 0ULL;
+         bool dropped = false;
+         for (unsigned i = 0U; i < merged; i++) {
+            const unsigned dw = merged_cands[i].end_dw - merged_cands[i].start_dw;
+            if (cur_count >= max_spans || cur_shareds + dw > max_ubo_sh_end) {
+               dropped = true;
+               continue;
+            }
+            const pco_descriptor_set_data *ds =
+               &data->common.desc_sets[merged_cands[i].set];
+            const pco_ubo_sh_span span = {
+               .desc_sh = ds->bindings[merged_cands[i].binding].range.start,
+               .set = merged_cands[i].set,
+               .binding = merged_cands[i].binding,
+               .ubo_dword_offset = merged_cands[i].start_dw,
+               .dword_count = (uint16_t)dw,
+               .sh_start = (uint16_t)cur_shareds,
+            };
+            if (!gfx) {
+               const unsigned bursts =
+                  pvr_volcanic_ubo_span_bursts(cur_spans, cur_count, &span);
+               if (bursts > cur_bursts_left) {
+                  dropped = true;
+                  continue;
+               }
+               cur_bursts_left -= bursts;
+            }
+            cur_spans[cur_count++] = span;
+            cur_shareds += dw;
+            cur_weight += merged_cands[i].weight;
+            cur_loads += merged_cands[i].loads;
+         }
+
+         if (p == 0U)
+            base_loads = cur_loads;
+         if (p == 0U && !dropped) {
+            memcpy(best_spans, cur_spans, cur_count * sizeof(cur_spans[0]));
+            best_count = cur_count;
+            best_shareds = cur_shareds;
+            have_best = true;
+            break;
+         }
+
+         /* Avoid letting an alternative profile push a draw stage across
+          * FAST_DRAW_SHAREDS, or drop promoted load count (which can trade
+          * away DMA-BR eliminations for extra bytes inside fewer vector loads).
+          */
+         const bool cur_cross =
+            gfx && base_shareds <= PVR_VOLCANIC_FAST_DRAW_SHAREDS &&
+            cur_shareds > PVR_VOLCANIC_FAST_DRAW_SHAREDS &&
+            max_ubo_sh_end > PVR_VOLCANIC_FAST_DRAW_SHAREDS;
+         if (p > 0U && (cur_cross || cur_loads < base_loads))
             continue;
-         bursts_left -= bursts;
+
+         bool better = !have_best;
+         if (!better) {
+            if (cur_weight != best_weight)
+               better = cur_weight > best_weight;
+            else if (cur_loads != best_loads)
+               better = cur_loads > best_loads;
+            else if (cur_count != best_count)
+               better = cur_count < best_count;
+            else
+               better = cur_shareds < best_shareds;
+         }
+         if (better) {
+            memcpy(best_spans, cur_spans, cur_count * sizeof(cur_spans[0]));
+            best_count = cur_count;
+            best_shareds = cur_shareds;
+            best_weight = cur_weight;
+            best_loads = cur_loads;
+            have_best = true;
+         }
       }
-      spans[(*count)++] = span;
-      data->common.shareds += dw;
+
+      memcpy(spans, best_spans, best_count * sizeof(best_spans[0]));
+      *count = best_count;
+      data->common.shareds = best_shareds;
    }
 
    if (nir->info.stage == MESA_SHADER_VERTEX ||
