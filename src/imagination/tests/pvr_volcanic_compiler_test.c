@@ -8587,12 +8587,15 @@ static void test_volcanic_single_fence_tail(pco_ctx *ctx)
    assert(mov.idx_mod.bank == PCO_VOLCANIC_BANK_IMM && mov.idx_mod.index == 4);
    assert(mov.dst.bank == PCO_VOLCANIC_BANK_TEMP && mov.dst.index == 12);
    assert(mov.src.bank == PCO_VOLCANIC_BANK_TEMP && mov.src.index == 10);
-   expect_volcanic_fop(&stream, 11, PCO_VOLCANIC_FOP_FMT_F32, 1, PCO_VOLCANIC_SF_NONE);
-   expect_volcanic_fop(&stream, 16, PCO_VOLCANIC_FOP_FMT_F32, 0, PCO_VOLCANIC_SF_ALT);
+   /* Independent ALU ping-pongs to W1 while the vector UNPCK drains on W0. */
+   expect_volcanic_fop(&stream, 11, PCO_VOLCANIC_FOP_FMT_F32, 0, PCO_VOLCANIC_SF_ALT);
+   expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
+   expect_volcanic_fop(&stream, 16, PCO_VOLCANIC_FOP_FMT_F32, 2, PCO_VOLCANIC_SF_0);
+   expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
    struct pco_volcanic_dma dma;
    EXPECT_PACKET(&stream, dma, dma);
    assert(dma.op == PCO_VOLCANIC_DMA_LD && dma.sf == 1 &&
-          dma.fence_wait == 2 && dma.fence_set == 1);
+          dma.fence_wait == 0 && dma.fence_set == 1);
    expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 0);
    expect_volcanic_fop(&stream, 18, PCO_VOLCANIC_FOP_FMT_F32, 0, PCO_VOLCANIC_SF_ALT);
    EXPECT_PACKET(&stream, dma, dma);
