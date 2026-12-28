@@ -3590,7 +3590,10 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       (*wait & ~tail.fence) == 0U;
    const bool tail_sf_fits =
       tail.sf_bits &&
-      (tail.len > MAX2(tail.sf_bits[0].word, tail.sf_bits[1].word) ||
+      ((tail.sf_bits == mov_sf_bits &&
+        tail.len > MAX3(tail.sf_bits[0].word, tail.sf_bits[1].word, tail.sf_bits[2].word)) ||
+       (tail.sf_bits != mov_sf_bits &&
+        tail.len > MAX2(tail.sf_bits[0].word, tail.sf_bits[1].word)) ||
        (tail_bits == fop_sf_bits && tail.fence == 1U && tail.len == 1U));
    if (tail_bits && (!*wait || fop_dep_tail) && tail.fence &&
        tail.sf_bits == tail_bits && fop_cc_compat &&
@@ -3602,7 +3605,8 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
        * For a 1-dword SF_0 FOP, word 1 is elided (implicitly 0), so clearing
        * word 0 bit 23 transitions SF_0 -> SF_NONE in place.
        */
-      for (unsigned i = 0; i < 2; i++) {
+      const unsigned n_sf = (tail.sf_bits == mov_sf_bits) ? 3U : 2U;
+      for (unsigned i = 0; i < n_sf; i++) {
          if (tail.sf_bits[i].word < tail.len)
             vbit_set((uint32_t *)vc->dwords.data + tail.offset,
                      tail.sf_bits[i].word, tail.sf_bits[i].bit, 0);
@@ -3610,10 +3614,6 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       *wait = 0;
       *prod = tail.fence;
    } else if (vc->wf_tail_enabled) {
-      const bool mov_pp = produces && alu && !desched && !store &&
-         vc->mov_upck_wf && vc->active_wf == vc->mov_upck_wf &&
-         (*wait & vc->active_wf) == 0U && !vc->uvsw_d0_pending &&
-         !vc->ld_batch_count;
       if (desched) {
          uint8_t conflict = 1U << (desched - 1U);
          if ((vc->active_wf & conflict) && !vemit_wf_nop(vc, conflict))
@@ -3625,7 +3625,11 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
             *wait = 0;
          }
       }
-      if (produces && !mov_pp) {
+      /* Do not ping-pong ALU ops across W0/W1 behind an active compute MOV(UPCK)
+       * wait fence: batched MOV(UPCK) + dual-fence ALU interleaving produces
+       * incorrect results on Volcanic compute silicon.
+       */
+      if (produces) {
          if (vc->active_wf == 3U) {
             /* Drain the older fence if we only conflict with one, else both. */
             uint8_t drain = (*wait == 3U) ? 3U : (vc->mov_upck_wf ? vc->mov_upck_wf : 1U);
@@ -3644,10 +3648,7 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       if (produces) {
          if (!*wait)
             vc->wf_chain_start = vemit_cur_dword(vc);
-         if (mov_pp)
-            *prod = (uint8_t)(vc->active_wf ^ 3U);
-         else
-            *prod = (*wait == 1 || (!*wait && vc->ld_batch_count)) ? 2 : 1;
+         *prod = (*wait == 1 || (!*wait && vc->ld_batch_count)) ? 2 : 1;
       }
 
       /* A load left at the batch tail still self-waits. Close the batch
@@ -3743,7 +3744,10 @@ static void vemit_wf_set_tail(struct vemit_ctx *vc, const struct vbit_pos *sf_bi
                                uint8_t prod, bool dep_ok)
 {
    bool fits = sf_bits && prod &&
-               (len > MAX2(sf_bits[0].word, sf_bits[1].word) ||
+               ((sf_bits == mov_sf_bits &&
+                 len > MAX3(sf_bits[0].word, sf_bits[1].word, sf_bits[2].word)) ||
+                (sf_bits != mov_sf_bits &&
+                 len > MAX2(sf_bits[0].word, sf_bits[1].word)) ||
                 (sf_bits == fop_sf_bits && prod == 1U && len == 1U));
    if (fits) {
       unsigned off = vemit_cur_dword(vc);
@@ -4798,10 +4802,15 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
                VWF_REG(pco_vreg_none()) },
       .dst = { VWF_REG(b.dst0), VWF_REG(b.dst1) },
    };
+   /* Restrict BIT_LUT16 wf_tail coalescing to unshifted, unmasked ops:
+    * coalescing >=3 shifted/masked BIT_LUT16 ops onto one fence corrupts
+    * output on Volcanic compute silicon.
+    */
    const struct vbit_pos *tail_bits = vc->wf_tail_enabled && !b.fence_set &&
       (b.dst0.bank == PCO_VOLCANIC_BANK_TEMP ||
        b.dst0.bank == PCO_VOLCANIC_BANK_INTERNAL) &&
-      b.dst1.bank == PCO_VOLCANIC_BANK_NONE
+      b.dst1.bank == PCO_VOLCANIC_BANK_NONE &&
+      b.sh_c == 0U && b.mask_mode == 0U
       ? bit38_sf_bits : NULL;
    uint8_t prod_wf;
    if (!vemit_wf_issue(vc, b.cc, &access, prod, true, false, 0, tail_bits,
@@ -4874,12 +4883,17 @@ static bool vemit_mov_ex(struct vemit_ctx *vc, struct pco_volcanic_mov m,
                VWF_REG(m.conv_fmt), VWF_REG(m.idx_addr), VWF_REG(m.idx_mod) },
       .dst = { { m.dst, store && m.cs_mem_en ? 0 : dst_count } },
    };
+   const bool mov_tail_ok =
+      vc->wf_tail_enabled && is_wf && !store && !load &&
+      m.mov_mode == PCO_VOLCANIC_MOV_NORMAL && !m.fence_set &&
+      vc->shader->stage == MESA_SHADER_COMPUTE;
+   const struct vbit_pos *tail_bits = mov_tail_ok ? mov_sf_bits : NULL;
    uint8_t prod_wf;
    if (!vemit_wf_issue(vc, m.cc, &access, is_wf, false, store, is_wf ? 0 : m.sf,
-                        NULL, &m.fence_wait, &prod_wf))
+                        tail_bits, &m.fence_wait, &prod_wf))
       return false;
    if (is_wf) {
-      m.sf = vemit_wf_to_dma_sf(prod_wf);
+      m.sf = prod_wf ? vemit_wf_to_dma_sf(prod_wf) : 0U;
       if (!store || !vc->wf_batch_limit)
          m.fence_set = 0U;
       if (m.mov_mode == PCO_VOLCANIC_MOV_NORMAL &&
@@ -4893,6 +4907,8 @@ static bool vemit_mov_ex(struct vemit_ctx *vc, struct pco_volcanic_mov m,
    }
    uint32_t w[4];
    unsigned len = pco_volcanic_encode_mov(&m, w);
+   if (tail_bits)
+      vemit_wf_set_tail(vc, tail_bits, m.cc, len, prod_wf, false);
    if (m.mov_mode == PCO_VOLCANIC_MOV_NORMAL && vc->dma_ld_defer_wait && vc->ld_batch_count) {
       for (unsigned i = 0; i < vc->ld_batch_count; ++i) {
          const struct pco_volcanic_dma *ld = &vc->ld_batch[i];
