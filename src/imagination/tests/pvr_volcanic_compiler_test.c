@@ -21438,6 +21438,8 @@ static void test_volcanic_desched_d0_prepare(pco_ctx *ctx);
 static void test_volcanic_mov_d0_d1_rename(pco_ctx *ctx);
 static void test_volcanic_loop_break_pred(pco_ctx *ctx);
 static void test_volcanic_ctrl_brlt(pco_ctx *ctx);
+static void test_volcanic_fuse_same_cond_ifs(pco_ctx *ctx);
+static void test_volcanic_opt_cse_vecs(pco_ctx *ctx);
 static void test_volcanic_bcsel_p0_cache(pco_ctx *ctx);
 static void test_volcanic_ld_block_slot_const(pco_ctx *ctx);
 static void test_volcanic_ld_block_dyn_burst(pco_ctx *ctx);
@@ -21636,6 +21638,8 @@ int main(void)
    test_volcanic_mov_d0_d1_rename(volcanic_ctx);
    test_volcanic_loop_break_pred(volcanic_ctx);
    test_volcanic_ctrl_brlt(volcanic_ctx);
+   test_volcanic_fuse_same_cond_ifs(volcanic_ctx);
+   test_volcanic_opt_cse_vecs(volcanic_ctx);
    test_volcanic_bcsel_p0_cache(volcanic_ctx);
    test_volcanic_ld_block_slot_const(volcanic_ctx);
    test_volcanic_ld_block_dyn_burst(volcanic_ctx);
@@ -33661,4 +33665,401 @@ test_volcanic_ctrl_brlt(pco_ctx *volcanic_ctx)
 
    ralloc_free(mem_ctx);
    printf("PASS: volcanic_ctrl_brlt (ubo, used_iv, early_break, nonuniform, nested, barrier, continue, header_side_effect, header_live_out)\n");
+}
+
+static unsigned
+count_nir_ifs(nir_shader *nir)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl (impl, nir) {
+      foreach_list_typed (nir_cf_node, cf, node, &impl->body) {
+         if (cf->type == nir_cf_node_if)
+            n++;
+      }
+   }
+   return n;
+}
+
+static nir_def *
+emit_test_txl(nir_builder *b, unsigned binding, nir_def *u, nir_def *v)
+{
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 2;
+   tex->texture_index = binding;
+   tex->sampler_index = binding;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(b, u, v));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return nir_channel(b, &tex->def, 0);
+}
+
+static void
+test_volcanic_fuse_same_cond_ifs(pco_ctx *volcanic_ctx)
+{
+   const nir_shader_compiler_options *opts = pco_ctx_nir_options(volcanic_ctx);
+
+   /* 1. Positive case: two pure same-condition ifs separated by an independent
+    *    pure if fuse into one (3 -> 2 top-level ifs) with valid recreated phi.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, opts,
+                                                     "fuse_if_pos");
+      b.shader->info.internal = false;
+      nir_variable *in_c = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "c");
+      in_c->data.location = VARYING_SLOT_VAR0;
+      nir_variable *in_d = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "d");
+      in_d->data.location = VARYING_SLOT_VAR1;
+      nir_variable *in_x = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "x");
+      in_x->data.location = VARYING_SLOT_VAR2;
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "out");
+      out->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *c = nir_load_var(&b, in_c);
+      nir_def *d = nir_load_var(&b, in_d);
+      nir_def *x = nir_load_var(&b, in_x);
+      nir_def *cond = nir_fgt_imm(&b, c, 0.0f);
+      nir_def *other = nir_fgt_imm(&b, d, 0.0f);
+      nir_variable *r1 = nir_local_variable_create(b.impl, glsl_float_type(), "r1");
+      nir_variable *rm = nir_local_variable_create(b.impl, glsl_float_type(), "rm");
+      nir_variable *r2 = nir_local_variable_create(b.impl, glsl_float_type(), "r2");
+      nir_store_var(&b, r1, nir_imm_float(&b, 0.0f), 1);
+      nir_store_var(&b, rm, nir_imm_float(&b, 0.0f), 1);
+      nir_store_var(&b, r2, nir_imm_float(&b, 0.0f), 1);
+
+      nir_push_if(&b, cond);
+      nir_store_var(&b, r1, emit_test_txl(&b, 0, x, c), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, other);
+      nir_store_var(&b, rm, emit_test_txl(&b, 1, x, d), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, cond);
+      nir_store_var(&b, r2, emit_test_txl(&b, 2, x, c), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_def *sum = nir_fadd(&b, nir_fadd(&b, nir_load_var(&b, r1),
+                                           nir_load_var(&b, rm)),
+                              nir_load_var(&b, r2));
+      nir_store_var(&b, out, nir_vec4(&b, sum, sum, sum, sum), 0xf);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      nir_validate_shader(b.shader, "after fuse_if_pos");
+      test_check(count_nir_ifs(b.shader) == 2U,
+                 "fuse_if_pos fuses pure same-condition pair across pure if (3 -> 2)");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative case: second if reads a value defined between first and second
+    *    (mid_defs) -> must NOT fuse (stays 3).
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, opts,
+                                                     "fuse_if_mid_dep");
+      b.shader->info.internal = false;
+      nir_variable *in_c = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "c");
+      in_c->data.location = VARYING_SLOT_VAR0;
+      nir_variable *in_d = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "d");
+      in_d->data.location = VARYING_SLOT_VAR1;
+      nir_variable *in_x = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "x");
+      in_x->data.location = VARYING_SLOT_VAR2;
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "out");
+      out->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *c = nir_load_var(&b, in_c);
+      nir_def *d = nir_load_var(&b, in_d);
+      nir_def *x = nir_load_var(&b, in_x);
+      nir_def *cond = nir_fgt_imm(&b, c, 0.0f);
+      nir_def *other = nir_fgt_imm(&b, d, 0.0f);
+      nir_variable *r1 = nir_local_variable_create(b.impl, glsl_float_type(), "r1");
+      nir_variable *rm = nir_local_variable_create(b.impl, glsl_float_type(), "rm");
+      nir_variable *r2 = nir_local_variable_create(b.impl, glsl_float_type(), "r2");
+      nir_store_var(&b, r1, nir_imm_float(&b, 0.0f), 1);
+      nir_store_var(&b, rm, nir_imm_float(&b, 0.0f), 1);
+      nir_store_var(&b, r2, nir_imm_float(&b, 0.0f), 1);
+
+      nir_push_if(&b, cond);
+      nir_store_var(&b, r1, emit_test_txl(&b, 0, x, c), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, other);
+      nir_store_var(&b, rm, emit_test_txl(&b, 1, x, d), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, cond);
+      nir_store_var(&b, r2, emit_test_txl(&b, 2, nir_load_var(&b, rm), c), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_def *sum = nir_fadd(&b, nir_load_var(&b, r1), nir_load_var(&b, r2));
+      nir_store_var(&b, out, nir_vec4(&b, sum, sum, sum, sum), 0xf);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      nir_validate_shader(b.shader, "after fuse_if_mid_dep");
+      test_check(count_nir_ifs(b.shader) == 3U,
+                 "fuse_if_mid_dep preserves separation when second if depends on mid_defs");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative case: second if reads a phi from first if across an
+    *    intervening pure if -> must NOT fuse (stays 3).
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, opts,
+                                                     "fuse_if_phi_dep");
+      b.shader->info.internal = false;
+      nir_variable *in_c = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "c");
+      in_c->data.location = VARYING_SLOT_VAR0;
+      nir_variable *in_d = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "d");
+      in_d->data.location = VARYING_SLOT_VAR1;
+      nir_variable *in_x = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "x");
+      in_x->data.location = VARYING_SLOT_VAR2;
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "out");
+      out->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *c = nir_load_var(&b, in_c);
+      nir_def *d = nir_load_var(&b, in_d);
+      nir_def *x = nir_load_var(&b, in_x);
+      nir_def *cond = nir_fgt_imm(&b, c, 0.0f);
+      nir_def *other = nir_fgt_imm(&b, d, 0.0f);
+      nir_variable *r1 = nir_local_variable_create(b.impl, glsl_float_type(), "r1");
+      nir_variable *rm = nir_local_variable_create(b.impl, glsl_float_type(), "rm");
+      nir_variable *r2 = nir_local_variable_create(b.impl, glsl_float_type(), "r2");
+      nir_store_var(&b, r1, nir_imm_float(&b, 1.0f), 1);
+      nir_store_var(&b, rm, nir_imm_float(&b, 0.0f), 1);
+      nir_store_var(&b, r2, nir_imm_float(&b, 0.0f), 1);
+
+      nir_push_if(&b, cond);
+      nir_store_var(&b, r1, emit_test_txl(&b, 0, x, c), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, other);
+      nir_store_var(&b, rm, emit_test_txl(&b, 1, x, d), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, cond);
+      nir_store_var(&b, r2, emit_test_txl(&b, 2, nir_load_var(&b, r1), x), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_def *v = nir_fadd(&b, nir_load_var(&b, r2), nir_load_var(&b, rm));
+      nir_store_var(&b, out, nir_vec4(&b, v, v, v, v), 0xf);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      nir_validate_shader(b.shader, "after fuse_if_phi_dep");
+      test_check(count_nir_ifs(b.shader) == 3U,
+                 "fuse_if_phi_dep does not fuse when second if uses first phi");
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Negative case: intervening if has side effect (demote) -> must NOT fuse (stays 3). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, opts,
+                                                     "fuse_if_impure_mid");
+      b.shader->info.internal = false;
+      nir_variable *in_c = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "c");
+      in_c->data.location = VARYING_SLOT_VAR0;
+      nir_variable *in_d = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "d");
+      in_d->data.location = VARYING_SLOT_VAR1;
+      nir_variable *in_x = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "x");
+      in_x->data.location = VARYING_SLOT_VAR2;
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "out");
+      out->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *c = nir_load_var(&b, in_c);
+      nir_def *d = nir_load_var(&b, in_d);
+      nir_def *x = nir_load_var(&b, in_x);
+      nir_def *cond = nir_fgt_imm(&b, c, 0.0f);
+      nir_def *other = nir_fgt_imm(&b, d, 0.0f);
+      nir_variable *r1 = nir_local_variable_create(b.impl, glsl_float_type(), "r1");
+      nir_variable *r2 = nir_local_variable_create(b.impl, glsl_float_type(), "r2");
+      nir_store_var(&b, r1, nir_imm_float(&b, 0.0f), 1);
+      nir_store_var(&b, r2, nir_imm_float(&b, 0.0f), 1);
+
+      nir_push_if(&b, cond);
+      nir_store_var(&b, r1, emit_test_txl(&b, 0, x, c), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, other);
+      nir_demote(&b);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, cond);
+      nir_store_var(&b, r2, emit_test_txl(&b, 2, x, c), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_def *sum = nir_fadd(&b, nir_load_var(&b, r1), nir_load_var(&b, r2));
+      nir_store_var(&b, out, nir_vec4(&b, sum, sum, sum, sum), 0xf);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      nir_validate_shader(b.shader, "after fuse_if_impure_mid");
+      test_check(count_nir_ifs(b.shader) == 3U,
+                 "fuse_if_impure_mid does not fuse across demote");
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Negative case: second if's merge phi references a value defined in
+    *    mid_defs (via initial value before cand) -> must NOT fuse (stays 3).
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, opts,
+                                                     "fuse_if_after2_phi_mid");
+      b.shader->info.internal = false;
+      nir_variable *in_c = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "c");
+      in_c->data.location = VARYING_SLOT_VAR0;
+      nir_variable *in_d = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "d");
+      in_d->data.location = VARYING_SLOT_VAR1;
+      nir_variable *in_x = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "x");
+      in_x->data.location = VARYING_SLOT_VAR2;
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "out");
+      out->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *c = nir_load_var(&b, in_c);
+      nir_def *d = nir_load_var(&b, in_d);
+      nir_def *x = nir_load_var(&b, in_x);
+      nir_def *cond = nir_fgt_imm(&b, c, 0.0f);
+      nir_def *other = nir_fgt_imm(&b, d, 0.0f);
+      nir_variable *r1 = nir_local_variable_create(b.impl, glsl_float_type(), "r1");
+      nir_variable *r2 = nir_local_variable_create(b.impl, glsl_float_type(), "r2");
+      nir_store_var(&b, r1, nir_imm_float(&b, 0.0f), 1);
+
+      nir_push_if(&b, cond);
+      nir_store_var(&b, r1, emit_test_txl(&b, 0, x, c), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_store_var(&b, r2, nir_fadd(&b, x, d), 1);
+      nir_push_if(&b, other);
+      nir_store_var(&b, r2, emit_test_txl(&b, 1, x, d), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_push_if(&b, cond);
+      nir_store_var(&b, r2, emit_test_txl(&b, 2, x, c), 1);
+      nir_pop_if(&b, NULL);
+
+      nir_def *sum = nir_fadd(&b, nir_load_var(&b, r1), nir_load_var(&b, r2));
+      nir_store_var(&b, out, nir_vec4(&b, sum, sum, sum, sum), 0xf);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(volcanic_ctx, b.shader, &data);
+      nir_validate_shader(b.shader, "after fuse_if_after2_phi_mid");
+      test_check(count_nir_ifs(b.shader) == 3U,
+                 "fuse_if_after2_phi_mid preserves separation when after2 phi reads mid_defs");
+      ralloc_free(b.shader);
+   }
+
+   printf("PASS: volcanic_fuse_same_cond_ifs (positive, mid_dep, phi_dep, impure_mid, after2_phi_mid)\n");
+}
+
+static unsigned
+count_pco_vecs(pco_shader *shader)
+{
+   unsigned n = 0;
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         pco_foreach_instr_in_block (instr, block) {
+            if (instr->op == PCO_OP_VEC)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static void
+test_volcanic_opt_cse_vecs(pco_ctx *volcanic_ctx)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   nir_builder bn = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                   pco_ctx_nir_options(volcanic_ctx),
+                                                   "volcanic_opt_cse_vecs");
+   pco_shader *shader = pco_shader_create(volcanic_ctx, bn.shader, mem_ctx);
+   shader->stage = MESA_SHADER_FRAGMENT;
+   pco_func *func = pco_func_create(shader, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+   pco_block *b0 = pco_block_create(func);
+   b0->cf_node.parent = &func->cf_node;
+   b0->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+   list_addtail(&b0->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(b0));
+
+   pco_ref s0 = pco_ref_new_ssa(func, 32, 1);
+   pco_ref s1 = pco_ref_new_ssa(func, 32, 1);
+   pco_ref s2 = pco_ref_new_ssa(func, 32, 1);
+   pco_ref v_a = pco_ref_new_ssa(func, 32, 3);
+   pco_ref v_b = pco_ref_new_ssa(func, 32, 3);
+   pco_ref v_diff = pco_ref_new_ssa(func, 32, 3);
+   pco_ref v_hw_a = pco_ref_new_ssa(func, 32, 2);
+   pco_ref v_hw_b = pco_ref_new_ssa(func, 32, 2);
+   pco_ref hw = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref u1 = pco_ref_new_ssa(func, 32, 1);
+   pco_ref u2 = pco_ref_new_ssa(func, 32, 1);
+   pco_ref u3 = pco_ref_new_ssa(func, 32, 1);
+   pco_ref u4 = pco_ref_new_ssa(func, 32, 1);
+
+   pco_movi32(&b, s0, pco_ref_imm32(0x3f800000));
+   pco_movi32(&b, s1, pco_ref_imm32(0x40000000));
+   pco_movi32(&b, s2, pco_ref_imm32(0x40400000));
+
+   /* Two identical SSA+imm vecs -> must collapse to 1. */
+   pco_ref va_srcs[] = { s0, s1, pco_ref_imm32(0) };
+   pco_ref vb_srcs[] = { s0, s1, pco_ref_imm32(0) };
+   pco_ref vd_srcs[] = { s0, s2, pco_ref_imm32(0) };
+   pco_ref vhw_srcs[] = { hw, s0 };
+   pco_vec(&b, v_a, 3, va_srcs);
+   pco_vec(&b, v_b, 3, vb_srcs);
+   /* Different operand -> must stay distinct. */
+   pco_vec(&b, v_diff, 3, vd_srcs);
+   /* Hardware register src -> must stay distinct. */
+   pco_vec(&b, v_hw_a, 2, vhw_srcs);
+   pco_vec(&b, v_hw_b, 2, vhw_srcs);
+
+   pco_comp(&b, u1, v_b, pco_ref_imm8(0));
+   pco_comp(&b, u2, v_diff, pco_ref_imm8(0));
+   pco_comp(&b, u3, v_hw_a, pco_ref_imm8(0));
+   pco_comp(&b, u4, v_hw_b, pco_ref_imm8(0));
+   pco_nop(&b, .end = true);
+
+   test_check(count_pco_vecs(shader) == 5U, "opt_cse_vecs initial count == 5");
+   test_check(pco_volcanic_opt_cse_vecs(shader), "opt_cse_vecs reports progress");
+   test_check(count_pco_vecs(shader) == 4U, "opt_cse_vecs collapses only identical SSA+imm vec");
+
+   /* User of v_b must now reference v_a. */
+   bool u1_rewritten = false;
+   pco_foreach_instr_in_block (instr, b0) {
+      if (instr->op == PCO_OP_COMP && pco_ref_is_ssa(instr->dest[0]) &&
+          instr->dest[0].val == u1.val) {
+         u1_rewritten = (pco_ref_is_ssa(instr->src[0]) &&
+                         instr->src[0].val == v_a.val);
+      }
+   }
+   test_check(u1_rewritten, "opt_cse_vecs rewrites user to earlier vec");
+   test_check(!pco_volcanic_opt_cse_vecs(shader), "opt_cse_vecs is idempotent");
+
+   ralloc_free(mem_ctx);
+   printf("PASS: volcanic_opt_cse_vecs (collapse, rewrite, diff_op, hw_src, idempotent)\n");
 }
