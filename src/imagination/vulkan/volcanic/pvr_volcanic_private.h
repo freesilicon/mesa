@@ -1748,6 +1748,7 @@ struct pvr_volcanic_draw_state {
    struct pvr_volcanic_vertex_binding_state
       vertex_bindings[PVR_VOLCANIC_MAX_VERTEX_BINDINGS];
    uint32_t vertex_bindings_mask;
+   uint32_t vertex_bindings_gen;
    uint8_t push_constants[PVR_MAX_PUSH_CONSTANTS_SIZE];
    uint32_t push_constants_size;
    uint32_t vs_push_const_gen;
@@ -2010,6 +2011,12 @@ struct pvr_volcanic_slot_bo {
 #define PVR_VOLCANIC_VBO_PDS_CACHE_WAYS 4U
 #define PVR_VOLCANIC_VBO_PDS_CACHE_SIZE 512U
 #define PVR_VOLCANIC_VBO_PDS_CACHE_BUCKETS (PVR_VOLCANIC_VBO_PDS_CACHE_SIZE / PVR_VOLCANIC_VBO_PDS_CACHE_WAYS)
+#define PVR_VOLCANIC_PS_ENTRY_CACHE_WAYS 4U
+#define PVR_VOLCANIC_PS_ENTRY_CACHE_SIZE 256U
+#define PVR_VOLCANIC_PS_ENTRY_CACHE_BUCKETS (PVR_VOLCANIC_PS_ENTRY_CACHE_SIZE / PVR_VOLCANIC_PS_ENTRY_CACHE_WAYS)
+#define PVR_VOLCANIC_DRAW_DATA_CACHE_WAYS 2U
+#define PVR_VOLCANIC_DRAW_DATA_CACHE_SIZE 64U
+#define PVR_VOLCANIC_DRAW_DATA_CACHE_BUCKETS (PVR_VOLCANIC_DRAW_DATA_CACHE_SIZE / PVR_VOLCANIC_DRAW_DATA_CACHE_WAYS)
 #define PVR_VOLCANIC_RECORDED_BO_CACHE_SIZE 512U
 #define PVR_VOLCANIC_RECORDED_BO_CACHE_BUCKETS (PVR_VOLCANIC_RECORDED_BO_CACHE_SIZE / 2U)
 #define PVR_VOLCANIC_RECORDED_PIPE_CACHE_SIZE 512U
@@ -2082,6 +2089,35 @@ struct pvr_volcanic_cs_sh_tmpl {
    uint8_t flags;
 };
 
+struct pvr_volcanic_ps_entry_cache_entry {
+   uint64_t ps_entry[2];
+   uint64_t va;
+   uint32_t valid_gen;
+   uint32_t pad;
+};
+
+struct pvr_volcanic_indexed_draw_cache_entry {
+   struct pvr_volcanic_dce_indexed_draw_data draw;
+   pvr_dev_addr_t addr;
+   uint32_t valid_gen;
+   uint32_t pad;
+};
+
+struct pvr_volcanic_last_vbo_pds {
+   uint32_t valid_gen;
+   uint32_t bindings_gen;
+   const struct pvr_volcanic_pipeline *pipe;
+   int64_t raw_vtx_offset;
+   uint32_t raw_first_instance;
+   uint32_t instance;
+   uint32_t draw_id;
+   bool has_draw_id;
+   pvr_dev_addr_t code_addr;
+   pvr_dev_addr_t data_addr;
+   uint32_t data_size;
+   uint32_t temp_size;
+};
+
 struct pvr_volcanic_cmd_draw_caches {
    struct pvr_volcanic_vs_push_upload vs_push;
    struct pvr_volcanic_vs_push_upload fs_push;
@@ -2120,6 +2156,16 @@ struct pvr_volcanic_cmd_draw_caches {
    struct pvr_volcanic_vbo_pds_cache
       vbo_pds_cache[PVR_VOLCANIC_VBO_PDS_CACHE_SIZE];
    uint32_t vbo_pds_cache_next;
+   struct pvr_volcanic_last_vbo_pds last_vbo_pds;
+   struct pvr_volcanic_ps_entry_cache_entry
+      ps_entry_cache[PVR_VOLCANIC_PS_ENTRY_CACHE_SIZE];
+   uint32_t ps_entry_cache_next;
+   struct pvr_volcanic_indexed_draw_cache_entry
+      indexed_draw_cache[PVR_VOLCANIC_DRAW_DATA_CACHE_SIZE];
+   uint32_t indexed_draw_cache_next;
+   struct pvr_volcanic_dce_non_indexed_draw_data last_non_indexed_draw;
+   pvr_dev_addr_t last_non_indexed_draw_addr;
+   uint32_t last_non_indexed_draw_valid_gen;
    uint32_t cs_sh_tmpl_next;
    struct pvr_volcanic_cs_sh_tmpl
       cs_sh_tmpl[PVR_VOLCANIC_CS_SH_TMPL_CACHE_SIZE];
@@ -2365,6 +2411,7 @@ struct pvr_volcanic_cmd_buffer {
     * but their cached uploads survive. Never restore the allocator with it.
     */
    uint32_t push_const_gen_next;
+   uint32_t vertex_bindings_gen_next;
    struct pvr_volcanic_cmd_draw_caches *caches;
    uint32_t reset_dirty_flags;
 
