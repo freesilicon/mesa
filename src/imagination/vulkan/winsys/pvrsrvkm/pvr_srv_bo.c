@@ -134,16 +134,23 @@ static void buffer_release(struct pvr_srv_winsys_bo *srv_bo)
 /**
  * Returns the GPU cacheability flag for a pvrsrvkm allocation or dma-buf import.
  *
- * Shared/CPU-accessible buffers on DDK25+ (including imported dma-buf / AHB
- * swapchain images) must bypass the GPU SLC via GPU_UNCACHED rather than
- * GPU_CACHE_COHERENT so external consumers (display/SurfaceFlinger, CPU) never
- * scan out stale GPU cache lines on non-snooping SoCs.
+ * Imported/external buffers on DDK25+ (including dma-buf / AHB swapchain
+ * images and display/exportable allocations) must bypass the GPU SLC via
+ * GPU_UNCACHED so non-snooping external consumers (display/SurfaceFlinger) never
+ * observe stale GPU cache lines. Non-imported CPU-accessible allocations use
+ * GPU_CACHE_COHERENT on DDK25+.
  */
 static uint64_t
-pvr_srv_get_gpu_cache_flag(bool is_ddk25_plus, bool force_uncached, bool cpu_access)
+pvr_srv_get_gpu_cache_flag(bool is_ddk25_plus,
+                           bool force_uncached,
+                           bool is_imported,
+                           bool cpu_access)
 {
-   if (force_uncached || (is_ddk25_plus && cpu_access))
+   if (force_uncached || (is_ddk25_plus && is_imported))
       return PVR_SRV_MEMALLOCFLAG_GPU_UNCACHED;
+
+   if (is_ddk25_plus && cpu_access)
+      return PVR_SRV_MEMALLOCFLAG_GPU_CACHE_COHERENT;
 
    return PVR_SRV_MEMALLOCFLAG_GPU_CACHE_INCOHERENT;
 }
@@ -170,6 +177,7 @@ static uint64_t pvr_srv_get_alloc_flags(bool is_ddk25_plus, uint32_t ws_flags)
    srv_flags |= pvr_srv_get_gpu_cache_flag(
       is_ddk25_plus,
       ws_flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED,
+      false,
       ws_flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS);
 
    if (!is_ddk25_plus && (ws_flags & PVR_WINSYS_BO_FLAG_PM_FW_PROTECT))
@@ -275,7 +283,7 @@ pvr_srv_winsys_buffer_create_from_fd(struct pvr_winsys *ws,
       PVR_SRV_MEMALLOCFLAG_CPU_READABLE | PVR_SRV_MEMALLOCFLAG_CPU_WRITEABLE |
       PVR_SRV_MEMALLOCFLAG_CPU_CACHE_INCOHERENT | PVR_SRV_MEMALLOCFLAG_GPU_READABLE |
       PVR_SRV_MEMALLOCFLAG_GPU_WRITEABLE |
-      pvr_srv_get_gpu_cache_flag(srv_ws->abi->is_ddk25_plus, false, true);
+      pvr_srv_get_gpu_cache_flag(srv_ws->abi->is_ddk25_plus, false, true, true);
    struct pvr_srv_winsys_bo *srv_bo;
    uint64_t aligment_out;
    uint64_t size_out;
