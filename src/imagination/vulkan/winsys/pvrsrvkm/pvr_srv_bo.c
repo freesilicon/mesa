@@ -162,23 +162,25 @@ static uint64_t pvr_srv_get_alloc_flags(bool is_ddk25_plus, uint32_t ws_flags)
     * userspace mappings. Check to see if there's any situations where we
     * wouldn't want this to be the case.
     */
+   const bool cpu_access = !!(ws_flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS);
+   const bool force_uncached = !!(ws_flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED);
+   const uint64_t gpu_cache_flag =
+      pvr_srv_get_gpu_cache_flag(is_ddk25_plus, force_uncached, false, cpu_access);
+   const uint64_t cpu_cache_flag =
+      (gpu_cache_flag == PVR_SRV_MEMALLOCFLAG_GPU_CACHE_COHERENT)
+         ? PVR_SRV_MEMALLOCFLAG_CPU_CACHE_COHERENT
+         : PVR_SRV_MEMALLOCFLAG_CPU_UNCACHED_WC;
    uint64_t srv_flags =
       PVR_SRV_MEMALLOCFLAG_GPU_READABLE | PVR_SRV_MEMALLOCFLAG_GPU_WRITEABLE |
-      PVR_SRV_MEMALLOCFLAG_CPU_UNCACHED_WC | PVR_SRV_MEMALLOCFLAG_ZERO_ON_ALLOC;
+      cpu_cache_flag | gpu_cache_flag | PVR_SRV_MEMALLOCFLAG_ZERO_ON_ALLOC;
 
    if (!is_ddk25_plus)
       srv_flags |= PVR_SRV_MEMALLOCFLAG_KERNEL_CPU_MAPPABLE;
 
-   if (ws_flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS) {
+   if (cpu_access) {
       srv_flags |= PVR_SRV_MEMALLOCFLAG_CPU_READABLE |
                    PVR_SRV_MEMALLOCFLAG_CPU_WRITEABLE;
    }
-
-   srv_flags |= pvr_srv_get_gpu_cache_flag(
-      is_ddk25_plus,
-      ws_flags & PVR_WINSYS_BO_FLAG_GPU_UNCACHED,
-      false,
-      ws_flags & PVR_WINSYS_BO_FLAG_CPU_ACCESS);
 
    if (!is_ddk25_plus && (ws_flags & PVR_WINSYS_BO_FLAG_PM_FW_PROTECT))
       srv_flags |= PVR_SRV_MEMALLOCFLAG_DEVICE_FLAG(PM_FW_PROTECT);
