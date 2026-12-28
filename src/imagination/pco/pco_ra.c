@@ -1891,6 +1891,36 @@ eval_bank_conflict_cost(struct ra_graph *ra_graph,
    return total;
 }
 
+static unsigned eval_war_conflict_count(struct ra_graph *ra_graph,
+                                        const struct util_dynarray *war_edges,
+                                        const struct live_range *live_ranges,
+                                        unsigned num_vars,
+                                        unsigned allocable_temps)
+{
+   unsigned conflicts = 0U;
+   if (!war_edges)
+      return 0U;
+   for (unsigned v = 0U; v < num_vars; ++v) {
+      if (live_ranges[v].start == ~0U)
+         continue;
+      const unsigned r_v = ra_get_node_reg(ra_graph, v);
+      if (r_v >= allocable_temps)
+         continue;
+      const unsigned c_v = MAX2(live_ranges[v].channels, 1U);
+      util_dynarray_foreach (&war_edges[v], unsigned, nb) {
+         if (*nb <= v || live_ranges[*nb].start == ~0U)
+            continue;
+         const unsigned r_nb = ra_get_node_reg(ra_graph, *nb);
+         if (r_nb >= allocable_temps)
+            continue;
+         const unsigned c_nb = MAX2(live_ranges[*nb].channels, 1U);
+         if (r_v < r_nb + c_nb && r_nb < r_v + c_v)
+            conflicts++;
+      }
+   }
+   return conflicts;
+}
+
 static bool bank_preserves_scratch_headroom(pco_func *func,
                                             struct ra_graph *ra_graph,
                                             const struct live_range *live_ranges,
@@ -4423,45 +4453,112 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                { false, false, true,  false, 6U },
             };
             unsigned cur_pending = 6U;
-            for (unsigned attempt = 0U;
-                 attempt < ARRAY_SIZE(war_attempts) && !war_ok; ++attempt) {
-               const unsigned want_pending = war_attempts[attempt].max_pending;
-               if (want_pending != cur_pending) {
+            bool wb_ok = false;
+            unsigned wb_war_conflicts = ~0U;
+            unsigned *wb_regs = NULL;
+            for (unsigned phase = has_bank_edges ? 0U : 1U;
+                 phase < 2U && !war_ok; ++phase) {
+               const bool use_bank = (phase == 0U);
+               bool phase_ok = false;
+               for (unsigned attempt = 0U;
+                    attempt < ARRAY_SIZE(war_attempts) && !phase_ok; ++attempt) {
+                  const unsigned want_pending = war_attempts[attempt].max_pending;
+                  if (want_pending != cur_pending) {
+                     for (unsigned v = 0U; v < num_vars; ++v)
+                        util_dynarray_clear(&war_neighbors[v]);
+                     bool sub_has_edges = false;
+                     build_volcanic_smp_war_edges(func, overrides, saved_comp_origin,
+                                                  num_ssas, num_vregs, want_pending,
+                                                  war_neighbors, &sub_has_edges);
+                     cur_pending = want_pending;
+                     if (!sub_has_edges)
+                        continue;
+                  }
+                  war_prefs.avoided = 0U;
+                  war_prefs.use_packed =
+                     war_attempts[attempt].force_packed ? true : used_packed;
+                  war_prefs.high_to_low = war_attempts[attempt].high_to_low;
+                  war_prefs.scalars_only = war_attempts[attempt].scalars_only;
+                  war_prefs.vecs_only = war_attempts[attempt].vecs_only;
+                  war_prefs.bank_edges = use_bank ? bank_edges : NULL;
+                  memset(war_prefs.assigned_reg, 0xff, sizeof(unsigned) * num_vars);
+                  ra_set_select_reg_callback(ra_graph, select_smp_war_avoid_reg,
+                                             &war_prefs);
+                  if (!ra_allocate(ra_graph))
+                     continue;
+                  const unsigned war_used =
+                     count_used_regs(ra_graph, live_ranges, num_vars);
+                  const unsigned war_total = war_used + ctx->temp_alloc_offset;
+                  if (war_prefs.avoided == 0U ||
+                      war_used > war_prefs.occ_ceil ||
+                      pco_volcanic_compute_occ_bucket(war_total) <
+                         pco_volcanic_compute_occ_bucket(base_total) ||
+                      pco_volcanic_compute_occ_bucket(war_total + vtxins) <
+                         pco_volcanic_compute_occ_bucket(base_total + vtxins))
+                     continue;
+                  phase_ok = true;
+               }
+               if (use_bank) {
+                  if (!phase_ok)
+                     continue;
+                  wb_ok = true;
+                  if (cur_pending != 6U) {
+                     for (unsigned v = 0U; v < num_vars; ++v)
+                        util_dynarray_clear(&war_neighbors[v]);
+                     bool sub_has_edges = false;
+                     build_volcanic_smp_war_edges(func, overrides, saved_comp_origin,
+                                                  num_ssas, num_vregs, 6U,
+                                                  war_neighbors, &sub_has_edges);
+                     cur_pending = 6U;
+                  }
+                  wb_war_conflicts =
+                     eval_war_conflict_count(ra_graph, war_neighbors,
+                                             live_ranges, num_vars,
+                                             ctx->allocable_temps);
+                  if (wb_war_conflicts == 0U) {
+                     war_ok = true;
+                     func->parent_shader->data.volcanic.smp_war_pin_applied = true;
+                  } else {
+                     wb_regs =
+                        ralloc_array_size(ra_regs, sizeof(unsigned), num_vars);
+                     for (unsigned v = 0U; v < num_vars; ++v) {
+                        wb_regs[v] =
+                           live_ranges[v].start != ~0U
+                              ? ra_get_node_reg(ra_graph, v)
+                              : ~0U;
+                     }
+                  }
+               } else if (phase_ok) {
+                  war_ok = true;
+                  func->parent_shader->data.volcanic.smp_war_pin_applied = true;
+               }
+            }
+            if (wb_regs) {
+               if (cur_pending != 6U) {
                   for (unsigned v = 0U; v < num_vars; ++v)
                      util_dynarray_clear(&war_neighbors[v]);
                   bool sub_has_edges = false;
                   build_volcanic_smp_war_edges(func, overrides, saved_comp_origin,
-                                               num_ssas, num_vregs, want_pending,
+                                               num_ssas, num_vregs, 6U,
                                                war_neighbors, &sub_has_edges);
-                  cur_pending = want_pending;
-                  if (!sub_has_edges)
-                     continue;
+                  cur_pending = 6U;
                }
-               war_prefs.avoided = 0U;
-               war_prefs.use_packed =
-                  war_attempts[attempt].force_packed ? true : used_packed;
-               war_prefs.high_to_low = war_attempts[attempt].high_to_low;
-               war_prefs.scalars_only = war_attempts[attempt].scalars_only;
-               war_prefs.vecs_only = war_attempts[attempt].vecs_only;
-               war_prefs.bank_edges = NULL;
-               memset(war_prefs.assigned_reg, 0xff, sizeof(unsigned) * num_vars);
-               ra_set_select_reg_callback(ra_graph, select_smp_war_avoid_reg,
-                                          &war_prefs);
-               if (ra_allocate(ra_graph)) {
-                  const unsigned war_used =
-                     count_used_regs(ra_graph, live_ranges, num_vars);
-                  const unsigned war_total = war_used + ctx->temp_alloc_offset;
-                  if (war_prefs.avoided > 0U &&
-                      war_used <= war_prefs.occ_ceil &&
-                      pco_volcanic_compute_occ_bucket(war_total) >=
-                         pco_volcanic_compute_occ_bucket(base_total) &&
-                      pco_volcanic_compute_occ_bucket(war_total + vtxins) >=
-                         pco_volcanic_compute_occ_bucket(base_total + vtxins)) {
-                     war_ok = true;
-                     func->parent_shader->data.volcanic.smp_war_pin_applied = true;
+               const unsigned pure_war_conflicts =
+                  war_ok ? eval_war_conflict_count(ra_graph, war_neighbors,
+                                                   live_ranges, num_vars,
+                                                   ctx->allocable_temps)
+                         : ~0U;
+               if (!war_ok || wb_war_conflicts <= pure_war_conflicts) {
+                  for (unsigned v = 0U; v < num_vars; ++v) {
+                     if (live_ranges[v].start != ~0U)
+                        ra_set_node_reg(ra_graph, v, wb_regs[v]);
                   }
+                  war_ok = true;
+                  func->parent_shader->data.volcanic.smp_war_pin_applied = true;
                }
+               ralloc_free(wb_regs);
             }
+            assert(!wb_ok || war_ok);
             if (!war_ok) {
                if (used_packed)
                   ra_set_select_reg_callback(ra_graph, select_packed_reg,

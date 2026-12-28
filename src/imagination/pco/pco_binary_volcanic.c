@@ -5671,28 +5671,31 @@ static void vemit_build_scratch_busy_mask(struct vemit_ctx *vc,
  * dead quad-aligned register hole below ra_temps before growing the register
  * footprint.
  */
-static bool vemit_get_even_temp_pair(struct vemit_ctx *vc,
-                                     struct pco_volcanic_reg *out)
+static bool vemit_get_temp_pair_align(struct vemit_ctx *vc,
+                                      unsigned align,
+                                      struct pco_volcanic_reg *out)
 {
    if (vc->even_temp_scratch == UINT16_MAX) {
       if (vc->live_temps) {
          uint64_t busy[2];
          vemit_build_scratch_busy_mask(vc, busy);
          unsigned lim = MIN2(vc->ra_temps, 128U);
-         for (unsigned q = 0; q + 1U < lim; q += 4U) {
-            if (((busy[q >> 6] >> (q & 63U)) & 3ULL) == 0ULL) {
-               vc->even_temp_scratch = (uint16_t)q;
-               vemit_mark_temp_busy(vc->scratch_used_mask, q);
-               vemit_mark_temp_busy(vc->scratch_used_mask, q + 1U);
-               vc->shader->data.common.temps =
-                  MAX2(vc->shader->data.common.temps, q + 2U);
-               *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, vc->even_temp_scratch);
-               return true;
+         for (unsigned step = 4U; step >= align; step >>= 1U) {
+            for (unsigned q = 0; q + 1U < lim; q += step) {
+               if (((busy[q >> 6] >> (q & 63U)) & 3ULL) == 0ULL) {
+                  vc->even_temp_scratch = (uint16_t)q;
+                  vemit_mark_temp_busy(vc->scratch_used_mask, q);
+                  vemit_mark_temp_busy(vc->scratch_used_mask, q + 1U);
+                  vc->shader->data.common.temps =
+                     MAX2(vc->shader->data.common.temps, q + 2U);
+                  *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, vc->even_temp_scratch);
+                  return true;
+               }
             }
          }
       }
       unsigned base = vemit_scratch_temp_base(vc);
-      base = ALIGN_POT(base + MIN2(vc->next_scratch_temp, 4U), 4U);
+      base = ALIGN_POT(base + MIN2(vc->next_scratch_temp, 4U), align);
       if (base + 1U > 255U)
          return false;
       vc->even_temp_scratch = (uint16_t)base;
@@ -5702,6 +5705,12 @@ static bool vemit_get_even_temp_pair(struct vemit_ctx *vc,
    }
    *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, vc->even_temp_scratch);
    return true;
+}
+
+static bool vemit_get_even_temp_pair(struct vemit_ctx *vc,
+                                     struct pco_volcanic_reg *out)
+{
+   return vemit_get_temp_pair_align(vc, 4U, out);
 }
 
 static bool vemit_alloc_scratch_temp(struct vemit_ctx *vc,
@@ -14373,7 +14382,7 @@ imadd64_unfolded:
          data_off++;
 
       struct pco_volcanic_reg tap_addr;
-      if (!vemit_get_even_temp_pair(vc, &tap_addr)) {
+      if (!vemit_get_temp_pair_align(vc, 2U, &tap_addr)) {
          mesa_loge("pco-volcanic: smp.wrt failed to allocate even temp pair");
          return false;
       }
