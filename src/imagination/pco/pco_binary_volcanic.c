@@ -2982,6 +2982,11 @@ struct vemit_ctx {
       uint16_t sh1;
       enum pco_volcanic_cc cc;
    } temp_sh_sum[256]; /* per-block TEMP = sh0 + sh1 sums */
+   struct {
+      bool valid;
+      uint16_t src;
+      enum pco_volcanic_cc cc;
+   } temp_copy_of[256]; /* per-block unmodified TEMP <- TEMP copy */
    bool temp_u5[256]; /* per-block TEMP known to satisfy bits[31:5] == 0 */
    bool spill_base_folded;
    uint16_t spill_sh_base;
@@ -3023,6 +3028,17 @@ static inline void vemit_invalidate_smp_slot(struct vemit_ctx *vc)
 {
    memset(vc->smp_slots, 0, sizeof(vc->smp_slots));
    vc->elided_smp_base_instr = NULL;
+}
+
+static inline void vemit_invalidate_temp_copy(struct vemit_ctx *vc,
+                                              uint16_t reg)
+{
+   if (reg < ARRAY_SIZE(vc->temp_copy_of))
+      vc->temp_copy_of[reg].valid = false;
+   for (unsigned k = 0U; k < ARRAY_SIZE(vc->temp_copy_of); ++k) {
+      if (vc->temp_copy_of[k].valid && vc->temp_copy_of[k].src == reg)
+         vc->temp_copy_of[k].valid = false;
+   }
 }
 
 static inline void vemit_invalidate_smp_slot_reg(struct vemit_ctx *vc,
@@ -3091,6 +3107,7 @@ static inline void vemit_invalidate_block_caches(struct vemit_ctx *vc)
    vemit_invalidate_smp_slot(vc);
    memset(vc->int_sh, 0, sizeof(vc->int_sh));
    memset(vc->temp_sh_sum, 0, sizeof(vc->temp_sh_sum));
+   memset(vc->temp_copy_of, 0, sizeof(vc->temp_copy_of));
    memset(vc->temp_u5, 0, sizeof(vc->temp_u5));
    memset(vc->wgid_cache, 0, sizeof(vc->wgid_cache));
    vc->wgid_pin_mask[0] = 0ULL;
@@ -3584,6 +3601,7 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
                vc->temp_sh_sum[idx].valid = false;
             if (idx < ARRAY_SIZE(vc->temp_u5))
                vc->temp_u5[idx] = false;
+            vemit_invalidate_temp_copy(vc, (uint16_t)idx);
          }
          for (unsigned a = 0; a < ARRAY_SIZE(vc->wgid_cache); ++a) {
             if (vc->wgid_cache[a].valid &&
@@ -7129,6 +7147,7 @@ static bool vemit_wgid_spill(struct vemit_ctx *vc,
       vssbo_invalidate_temp(vc, r);
       if (r < ARRAY_SIZE(vc->temp_sh_sum))
          vc->temp_sh_sum[r].valid = false;
+      vemit_invalidate_temp_copy(vc, r);
       if (r < ARRAY_SIZE(vc->temp_u5))
          vc->temp_u5[r] = false;
       if (r < ARRAY_SIZE(vc->temp_const))
@@ -8802,6 +8821,7 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
                vc->temp_sh_sum[idx].valid = false;
             if (idx < ARRAY_SIZE(vc->temp_u5))
                vc->temp_u5[idx] = false;
+            vemit_invalidate_temp_copy(vc, (uint16_t)idx);
          }
       } else if (reg.bank == PCO_VOLCANIC_BANK_INTERNAL) {
          for (unsigned k = 0U; k < count; ++k) {
@@ -10642,6 +10662,7 @@ static bool vemit_pco_iadd32(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
              vsmp_can_elide_sh_add(instr, dst.index, cc, &next_smp)) {
             vc->temp_sh_sum[dst.index].valid = false;
             vc->temp_u5[dst.index] = false;
+            vemit_invalidate_temp_copy(vc, dst.index);
             vc->elided_smp_base_instr = next_smp;
             vc->elided_smp_base_slot = pco_vreg(PCO_VOLCANIC_BANK_SLOT, hit_slot);
             return true;
@@ -11612,10 +11633,30 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
             vc->temp_sh_sum[dst.index].valid = false;
          if (dst.index < ARRAY_SIZE(vc->temp_u5))
             vc->temp_u5[dst.index] = false;
+         vemit_invalidate_temp_copy(vc, dst.index);
          vc->elided_shift_sh_instr = next_shift;
          vc->elided_shift_sh_idx = src.index;
          return true;
       }
+      const pco_instr *prev_m = pco_prev_instr(instr);
+      const bool after_skip_m =
+         prev_m && prev_m->parent_block == instr->parent_block &&
+         prev_m->op == PCO_OP_BR_SKIP_NEXT;
+      const bool track_temp_copy =
+         !after_skip_m && rpt == 1U && !neg && !abs && !flr && !has_end &&
+         (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr)) &&
+         dst.bank == PCO_VOLCANIC_BANK_TEMP &&
+         src.bank == PCO_VOLCANIC_BANK_TEMP &&
+         dst.index != src.index &&
+         dst.index < ARRAY_SIZE(vc->temp_copy_of) &&
+         src.index < ARRAY_SIZE(vc->temp_copy_of) &&
+         (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK);
+      if (track_temp_copy &&
+          vc->temp_copy_of[dst.index].valid &&
+          vc->temp_copy_of[dst.index].src == src.index &&
+          (vc->temp_copy_of[dst.index].cc == PCO_VOLCANIC_CC_ALWAYS ||
+           vc->temp_copy_of[dst.index].cc == cc))
+         return true;
       const bool src_is_u5 =
          rpt == 1U && !neg && !abs && !flr && !has_end &&
          dst.bank == PCO_VOLCANIC_BANK_TEMP &&
@@ -11641,6 +11682,11 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
       }
       if (src_is_u5)
          vc->temp_u5[dst.index] = true;
+      if (track_temp_copy) {
+         vc->temp_copy_of[dst.index].valid = true;
+         vc->temp_copy_of[dst.index].src = src.index;
+         vc->temp_copy_of[dst.index].cc = cc;
+      }
       if (has_copied_const && dst.index < ARRAY_SIZE(vc->temp_const)) {
          vssbo_invalidate_instr_dests(vc, instr);
          vc->temp_const[dst.index].valid = true;
@@ -14858,6 +14904,7 @@ imadd64_unfolded:
    case PCO_OP_CNDSM:
    case PCO_OP_CNDLT:
    case PCO_OP_CNDEND: {
+      memset(vc->temp_copy_of, 0, sizeof(vc->temp_copy_of));
       /* Rogue PCO's pco_emc_ref() emits `cndst always emc, pco_zero, 1` to
        * initialize its explicit EMC temp register. Volcanic uses a hardware
        * execution-mask counter initialized to 0 automatically; emitting a
@@ -14979,6 +15026,7 @@ imadd64_unfolded:
    case PCO_OP_BR:
    case PCO_OP_BR_NEXT:
    case PCO_OP_BR_SKIP_NEXT: {
+      memset(vc->temp_copy_of, 0, sizeof(vc->temp_copy_of));
       enum pco_volcanic_ctrl_op br_op = PCO_VOLCANIC_CTRL_BR;
       uint8_t br_dst = 0;
       uint8_t bcc = 0;

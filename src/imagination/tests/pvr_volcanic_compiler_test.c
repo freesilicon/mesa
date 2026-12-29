@@ -22258,6 +22258,7 @@ static void test_volcanic_vec_no_extend_long_lived_src(pco_ctx *ctx);
 static void test_volcanic_ld_batch_end_guard(pco_ctx *ctx);
 static void test_volcanic_post_ra_mbyp(pco_ctx *ctx);
 static void test_volcanic_smp_slot_cache(pco_ctx *ctx);
+static void test_volcanic_temp_copy_elision(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22477,6 +22478,7 @@ int main(void)
    test_volcanic_ld_batch_end_guard(volcanic_ctx);
    test_volcanic_post_ra_mbyp(volcanic_ctx);
    test_volcanic_smp_slot_cache(volcanic_ctx);
+   test_volcanic_temp_copy_elision(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -36773,4 +36775,135 @@ test_volcanic_smp_slot_cache(pco_ctx *ctx)
    ralloc_free(sh->nir);
    assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
    printf("PASS: volcanic_smp_slot_cache\n");
+}
+
+static unsigned
+count_volcanic_int_iadd_copies(const pco_shader *sh, uint16_t dst_idx, uint16_t src_idx)
+{
+   unsigned count = 0U;
+   const uint32_t *dw = (const uint32_t *)sh->binary.data;
+   const unsigned n = sh->binary.size / sizeof(uint32_t);
+   for (unsigned i = 0U; i < n;) {
+      unsigned len = pco_volcanic_packet_len(dw + i, n - i);
+      test_check(len > 0U, "valid packet len in temp_copy_elision");
+      enum pco_volcanic_family fam = PCO_VOLCANIC_FAM_INVALID;
+      uint32_t u[4];
+      unsigned ll = 0U;
+      test_check(pco_volcanic_unpack_words(dw + i, len, &fam, u, &ll),
+                 "valid packet unpack in temp_copy_elision");
+      if (fam == PCO_VOLCANIC_FAM_INT) {
+         struct pco_volcanic_int ins;
+         if (pco_volcanic_decode_int(dw + i, len, &ins, NULL) &&
+             ins.alu_mode == PCO_VOLCANIC_INT_MODE_ALU &&
+             ins.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+             ins.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+             ins.dst0.index == dst_idx &&
+             ins.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+             ins.src0.index == src_idx &&
+             ins.src1.bank == PCO_VOLCANIC_BANK_SC &&
+             ins.src1.index == 0U)
+            count++;
+      }
+      i += len;
+   }
+   return count;
+}
+
+static void
+test_volcanic_temp_copy_elision(pco_ctx *ctx)
+{
+   /* Case 1 (positive): repeated unmodified mbyp r1, r0 elides second copy. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "temp_copy_pos");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      sh->data.common.temps = 8U;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_mbyp(&b, r1, r0);
+      pco_fadd(&b, r2, r1, r0);
+      pco_mbyp(&b, r1, r0);
+      pco_fadd(&b, r2, r1, r2);
+      pco_nop(&b, .end = true);
+      pco_end(sh);
+      pco_encode_ir(ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "temp_copy_elision pos encodes cleanly");
+      test_check(count_volcanic_int_iadd_copies(sh, 1U, 0U) == 1U,
+                 "temp_copy_elision elides redundant second mbyp r1, r0");
+      ralloc_free(sh->nir);
+   }
+
+   /* Case 2 (negative): clobbering dst invalidates cached copy. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "temp_copy_dst");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      sh->data.common.temps = 8U;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_mbyp(&b, r1, r0);
+      pco_fadd(&b, r1, r1, r2);
+      pco_mbyp(&b, r1, r0);
+      pco_nop(&b, .end = true);
+      pco_end(sh);
+      pco_encode_ir(ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "temp_copy_elision dst_clobber encodes cleanly");
+      test_check(count_volcanic_int_iadd_copies(sh, 1U, 0U) == 2U,
+                 "temp_copy_elision keeps mbyp after dst clobber");
+      ralloc_free(sh->nir);
+   }
+
+   /* Case 3 (negative): clobbering src invalidates cached copy. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "temp_copy_src");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      sh->data.common.temps = 8U;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_mbyp(&b, r1, r0);
+      pco_fadd(&b, r0, r0, r2);
+      pco_mbyp(&b, r1, r0);
+      pco_nop(&b, .end = true);
+      pco_end(sh);
+      pco_encode_ir(ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "temp_copy_elision src_clobber encodes cleanly");
+      test_check(count_volcanic_int_iadd_copies(sh, 1U, 0U) == 2U,
+                 "temp_copy_elision keeps mbyp after src clobber");
+      ralloc_free(sh->nir);
+   }
+
+   /* Case 4 (negative): CNDST/CNDEND invalidates temp_copy_of. */
+   {
+      pco_builder bb0 = volcanic_schedule_test_builder(ctx, "temp_copy_cnd");
+      pco_shader *sh = bb0.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      sh->data.common.temps = 8U;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref emc = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_mbyp(&bb0, r1, r0);
+      pco_cndst(&bb0, pco_ref_null(), pco_ref_null(), pco_ref_pred(PCO_PRED_P0),
+                pco_ref_imm8(1U), .exec_cnd = PCO_EXEC_CND_EX_ZX,
+                .cnd = PCO_CND_ALWAYS);
+      pco_cndend(&bb0, pco_ref_pred(PCO_PRED_PE), emc, emc, pco_ref_imm8(1U),
+                 .exec_cnd = PCO_EXEC_CND_EX_ZX);
+      pco_mbyp(&bb0, r1, r0);
+      pco_nop(&bb0, .end = true);
+      pco_end(sh);
+      pco_encode_ir(ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "temp_copy_elision cnd encodes cleanly");
+      test_check(count_volcanic_int_iadd_copies(sh, 1U, 0U) == 2U,
+                 "temp_copy_elision does not elide across CNDST/CNDEND");
+      ralloc_free(sh->nir);
+   }
+
+   printf("PASS: volcanic_temp_copy_elision\n");
 }
