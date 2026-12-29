@@ -4177,48 +4177,6 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       shader->ctx->dev_info &&
       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
 
-   /* Volcanic tracks execution-mask nesting in a hardware counter and never
-    * reads or writes func->emc; drop it from CND* ops before live ranges so
-    * RA does not reserve a dead TEMP across the entire CF region. Keep
-    * CNDST ALWAYS src[0] = CONST so the emitter still skips Rogue's init op.
-    */
-   if (volcanic && !pco_ref_is_null(func->emc)) {
-      const unsigned emc_val = func->emc.val;
-      bool emc_only_cnd = true;
-      pco_foreach_instr_in_func (instr, func) {
-         bool is_cnd = instr->op == PCO_OP_CNDST || instr->op == PCO_OP_CNDEF ||
-                       instr->op == PCO_OP_CNDSM || instr->op == PCO_OP_CNDLT ||
-                       instr->op == PCO_OP_CNDEND;
-         pco_foreach_instr_dest (pdest, instr) {
-            if (pco_ref_is_vreg(*pdest) && pdest->val == emc_val && !is_cnd)
-               emc_only_cnd = false;
-         }
-         pco_foreach_instr_src (psrc, instr) {
-            if (pco_ref_is_vreg(*psrc) && psrc->val == emc_val && !is_cnd)
-               emc_only_cnd = false;
-         }
-         if (!emc_only_cnd)
-            break;
-      }
-      if (emc_only_cnd) {
-         pco_foreach_instr_in_func (instr, func) {
-            if (instr->op != PCO_OP_CNDST && instr->op != PCO_OP_CNDEF &&
-                instr->op != PCO_OP_CNDSM && instr->op != PCO_OP_CNDLT &&
-                instr->op != PCO_OP_CNDEND)
-               continue;
-            pco_foreach_instr_dest (pdest, instr) {
-               if (pco_ref_is_vreg(*pdest) && pdest->val == emc_val)
-                  *pdest = pco_ref_null();
-            }
-            pco_foreach_instr_src (psrc, instr) {
-               if (pco_ref_is_vreg(*psrc) && psrc->val == emc_val)
-                  *psrc = pco_ref_null();
-            }
-         }
-         func->emc = pco_ref_null();
-      }
-   }
-
    /* Overrides for vector coalescing. */
    struct hash_table_u64 *overrides = _mesa_hash_table_u64_create(ra_regs);
    BITSET_WORD *shared_vecs =

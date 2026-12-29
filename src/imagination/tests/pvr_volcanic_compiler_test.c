@@ -22268,7 +22268,7 @@ static void test_volcanic_ld_vreg_sharing(pco_ctx *ctx, pco_ctx *rogue_ctx);
 static void test_volcanic_loop_add64_dma_fold(pco_ctx *ctx);
 static void test_volcanic_share_vecs_smp_gradients(pco_ctx *ctx);
 static void test_volcanic_imm_sc_folding_and_lod_pool(pco_ctx *ctx);
-static void test_volcanic_emc_dead_and_u8_add_and_lsl_sc(pco_ctx *ctx);
+static void test_volcanic_u8_add_and_lsl_sc(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22493,7 +22493,7 @@ int main(void)
    test_volcanic_loop_add64_dma_fold(volcanic_ctx);
    test_volcanic_share_vecs_smp_gradients(volcanic_ctx);
    test_volcanic_imm_sc_folding_and_lod_pool(volcanic_ctx);
-   test_volcanic_emc_dead_and_u8_add_and_lsl_sc(volcanic_ctx);
+   test_volcanic_u8_add_and_lsl_sc(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -37453,7 +37453,7 @@ test_volcanic_imm_sc_folding_and_lod_pool(pco_ctx *ctx)
 }
 
 static void
-test_volcanic_emc_dead_and_u8_add_and_lsl_sc(pco_ctx *ctx)
+test_volcanic_u8_add_and_lsl_sc(pco_ctx *ctx)
 {
    /* 1. INT.IADD U8 SC + TEMP and BIT.LSL SC avoid CTRL.LIMM and SLOT clobbers. */
    {
@@ -37541,36 +37541,5 @@ test_volcanic_emc_dead_and_u8_add_and_lsl_sc(pco_ctx *ctx)
       ralloc_free(sh->nir);
    }
 
-   /* 2. Dead func->emc elimination on Volcanic frees the CF counter TEMP. */
-   {
-      pco_builder b =
-         volcanic_schedule_test_builder(ctx, "volcanic_dead_emc");
-      pco_shader *sh = b.func->parent_shader;
-      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
-      pco_func *fn = b.func;
-      pco_ref emc = pco_emc_ref(fn, &b);
-      pco_ref v0 = pco_ref_new_ssa32(fn);
-      pco_ref v1 = pco_ref_new_ssa32(fn);
-      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
-      pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), emc, emc, pco_ref_imm8(1),
-                .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_FALSE);
-      pco_mbyp(&b, v0, sh0);
-      pco_mbyp(&b, v1, v0);
-      pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), emc, emc, pco_ref_imm8(1),
-                 .exec_cnd = PCO_EXEC_CND_EX_ZX);
-      pco_nop(&b, .end = true);
-
-      pco_index(sh, false);
-      pco_ra(sh);
-      test_check(pco_ref_is_null(fn->emc),
-                 "dead_emc cleared func->emc on Volcanic");
-      test_check(sh->data.common.temps == 1U,
-                 "dead_emc used 1 TEMP instead of reserving a dead EMC TEMP");
-      pco_encode_ir(ctx, sh);
-      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
-                 "dead_emc encodes cleanly");
-      ralloc_free(sh->nir);
-   }
-
-   printf("PASS: volcanic_emc_dead_and_u8_add_and_lsl_sc\n");
+   printf("PASS: volcanic_u8_add_and_lsl_sc\n");
 }
