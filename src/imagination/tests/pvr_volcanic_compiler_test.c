@@ -21849,6 +21849,7 @@ static void test_volcanic_wgid_spill_cache_and_coalesce(pco_ctx *ctx);
 static void test_volcanic_vec_no_extend_long_lived_src(pco_ctx *ctx);
 static void test_volcanic_ld_batch_end_guard(pco_ctx *ctx);
 static void test_volcanic_post_ra_mbyp(pco_ctx *ctx);
+static void test_volcanic_smp_slot_cache(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22067,6 +22068,7 @@ int main(void)
    test_volcanic_vec_no_extend_long_lived_src(volcanic_ctx);
    test_volcanic_ld_batch_end_guard(volcanic_ctx);
    test_volcanic_post_ra_mbyp(volcanic_ctx);
+   test_volcanic_smp_slot_cache(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -36250,4 +36252,116 @@ test_volcanic_post_ra_mbyp(pco_ctx *ctx)
 
    ralloc_free(sh->nir);
    printf("PASS: volcanic_post_ra_mbyp\n");
+}
+
+static void
+test_volcanic_smp_slot_cache(pco_ctx *ctx)
+{
+   /* Verify 4-slot indirect SMP descriptor cache reuses alternating SH+SH
+    * sums across SLOT registers and that LIMM avoids clobbering an in-flight
+    * D0 SMP SLOT when an idle SLOT is available.
+    */
+   assert(setenv("PVR_VOLCANIC_WF_MODE", "multi1", 1) == 0);
+   pco_builder b = volcanic_schedule_test_builder(ctx, "volcanic_smp_slot_cache");
+   pco_shader *sh = b.func->parent_shader;
+   sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+   sh->data.common.temps = 32;
+
+   pco_ref drc = pco_ref_drc(PCO_DRC_0);
+   pco_ref sh10 = pco_ref_hwreg(10, PCO_REG_CLASS_SHARED);
+   pco_ref sh11 = pco_ref_hwreg(11, PCO_REG_CLASS_SHARED);
+   pco_ref sh12 = pco_ref_hwreg(12, PCO_REG_CLASS_SHARED);
+   pco_ref img0 = pco_ref_hwreg(4, PCO_REG_CLASS_SHARED);
+   pco_ref img1 = pco_ref_hwreg(8, PCO_REG_CLASS_SHARED);
+   pco_ref coord = pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 2);
+
+   pco_ref t_a = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+   pco_ref t_b = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+   pco_ref t_c = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+   pco_ref t_d = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+
+   pco_iadd32(&b, t_a, sh10, sh11, pco_ref_null());
+   pco_smp(&b, pco_ref_hwreg_vec(8, PCO_REG_CLASS_TEMP, 4), drc, img0,
+           coord, t_a, pco_ref_imm32(0), pco_ref_imm8(4),
+           .dim = PCO_DIM_2D, .fcnorm = true,
+           .lod_mode = PCO_LOD_MODE_REPLACE);
+
+   pco_iadd32(&b, t_b, sh10, sh12, pco_ref_null());
+   pco_smp(&b, pco_ref_hwreg_vec(12, PCO_REG_CLASS_TEMP, 4), drc, img1,
+           coord, t_b, pco_ref_imm32(0), pco_ref_imm8(4),
+           .dim = PCO_DIM_2D, .fcnorm = true,
+           .lod_mode = PCO_LOD_MODE_REPLACE);
+
+   /* Emit a literal materialize while the two SMPs are live on D0; it must
+    * pick an idle SLOT rather than clobbering either in-flight SMP SLOT.
+    */
+   pco_fadd(&b, pco_ref_hwreg(24, PCO_REG_CLASS_TEMP),
+            pco_ref_hwreg(25, PCO_REG_CLASS_TEMP),
+            pco_ref_imm32(0x43af0000U));
+
+   /* Repeat the two alternating SH+SH descriptor sums; both should hit the
+    * multi-slot cache without re-emitting INT adds or BIT_LUT16 SLOT copies.
+    */
+   pco_iadd32(&b, t_c, sh10, sh11, pco_ref_null());
+   pco_smp(&b, pco_ref_hwreg_vec(16, PCO_REG_CLASS_TEMP, 4), drc, img0,
+           coord, t_c, pco_ref_imm32(0), pco_ref_imm8(4),
+           .dim = PCO_DIM_2D, .fcnorm = true,
+           .lod_mode = PCO_LOD_MODE_REPLACE);
+
+   pco_iadd32(&b, t_d, sh10, sh12, pco_ref_null());
+   pco_smp(&b, pco_ref_hwreg_vec(20, PCO_REG_CLASS_TEMP, 4), drc, img1,
+           coord, t_d, pco_ref_imm32(0), pco_ref_imm8(4),
+           .dim = PCO_DIM_2D, .fcnorm = true,
+           .lod_mode = PCO_LOD_MODE_REPLACE);
+
+   pco_nop(&b, .end = true);
+   pco_end(sh);
+
+   pco_encode_ir(ctx, sh);
+   test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+              "volcanic_smp_slot_cache encodes cleanly");
+
+   unsigned bit_copies = 0U;
+   unsigned d0_nops_before_smp4 = 0U;
+   unsigned smps = 0U;
+   unsigned limms = 0U;
+   const uint32_t *dw = (const uint32_t *)sh->binary.data;
+   const unsigned n = sh->binary.size / sizeof(uint32_t);
+   for (unsigned i = 0U; i < n;) {
+      unsigned len = pco_volcanic_packet_len(dw + i, n - i);
+      test_check(len > 0U, "valid packet len in volcanic_smp_slot_cache");
+      enum pco_volcanic_family fam = PCO_VOLCANIC_FAM_INVALID;
+      uint32_t u[4];
+      unsigned ll = 0U;
+      test_check(pco_volcanic_unpack_words(dw + i, len, &fam, u, &ll),
+                 "valid packet unpack in volcanic_smp_slot_cache");
+      if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+         struct pco_volcanic_bit bs;
+         if (pco_volcanic_decode_bit(dw + i, len, &bs, NULL) &&
+             bs.dst0.bank == PCO_VOLCANIC_BANK_SLOT)
+            bit_copies++;
+      } else if (fam == PCO_VOLCANIC_FAM_SMP) {
+         smps++;
+      } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
+         struct pco_volcanic_ctrl cs;
+         if (pco_volcanic_decode_ctrl(dw + i, len, &cs, NULL)) {
+            if (cs.op == PCO_VOLCANIC_CTRL_NOP && (cs.fence_set & 1U) &&
+                smps < 4U)
+               d0_nops_before_smp4++;
+            if (cs.op == PCO_VOLCANIC_CTRL_LIMM)
+               limms++;
+         }
+      }
+      i += len;
+   }
+
+   test_check(smps == 4U, "volcanic_smp_slot_cache emitted 4 SMPs");
+   test_check(bit_copies == 2U,
+              "volcanic_smp_slot_cache reuses cached alternating SH+SH SLOTs");
+   test_check(limms >= 1U && d0_nops_before_smp4 == 0U,
+              "volcanic_smp_slot_cache LIMM avoids clobbering D0-live SMP SLOT");
+
+   ralloc_free(sh->nir);
+   assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
+   printf("PASS: volcanic_smp_slot_cache\n");
 }

@@ -2897,15 +2897,19 @@ struct vemit_ctx {
       uint32_t val;
    } slot_const[4];
    bool direct_limm, sc_f16, limm_drain_wf1;
-   /* The last sampler index that was copied to a slot, if both are unchanged. */
-   struct pco_volcanic_reg smp_slot;
-   struct pco_volcanic_reg smp_slot_src;
-   enum pco_volcanic_cc smp_slot_cc;
+   /* Cached indirect sampler bases staged into SLOT registers (sl0..sl3),
+    * if both the slot and its source / SH+SH sum remain unchanged.
+    */
    struct {
       bool valid;
-      uint16_t sh0;
-      uint16_t sh1;
-   } smp_slot_sh_sum;
+      struct pco_volcanic_reg src;
+      enum pco_volcanic_cc cc;
+      struct {
+         bool valid;
+         uint16_t sh0;
+         uint16_t sh1;
+      } sh_sum;
+   } smp_slots[4];
    const pco_instr *elided_smp_base_instr;
    struct pco_volcanic_reg elided_smp_base_slot;
    const pco_instr *elided_shift_sh_instr;
@@ -3017,10 +3021,42 @@ static inline void vemit_mark_slot_clobber(struct vemit_ctx *vc,
 
 static inline void vemit_invalidate_smp_slot(struct vemit_ctx *vc)
 {
-   vc->smp_slot = pco_vreg_none();
-   vc->smp_slot_src = pco_vreg_none();
-   vc->smp_slot_sh_sum.valid = false;
+   memset(vc->smp_slots, 0, sizeof(vc->smp_slots));
    vc->elided_smp_base_instr = NULL;
+}
+
+static inline void vemit_invalidate_smp_slot_reg(struct vemit_ctx *vc,
+                                                 struct pco_volcanic_reg reg,
+                                                 unsigned count)
+{
+   if (!count || reg.bank == PCO_VOLCANIC_BANK_NONE)
+      return;
+   if (reg.bank == PCO_VOLCANIC_BANK_SLOT) {
+      unsigned base = reg.index;
+      if (base < ARRAY_SIZE(vc->smp_slots)) {
+         unsigned n = MIN2(count, (unsigned)ARRAY_SIZE(vc->smp_slots) - base);
+         for (unsigned k = 0U; k < n; ++k)
+            memset(&vc->smp_slots[base + k], 0, sizeof(vc->smp_slots[0]));
+      }
+      if (vc->elided_smp_base_instr &&
+          vc->elided_smp_base_slot.bank == PCO_VOLCANIC_BANK_SLOT &&
+          vc->elided_smp_base_slot.index >= base &&
+          vc->elided_smp_base_slot.index < base + count)
+         vc->elided_smp_base_instr = NULL;
+      return;
+   }
+
+   for (unsigned s = 0U; s < ARRAY_SIZE(vc->smp_slots); ++s) {
+      if (!vc->smp_slots[s].valid)
+         continue;
+      const struct pco_volcanic_reg src = vc->smp_slots[s].src;
+      if (src.bank == reg.bank && src.index >= reg.index &&
+          src.index < reg.index + count) {
+         vc->smp_slots[s].src = pco_vreg_none();
+         if (!vc->smp_slots[s].sh_sum.valid)
+            vc->smp_slots[s].valid = false;
+      }
+   }
 }
 
 static inline void vemit_wgid_unpin_temp(struct vemit_ctx *vc, uint16_t idx)
@@ -3527,13 +3563,7 @@ static bool vemit_wf_issue(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
 
    for (unsigned i = 0; i < ARRAY_SIZE(access->dst); i++) {
       const struct vwf_range *dst = &access->dst[i];
-      if (vreg_overlap(dst->reg, dst->count, vc->smp_slot, 1)) {
-         vemit_invalidate_smp_slot(vc);
-      } else if (vreg_overlap(dst->reg, dst->count, vc->smp_slot_src, 1)) {
-         vc->smp_slot_src = pco_vreg_none();
-         if (!vc->smp_slot_sh_sum.valid)
-            vemit_invalidate_smp_slot(vc);
-      }
+      vemit_invalidate_smp_slot_reg(vc, dst->reg, dst->count);
       if (dst->reg.bank == PCO_VOLCANIC_BANK_SLOT) {
          vemit_mark_slot_clobber(vc, dst->reg.index, dst->count);
       } else if (dst->reg.bank == PCO_VOLCANIC_BANK_INTERNAL) {
@@ -3774,9 +3804,12 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
    vc->shader->data.volcanic.ctrl_nops += c.op == PCO_VOLCANIC_CTRL_NOP;
    if (c.op == PCO_VOLCANIC_CTRL_LIMM && c.min_words == 0U && vc->limm_min_words)
       c.min_words = vc->limm_min_words;
-   if (c.op == PCO_VOLCANIC_CTRL_LIMM ? c.dst == vc->smp_slot.index
-                                      : c.op != PCO_VOLCANIC_CTRL_NOP)
+   if (c.op == PCO_VOLCANIC_CTRL_LIMM) {
+      if (c.dst < ARRAY_SIZE(vc->smp_slots))
+         vemit_invalidate_smp_slot_reg(vc, pco_vreg(PCO_VOLCANIC_BANK_SLOT, c.dst), 1U);
+   } else if (c.op != PCO_VOLCANIC_CTRL_NOP) {
       vemit_invalidate_smp_slot(vc);
+   }
    if (c.op == PCO_VOLCANIC_CTRL_LIMM) {
       vemit_mark_slot_clobber(vc, c.dst, 1U);
       if (c.dst < ARRAY_SIZE(vc->slot_const)) {
@@ -5797,16 +5830,18 @@ static struct pco_volcanic_reg vemit_alloc_slot(struct vemit_ctx *vc)
 
       unsigned base = vc->slot_alloc_cursor % count;
       unsigned pick = count;
-      unsigned pick_rank = 8U;
+      unsigned pick_rank = 16U;
       for (unsigned i = 0U; i < count; ++i) {
          unsigned s = (base + i) % count;
          if ((vc->brlt_slot_mask | vc->scratch_slot_mask) & BITFIELD_BIT(s))
             continue;
+         bool d0_busy = vc->uvsw_d0_pending &&
+                        BITSET_TEST(vc->uvsw_d0_reads, VWF_SLOT + s);
          bool fenced = vc->slot_ctrl_fence[s] != 0U;
-         bool is_smp = vc->smp_slot.bank == PCO_VOLCANIC_BANK_SLOT &&
-                       vc->smp_slot.index == s;
+         bool is_smp = s < ARRAY_SIZE(vc->smp_slots) && vc->smp_slots[s].valid;
          bool cached = vc->slot_const[s].valid;
-         unsigned rank = (fenced ? 4U : 0U) | (is_smp ? 2U : 0U) | (cached ? 1U : 0U);
+         unsigned rank = (d0_busy ? 8U : 0U) | (fenced ? 4U : 0U) |
+                         (is_smp ? 2U : 0U) | (cached ? 1U : 0U);
          if (rank < pick_rank) {
             pick = s;
             pick_rank = rank;
@@ -5916,7 +5951,10 @@ static void vemit_mark_persistent_busy(struct vemit_ctx *vc, uint64_t busy[2])
       vemit_mark_vreg_busy(busy, ld->addr_off, 1U);
    }
 
-   vemit_mark_vreg_busy(busy, vc->smp_slot_src, 1U);
+   for (unsigned s = 0U; s < ARRAY_SIZE(vc->smp_slots); ++s) {
+      if (vc->smp_slots[s].valid)
+         vemit_mark_vreg_busy(busy, vc->smp_slots[s].src, 1U);
+   }
    if (vc->uvsw_d0_pending) {
       for (unsigned i = 0; i < track_lim; i++) {
          if (BITSET_TEST(vc->uvsw_d0_reads, VWF_TEMP + i) ||
@@ -7078,8 +7116,7 @@ static bool vemit_wgid_spill(struct vemit_ctx *vc,
    vc->wf_tail.fence = 0U;
    vc->wf_chain_start = UINT32_MAX;
    vc->elided_shift_sh_instr = NULL;
-   if (vreg_overlap(dst, emit_chans, vc->smp_slot_src, 1U))
-      vemit_invalidate_smp_slot(vc);
+   vemit_invalidate_smp_slot_reg(vc, dst, emit_chans);
    if (vc->p0_valid && vreg_overlap(dst, emit_chans, vc->p0_src, 1U))
       vc->p0_valid = false;
    for (unsigned a = 0U; a < ARRAY_SIZE(vc->wgid_cache); ++a) {
@@ -8757,13 +8794,7 @@ static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
    if (load) {
       if (vc->p0_valid && vreg_overlap(reg, count, vc->p0_src, 1))
          vc->p0_valid = false;
-      if (vreg_overlap(reg, count, vc->smp_slot, 1)) {
-         vemit_invalidate_smp_slot(vc);
-      } else if (vreg_overlap(reg, count, vc->smp_slot_src, 1)) {
-         vc->smp_slot_src = pco_vreg_none();
-         if (!vc->smp_slot_sh_sum.valid)
-            vemit_invalidate_smp_slot(vc);
-      }
+      vemit_invalidate_smp_slot_reg(vc, reg, count);
       if (reg.bank == PCO_VOLCANIC_BANK_TEMP) {
          for (unsigned k = 0U; k < count; ++k) {
             unsigned idx = reg.index + k;
@@ -10590,23 +10621,31 @@ static bool vemit_pco_iadd32(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
            vc->temp_sh_sum[dst.index].cc == cc))
          return true;
 
-      /* 2) Dead-after-next-SMP elision when vc->smp_slot already holds
+      /* 2) Dead-after-next-SMP elision when any cached SMP SLOT already holds
        *    sh_lo + sh_hi: skip both the 3-pkt SH+SH add and the SLOT copy.
        */
-      const pco_instr *next_smp = NULL;
-      if (vc->wf_batch_limit &&
-          vc->smp_slot.bank == PCO_VOLCANIC_BANK_SLOT &&
-          vc->smp_slot_sh_sum.valid &&
-          vc->smp_slot_sh_sum.sh0 == sh_lo &&
-          vc->smp_slot_sh_sum.sh1 == sh_hi &&
-          (vc->smp_slot_cc == PCO_VOLCANIC_CC_ALWAYS ||
-           vc->smp_slot_cc == cc) &&
-          vsmp_can_elide_sh_add(instr, dst.index, cc, &next_smp)) {
-         vc->temp_sh_sum[dst.index].valid = false;
-         vc->temp_u5[dst.index] = false;
-         vc->elided_smp_base_instr = next_smp;
-         vc->elided_smp_base_slot = vc->smp_slot;
-         return true;
+      if (vc->wf_batch_limit) {
+         const pco_instr *next_smp = NULL;
+         int hit_slot = -1;
+         for (unsigned s = 0U; s < ARRAY_SIZE(vc->smp_slots); ++s) {
+            if (vc->smp_slots[s].valid &&
+                vc->smp_slots[s].sh_sum.valid &&
+                vc->smp_slots[s].sh_sum.sh0 == sh_lo &&
+                vc->smp_slots[s].sh_sum.sh1 == sh_hi &&
+                (vc->smp_slots[s].cc == PCO_VOLCANIC_CC_ALWAYS ||
+                 vc->smp_slots[s].cc == cc)) {
+               hit_slot = (int)s;
+               break;
+            }
+         }
+         if (hit_slot >= 0 &&
+             vsmp_can_elide_sh_add(instr, dst.index, cc, &next_smp)) {
+            vc->temp_sh_sum[dst.index].valid = false;
+            vc->temp_u5[dst.index] = false;
+            vc->elided_smp_base_instr = next_smp;
+            vc->elided_smp_base_slot = pco_vreg(PCO_VOLCANIC_BANK_SLOT, hit_slot);
+            return true;
+         }
       }
 
       /* 3) Another live TEMP already holds sh_lo + sh_hi: 1-pkt copy instead
@@ -15468,22 +15507,35 @@ imadd64_unfolded:
           */
          const bool uniform_cc =
             cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK;
-         const bool sh_sum_match =
-            vc->smp_slot_sh_sum.valid &&
+         const bool has_sh_sum =
             smpb.bank == PCO_VOLCANIC_BANK_TEMP &&
             smpb.index < ARRAY_SIZE(vc->temp_sh_sum) &&
-            vc->temp_sh_sum[smpb.index].valid &&
-            vc->temp_sh_sum[smpb.index].sh0 == vc->smp_slot_sh_sum.sh0 &&
-            vc->temp_sh_sum[smpb.index].sh1 == vc->smp_slot_sh_sum.sh1;
-         const bool in_slot =
-            uniform_cc && vc->wf_batch_limit &&
-            vc->smp_slot.bank == PCO_VOLCANIC_BANK_SLOT &&
-            (vc->smp_slot_cc == PCO_VOLCANIC_CC_ALWAYS ||
-             vc->smp_slot_cc == cc) &&
-            (vreg_overlap(vc->smp_slot_src, 1, smpb, 1) || sh_sum_match) &&
-            !vreg_overlap(vc->smp_slot, 1, lod_reg, 1);
+            vc->temp_sh_sum[smpb.index].valid;
+         int cached_slot = -1;
+         if (uniform_cc && vc->wf_batch_limit) {
+            for (unsigned s = 0U; s < ARRAY_SIZE(vc->smp_slots); ++s) {
+               if (!vc->smp_slots[s].valid)
+                  continue;
+               if (vc->smp_slots[s].cc != PCO_VOLCANIC_CC_ALWAYS &&
+                   vc->smp_slots[s].cc != cc)
+                  continue;
+               struct pco_volcanic_reg sreg = pco_vreg(PCO_VOLCANIC_BANK_SLOT, s);
+               if (vreg_overlap(sreg, 1, lod_reg, 1))
+                  continue;
+               bool sh_sum_match =
+                  has_sh_sum && vc->smp_slots[s].sh_sum.valid &&
+                  vc->temp_sh_sum[smpb.index].sh0 == vc->smp_slots[s].sh_sum.sh0 &&
+                  vc->temp_sh_sum[smpb.index].sh1 == vc->smp_slots[s].sh_sum.sh1;
+               if (vreg_overlap(vc->smp_slots[s].src, 1, smpb, 1) || sh_sum_match) {
+                  cached_slot = (int)s;
+                  break;
+               }
+            }
+         }
+         const bool in_slot = cached_slot >= 0;
          struct pco_volcanic_reg smpb_slot =
-            in_slot ? vc->smp_slot : vemit_alloc_slot(vc);
+            in_slot ? pco_vreg(PCO_VOLCANIC_BANK_SLOT, cached_slot)
+                    : vemit_alloc_slot(vc);
          unsigned slot_tries = 0U;
          while (lod_reg.bank == PCO_VOLCANIC_BANK_SLOT &&
                 smpb_slot.index == lod_reg.index) {
@@ -15497,18 +15549,17 @@ imadd64_unfolded:
             mesa_loge("pco-volcanic: SMP failed to stage indirect sampler into SLOT");
             return false;
          }
-         if (uniform_cc && !in_slot) {
-            vc->smp_slot = smpb_slot;
-            vc->smp_slot_src = smpb;
-            vc->smp_slot_cc = cc;
-            if (smpb.bank == PCO_VOLCANIC_BANK_TEMP &&
-                smpb.index < ARRAY_SIZE(vc->temp_sh_sum) &&
-                vc->temp_sh_sum[smpb.index].valid) {
-               vc->smp_slot_sh_sum.valid = true;
-               vc->smp_slot_sh_sum.sh0 = vc->temp_sh_sum[smpb.index].sh0;
-               vc->smp_slot_sh_sum.sh1 = vc->temp_sh_sum[smpb.index].sh1;
+         if (uniform_cc && !in_slot &&
+             smpb_slot.index < ARRAY_SIZE(vc->smp_slots)) {
+            vc->smp_slots[smpb_slot.index].valid = true;
+            vc->smp_slots[smpb_slot.index].src = smpb;
+            vc->smp_slots[smpb_slot.index].cc = cc;
+            if (has_sh_sum) {
+               vc->smp_slots[smpb_slot.index].sh_sum.valid = true;
+               vc->smp_slots[smpb_slot.index].sh_sum.sh0 = vc->temp_sh_sum[smpb.index].sh0;
+               vc->smp_slots[smpb_slot.index].sh_sum.sh1 = vc->temp_sh_sum[smpb.index].sh1;
             } else {
-               vc->smp_slot_sh_sum.valid = false;
+               vc->smp_slots[smpb_slot.index].sh_sum.valid = false;
             }
          }
          smpb = smpb_slot;
