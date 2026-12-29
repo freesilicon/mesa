@@ -21847,6 +21847,7 @@ static void test_volcanic_ld_block_guarded_span(pco_ctx *ctx);
 static void test_volcanic_cndend_w0_rename_and_add64_raw_pair(pco_ctx *ctx);
 static void test_volcanic_wgid_spill_cache_and_coalesce(pco_ctx *ctx);
 static void test_volcanic_vec_no_extend_long_lived_src(pco_ctx *ctx);
+static void test_volcanic_ld_batch_end_guard(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22063,6 +22064,7 @@ int main(void)
    test_volcanic_cndend_w0_rename_and_add64_raw_pair(volcanic_ctx);
    test_volcanic_wgid_spill_cache_and_coalesce(volcanic_ctx);
    test_volcanic_vec_no_extend_long_lived_src(volcanic_ctx);
+   test_volcanic_ld_batch_end_guard(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -36153,4 +36155,38 @@ test_volcanic_vec_no_extend_long_lived_src(pco_ctx *ctx)
               "volcanic_vec_no_extend_long_lived_src avoids extending dead vec channels");
    ralloc_free(sh);
    printf("PASS: volcanic_vec_no_extend_long_lived_src\n");
+}
+
+static void
+test_volcanic_ld_batch_end_guard(pco_ctx *ctx)
+{
+   /* Regression test: vemit_ld_batch_has_alu_window() must guard
+    * pco_instr_get_end(scan) with pco_instr_has_end(scan) when scanning past
+    * an ALU instruction into a non-end op such as PCO_OP_WDF.
+    */
+   assert(setenv("PVR_VOLCANIC_WF_MODE", "tail", 1) == 0);
+   pco_builder b = volcanic_schedule_test_builder(ctx, "volcanic_ld_batch_end_guard");
+   pco_shader *sh = b.func->parent_shader;
+   sh->stage = sh->nir->info.stage = MESA_SHADER_COMPUTE;
+   sh->data.cs.global_shmem = false;
+
+   pco_ref offset = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref base = pco_ref_hwreg_vec(12, PCO_REG_CLASS_SHARED, 2);
+   pco_ref dst = pco_ref_hwreg_vec(2, PCO_REG_CLASS_TEMP, 2);
+   pco_ld_buffer(&b, dst, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(2), base, offset);
+   pco_fadd(&b, pco_ref_hwreg(4, PCO_REG_CLASS_TEMP),
+            pco_ref_hwreg(5, PCO_REG_CLASS_TEMP),
+            pco_ref_hwreg(6, PCO_REG_CLASS_TEMP));
+   /* PCO_OP_WDF lacks OM_END; scanning it without pco_instr_has_end() fails. */
+   pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+   pco_nop(&b, .end = true);
+   pco_end(sh);
+
+   pco_encode_ir(ctx, sh);
+   test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+              "ld_batch_end_guard encodes cleanly with non-end op in scan window");
+
+   ralloc_free(sh->nir);
+   assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
+   printf("PASS: volcanic_ld_batch_end_guard\n");
 }

@@ -2803,6 +2803,127 @@ static bool schedule_volcanic_upck_batch(pco_shader *shader, unsigned max_k)
    return progress;
 }
 
+static bool is_foldable_vreg_acc_fmad(const pco_instr *in)
+{
+   return in->op == PCO_OP_FMAD && in->num_dests == 1 && in->num_srcs == 3 &&
+          pco_instr_has_default_exec(in) &&
+          (!pco_instr_has_rpt(in) || pco_instr_get_rpt(in) == 1U) &&
+          (!pco_instr_has_atom(in) || !pco_instr_get_atom(in)) &&
+          (!pco_instr_has_end(in) || !pco_instr_get_end(in));
+}
+
+/* Fold redundant SSA-wrapping VREG accumulator pairs in large batched compute
+ * kernels (n_unpck >= 32):
+ *   fmad %t, a, b, $v
+ *   ... (no reference to $v) ...
+ *   fmad $v, c, d, %t
+ * into writing and reading $v directly. This eliminates the temporary SSA live
+ * range across long FOP runs and lets the ILP scheduler track RAW/WAW/WAR on
+ * $v directly.
+ */
+static bool fold_volcanic_vreg_acc_wrappers(pco_shader *shader)
+{
+   bool progress = false;
+   if (shader->stage != MESA_SHADER_COMPUTE || shader->data.common.uses.barriers)
+      return false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      unsigned n_unpck = 0;
+      pco_foreach_instr_in_func (ui, func) {
+         if (is_upck_quad(ui))
+            n_unpck++;
+      }
+      if (n_unpck < 32U)
+         continue;
+
+      pco_foreach_block_in_func (block, func) {
+         if (!block_in_loop(block))
+            continue;
+         pco_foreach_instr_in_block (def, block) {
+            if (!is_foldable_vreg_acc_fmad(def) ||
+                !pco_ref_is_ssa(def->dest[0]) ||
+                pco_ref_get_chans(def->dest[0]) != 1U ||
+                pco_ref_get_bits(def->dest[0]) != 32U ||
+                !pco_ref_is_vreg(def->src[2]) ||
+                pco_ref_get_chans(def->src[2]) != 1U ||
+                pco_ref_get_bits(def->src[2]) != 32U ||
+                pco_ref_has_mods_set(def->src[2]))
+               continue;
+
+            unsigned tval = def->dest[0].val;
+            unsigned vval = def->src[2].val;
+
+            pco_instr *use = NULL;
+            for (pco_instr *scan = pco_next_instr(def);
+                 scan && scan->parent_block == block;
+                 scan = pco_next_instr(scan)) {
+               bool refs_v = false;
+               pco_foreach_instr_dest (pd, scan) {
+                  if (pco_ref_is_vreg(*pd) && pd->val == vval) {
+                     refs_v = true;
+                     break;
+                  }
+               }
+               if (!refs_v) {
+                  pco_foreach_instr_src (ps, scan) {
+                     if (pco_ref_is_vreg(*ps) && ps->val == vval) {
+                        refs_v = true;
+                        break;
+                     }
+                  }
+               }
+               if (refs_v) {
+                  use = scan;
+                  break;
+               }
+            }
+            if (!use || !is_foldable_vreg_acc_fmad(use) ||
+                !pco_ref_is_vreg(use->dest[0]) || use->dest[0].val != vval ||
+                pco_ref_get_chans(use->dest[0]) != 1U ||
+                pco_ref_get_bits(use->dest[0]) != 32U ||
+                pco_ref_has_mods_set(use->dest[0]) ||
+                !pco_ref_is_ssa(use->src[2]) || use->src[2].val != tval ||
+                pco_ref_has_mods_set(use->src[2]))
+               continue;
+
+            bool bad_use = false;
+            for (unsigned s = 0; s < 2U; ++s) {
+               if ((pco_ref_is_vreg(use->src[s]) && use->src[s].val == vval) ||
+                   (pco_ref_is_ssa(use->src[s]) && use->src[s].val == tval)) {
+                  bad_use = true;
+                  break;
+               }
+            }
+            if (bad_use)
+               continue;
+
+            unsigned t_uses = 0;
+            pco_foreach_instr_in_func (it, func) {
+               pco_foreach_instr_src_ssa (ps, it) {
+                  if (ps->val == tval) {
+                     t_uses++;
+                     if (t_uses > 1U || it != use || ps != &use->src[2]) {
+                        bad_use = true;
+                        break;
+                     }
+                  }
+               }
+               if (bad_use)
+                  break;
+            }
+            if (bad_use || t_uses != 1U)
+               continue;
+
+            pco_ref v_ref = pco_ref_reset_mods(use->dest[0]);
+            def->dest[0] = v_ref;
+            use->src[2] = v_ref;
+            progress = true;
+         }
+      }
+   }
+   return progress;
+}
+
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
@@ -2844,6 +2965,7 @@ bool pco_schedule(pco_shader *shader)
       progress |= schedule_volcanic_upck_prefetch(shader);
       progress |= schedule_volcanic_upck_batch(shader, 8U);
       progress |= schedule_volcanic_upck_dma_cover(shader);
+      progress |= fold_volcanic_vreg_acc_wrappers(shader);
       progress |= schedule_volcanic_fop_ilp(shader, 3U, 0U);
    }
    if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&

@@ -3236,7 +3236,8 @@ static bool vemit_ld_batch_has_alu_window(const struct vemit_ctx *vc)
         scan = pco_next_instr(scan)) {
       if (pco_op_info[scan->op].type == PCO_OP_TYPE_PSEUDO)
          continue;
-      if (pco_instr_get_end(scan) || pco_op_info[scan->op].has_target_cf_node)
+      if ((pco_instr_has_end(scan) && pco_instr_get_end(scan)) ||
+          pco_op_info[scan->op].has_target_cf_node)
          break;
       switch (scan->op) {
       case PCO_OP_LD:
