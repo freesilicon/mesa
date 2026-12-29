@@ -22262,6 +22262,7 @@ static void test_volcanic_temp_copy_elision(pco_ctx *ctx);
 static void test_volcanic_ld_vreg_sharing(pco_ctx *ctx, pco_ctx *rogue_ctx);
 static void test_volcanic_loop_add64_dma_fold(pco_ctx *ctx);
 static void test_volcanic_share_vecs_smp_gradients(pco_ctx *ctx);
+static void test_volcanic_imm_sc_folding_and_lod_pool(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22485,6 +22486,7 @@ int main(void)
    test_volcanic_ld_vreg_sharing(volcanic_ctx, rogue_ctx);
    test_volcanic_loop_add64_dma_fold(volcanic_ctx);
    test_volcanic_share_vecs_smp_gradients(volcanic_ctx);
+   test_volcanic_imm_sc_folding_and_lod_pool(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -33066,12 +33068,12 @@ static void
 test_volcanic_ld_block_slot_const(pco_ctx *volcanic_ctx)
 {
    const uint32_t k0 = 0x28U;
-   const uint32_t k1 = 0xfffffffcU;
-   const uint32_t k2 = 0xfffffff0U;
+   const uint32_t k1 = 0x2cU;
+   const uint32_t k2 = 0x30U;
    const uint32_t k3 = 0x34U;
    const uint32_t k_all[4] = { k0, k1, k2, k3 };
 
-   /* 1) Back-to-back LD_BLOCK sharing non-SC constants (0x28 / 0xfffffffc)
+   /* 1) Back-to-back LD_BLOCK sharing non-SC constants (0x28 / 0x2c)
     * emits 1 CTRL.LIMM per constant instead of 2+.
     */
    {
@@ -33117,7 +33119,7 @@ test_volcanic_ld_block_slot_const(pco_ctx *volcanic_ctx)
       test_check(count_volcanic_limm_imm(s, k0) == 1U,
                  "ld_block_slot_const preserves 0x28 across LD_BLOCK");
       test_check(count_volcanic_limm_imm(s, k1) == 1U,
-                 "ld_block_slot_const preserves 0xfffffffc across LD_BLOCK");
+                 "ld_block_slot_const preserves 0x2c across LD_BLOCK");
       test_check(count_volcanic_limm_imm(s, 0xcU) == 0U,
                  "ld_block_slot_const fast-shifted fallback emits no 0xc LIMM");
       ralloc_free(nir.shader);
@@ -33166,7 +33168,7 @@ test_volcanic_ld_block_slot_const(pco_ctx *volcanic_ctx)
       test_check(count_volcanic_limm_imm(s, k0) == 1U,
                  "ld_bounded_slot_const preserves 0x28 across LD_BOUNDED");
       test_check(count_volcanic_limm_imm(s, k1) == 1U,
-                 "ld_bounded_slot_const preserves 0xfffffffc across LD_BOUNDED");
+                 "ld_bounded_slot_const preserves 0x2c across LD_BOUNDED");
       ralloc_free(nir.shader);
    }
 
@@ -37283,4 +37285,162 @@ test_volcanic_share_vecs_smp_gradients(pco_ctx *ctx)
    }
 
    printf("PASS: volcanic_share_vecs_smp_gradients\n");
+}
+
+static void
+test_volcanic_imm_sc_folding_and_lod_pool(pco_ctx *ctx)
+{
+   /* 1. Logical ~SC folding (BIT_LUT16) and IADD32 -SC folding (INT.IADD)
+    *    eliminate CTRL.LIMM for inverted/negated SC ROM constants.
+    */
+   {
+      pco_builder b =
+         volcanic_schedule_test_builder(ctx, "volcanic_imm_sc_fold");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      sh->data.common.temps = 8U;
+      sh->data.common.shareds = 16U;
+
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+      pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+      pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+      pco_ref r6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+
+      /* AND(r0, ~0xf) -> lut=0x2222, src1=SC[111] */
+      pco_logical(&b, r1, pco_ref_null(), r0, pco_ref_null(),
+                  pco_ref_imm32(0xfffffff0U), .logiop = PCO_LOGIOP_AND);
+      /* AND(~0x3, r0) (swapped) -> lut=0x2222, src1=SC[50] */
+      pco_logical(&b, r2, pco_ref_null(), pco_ref_imm32(0xfffffffcU),
+                  pco_ref_null(), r0, .logiop = PCO_LOGIOP_AND);
+      /* OR(r0, ~0xf) -> lut=0xbbbb, src1=SC[111] */
+      pco_logical(&b, r3, pco_ref_null(), r0, pco_ref_null(),
+                  pco_ref_imm32(0xfffffff0U), .logiop = PCO_LOGIOP_OR);
+      /* XOR(r0, ~0x3) -> lut=0x9999, src1=SC[50] */
+      pco_logical(&b, r4, pco_ref_null(), r0, pco_ref_null(),
+                  pco_ref_imm32(0xfffffffcU), .logiop = PCO_LOGIOP_XOR);
+      /* IADD32(r0, -16) -> src1=SC[39], src1_neg=true */
+      pco_iadd32(&b, r5, r0, pco_ref_imm32(0xfffffff0U), pco_ref_null());
+      /* IADD32(-4, r0) (swapped) -> src1=SC[61], src1_neg=true */
+      pco_iadd32(&b, r6, pco_ref_imm32(0xfffffffcU), r0, pco_ref_null());
+      pco_nop(&b, .end = true);
+
+      pco_index(sh, false);
+      pco_encode_ir(ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "imm_sc_fold encodes cleanly");
+
+      const uint32_t *w = pco_shader_binary_data(sh);
+      const unsigned dw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      unsigned limms = 0U;
+      bool saw_and_f = false, saw_and_3 = false, saw_or_f = false,
+           saw_xor_3 = false, saw_sub_16 = false, saw_sub_4 = false;
+      for (unsigned off = 0U; off < dw; ) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
+         unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+         if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl c;
+            assert(pco_volcanic_decode_ctrl(w + off, dw - off, &c, NULL));
+            if (c.op == PCO_VOLCANIC_CTRL_LIMM)
+               limms++;
+         } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+            struct pco_volcanic_bit bt;
+            assert(pco_volcanic_decode_bit(w + off, dw - off, &bt, NULL));
+            if (bt.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                bt.src1.bank == PCO_VOLCANIC_BANK_SC) {
+               if (bt.dst0.index == 1U && bt.lut == 0x2222U && bt.src1.index == 111U)
+                  saw_and_f = true;
+               if (bt.dst0.index == 2U && bt.lut == 0x2222U && bt.src1.index == 50U)
+                  saw_and_3 = true;
+               if (bt.dst0.index == 3U && bt.lut == 0xbbbbU && bt.src1.index == 111U)
+                  saw_or_f = true;
+               if (bt.dst0.index == 4U && bt.lut == 0x9999U && bt.src1.index == 50U)
+                  saw_xor_3 = true;
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_INT) {
+            struct pco_volcanic_int iv;
+            assert(pco_volcanic_decode_int(w + off, dw - off, &iv, NULL));
+            if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+                iv.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                iv.src1.bank == PCO_VOLCANIC_BANK_SC && iv.src1_neg) {
+               if (iv.dst0.index == 5U && iv.src1.index == 39U)
+                  saw_sub_16 = true;
+               if (iv.dst0.index == 6U && iv.src1.index == 61U)
+                  saw_sub_4 = true;
+            }
+         }
+         off += len;
+      }
+      test_check(limms == 0U, "imm_sc_fold emitted 0 CTRL.LIMM");
+      test_check(saw_and_f && saw_and_3 && saw_or_f && saw_xor_3,
+                 "imm_sc_fold emitted expected BIT_LUT16 ~SC ops");
+      test_check(saw_sub_16 && saw_sub_4,
+                 "imm_sc_fold emitted expected INT.IADD -SC ops");
+      ralloc_free(sh->nir);
+   }
+
+   /* 2. Once shareds already exceeds the 416 fast-draw cap, scalar immediate
+    *    SMP LOD uses the const_pool SH entry (up to 512 - headroom) instead
+    *    of falling back to CTRL.LIMM.
+    */
+   {
+      pco_builder b =
+         volcanic_schedule_test_builder(ctx, "volcanic_smp_lod_past_416");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      sh->is_internal = false;
+      sh->nir->info.internal = false;
+      sh->data.fs.gpl_epilogue = false;
+      sh->data.volcanic.omit_ctrl_end = false;
+      sh->data.common.temps = 8U;
+      sh->data.common.shareds = 420U;
+      sh->data.common.const_pool_sh_start = 415U;
+      sh->data.common.const_pool_count = 5U;
+      for (unsigned i = 0U; i < 5U; ++i)
+         sh->data.common.const_pool[i] = 0x3f000000U + i;
+
+      pco_ref dst = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref img = pco_ref_hwreg_vec(32, PCO_REG_CLASS_SHARED, 4);
+      pco_ref coord = pco_ref_hwreg_vec(0, PCO_REG_CLASS_TEMP, 2);
+      pco_ref smp = pco_ref_hwreg_vec(40, PCO_REG_CLASS_SHARED, 4);
+      pco_smp(&b, dst, pco_ref_drc(PCO_DRC_0), img, coord, smp,
+              pco_ref_imm32(0U), pco_ref_imm8(1U),
+              .dim = PCO_DIM_2D, .fcnorm = true,
+              .lod_mode = PCO_LOD_MODE_REPLACE);
+      pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+      pco_nop(&b, .end = true);
+
+      pco_index(sh, false);
+      pco_encode_ir(ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "smp_lod_past_416 encodes cleanly");
+
+      const uint32_t *w = pco_shader_binary_data(sh);
+      const unsigned dw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      unsigned limms = 0U;
+      bool saw_sh_lod = false;
+      for (unsigned off = 0U; off < dw; ) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
+         unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+         if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl c;
+            assert(pco_volcanic_decode_ctrl(w + off, dw - off, &c, NULL));
+            if (c.op == PCO_VOLCANIC_CTRL_LIMM)
+               limms++;
+         } else if (fam == PCO_VOLCANIC_FAM_SMP) {
+            struct pco_volcanic_smp s;
+            assert(pco_volcanic_decode_smp(w + off, dw - off, &s, NULL));
+            if (s.lod.bank == PCO_VOLCANIC_BANK_SH && s.lod.index >= 420U)
+               saw_sh_lod = true;
+         }
+         off += len;
+      }
+      test_check(limms == 0U, "smp_lod_past_416 emitted 0 CTRL.LIMM");
+      test_check(saw_sh_lod, "smp_lod_past_416 placed 0U LOD in const_pool SH >= 420");
+      ralloc_free(sh->nir);
+   }
+
+   printf("PASS: volcanic_imm_sc_folding_and_lod_pool\n");
 }

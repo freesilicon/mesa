@@ -6450,7 +6450,7 @@ static bool vemit_const_pool_u32(struct vemit_ctx *vc,
 
    const unsigned sh_limit =
       is_compute ? 512U
-                 : ((cap_fast_draw && sh_start <= 416U)
+                 : ((cap_fast_draw && common->shareds <= 416U)
                        ? 416U
                        : (512U - PCO_VOLCANIC_CONST_POOL_HEADROOM));
    const unsigned sh_idx = sh_start + common->const_pool_count;
@@ -10719,9 +10719,30 @@ static bool vemit_pco_iadd32(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
    }
 
    const bool allow_pool = (dst.bank != PCO_VOLCANIC_BANK_TEMP);
+   bool a_neg = a.neg, b_neg = b.neg;
+   int neg_sc = -1;
+   if (!b.abs && pco_ref_is_imm(b)) {
+      const uint32_t imm = pco_ref_get_imm(b);
+      if (imm != 0x80000000U && pco_volcanic_sc_lookup(imm) < 0) {
+         neg_sc = pco_volcanic_sc_lookup(0U - imm);
+         if (neg_sc >= 0)
+            b_neg = !b_neg;
+      }
+   } else if (!a.abs && pco_ref_is_imm(a)) {
+      const uint32_t imm = pco_ref_get_imm(a);
+      if (imm != 0x80000000U && pco_volcanic_sc_lookup(imm) < 0) {
+         neg_sc = pco_volcanic_sc_lookup(0U - imm);
+         if (neg_sc >= 0) {
+            pco_ref tmp = a; a = b; b = tmp;
+            a_neg = a.neg;
+            b_neg = !b.neg;
+         }
+      }
+   }
    if (!vmap_alu_ref_ex(vc, cc, a, allow_pool, &s0))
       return false;
-   if (vc->shader->stage != MESA_SHADER_COMPUTE && !allow_pool &&
+   if (neg_sc < 0 &&
+       vc->shader->stage != MESA_SHADER_COMPUTE && !allow_pool &&
        dst.bank == PCO_VOLCANIC_BANK_TEMP &&
        pco_ref_is_imm(b) && pco_volcanic_sc_lookup(pco_ref_get_imm(b)) < 0 &&
        s0.bank == PCO_VOLCANIC_BANK_SH && !vconst_pool_sh_val(vc, s0, NULL)) {
@@ -10731,8 +10752,11 @@ static bool vemit_pco_iadd32(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
          return false;
       s0 = tmp;
    }
-   if (!vmap_alu_ref_ex(vc, cc, b, allow_pool, &s1))
+   if (neg_sc >= 0) {
+      s1 = pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)neg_sc);
+   } else if (!vmap_alu_ref_ex(vc, cc, b, allow_pool, &s1)) {
       return false;
+   }
 
    const pco_instr *prev = pco_prev_instr(instr);
    const bool after_skip =
@@ -10809,7 +10833,7 @@ static bool vemit_pco_iadd32(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       }
    }
 
-   if (!vemit_int_add(vc, cc, fmt, dst, s0, a.neg, a.abs, s1, b.neg, b.abs))
+   if (!vemit_int_add(vc, cc, fmt, dst, s0, a_neg, a.abs, s1, b_neg, b.abs))
       return false;
 
    if (track_sh_sum) {
@@ -13765,18 +13789,45 @@ imadd64_unfolded:
                                      dst, &dummy);
       if (stage_dst && !vemit_alloc_scratch_temp(vc, &bit_dst))
          return false;
+      uint16_t lut = vmap_logiop_lut16(op);
+      pco_ref src_a = instr->src[1];
+      pco_ref src_b = instr->src[3];
+      int inv_sc = -1;
+      if (lut != 0U &&
+          !pco_ref_has_mods_set(src_a) &&
+          !pco_ref_has_mods_set(src_b)) {
+         if (pco_ref_is_imm(src_b)) {
+            uint32_t imm = pco_ref_get_imm(src_b);
+            if (pco_volcanic_sc_lookup(imm) < 0)
+               inv_sc = pco_volcanic_sc_lookup(~imm);
+         } else if (pco_ref_is_imm(src_a)) {
+            uint32_t imm = pco_ref_get_imm(src_a);
+            if (pco_volcanic_sc_lookup(imm) < 0) {
+               inv_sc = pco_volcanic_sc_lookup(~imm);
+               if (inv_sc >= 0) {
+                  src_a = instr->src[3];
+                  src_b = instr->src[1];
+               }
+            }
+         }
+      }
+      if (inv_sc >= 0) {
+         /* Invert s1 in the 4-bit truth table: index = (s1 << 1) | s0. */
+         lut = (uint16_t)(((lut & 0x3333U) << 2) | ((lut & 0xccccU) >> 2));
+      }
       const bool allow_pool = (bit_dst.bank != PCO_VOLCANIC_BANK_TEMP);
-      if (!vmap_alu_ref_ex(vc, cc, instr->src[1], allow_pool, &s0))
+      if (!vmap_alu_ref_ex(vc, cc, src_a, allow_pool, &s0))
          return false;
       /* When writing TEMP and s1 is an immediate lowered straight to SLOT,
        * stage a non-pool SH s0 into INTERNAL before emitting CTRL.LIMM so the
        * INT.IADD runs ahead of the LIMM wait-fence drain (matching the prior
        * vemit_bit() demotion order).
        */
-      if (vc->shader->stage != MESA_SHADER_COMPUTE && !allow_pool &&
+      if (inv_sc < 0 &&
+          vc->shader->stage != MESA_SHADER_COMPUTE && !allow_pool &&
           bit_dst.bank == PCO_VOLCANIC_BANK_TEMP &&
-          pco_ref_is_imm(instr->src[3]) &&
-          pco_volcanic_sc_lookup(pco_ref_get_imm(instr->src[3])) < 0 &&
+          pco_ref_is_imm(src_b) &&
+          pco_volcanic_sc_lookup(pco_ref_get_imm(src_b)) < 0 &&
           s0.bank == PCO_VOLCANIC_BANK_SH &&
           !vconst_pool_sh_val(vc, s0, NULL)) {
          struct pco_volcanic_reg tmp;
@@ -13785,9 +13836,12 @@ imadd64_unfolded:
             return false;
          s0 = tmp;
       }
-      if (!vmap_alu_ref_ex(vc, cc, instr->src[3], allow_pool, &s1))
+      if (inv_sc >= 0) {
+         s1 = pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)inv_sc);
+      } else if (!vmap_alu_ref_ex(vc, cc, src_b, allow_pool, &s1)) {
          return false;
-      if (!vemit_bit_lut2(vc, cc, vmap_logiop_lut16(op), bit_dst, s0, s1))
+      }
+      if (!vemit_bit_lut2(vc, cc, lut, bit_dst, s0, s1))
          return false;
       if (stage_dst && !vemit_reg_copy(vc, cc, dst, bit_dst, false, false, false))
          return false;
