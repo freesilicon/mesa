@@ -613,10 +613,10 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       pvr_volcanic_srv_get_cdm_layout(srv_ws->abi,
                                       dev_info,
                                       srv_ws->ddk26_release_cdm_v2);
-   struct pvr_volcanic_fwif_cmd_cdm cmd = { 0 };
+   struct pvr_volcanic_fwif_cmd_cdm cmd;
    struct pvr_volcanic_fwif_cmd_cdm_ddk25 ddk25_cmd;
-   struct pvr_volcanic_csf4_fwif_cmd_cdm csf4_cmd = { 0 };
-   struct pvr_volcanic_csf4_fwif_cmd_cdm_v2 csf4_cmd_v2 = { 0 };
+   struct pvr_volcanic_csf4_fwif_cmd_cdm csf4_cmd;
+   struct pvr_volcanic_csf4_fwif_cmd_cdm_v2 csf4_cmd_v2;
    uint64_t border_color_table = 0;
    uint64_t cdm_ctrl_stream_base = 0;
    uint64_t cdm_context_state_base = 0;
@@ -701,6 +701,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       const uint64_t ctx_state_va = cdm_context_state_base & ~UINT64_C(0x7f);
 
       if (layout == PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF4_V2) {
+         memset(&csf4_cmd_v2, 0, sizeof(csf4_cmd_v2));
          csf4_cmd_v2.frame_num = submit_info->frame_num;
          csf4_cmd_v2.regs.tpu_border_colour_table = border_color_table;
          csf4_cmd_v2.regs.tpu_yuv_csc_coeff = yuv_csc_va >> 2;
@@ -719,6 +720,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
          cmd_ptr = (const uint8_t *)&csf4_cmd_v2;
          cmd_sz = sizeof(csf4_cmd_v2);
       } else {
+         memset(&csf4_cmd, 0, sizeof(csf4_cmd));
          csf4_cmd.frame_num = submit_info->frame_num;
          csf4_cmd.regs.tpu_border_colour_table = border_color_table;
          csf4_cmd.regs.tpu_yuv_csc_coeff = yuv_csc_va >> 2;
@@ -736,6 +738,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
          cmd_ptr = (const uint8_t *)&csf4_cmd;
          cmd_sz = sizeof(csf4_cmd);
       }
+      pvr_cpu_to_device_barrier();
    } else if (layout == PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF5_DDK25) {
       const struct pvr_volcanic_cdm_ddk25_info info = {
          .frame_num = submit_info->frame_num,
@@ -760,6 +763,7 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
    } else {
       assert(layout == PVR_VOLCANIC_SRV_CDM_LAYOUT_CSF5_DDK26);
 
+      memset(&cmd, 0, sizeof(cmd));
       cmd.frame_num = submit_info->frame_num;
       cmd.regs.tpu_border_colour_table = border_color_table;
       cmd.regs.tpu_tag_cdm_ctrl = 0x2000000020ULL;
@@ -778,8 +782,6 @@ VkResult pvr_volcanic_srv_winsys_compute_submit(
       cmd_ptr = (const uint8_t *)&cmd;
       cmd_sz = sizeof(cmd);
    }
-
-   pvr_cpu_to_device_barrier();
 
    const int in_fd = pvr_srv_borrow_queue_wait_fd(submit_info->wait);
    const uint64_t retry_deadline = pvr_srv_kick_retry_deadline_ns();

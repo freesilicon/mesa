@@ -66,6 +66,11 @@ VkResult pvr_srv_winsys_null_job_submit(struct pvr_winsys *ws,
       assert((waits[wait_idx].wait_value == 0) &&
              !(waits[wait_idx].sync->flags & VK_SYNC_IS_TIMELINE));
 
+      if (fd < 0) {
+         fd = wait_fd;
+         continue;
+      }
+
       ret = sync_accumulate("", &fd, wait_fd);
       close(wait_fd);
       if (ret || fd < 0) {

@@ -5496,8 +5496,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    const bool prior_global_shmem = sub_cmd->uses_global_shmem;
    *emitted_shared_load = false;
    /* Up to 32 DOUTD bursts cover SH base, preloaded UBO spans, and const pool. */
-   uint32_t code_buf[PVR_VOLCANIC_MAX_DOUTD_BURSTS + 1U] = { 0 };
-   uint32_t data_buf[PVR_VOLCANIC_MAX_DOUTD_BURSTS * 4U] = { 0 };
+   uint32_t code_buf[PVR_VOLCANIC_MAX_DOUTD_BURSTS + 1U];
+   uint32_t data_buf[PVR_VOLCANIC_MAX_DOUTD_BURSTS * 4U];
 
    const bool need_spill_sh =
       pipeline->compute.has_workgroup_id &&
@@ -6073,6 +6073,8 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    }
 
    assert(chunk_idx > 0U && chunk_idx <= ARRAY_SIZE(cmd_buffer->shared_load_code_offsets));
+   STATIC_ASSERT(ARRAY_SIZE(device->volcanic.cs_sh_load_pds) ==
+                 PVR_VOLCANIC_MAX_DOUTD_BURSTS);
    pvr_volcanic_pack_doutd_bursts(bursts, chunk_idx, data_buf, code_buf);
    code_buf[chunk_idx] = pvr_volcanic_pack_pds_inst_halt(false);
 
@@ -6083,7 +6085,43 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
     */
    code_offset = &cmd_buffer->shared_load_code_offsets[chunk_idx - 1U];
 
-   if (*code_offset) {
+   if (!*code_offset) {
+      const uint32_t cache_idx = chunk_idx - 1U;
+      const uint32_t cache_bit = BITFIELD_BIT(cache_idx);
+      uint32_t ready =
+         __atomic_load_n(&device->volcanic.cs_sh_load_pds_ready,
+                         __ATOMIC_ACQUIRE);
+      if (!(ready & cache_bit)) {
+         simple_mtx_lock(&device->volcanic.cs_sh_load_pds_mtx);
+         ready = device->volcanic.cs_sh_load_pds_ready;
+         if (!(ready & cache_bit)) {
+            struct pvr_pds_upload code_upload;
+            VkResult result = pvr_gpu_upload_pds(device,
+                                                 NULL,
+                                                 0U,
+                                                 0U,
+                                                 code_buf,
+                                                 code_size_dw,
+                                                 16U,
+                                                 16U,
+                                                 &code_upload);
+            if (result != VK_SUCCESS) {
+               simple_mtx_unlock(&device->volcanic.cs_sh_load_pds_mtx);
+               cmd_buffer->status = result;
+               return result;
+            }
+            device->volcanic.cs_sh_load_pds[cache_idx] = code_upload;
+            __atomic_store_n(&device->volcanic.cs_sh_load_pds_ready,
+                             ready | cache_bit,
+                             __ATOMIC_RELEASE);
+         }
+         simple_mtx_unlock(&device->volcanic.cs_sh_load_pds_mtx);
+      }
+      *code_offset = device->volcanic.cs_sh_load_pds[cache_idx].code_offset;
+      cmd_buffer->reset_dirty_flags |= PVR_VOLCANIC_RESET_SHARED_LOAD_OFFSETS;
+   }
+
+   {
       pvr_dev_addr_t data_addr;
       const uint32_t size = data_size_dw * sizeof(uint32_t);
       void *data = pvr_volcanic_alloc_upload(cmd_buffer,
@@ -6096,31 +6134,6 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
       memcpy(data, data_buf, size);
       pds_data_ptr = data;
       data_offset = data_addr.addr - device->heaps.pds_heap->base_addr.addr;
-   } else {
-      struct pvr_pds_upload pds_upload;
-      VkResult result = pvr_gpu_upload_pds(device,
-                                          data_buf,
-                                          data_size_dw,
-                                          16U,
-                                          code_buf,
-                                          code_size_dw,
-                                          16U,
-                                          16U,
-                                          &pds_upload);
-      if (result != VK_SUCCESS) {
-         cmd_buffer->status = result;
-         return result;
-      }
-      list_addtail(&pds_upload.pvr_bo->link, &cmd_buffer->suballoc_bo_list);
-      *code_offset = pds_upload.code_offset;
-      cmd_buffer->reset_dirty_flags |= PVR_VOLCANIC_RESET_SHARED_LOAD_OFFSETS;
-      data_offset = pds_upload.data_offset;
-      const uint64_t bo_off =
-         (device->heaps.pds_heap->base_addr.addr + data_offset) -
-         pds_upload.pvr_bo->dev_addr.addr;
-      pds_data_ptr =
-         (const uint32_t *)((const uint8_t *)pvr_bo_suballoc_get_map_addr(pds_upload.pvr_bo) +
-                            bo_off);
    }
 
    if (likely(cache_key_ok)) {

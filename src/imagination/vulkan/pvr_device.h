@@ -214,6 +214,9 @@ struct pvr_device {
       struct pvr_volcanic_fbcdc_table *fbcdc_table;
       struct list_head bptc_aliases; /* Protected by rs_mtx. */
       struct pvr_pds_upload sh_dma_pds_code;
+      simple_mtx_t cs_sh_load_pds_mtx;
+      uint32_t cs_sh_load_pds_ready;
+      struct pvr_pds_upload cs_sh_load_pds[32];
       struct pvr_pds_upload fs_nop_pds;
       uint32_t fs_nop_pds_blob[9];
       struct pvr_bo *dce_arg_desc_bo;
