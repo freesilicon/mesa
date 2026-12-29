@@ -5581,6 +5581,7 @@ static void check_async_gpu_transfer_and_pipelining(
       PVR_VOLCANIC_XFER_PROG_COPY_3D_4B,
       PVR_VOLCANIC_XFER_PROG_COPY_3D_16B,
       PVR_VOLCANIC_XFER_PROG_COPY_3D_128B,
+      PVR_VOLCANIC_XFER_PROG_FBCDC_RAW,
    };
    for (unsigned i = 0U; i < ARRAY_SIZE(copy_progs); i++) {
       struct pvr_suballoc_bo *bo =
@@ -5600,11 +5601,23 @@ static void check_async_gpu_transfer_and_pipelining(
                 dma.addr_base.bank == PCO_VOLCANIC_BANK_SH &&
                 dma.addr_base.index == 0U) {
                assert(!dma.cache_bypass && !dma.cache_coherent);
+               if (copy_progs[i] == PVR_VOLCANIC_XFER_PROG_FBCDC_RAW) {
+                  assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                         dma.burst_bytes.index == 128U);
+                  assert(dma.elem_count.bank == PCO_VOLCANIC_BANK_IMM &&
+                         dma.elem_count.index == 1U);
+               }
                loads++;
             } else if (dma.op == PCO_VOLCANIC_DMA_ST &&
                        dma.addr_base.bank == PCO_VOLCANIC_BANK_SH &&
                        dma.addr_base.index == 8U) {
                assert(dma.cache_bypass && dma.cache_coherent);
+               if (copy_progs[i] == PVR_VOLCANIC_XFER_PROG_FBCDC_RAW) {
+                  assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                         dma.burst_bytes.index == 128U);
+                  assert(dma.elem_count.bank == PCO_VOLCANIC_BANK_IMM &&
+                         dma.elem_count.index == 1U);
+               }
                stores++;
             }
          } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
@@ -35899,14 +35912,23 @@ static void check_d32s8_split_dual_fbcdc(void)
       p_vkCmdCopyImage(cb, img256, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        dst256, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, &st_full);
       assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      bool has_xfer_dispatch = false;
       list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &copy_cb->sub_cmds, link) {
          if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS)
             gfx_n++;
-         else if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE)
+         else if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE) {
             comp_n++;
+            if (sc->has_transfer_dispatch)
+               has_xfer_dispatch = true;
+         }
       }
       assert(comp_n >= 1U && gfx_n == 0U);
-      assert(pvr_dev->volcanic.fbcdc_table->raw_copy_pipe != VK_NULL_HANDLE);
+      /* 256x256 is full power-of-two, so it routes to COPY_1D_128B instead
+       * of compiling the legacy NIR raw_copy_pipe.
+       */
+      assert(has_xfer_dispatch);
+      assert(pvr_dev->volcanic.xfer_progs[PVR_VOLCANIC_XFER_PROG_COPY_1D_128B].usc_bo != NULL);
+      assert(pvr_dev->volcanic.fbcdc_table->raw_copy_pipe == VK_NULL_HANDLE);
 
       gfx_n = 0U;
       comp_n = 0U;

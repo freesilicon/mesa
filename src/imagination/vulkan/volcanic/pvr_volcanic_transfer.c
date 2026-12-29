@@ -7816,6 +7816,30 @@ static bool pvr_volcanic_try_gpu_fbcdc_raw_i2i(
    if (((src_va | dst_va) & 15ULL) != 0ULL)
       return false;
 
+   /* Full power-of-two FBCDC surfaces are contiguous in memory: copy header +
+    * Morton payload in one streaming COPY_1D_128B dispatch (no Morton math).
+    */
+   if (pvr_volcanic_gpu_transfer_enabled(device)) {
+      if (occ_tx == tw_tx && occ_ty == tw_ty)
+         return pvr_volcanic_emit_gpu_linear_copy(cmd_buffer, src_va, dst_va,
+                                                  copy_bytes) == VK_SUCCESS;
+
+      const uint32_t raw_gx = DIV_ROUND_UP(occ_tx, 8U);
+      const uint32_t raw_gy_occ = DIV_ROUND_UP(occ_ty, 8U);
+      const uint32_t hdr_blks =
+         header_size ? DIV_ROUND_UP(header_size, 16384U) : 0U;
+      const uint32_t hdr_rows = hdr_blks ? DIV_ROUND_UP(hdr_blks, raw_gx) : 0U;
+      if (device->volcanic.xfer_progs[PVR_VOLCANIC_XFER_PROG_FBCDC_RAW].usc_bo &&
+          tw_tx >= 8U && tw_ty >= 8U &&
+          MIN2(tw_tx >> 3, tw_ty >> 3) <= 256U &&
+          raw_gx <= 65535U &&
+          raw_gy_occ + hdr_rows <= 65535U &&
+          (uint64_t)hdr_rows * raw_gx * 16384ULL <= UINT32_MAX)
+         return pvr_volcanic_emit_gpu_fbcdc_raw_copy(
+                   cmd_buffer, src_va, dst_va, header_size,
+                   occ_tx, occ_ty, tw_tx, tw_ty) == VK_SUCCESS;
+   }
+
    const uint32_t min_dim = MIN2(tw_tx, tw_ty);
    const uint32_t min_bits = util_logbase2(min_dim);
    const bool wide_morton = min_dim > 256U;

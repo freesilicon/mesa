@@ -2598,6 +2598,22 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
    struct pvr_buffer *buf,
    struct pvr_image *img,
    const VkBufferImageCopy2 *region);
+VkResult pvr_volcanic_emit_gpu_linear_copy(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   uint64_t src_va,
+   uint64_t dst_va,
+   uint64_t size);
+
+VkResult pvr_volcanic_emit_gpu_fbcdc_raw_copy(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   uint64_t src_va,
+   uint64_t dst_va,
+   uint32_t header_size,
+   uint32_t occ_tx,
+   uint32_t occ_ty,
+   uint32_t tw_tx,
+   uint32_t tw_ty);
+
 bool pvr_volcanic_try_gpu_fbcdc_i2i(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_image *src_img,
