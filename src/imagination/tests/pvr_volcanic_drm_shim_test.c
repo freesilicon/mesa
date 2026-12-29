@@ -58116,6 +58116,7 @@ run_twiddle_vec_and_copy3d_128b_child(void)
    assert(!sc->uses_barrier);
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
    assert(sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_3D_128B);
+   assert(sc->prof_xfer_bytes == 300U * 4U * 2U);
 #endif
 
    /* 5. COPY_3D_16B fallback when row_bytes=64 < 128 and 16B-aligned. */
@@ -58134,6 +58135,7 @@ run_twiddle_vec_and_copy3d_128b_child(void)
    assert(!sc->uses_barrier);
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
    assert(sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_3D_16B);
+   assert(sc->prof_xfer_bytes == 64U * 4U * 2U);
 #endif
 
    /* 6. Twiddle copy (127x93 RGBA8 -> twiddled) and subdword R8 (33x17). */
@@ -58155,6 +58157,8 @@ run_twiddle_vec_and_copy3d_128b_child(void)
    assert(!sc->uses_barrier);
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
    assert(sc->prof_geom_hash[0] == PVR_KICK_HASH_TWIDDLE_COPY);
+   assert(sc->prof_xfer_w == 127U && sc->prof_xfer_h == 93U);
+   assert(sc->prof_xfer_bytes == 127U * 93U * 4U);
 #endif
    assert(pvr_volcanic_pipeline_from_handle(pvr_dev->volcanic.twiddle_copy_pipe)
              ->compute.prof_hash == PVR_KICK_HASH_TWIDDLE_COPY);
@@ -58173,6 +58177,8 @@ run_twiddle_vec_and_copy3d_128b_child(void)
    assert(!sc->uses_barrier);
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
    assert(sc->prof_geom_hash[0] == PVR_KICK_HASH_SUBDWORD_TWIDDLE);
+   assert(sc->prof_xfer_w == 33U && sc->prof_xfer_h == 17U);
+   assert(sc->prof_xfer_bytes == 33U * 17U);
 #endif
    assert(pvr_volcanic_pipeline_from_handle(pvr_dev->volcanic.twiddle_subdword_pipe)
              ->compute.prof_hash == PVR_KICK_HASH_SUBDWORD_TWIDDLE);

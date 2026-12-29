@@ -406,20 +406,17 @@ static void check_stream(const struct pvr_volcanic_sub_cmd *sub,
    assert(num_links > 0 || num_dispatches < NUM_DISPATCHES);
 
    unsigned b = 0;
-   const bool mixed = sub->has_compute_dispatch && sub->has_transfer_dispatch;
    for (unsigned i = 0; i < num_dispatches; i++) {
       const bool fenced = i > 0 && i < num_fenced;
       if (fenced) {
          assert(blocks[b++] == BLOCK_USC_FLUSH);
          assert(blocks[b++] == BLOCK_PDS_FENCE);
       }
-      /* Unbarriered pure transfer and pure compute streams elide SD_TYPE_USC;
-       * mixed transfer+compute streams keep SD_TYPE_USC once the app dispatch
-       * has entered (i >= 6 in test_independent_copies()).
+      /* Unbarriered pure transfer, pure compute, and mixed user-transfer +
+       * app-compute streams all elide SD_TYPE_USC (internal transfers,
+       * shadow syncs, and global-shmem streams remain fail-closed).
        */
-      const bool expect_usc_wait = mixed && !fenced && i >= 6;
-      assert(blocks[b++] == (expect_usc_wait ? BLOCK_LOAD_AFTER_USC
-                                             : BLOCK_LOAD));
+      assert(blocks[b++] == BLOCK_LOAD);
       assert(blocks[b++] == BLOCK_DISPATCH);
    }
    if (trailing_barrier) {

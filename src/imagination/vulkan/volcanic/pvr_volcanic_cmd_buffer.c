@@ -6279,10 +6279,10 @@ emit_cdm_kernel:;
       if (can_wait_on_usc(device, sub_cmd) && !global_shmem_conflict) {
          const bool can_elide_usc_wait =
             (!sub_cmd->has_transfer_dispatch ||
-             (cmd_buffer->in_internal_xfer &&
-              !sub_cmd->has_compute_dispatch &&
-              !sub_cmd->has_internal_transfer_dispatch &&
-              !cmd_buffer->syncing_fbcdc_shadows)) &&
+             (!sub_cmd->has_internal_transfer_dispatch &&
+              !cmd_buffer->syncing_fbcdc_shadows &&
+              !need_global_shmem &&
+              !sub_cmd->uses_global_shmem)) &&
             !pipeline->compute.scratch_info.count &&
             !need_reg_spill;
          sd_type = can_elide_usc_wait ? VOLCANIC_CDMCTRL_SD_TYPE_NONE
@@ -8846,10 +8846,10 @@ static VkResult pvr_volcanic_emit_cached_transfer_dispatch_sub(
    if (cmd_buffer->status != VK_SUCCESS)
       return cmd_buffer->status;
 
-   /* Unbarriered user transfer dispatches do not depend on prior transfer
-    * waves; hardware tracks common-store shared-register lifetimes per launch.
-    * Keep SD_TYPE_USC fail-closed for internal transfers, shadow syncs, and
-    * compute/global-shmem mixes.
+   /* Unbarriered user transfer and app compute dispatches do not depend on
+    * prior waves; hardware tracks common-store shared-register lifetimes per
+    * launch. Keep SD_TYPE_USC fail-closed for internal transfers, shadow syncs,
+    * and global-shmem streams.
     */
    const bool is_user_xfer =
       prog_kind != PVR_VOLCANIC_XFER_PROG_PACK_IDX_IND &&
@@ -8861,7 +8861,6 @@ static VkResult pvr_volcanic_emit_cached_transfer_dispatch_sub(
    const bool elide_usc_wait =
       wait_on_usc && is_user_xfer &&
       !sub_cmd->has_internal_transfer_dispatch &&
-      !sub_cmd->has_compute_dispatch &&
       !sub_cmd->uses_global_shmem;
 
    /* 1. Upload shared registers via single DOUTD kick. */
@@ -9516,6 +9515,10 @@ static VkResult pvr_volcanic_emit_gpu_strided_copy(
                cmd_buffer, prog_kind, sh_img, sh_dwords, gx, y_cnt, z_cnt);
             if (res != VK_SUCCESS)
                return res;
+            pvr_volcanic_prof_xfer(cmd_buffer,
+                                   0U,
+                                   0U,
+                                   x_bytes * (uint64_t)y_cnt * (uint64_t)z_cnt);
 
             z0 += z_cnt;
          }

@@ -4106,6 +4106,10 @@ static bool pvr_volcanic_dispatch_subdword_twiddle_copy(
       gx,
       gy,
       layers);
+   pvr_volcanic_prof_xfer(cmd_buffer,
+                          width,
+                          height,
+                          (uint64_t)width * height * layers * elem_bytes);
    return true;
 }
 
@@ -5121,6 +5125,10 @@ bool pvr_volcanic_try_gpu_twiddle_b2i(
       DIV_ROUND_UP(vec2x2 ? DIV_ROUND_UP(w, 2U) : w, 8U),
       DIV_ROUND_UP(vec2x2 ? DIV_ROUND_UP(h, 2U) : h, 8U),
       isurf.layers);
+   pvr_volcanic_prof_xfer(cmd_buffer,
+                          r->imageExtent.width,
+                          r->imageExtent.height,
+                          (uint64_t)w * h * isurf.layers * isurf.bytes);
    return true;
 }
 
@@ -5250,6 +5258,10 @@ bool pvr_volcanic_try_gpu_twiddle_i2i(
       DIV_ROUND_UP(vec2x2 ? DIV_ROUND_UP(w, 2U) : w, 8U),
       DIV_ROUND_UP(vec2x2 ? DIV_ROUND_UP(h, 2U) : h, 8U),
       layers);
+   pvr_volcanic_prof_xfer(cmd_buffer,
+                          r->extent.width,
+                          r->extent.height,
+                          (uint64_t)w * h * layers * s.bytes);
    return true;
 }
 
