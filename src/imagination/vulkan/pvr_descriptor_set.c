@@ -271,6 +271,9 @@ VkResult pvr_CreateDescriptorSetLayout(
       (layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
 
    unsigned dynamic_buffer_idx = 0;
+   for (unsigned i = 0; i < binding_count; ++i)
+      layout_bindings[i].sampled_slot_offset = ~0U;
+
    for (unsigned b = 0; b < pCreateInfo->bindingCount; ++b) {
       const VkDescriptorSetLayoutBinding *binding = &bindings[b];
       const VkDescriptorBindingFlags bflags = sorted->flags[b];
@@ -326,6 +329,21 @@ VkResult pvr_CreateDescriptorSetLayout(
             layout->variable_binding = binding->binding;
             layout->fixed_tex_state_size = layout->tex_state_size;
             layout->fixed_mutable_slot_count = layout->mutable_slot_count;
+            layout->fixed_sampled_slot_count = layout->sampled_slot_count;
+         }
+
+         if (is_volcanic &&
+             (binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+              binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+              binding->descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+              binding->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+              binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)) {
+            const uint32_t add =
+               MIN2(binding->descriptorCount, PVR_VOLCANIC_SAMPLED_SLOT_ELEMS);
+            if (layout->sampled_slot_count <= UINT32_MAX - add) {
+               layout_binding->sampled_slot_offset = layout->sampled_slot_count;
+               layout->sampled_slot_count += add;
+            }
          }
 
          layout->size += binding->descriptorCount * layout_binding->stride;
@@ -549,7 +567,6 @@ static void pvr_free_descriptor_set(struct pvr_device *device,
    vk_free(&device->vk.alloc, set->storage_pck_info);
    vk_free(&device->vk.alloc, set->storage_image_sizes);
    vk_free(&device->vk.alloc, set->sampled_image_addrs);
-   vk_free(&device->vk.alloc, set->sampled_image_sizes);
    vk_free(&device->vk.alloc, set->fbcdc_storage_refs);
    vk_free(&device->vk.alloc, set->mutable_types);
    if (set->tex_state_bo)

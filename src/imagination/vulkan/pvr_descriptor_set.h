@@ -23,6 +23,8 @@
 #include "pvr_macros.h"
 #include "pvr_types.h"
 
+#define PVR_VOLCANIC_SAMPLED_SLOT_ELEMS 64U
+
 struct pvr_descriptor_set_layout_binding {
    VkDescriptorType type;
    VkDescriptorBindingFlags flags;
@@ -44,6 +46,9 @@ struct pvr_descriptor_set_layout_binding {
    /* VK_EXT_mutable_descriptor_type metadata. */
    uint32_t mutable_types_mask; /** Bitmask of allowed VkDescriptorType (0..10). */
    uint32_t mutable_slot_offset; /** Base index in pvr_descriptor_set::mutable_types. */
+
+   /* Compact Volcanic sampled/combined/input/uniform-texel slot base (~0U if unused). */
+   uint32_t sampled_slot_offset;
 };
 
 struct pvr_descriptor_set_layout {
@@ -80,6 +85,8 @@ struct pvr_descriptor_set_layout {
    uint32_t fixed_tex_state_size;
    uint32_t mutable_slot_count;
    uint32_t fixed_mutable_slot_count;
+   uint32_t sampled_slot_count;
+   uint32_t fixed_sampled_slot_count;
 };
 
 struct pvr_descriptor_pool {
@@ -125,9 +132,10 @@ struct pvr_descriptor_set {
    uint64_t *storage_image_sizes;
    uint32_t storage_image_size_count;
 
-   /* Host-side sampled/combined/texel BO ranges. Volcanic image meta holds
-    * TEXSTATE WORD2/WORD3, so draw-time hazard checks cannot recover size
-    * from the descriptor mapping.
+   /* Host-side sampled/combined/texel BO ranges stored in one contiguous
+    * allocation owned by sampled_image_addrs ([0..count) addrs,
+    * [count..2*count) sizes). Volcanic image meta holds TEXSTATE WORD2/WORD3,
+    * so draw-time hazard checks cannot recover size from the descriptor mapping.
     */
    uint64_t *sampled_image_addrs;
    uint64_t *sampled_image_sizes;

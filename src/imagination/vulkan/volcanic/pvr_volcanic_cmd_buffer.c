@@ -1110,8 +1110,6 @@ static void pvr_volcanic_push_set_reset(
          vk_free(&cmd_buffer->device->vk.alloc,
                  push_set->set->sampled_image_addrs);
          push_set->set->sampled_image_addrs = NULL;
-         vk_free(&cmd_buffer->device->vk.alloc,
-                 push_set->set->sampled_image_sizes);
          push_set->set->sampled_image_sizes = NULL;
          push_set->set->sampled_image_count = 0U;
          vk_free(&cmd_buffer->device->vk.alloc,
@@ -3076,11 +3074,12 @@ static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
          push_set->set->storage_pck_info[i] = PVR_PCK_FORMAT_INVALID;
       for (uint32_t i = 0U; i < push_set->set->storage_image_size_count; i++)
          push_set->set->storage_image_sizes[i] = 0U;
-      for (uint32_t i = 0U; i < push_set->set->sampled_image_count; i++) {
-         if (push_set->set->sampled_image_addrs)
-            push_set->set->sampled_image_addrs[i] = 0U;
-         if (push_set->set->sampled_image_sizes)
-            push_set->set->sampled_image_sizes[i] = 0U;
+      if (push_set->set->sampled_image_addrs &&
+          push_set->set->sampled_image_count) {
+         memset(push_set->set->sampled_image_addrs,
+                0,
+                (size_t)push_set->set->sampled_image_count * 2U *
+                   sizeof(*push_set->set->sampled_image_addrs));
       }
       if (push_set->set->fbcdc_storage_refs_used) {
          memset(push_set->set->fbcdc_storage_refs,
@@ -3198,9 +3197,9 @@ pvr_volcanic_push_set_snapshot(struct pvr_volcanic_cmd_buffer *cmd,
    if (sampled_size) {
       copy->sampled_image_addrs = (uint64_t *)(mem + sampled_offset);
       copy->sampled_image_sizes =
-         (uint64_t *)(mem + sampled_offset + sampled_size);
-      memcpy(copy->sampled_image_addrs, set->sampled_image_addrs, sampled_size);
-      memcpy(copy->sampled_image_sizes, set->sampled_image_sizes, sampled_size);
+         copy->sampled_image_addrs + set->sampled_image_count;
+      memcpy(copy->sampled_image_addrs, set->sampled_image_addrs,
+             sampled_size * 2U);
    }
    if (pck_size) {
       copy->storage_pck_info = (uint32_t *)(mem + pck_offset);
@@ -3783,10 +3782,10 @@ pvr_volcanic_sampled_slot_range(const struct pvr_descriptor_set *set,
                                 uint64_t *size_out)
 {
    if (!set->layout || !set->sampled_image_addrs || !set->sampled_image_sizes ||
+       binding->sampled_slot_offset == ~0U ||
        elem >= PVR_VOLCANIC_MAX_VS_DESC_ELEMS)
       return false;
-   const uint32_t b = (uint32_t)(binding - set->layout->bindings);
-   const uint32_t slot = b * PVR_VOLCANIC_MAX_VS_DESC_ELEMS + elem;
+   const uint32_t slot = binding->sampled_slot_offset + elem;
    if (slot >= set->sampled_image_count)
       return false;
    *addr_out = set->sampled_image_addrs[slot];

@@ -59793,22 +59793,17 @@ run_desc_side_array_growth_child(void)
    struct pvr_descriptor_set *live = vcmd->push_set_gfx.set;
    assert(live->storage_pck_info_count == 32U);
    assert(live->storage_image_size_count == 32U);
-   assert(live->sampled_image_count == 128U);
+   assert(live->sampled_image_count == 1U);
    assert(live->storage_pck_info[19] == exp_pck[1]);
    assert(live->storage_image_sizes[19] == exp_size[1]);
-   assert(live->sampled_image_addrs[64] == exp_addr[0]);
-   assert(live->sampled_image_sizes[64] == exp_range[0]);
+   assert(live->sampled_image_addrs[0] == exp_addr[0]);
+   assert(live->sampled_image_sizes[0] == exp_range[0]);
+   assert(live->sampled_image_sizes == live->sampled_image_addrs + live->sampled_image_count);
    for (uint32_t j = 17U; j < 32U; j++) {
       if (j == 19U)
          continue;
       assert(live->storage_pck_info[j] == PVR_PCK_FORMAT_INVALID);
       assert(live->storage_image_sizes[j] == 0U);
-   }
-   for (uint32_t j = 0U; j < 128U; j++) {
-      if (j == 64U)
-         continue;
-      assert(live->sampled_image_addrs[j] == 0U);
-      assert(live->sampled_image_sizes[j] == 0U);
    }
 
    /* Trigger push-descriptor snapshot copy via deferred indirect draw. */
@@ -59841,7 +59836,7 @@ run_desc_side_array_growth_child(void)
    assert(snap->sampled_image_sizes != live->sampled_image_sizes);
    assert(snap->storage_pck_info_count == 32U);
    assert(snap->storage_image_size_count == 32U);
-   assert(snap->sampled_image_count == 128U);
+   assert(snap->sampled_image_count == 1U);
    assert(snap->fbcdc_storage_refs == NULL);
    assert(snap->fbcdc_storage_ref_count == 0U);
    for (uint32_t j = 0U; j < 17U; j++) {
@@ -59856,14 +59851,9 @@ run_desc_side_array_growth_child(void)
       assert(snap->storage_pck_info[j] == PVR_PCK_FORMAT_INVALID);
       assert(snap->storage_image_sizes[j] == 0U);
    }
-   assert(snap->sampled_image_addrs[64] == exp_addr[0]);
-   assert(snap->sampled_image_sizes[64] == exp_range[0]);
-   for (uint32_t j = 0U; j < 128U; j++) {
-      if (j == 64U)
-         continue;
-      assert(snap->sampled_image_addrs[j] == 0U);
-      assert(snap->sampled_image_sizes[j] == 0U);
-   }
+   assert(snap->sampled_image_addrs[0] == exp_addr[0]);
+   assert(snap->sampled_image_sizes[0] == exp_range[0]);
+   assert(snap->sampled_image_sizes == snap->sampled_image_addrs + snap->sampled_image_count);
 
    /* Switching push layout must re-sentinel all allocated side-array slots. */
    p_vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, push_pl2,
@@ -59880,17 +59870,14 @@ run_desc_side_array_growth_child(void)
    });
    assert(live->storage_pck_info_count == 32U);
    assert(live->storage_image_size_count == 32U);
-   assert(live->sampled_image_count == 128U);
+   assert(live->sampled_image_count == 1U);
    for (uint32_t j = 0U; j < 32U; j++) {
       assert(live->storage_pck_info[j] == PVR_PCK_FORMAT_INVALID);
       assert(live->storage_image_sizes[j] == 0U);
    }
    assert(live->sampled_image_addrs[0] == exp_addr[1]);
    assert(live->sampled_image_sizes[0] == exp_range[1]);
-   for (uint32_t j = 1U; j < 128U; j++) {
-      assert(live->sampled_image_addrs[j] == 0U);
-      assert(live->sampled_image_sizes[j] == 0U);
-   }
+   assert(live->sampled_image_sizes == live->sampled_image_addrs + live->sampled_image_count);
    if (live->fbcdc_storage_refs) {
       assert(live->fbcdc_storage_refs_used == 0U);
       for (uint32_t j = 0U; j < live->fbcdc_storage_ref_count; j++)

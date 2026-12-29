@@ -72,6 +72,10 @@ struct pvr_rt_dataset {
    uint64_t volcanic_next_hint;
    uint64_t *volcanic_hint_ptr;
    uint8_t volcanic_hint_idx;
+   /* Relaxed advisory hint_idx of the last overflow dataset acquired for this
+    * primary RT so alternating RT geometries do not ping-pong the global cursor.
+    */
+   uint8_t volcanic_last_ovf_hint_idx;
 
    struct {
       pvr_dev_addr_t mta_dev_addr;

@@ -207,6 +207,7 @@ pvr_volcanic_rt_hint_slot_alloc(struct pvr_device *device,
                                 struct pvr_rt_dataset *rt)
 {
    rt->volcanic_hint_idx = PVR_VOLCANIC_RT_HINT_IDX_NONE;
+   rt->volcanic_last_ovf_hint_idx = PVR_VOLCANIC_RT_HINT_IDX_NONE;
    rt->volcanic_hint_ptr = &rt->volcanic_next_hint;
 
    for (uint32_t w = 0U;
@@ -249,6 +250,7 @@ pvr_volcanic_rt_hint_slot_free(struct pvr_device *device,
 
    const uint32_t h = rt->volcanic_hint_idx;
    rt->volcanic_hint_idx = PVR_VOLCANIC_RT_HINT_IDX_NONE;
+   rt->volcanic_last_ovf_hint_idx = PVR_VOLCANIC_RT_HINT_IDX_NONE;
    rt->volcanic_hint_ptr = &rt->volcanic_next_hint;
 
    if (device && h < PVR_VOLCANIC_RT_CACHE_MAX) {

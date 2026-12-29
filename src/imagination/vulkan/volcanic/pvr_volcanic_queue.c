@@ -4540,9 +4540,14 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
    uint32_t candidates[PVR_VOLCANIC_RT_CACHE_MAX];
    uint32_t overflow_count = 0U;
    uint32_t mru_pos = 0U;
-   const uint32_t mru_hint =
-      __atomic_load_n(&device->volcanic_rt_cache.hint_mru_cursor,
+   uint32_t mru_hint =
+      __atomic_load_n(&primary_rt->volcanic_last_ovf_hint_idx,
                       __ATOMIC_RELAXED);
+   if (mru_hint >= PVR_VOLCANIC_RT_CACHE_MAX) {
+      mru_hint =
+         __atomic_load_n(&device->volcanic_rt_cache.hint_mru_cursor,
+                         __ATOMIC_RELAXED);
+   }
    struct pvr_rt_dataset *const *hint_owners =
       device->volcanic_rt_cache.hint_owners;
    simple_mtx_lock(&device->volcanic_rt_cache.mtx);
@@ -4586,8 +4591,12 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
       return res;
    }
    if (hit != UINT32_MAX) {
+      const uint8_t hit_hint = cache[hit].hint_idx;
       p_atomic_inc(&cache[hit].rt_dataset->ref_count);
       *active_rt_out = cache[hit].rt_dataset;
+      __atomic_store_n(&primary_rt->volcanic_last_ovf_hint_idx,
+                       hit_hint,
+                       __ATOMIC_RELAXED);
       pvr_volcanic_rt_cache_promote_mru_locked(device, hit);
       *borrowed_ref_out = true;
       if (other_slot_covered_valid_out && other_slot_covered_out)
@@ -4666,8 +4675,12 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
          return res;
       }
       if (hit != UINT32_MAX) {
+         const uint8_t hit_hint = cache[hit].hint_idx;
          p_atomic_inc(&cache[hit].rt_dataset->ref_count);
          *active_rt_out = cache[hit].rt_dataset;
+         __atomic_store_n(&primary_rt->volcanic_last_ovf_hint_idx,
+                          hit_hint,
+                          __ATOMIC_RELAXED);
          pvr_volcanic_rt_cache_promote_mru_locked(device, hit);
          *borrowed_ref_out = true;
          if (other_slot_covered_valid_out && other_slot_covered_out)
@@ -4753,6 +4766,9 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
 
          if (inserted) {
             if (res == VK_SUCCESS && acquired) {
+               __atomic_store_n(&primary_rt->volcanic_last_ovf_hint_idx,
+                                new_rt->volcanic_hint_idx,
+                                __ATOMIC_RELAXED);
                *active_rt_out = new_rt;
                *borrowed_ref_out = true;
                if (other_slot_covered_valid_out && other_slot_covered_out)

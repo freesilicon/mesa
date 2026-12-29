@@ -335,15 +335,30 @@ pvr_volcanic_storage_slot(const struct pvr_descriptor_set_layout_binding *bindin
    return (binding->offset / (uint32_t)sizeof(struct pvr_image_descriptor)) + elem;
 }
 
-#define PVR_VOLCANIC_SAMPLED_SLOT_ELEMS 64U
-
 static uint32_t
 pvr_volcanic_sampled_slot(const struct pvr_descriptor_set *set,
                           const struct pvr_descriptor_set_layout_binding *binding,
                           uint32_t elem)
 {
-   const uint32_t b = (uint32_t)(binding - set->layout->bindings);
-   return b * PVR_VOLCANIC_SAMPLED_SLOT_ELEMS + elem;
+   (void)set;
+   if (binding->sampled_slot_offset == ~0U)
+      return UINT32_MAX;
+   return binding->sampled_slot_offset + elem;
+}
+
+static uint32_t
+pvr_volcanic_sampled_slot_cap(const struct pvr_descriptor_set *set)
+{
+   const struct pvr_descriptor_set_layout *layout = set->layout;
+   if (layout->has_variable_descriptor_count &&
+       layout->variable_binding < layout->binding_count &&
+       layout->bindings[layout->variable_binding].sampled_slot_offset != ~0U) {
+      const uint32_t var_add =
+         MIN2(set->variable_descriptor_count, PVR_VOLCANIC_SAMPLED_SLOT_ELEMS);
+      if (layout->fixed_sampled_slot_count <= UINT32_MAX - var_add)
+         return layout->fixed_sampled_slot_count + var_add;
+   }
+   return layout->sampled_slot_count;
 }
 
 static void
@@ -354,39 +369,51 @@ pvr_volcanic_set_sampled_range(struct pvr_device *device,
                                uint64_t addr,
                                uint64_t size)
 {
-   if (!set->layout || elem >= PVR_VOLCANIC_SAMPLED_SLOT_ELEMS)
+   if (!set->layout || elem >= PVR_VOLCANIC_SAMPLED_SLOT_ELEMS ||
+       binding->sampled_slot_offset == ~0U)
       return;
 
    const uint32_t slot = pvr_volcanic_sampled_slot(set, binding, elem);
    if (slot >= set->sampled_image_count) {
-      const uint32_t new_count =
-         pvr_volcanic_side_array_new_count(slot, sizeof(uint64_t));
+      const uint32_t layout_cap = pvr_volcanic_sampled_slot_cap(set);
+      if (slot >= layout_cap)
+         return;
+      uint32_t new_count =
+         pvr_volcanic_side_array_new_count(slot, 2U * sizeof(uint64_t));
       if (!new_count)
          return;
-      uint64_t *new_addrs = vk_realloc(&device->vk.alloc,
-                                       set->sampled_image_addrs,
-                                       (size_t)new_count * sizeof(uint64_t),
-                                       8U,
-                                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      uint64_t *new_sizes = vk_realloc(&device->vk.alloc,
-                                       set->sampled_image_sizes,
-                                       (size_t)new_count * sizeof(uint64_t),
-                                       8U,
-                                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (!new_addrs || !new_sizes) {
-         if (new_addrs && new_addrs != set->sampled_image_addrs)
-            set->sampled_image_addrs = new_addrs;
-         if (new_sizes && new_sizes != set->sampled_image_sizes)
-            set->sampled_image_sizes = new_sizes;
-         return;
+      if (new_count > layout_cap)
+         new_count = layout_cap;
+      if (set->sampled_image_count == 0U) {
+         uint64_t *buf = vk_zalloc(&device->vk.alloc,
+                                   (size_t)new_count * 2U * sizeof(uint64_t),
+                                   8U,
+                                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         if (!buf)
+            return;
+         set->sampled_image_addrs = buf;
+         set->sampled_image_sizes = buf + new_count;
+         set->sampled_image_count = new_count;
+      } else {
+         const uint32_t old_count = set->sampled_image_count;
+         uint64_t *buf = vk_realloc(&device->vk.alloc,
+                                    set->sampled_image_addrs,
+                                    (size_t)new_count * 2U * sizeof(uint64_t),
+                                    8U,
+                                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+         if (!buf)
+            return;
+         uint64_t *new_addrs = buf;
+         uint64_t *new_sizes = buf + new_count;
+         memmove(new_sizes, buf + old_count, (size_t)old_count * sizeof(uint64_t));
+         memset(new_addrs + old_count, 0,
+                (size_t)(new_count - old_count) * sizeof(uint64_t));
+         memset(new_sizes + old_count, 0,
+                (size_t)(new_count - old_count) * sizeof(uint64_t));
+         set->sampled_image_addrs = new_addrs;
+         set->sampled_image_sizes = new_sizes;
+         set->sampled_image_count = new_count;
       }
-      for (uint32_t i = set->sampled_image_count; i < new_count; i++) {
-         new_addrs[i] = 0U;
-         new_sizes[i] = 0U;
-      }
-      set->sampled_image_addrs = new_addrs;
-      set->sampled_image_sizes = new_sizes;
-      set->sampled_image_count = new_count;
    }
    set->sampled_image_addrs[slot] = addr;
    set->sampled_image_sizes[slot] = size;
@@ -1167,6 +1194,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                uint64_t size = 0U;
                if (!src_unset && src->sampled_image_addrs &&
                    src->sampled_image_sizes &&
+                   sb->sampled_slot_offset != ~0U &&
                    si < PVR_VOLCANIC_SAMPLED_SLOT_ELEMS) {
                   const uint32_t src_slot =
                      pvr_volcanic_sampled_slot(src, sb, si);
