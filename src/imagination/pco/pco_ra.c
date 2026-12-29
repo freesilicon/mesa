@@ -3679,6 +3679,154 @@ static bool trim_sharing(const pco_func *func,
    return drop < 0;
 }
 
+struct ra_if_span {
+   unsigned ts, te;     /* then_body inclusive instr index range */
+   unsigned es, ee;     /* else_body inclusive instr index range */
+   unsigned loop_start; /* enclosing loop min instr index (0 if outside loops) */
+};
+
+static bool
+ra_cf_list_bounds(const struct list_head *list,
+                  unsigned *min_ip, unsigned *max_ip,
+                  bool check_then_safe)
+{
+   bool ok = true;
+   list_for_each_entry (pco_cf_node, cn, list, link) {
+      if (cn->type == PCO_CF_NODE_TYPE_BLOCK) {
+         pco_block *blk = pco_cf_node_as_block(cn);
+         pco_foreach_instr_in_block (instr, blk) {
+            if (instr->index < *min_ip)
+               *min_ip = instr->index;
+            if (instr->index > *max_ip)
+               *max_ip = instr->index;
+            if (check_then_safe) {
+               if (pco_instr_has_exec_cnd(instr) &&
+                   pco_instr_get_exec_cnd(instr) != PCO_EXEC_CND_E1_ZX)
+                  ok = false;
+               switch (instr->op) {
+               case PCO_OP_BR:
+               case PCO_OP_BR_NEXT:
+               case PCO_OP_BR_SKIP_NEXT:
+               case PCO_OP_BREAK:
+               case PCO_OP_CONTINUE:
+               case PCO_OP_CNDST:
+               case PCO_OP_CNDEF:
+               case PCO_OP_CNDSM:
+               case PCO_OP_CNDLT:
+               case PCO_OP_CNDEND:
+               case PCO_OP_VOTE:
+                  ok = false;
+                  break;
+               default:
+                  break;
+               }
+            }
+         }
+      } else if (cn->type == PCO_CF_NODE_TYPE_IF) {
+         if (check_then_safe) {
+            ok = false;
+            continue;
+         }
+         pco_if *sub = pco_cf_node_as_if(cn);
+         ra_cf_list_bounds(&sub->prologue, min_ip, max_ip, false);
+         ra_cf_list_bounds(&sub->then_body, min_ip, max_ip, false);
+         ra_cf_list_bounds(&sub->interlogue, min_ip, max_ip, false);
+         ra_cf_list_bounds(&sub->else_body, min_ip, max_ip, false);
+         ra_cf_list_bounds(&sub->epilogue, min_ip, max_ip, false);
+      } else if (cn->type == PCO_CF_NODE_TYPE_LOOP) {
+         if (check_then_safe) {
+            ok = false;
+            continue;
+         }
+         pco_loop *lp = pco_cf_node_as_loop(cn);
+         ra_cf_list_bounds(&lp->body, min_ip, max_ip, false);
+      }
+   }
+   return ok;
+}
+
+static void
+ra_collect_if_spans(const struct list_head *list,
+                    unsigned loop_start,
+                    struct util_dynarray *spans)
+{
+   list_for_each_entry (pco_cf_node, cn, list, link) {
+      if (cn->type == PCO_CF_NODE_TYPE_IF) {
+         pco_if *pif = pco_cf_node_as_if(cn);
+         if (!list_is_empty(&pif->then_body) &&
+             !list_is_empty(&pif->else_body)) {
+            unsigned ts = ~0U, te = 0U, es = ~0U, ee = 0U;
+            bool ts_ok = ra_cf_list_bounds(&pif->then_body, &ts, &te, true);
+            ra_cf_list_bounds(&pif->else_body, &es, &ee, false);
+            if (ts_ok && ts <= te && es <= ee && te < es) {
+               struct ra_if_span sp = {
+                  .ts = ts,
+                  .te = te,
+                  .es = es,
+                  .ee = ee,
+                  .loop_start = loop_start,
+               };
+               util_dynarray_append_typed(spans, struct ra_if_span, sp);
+            }
+         }
+         ra_collect_if_spans(&pif->then_body, loop_start, spans);
+         ra_collect_if_spans(&pif->else_body, loop_start, spans);
+      } else if (cn->type == PCO_CF_NODE_TYPE_LOOP) {
+         pco_loop *lp = pco_cf_node_as_loop(cn);
+         unsigned ls = ~0U, le = 0U;
+         ra_cf_list_bounds(&lp->body, &ls, &le, false);
+         if (ls <= le)
+            ra_collect_if_spans(&lp->body, ls, spans);
+      }
+   }
+}
+
+/* True if SSA `a` (defined before then_body in the same enclosing loop, dead
+ * by the end of else_body) has no uses in [cur.start .. else_start - 1], so
+ * SSA `cur` (strictly local to then_body) cannot clobber `a` on any lane.
+ */
+static bool
+ra_if_then_disjoint(const struct util_dynarray *spans,
+                    const struct live_range *live_ranges,
+                    struct hash_table_u64 *overrides,
+                    unsigned num_ssas,
+                    const pco_instr *const *instr_by_ip,
+                    unsigned num_ips,
+                    unsigned a, unsigned cur)
+{
+   if (a >= num_ssas || cur >= num_ssas)
+      return false;
+   const struct live_range ra = live_ranges[a];
+   const struct live_range rc = live_ranges[cur];
+   if (ra.start == ~0U || rc.start == ~0U)
+      return false;
+   util_dynarray_foreach (spans, struct ra_if_span, sp) {
+      if (rc.start < sp->ts || rc.end > sp->te)
+         continue;
+      if (ra.start >= sp->ts || ra.start < sp->loop_start || ra.end > sp->ee)
+         continue;
+      bool used_late = false;
+      unsigned end_scan = sp->es > 0U ? sp->es - 1U : sp->te;
+      unsigned hi = MIN2(end_scan, num_ips - 1U);
+      for (unsigned ip = rc.start; ip <= hi && !used_late; ++ip) {
+         const pco_instr *in = instr_by_ip[ip];
+         if (!in)
+            continue;
+         pco_foreach_instr_src_ssa (psrc, in) {
+            struct vec_override *ov =
+               _mesa_hash_table_u64_search(overrides, psrc->val);
+            if ((ov ? ov->ref.val : psrc->val) == a) {
+               used_late = true;
+               break;
+            }
+         }
+      }
+      if (!used_late)
+         return true;
+   }
+   return false;
+}
+
 /**
  * \brief Performs register allocation on a function.
  *
@@ -3916,6 +4064,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    ra_set_finalize(ra_regs, NULL);
 
    struct ra_graph *ra_graph = ra_alloc_interference_graph(ra_regs, num_vars);
+   struct ra_class **node_classes = NULL;
+   if (volcanic)
+      node_classes = rzalloc_array_size(ra_regs, sizeof(*node_classes), num_vars);
    ralloc_steal(ra_regs, ra_graph);
 
    struct dma_addr_preferences prefs = {
@@ -3974,6 +4125,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          assert(ra_class);
 
          ra_set_node_class(ra_graph, dest.val, ra_class);
+         if (node_classes)
+            node_classes[dest.val] = ra_class;
       }
 
       pco_foreach_instr_src_ssa (psrc, instr) {
@@ -4010,6 +4163,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          assert(ra_class);
 
          ra_set_node_class(ra_graph, dest.val, ra_class);
+         if (node_classes)
+            node_classes[dest.val] = ra_class;
       }
 
       pco_foreach_instr_src_vreg (psrc, instr) {
@@ -4300,6 +4455,25 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       };
    }
 
+   struct ra_if_edge {
+      unsigned a, b;
+   };
+   struct util_dynarray if_spans = UTIL_DYNARRAY_INIT;
+   struct util_dynarray keep_edges = UTIL_DYNARRAY_INIT;
+   bool any_if_skip = false;
+   const pco_instr **instr_by_ip = NULL;
+   unsigned num_ips = func->next_instr;
+   if (volcanic && num_ips > 0U) {
+      ra_collect_if_spans(&func->body, 0U, &if_spans);
+      if (util_dynarray_num_elements(&if_spans, struct ra_if_span) > 0U) {
+         instr_by_ip = rzalloc_array_size(ra_regs, sizeof(*instr_by_ip), num_ips);
+         pco_foreach_instr_in_func (ii_, func) {
+            if (ii_->index < num_ips)
+               instr_by_ip[ii_->index] = ii_;
+         }
+      }
+   }
+
    if (order_count > 1U)
       qsort(order, order_count, sizeof(*order), cmp_live_range_entry);
 
@@ -4330,8 +4504,19 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                                           live_ranges[a].start, a_end);
                }
             }
-            if (!skip)
+            if (!skip) {
                ra_add_node_interference(ra_graph, a, cur);
+               if (instr_by_ip) {
+                  if (ra_if_then_disjoint(&if_spans, live_ranges, overrides,
+                                          num_ssas, instr_by_ip, num_ips,
+                                          a, cur)) {
+                     any_if_skip = true;
+                  } else {
+                     struct ra_if_edge e = { .a = a, .b = cur };
+                     util_dynarray_append_typed(&keep_edges, struct ra_if_edge, e);
+                  }
+               }
+            }
          }
          ++j;
       }
@@ -4349,6 +4534,10 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
       pco_foreach_instr_src_ssa (psrc, vec) {
          ra_add_node_interference(ra_graph, vec->dest[0].val, psrc->val);
+         if (instr_by_ip) {
+            struct ra_if_edge e = { .a = vec->dest[0].val, .b = psrc->val };
+            util_dynarray_append_typed(&keep_edges, struct ra_if_edge, e);
+         }
       }
    }
 
@@ -4373,8 +4562,13 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             unsigned src_node = src_override ? src_override->ref.val : psrc->val;
 
             /* Both can be parts of the same vector, at different offsets. */
-            if (dest_node != src_node)
+            if (dest_node != src_node) {
                ra_add_node_interference(ra_graph, dest_node, src_node);
+               if (instr_by_ip) {
+                  struct ra_if_edge e = { .a = dest_node, .b = src_node };
+                  util_dynarray_append_typed(&keep_edges, struct ra_if_edge, e);
+               }
+            }
          }
       }
    }
@@ -4399,19 +4593,24 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
 
       for (unsigned a = 0U; a < count; ++a) {
          for (unsigned b = a + 1U; b < count; ++b) {
-            if (nodes[a] != nodes[b])
+            if (nodes[a] != nodes[b]) {
                ra_add_node_interference(ra_graph, nodes[a], nodes[b]);
+               if (instr_by_ip) {
+                  struct ra_if_edge e = { .a = nodes[a], .b = nodes[b] };
+                  util_dynarray_append_typed(&keep_edges, struct ra_if_edge, e);
+               }
+            }
          }
       }
    }
 
    bool allocated = ra_allocate(ra_graph);
-   if (allocated && volcanic) {
+   if (volcanic) {
       /* Taking the lowest free registers can split the gaps that vectors need.
        * Only keep the packed assignment if it uses fewer registers.
        */
       bool used_packed = false;
-      if (!prefs.nodes) {
+      if (allocated && !prefs.nodes) {
          const unsigned used = count_used_regs(ra_graph, live_ranges, num_vars);
          used_packed = true;
          ra_set_select_reg_callback(ra_graph, select_packed_reg, &prefs.reg_count);
@@ -4422,6 +4621,60 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             allocated = ra_allocate(ra_graph);
          }
       }
+
+      unsigned if_used_cap = ~0U;
+      if (allocated && any_if_skip && node_classes) {
+         struct ra_graph *if_graph =
+            ra_alloc_interference_graph(ra_regs, num_vars);
+         for (unsigned v = 0U; v < num_vars; ++v) {
+            if (node_classes[v])
+               ra_set_node_class(if_graph, v, node_classes[v]);
+         }
+         if (ctx->allocable_vtxins > 0U) {
+            pco_foreach_instr_in_func (ii_, func) {
+               pco_foreach_instr_src_vtxin_reg (psrc, ii_) {
+                  unsigned base_v = psrc->val + num_ssas + num_vregs;
+                  unsigned chans = pco_ref_get_chans(*psrc);
+                  for (unsigned c = 0U; c < chans; ++c)
+                     ra_set_node_reg(if_graph, base_v + c,
+                                     psrc->val + c + ctx->allocable_temps);
+               }
+            }
+         }
+         util_dynarray_foreach (&keep_edges, struct ra_if_edge, e)
+            ra_add_node_interference(if_graph, e->a, e->b);
+         if (prefs.nodes)
+            ra_set_select_reg_callback(if_graph, select_dma_addr_reg, &prefs);
+         bool if_ok = ra_allocate(if_graph);
+         bool if_packed = false;
+         unsigned if_used =
+            if_ok ? count_used_regs(if_graph, live_ranges, num_vars) : ~0U;
+         if (if_ok && !prefs.nodes) {
+            ra_set_select_reg_callback(if_graph, select_packed_reg,
+                                       &prefs.reg_count);
+            if (ra_allocate(if_graph) &&
+                count_used_regs(if_graph, live_ranges, num_vars) < if_used) {
+               if_used = count_used_regs(if_graph, live_ranges, num_vars);
+               if_packed = true;
+            } else {
+               ra_set_select_reg_callback(if_graph, NULL, NULL);
+               if_ok = ra_allocate(if_graph);
+            }
+         }
+         const unsigned base_used_if =
+            allocated ? count_used_regs(ra_graph, live_ranges, num_vars) : ~0U;
+         if (allocated && if_ok && if_used < base_used_if) {
+            ralloc_free(ra_graph);
+            ra_graph = if_graph;
+            allocated = true;
+            used_packed = if_packed;
+            if_used_cap = if_used;
+         } else {
+            ralloc_free(if_graph);
+         }
+      }
+      util_dynarray_fini(&keep_edges);
+      util_dynarray_fini(&if_spans);
 
       if (allocated && (has_war_edges || has_bank_edges) &&
           (ctx->sharing == PCO_RA_SHARING_OFF ||
@@ -4445,7 +4698,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          const unsigned bank_occ_ceil = MIN2(prefs.reg_count, base_used);
          struct war_avoid_prefs war_prefs = {
             .reg_count = prefs.reg_count,
-            .occ_ceil = MIN2(avail_ceil, prefs.reg_count),
+            .occ_ceil = MIN2(MIN2(avail_ceil, prefs.reg_count), if_used_cap),
             .temp_offset = ctx->temp_alloc_offset,
             .allocable_temps = ctx->allocable_temps,
             .avoided = 0U,

@@ -21654,6 +21654,141 @@ test_volcanic_wave3c_subgroup_and_add64(pco_ctx *volcanic_ctx)
    }
 }
 
+static void test_volcanic_if_then_disjoint_ra(pco_ctx *ctx)
+{
+   /* Case 1 (positive): pre-if SSAs dead by end of else_body and unread after
+    * then-local def start can share registers with then-local SSAs.
+    * Case 2 (negative): when pre-if SSAs remain live into the merge block,
+    * then-local SSAs must receive distinct registers.
+    * Case 3 (negative): when a pre-if SSA is read inside then_body at or after
+    * the then-local def start, they must receive distinct registers.
+    */
+   for (unsigned mode = 0U; mode < 3U; ++mode) {
+      const char *name =
+         mode == 0U ? "volcanic_if_then_disjoint_pos" :
+         mode == 1U ? "volcanic_if_then_disjoint_merge_live" :
+                      "volcanic_if_then_disjoint_late_read";
+      pco_builder b = volcanic_schedule_test_builder(ctx, name);
+      pco_func *func = b.func;
+      pco_shader *shader = func->parent_shader;
+      pco_block *entry = pco_func_first_block(func);
+      pco_ref out_base = pco_ref_hwreg_vec(8, PCO_REG_CLASS_SHARED, 2);
+      pco_ref lane = pco_ref_hwreg(0, PCO_REG_CLASS_VTXIN);
+      pco_ref off = pco_ref_new_ssa32(func);
+      pco_ref cond = pco_ref_new_ssa32(func);
+
+      b.cursor = pco_cursor_after_block(entry);
+      pco_iadd32(&b, off, lane, pco_ref_imm32(0U), pco_ref_null());
+      pco_iadd32(&b, cond, lane, pco_ref_imm32(1U), pco_ref_null());
+
+      pco_ref a[4], t[4];
+      for (unsigned i = 0U; i < 4U; ++i) {
+         a[i] = pco_ref_new_ssa32(func);
+         pco_iadd32(&b, a[i], lane, pco_ref_imm32(10U + i), pco_ref_null());
+      }
+
+      pco_if *pif = pco_if_create(func);
+      pif->cf_node.parent = &func->cf_node;
+      pif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      pif->cond = cond;
+      list_addtail(&pif->cf_node.link, &func->body);
+
+      pco_block *then_blk = pco_block_create(func);
+      then_blk->cf_node.parent = &pif->cf_node;
+      then_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&then_blk->cf_node.link, &pif->then_body);
+
+      pco_block *else_blk = pco_block_create(func);
+      else_blk->cf_node.parent = &pif->cf_node;
+      else_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_ELSE;
+      list_addtail(&else_blk->cf_node.link, &pif->else_body);
+
+      pco_block *merge_blk = pco_block_create(func);
+      merge_blk->cf_node.parent = &func->cf_node;
+      merge_blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&merge_blk->cf_node.link, &func->body);
+
+      b.cursor = pco_cursor_after_block(then_blk);
+      for (unsigned i = 0U; i < 4U; ++i) {
+         t[i] = pco_ref_new_ssa32(func);
+         pco_iadd32(&b, t[i], lane, pco_ref_imm32(20U + i), pco_ref_null());
+      }
+      if (mode == 2U) {
+         pco_ref late = pco_ref_new_ssa32(func);
+         pco_iadd32(&b, late, t[0], a[0], pco_ref_null());
+         pco_st32_buffer(&b, late, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                         out_base, off);
+      }
+      pco_ref t01 = pco_ref_new_ssa32(func);
+      pco_ref t23 = pco_ref_new_ssa32(func);
+      pco_ref tsum = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, t01, t[0], t[1], pco_ref_null());
+      pco_iadd32(&b, t23, t[2], t[3], pco_ref_null());
+      pco_iadd32(&b, tsum, t01, t23, pco_ref_null());
+      pco_st32_buffer(&b, tsum, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                      out_base, off);
+
+      b.cursor = pco_cursor_after_block(else_blk);
+      pco_ref a01 = pco_ref_new_ssa32(func);
+      pco_ref a23 = pco_ref_new_ssa32(func);
+      pco_ref asum = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, a01, a[0], a[1], pco_ref_null());
+      pco_iadd32(&b, a23, a[2], a[3], pco_ref_null());
+      pco_iadd32(&b, asum, a01, a23, pco_ref_null());
+      pco_st32_buffer(&b, asum, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                      out_base, off);
+
+      if (mode == 1U) {
+         b.cursor = pco_cursor_after_block(merge_blk);
+         pco_ref m01 = pco_ref_new_ssa32(func);
+         pco_ref m23 = pco_ref_new_ssa32(func);
+         pco_ref msum = pco_ref_new_ssa32(func);
+         pco_iadd32(&b, m01, a[0], a[1], pco_ref_null());
+         pco_iadd32(&b, m23, a[2], a[3], pco_ref_null());
+         pco_iadd32(&b, msum, m01, m23, pco_ref_null());
+         pco_st32_buffer(&b, msum, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                         out_base, off);
+      }
+
+      pco_index(shader, true);
+      pco_ra(shader);
+
+      unsigned a_reg[4] = { 0 }, t_reg[4] = { 0 };
+      unsigned seen_entry = 0U, a_idx = 0U, t_idx = 0U;
+      pco_foreach_instr_in_block (in, entry) {
+         if (in->op == PCO_OP_IADD32) {
+            if (seen_entry >= 2U && a_idx < 4U)
+               a_reg[a_idx++] = pco_ref_get_temp(in->dest[0]);
+            seen_entry++;
+         }
+      }
+      pco_foreach_instr_in_block (in, then_blk) {
+         if (in->op == PCO_OP_IADD32 && t_idx < 4U)
+            t_reg[t_idx++] = pco_ref_get_temp(in->dest[0]);
+      }
+      test_check(a_idx == 4U && t_idx == 4U, "if_then_disjoint saw 4 a and 4 t defs");
+      if (mode == 0U) {
+         bool reused = false;
+         for (unsigned i = 0U; i < 4U; ++i)
+            for (unsigned j = 0U; j < 4U; ++j)
+               if (a_reg[i] == t_reg[j])
+                  reused = true;
+         test_check(reused && shader->data.common.temps <= 7U,
+                    "if_then_disjoint reuses else-only pre-if temps");
+      } else if (mode == 1U) {
+         for (unsigned i = 0U; i < 4U; ++i)
+            for (unsigned j = 0U; j < 4U; ++j)
+               test_check(a_reg[i] != t_reg[j],
+                          "if_then_disjoint keeps merge-live pre-if temps distinct");
+      } else {
+         test_check(a_reg[0] != t_reg[0],
+                    "if_then_disjoint keeps late-read pre-if temp distinct");
+      }
+
+      ralloc_free(shader->nir);
+   }
+}
+
 static void test_volcanic_multi_dest_no_alias(pco_ctx *ctx)
 {
    /* 1. RA must separate an unused dest[0] from a live dest[1] even without DCE. */
@@ -22863,6 +22998,7 @@ int main(void)
    test_volcanic_wide_vec_spill(volcanic_ctx);
    test_volcanic_wide_vec_small_budget(volcanic_ctx);
    test_volcanic_multi_dest_no_alias(volcanic_ctx);
+   test_volcanic_if_then_disjoint_ra(volcanic_ctx);
 
    /* Verify multi-RT BGND clear encoding (including multi-dword pout>=2 PSB_WR). */
    {
