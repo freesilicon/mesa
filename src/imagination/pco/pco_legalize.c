@@ -1132,6 +1132,177 @@ bool pco_pre_ra_legalize(pco_shader *shader)
    return progress;
 }
 
+static bool volcanic_is_plain_temp32(pco_ref ref, unsigned *idx_out)
+{
+   if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP ||
+       pco_ref_get_chans(ref) != 1U || pco_ref_get_bits(ref) != 32U ||
+       ref.elem != 0U || pco_ref_has_mods_set(ref))
+      return false;
+   if (idx_out)
+      *idx_out = ref.val;
+   return true;
+}
+
+static bool volcanic_ref_touches_temp(pco_ref ref, unsigned idx)
+{
+   if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP)
+      return false;
+   unsigned chans = MAX2(pco_ref_get_chans(ref), 1U);
+   return idx >= ref.val && idx < ref.val + chans;
+}
+
+static bool volcanic_instr_reads_temp(const pco_instr *instr, unsigned idx)
+{
+   pco_foreach_instr_src (src, instr) {
+      if (volcanic_ref_touches_temp(*src, idx))
+         return true;
+   }
+   return false;
+}
+
+static bool volcanic_instr_exec_matches(const pco_instr *a, const pco_instr *b)
+{
+   return pco_instr_has_default_exec(a) && pco_instr_has_default_exec(b);
+}
+
+static bool volcanic_instr_is_safe_def_for_mbyp_fold(const pco_instr *def)
+{
+   if ((pco_instr_has_rpt(def) && pco_instr_get_rpt(def) != 1U) ||
+       (pco_instr_has_olchk(def) && pco_instr_get_olchk(def)) ||
+       (pco_instr_has_end(def) && pco_instr_get_end(def)) ||
+       (pco_instr_has_atom(def) && pco_instr_get_atom(def)) ||
+       def->num_dests != 1U)
+      return false;
+
+   switch (def->op) {
+   case PCO_OP_PSEL:
+   case PCO_OP_BCSEL:
+   case PCO_OP_CSEL:
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+   case PCO_OP_FFLR:
+   case PCO_OP_FCEIL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool volcanic_temp_overwritten_in_block(const pco_instr *after,
+                                               unsigned tmp_idx)
+{
+   const pco_block *block = after->parent_block;
+   if (!block)
+      return false;
+
+   unsigned steps = 0U;
+   for (const pco_instr *scan = pco_next_instr((pco_instr *)after);
+        scan && scan->parent_block == block && steps < 64U;
+        scan = pco_next_instr((pco_instr *)scan), steps++) {
+      if (scan->op == PCO_OP_WDF)
+         continue;
+      if (volcanic_instr_reads_temp(scan, tmp_idx))
+         return false;
+
+      if (pco_instr_has_rpt(scan) && pco_instr_get_rpt(scan) != 1U)
+         return false;
+      if (!pco_instr_has_default_exec(scan))
+         return false;
+
+      /* Reject control-flow or memory/async side effects before overwrite. */
+      switch (scan->op) {
+      case PCO_OP_PSEL:
+      case PCO_OP_BCSEL:
+      case PCO_OP_CSEL:
+      case PCO_OP_FADD:
+      case PCO_OP_FMUL:
+      case PCO_OP_FMAD:
+      case PCO_OP_MIN:
+      case PCO_OP_MAX:
+      case PCO_OP_FFLR:
+      case PCO_OP_FCEIL:
+      case PCO_OP_FNEG:
+      case PCO_OP_FABS:
+      case PCO_OP_MBYP:
+      case PCO_OP_MOV:
+      case PCO_OP_MOVI32:
+      case PCO_OP_IADD32:
+      case PCO_OP_IMUL32:
+      case PCO_OP_IMADD32:
+      case PCO_OP_LOGICAL:
+      case PCO_OP_SHIFT:
+      case PCO_OP_BCMP:
+      case PCO_OP_SCMP:
+      case PCO_OP_TSTZ:
+      case PCO_OP_UNPCK:
+      case PCO_OP_PCK:
+         break;
+      default:
+         return false;
+      }
+
+      for (unsigned d = 0U; d < scan->num_dests; ++d) {
+         if (pco_ref_is_null(scan->dest[d]))
+            continue;
+         unsigned didx = 0U;
+         if (volcanic_is_plain_temp32(scan->dest[d], &didx) && didx == tmp_idx)
+            return true;
+         if (volcanic_ref_touches_temp(scan->dest[d], tmp_idx))
+            return false;
+      }
+   }
+
+   return false;
+}
+
+static bool volcanic_fold_post_ra_mbyps(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_instr_in_func_safe (mbyp, func) {
+         if (mbyp->op != PCO_OP_MBYP || mbyp->num_dests != 1U ||
+             mbyp->num_srcs != 1U || !mbyp->parent_block)
+            continue;
+         if ((pco_instr_has_rpt(mbyp) && pco_instr_get_rpt(mbyp) != 1U) ||
+             (pco_instr_has_olchk(mbyp) && pco_instr_get_olchk(mbyp)) ||
+             (pco_instr_has_end(mbyp) && pco_instr_get_end(mbyp)))
+            continue;
+
+         unsigned dst_idx = 0U, tmp_idx = 0U;
+         if (!volcanic_is_plain_temp32(mbyp->dest[0], &dst_idx) ||
+             !volcanic_is_plain_temp32(mbyp->src[0], &tmp_idx) ||
+             dst_idx == tmp_idx)
+            continue;
+
+         if (!volcanic_temp_overwritten_in_block(mbyp, tmp_idx))
+            continue;
+
+         pco_instr *prev = pco_prev_instr(mbyp);
+         if (!prev || prev->parent_block != mbyp->parent_block ||
+             !volcanic_instr_exec_matches(prev, mbyp) ||
+             !volcanic_instr_is_safe_def_for_mbyp_fold(prev))
+            continue;
+
+         unsigned p_dst = 0U;
+         if (!volcanic_is_plain_temp32(prev->dest[0], &p_dst) ||
+             p_dst != tmp_idx)
+            continue;
+
+         if (!volcanic_instr_reads_temp(prev, dst_idx)) {
+            prev->dest[0] = pco_ref_reset_mods(mbyp->dest[0]);
+            pco_instr_delete(mbyp);
+            progress = true;
+         }
+      }
+   }
+
+   return progress;
+}
+
 /**
  * \brief Post-RA legalization pass.
  *
@@ -1159,6 +1330,9 @@ bool pco_post_ra_legalize(pco_shader *shader)
             progress |= legalize_pseudo(instr, false);
       }
    }
+
+   if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      progress |= volcanic_fold_post_ra_mbyps(shader);
 
    shader->is_legalized = true;
    return progress;

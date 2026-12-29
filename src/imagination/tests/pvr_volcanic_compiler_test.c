@@ -21848,6 +21848,7 @@ static void test_volcanic_cndend_w0_rename_and_add64_raw_pair(pco_ctx *ctx);
 static void test_volcanic_wgid_spill_cache_and_coalesce(pco_ctx *ctx);
 static void test_volcanic_vec_no_extend_long_lived_src(pco_ctx *ctx);
 static void test_volcanic_ld_batch_end_guard(pco_ctx *ctx);
+static void test_volcanic_post_ra_mbyp(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22065,6 +22066,7 @@ int main(void)
    test_volcanic_wgid_spill_cache_and_coalesce(volcanic_ctx);
    test_volcanic_vec_no_extend_long_lived_src(volcanic_ctx);
    test_volcanic_ld_batch_end_guard(volcanic_ctx);
+   test_volcanic_post_ra_mbyp(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -36189,4 +36191,63 @@ test_volcanic_ld_batch_end_guard(pco_ctx *ctx)
    ralloc_free(sh->nir);
    assert(unsetenv("PVR_VOLCANIC_WF_MODE") == 0);
    printf("PASS: volcanic_ld_batch_end_guard\n");
+}
+
+static void
+test_volcanic_post_ra_mbyp(pco_ctx *ctx)
+{
+   /* Post-RA dead-temp def -> mbyp folding. */
+   pco_builder b = volcanic_schedule_test_builder(ctx, "volcanic_post_ra_mbyp");
+   pco_shader *sh = b.func->parent_shader;
+   sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+   pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+   pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+   pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+   pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+   pco_ref sc0 = pco_ref_hwreg(0, PCO_REG_CLASS_VOLCANIC_CONST);
+
+   /* Direct case: psel r0 -> mbyp r2, r0 (r0 overwritten below). */
+   pco_bcmp(&b, pco_p0, r4, r4, .tst_type_main = PCO_TST_TYPE_MAIN_F32,
+            .tst_op_main = PCO_TST_OP_MAIN_NOTEQUAL);
+   pco_psel(&b, r0, pco_p0, sc0, r4);
+   pco_mbyp(&b, r2, r0);
+
+   /* Self-reading source: fadd r0 -> bcmp p0, r0, r0 -> psel r0 -> mbyp r3, r0. */
+   pco_fadd(&b, r0, r4, r5);
+   pco_bcmp(&b, pco_p0, r0, r0, .tst_type_main = PCO_TST_TYPE_MAIN_F32,
+            .tst_op_main = PCO_TST_OP_MAIN_NOTEQUAL);
+   pco_psel(&b, r0, pco_p0, sc0, r0);
+   pco_mbyp(&b, r3, r0);
+
+   /* Overwrite r0 before block exit so both chains know r0 is dead. */
+   pco_fadd(&b, r0, r2, r3);
+   pco_mbyp(&b, r1, r0, .end = true);
+
+   sh->is_grouped = false;
+   pco_post_ra_legalize(sh);
+   pco_end(sh);
+
+   unsigned mbyps = 0;
+   pco_foreach_instr_in_func (instr, b.func) {
+      if (instr->op == PCO_OP_MBYP &&
+          pco_ref_is_reg(instr->src[0]) &&
+          pco_ref_get_reg_class(instr->src[0]) == PCO_REG_CLASS_TEMP &&
+          instr->src[0].val == 0U &&
+          pco_ref_is_reg(instr->dest[0]) &&
+          pco_ref_get_reg_class(instr->dest[0]) == PCO_REG_CLASS_TEMP &&
+          (instr->dest[0].val == 2U || instr->dest[0].val == 3U))
+         mbyps++;
+   }
+   test_check(mbyps == 0U,
+              "volcanic_post_ra_mbyp folds dead-temp def->mbyp copies");
+
+   pco_encode_ir(ctx, sh);
+   test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+              "volcanic_post_ra_mbyp encodes cleanly");
+
+   ralloc_free(sh->nir);
+   printf("PASS: volcanic_post_ra_mbyp\n");
 }

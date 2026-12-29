@@ -9724,7 +9724,7 @@ static bool vsmp_can_elide_sh_add(const pco_instr *instr,
       return false;
 
    /* Do not risk a SLOT collision with a scalar SLOT lod operand. */
-   if (!pco_ref_is_null(next->src[4]) &&
+   if (!pco_ref_is_null(next->src[4]) && !pco_ref_is_imm(next->src[4]) &&
        (!pco_ref_is_reg(next->src[4]) ||
         pco_ref_get_reg_class(next->src[4]) != PCO_REG_CLASS_SHARED))
       return false;
