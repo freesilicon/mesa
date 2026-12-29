@@ -6408,6 +6408,24 @@ static void pvr_volcanic_prof_dispatch(struct pvr_volcanic_sub_cmd *sub_cmd,
    sub_cmd->prof_geom_hash[1] = hash;
 }
 
+void pvr_volcanic_prof_xfer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                            uint32_t width,
+                            uint32_t height,
+                            uint64_t bytes)
+{
+   if (likely(!pvr_volcanic_prof_enabled(cmd_buffer->device)))
+      return;
+   struct pvr_volcanic_sub_cmd *sub_cmd = cmd_buffer->current_sub_cmd;
+   if (!sub_cmd || sub_cmd->type != PVR_SUB_CMD_TYPE_COMPUTE)
+      return;
+   sub_cmd->prof_xfer_bytes += bytes;
+   if ((uint64_t)width * height >
+       (uint64_t)sub_cmd->prof_xfer_w * sub_cmd->prof_xfer_h) {
+      sub_cmd->prof_xfer_w = width;
+      sub_cmd->prof_xfer_h = height;
+   }
+}
+
 static void pvr_volcanic_emit_dispatch(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -9017,6 +9035,7 @@ VkResult pvr_volcanic_emit_gpu_linear_copy(
          cmd_buffer, prog_kind, sh_img, ARRAY_SIZE(sh_img), groups, 1U, 1U);
       if (res != VK_SUCCESS)
          return res;
+      pvr_volcanic_prof_xfer(cmd_buffer, 0U, 0U, chunk_bytes);
 
       byte_cursor += chunk_bytes;
    }

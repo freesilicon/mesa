@@ -1470,6 +1470,10 @@ struct pvr_volcanic_sub_cmd {
    uint32_t prof_frag_hash[2];
    uint32_t prof_origins;
    bool prof_tess;
+   /* Compute/transfer kick bytes and largest image extent for the kick profiler. */
+   uint64_t prof_xfer_bytes;
+   uint32_t prof_xfer_w;
+   uint32_t prof_xfer_h;
    /* The part of a render which is split at shader changes, from 1. 0 is before
     * the first draw, or not split.
     */
@@ -2619,6 +2623,11 @@ bool pvr_volcanic_try_gpu_fbcdc_b2i(
    struct pvr_buffer *buf,
    struct pvr_image *img,
    const VkBufferImageCopy2 *region);
+void pvr_volcanic_prof_xfer(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                            uint32_t width,
+                            uint32_t height,
+                            uint64_t bytes);
+
 VkResult pvr_volcanic_emit_gpu_linear_copy(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    uint64_t src_va,

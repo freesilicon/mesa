@@ -1151,6 +1151,9 @@ struct pvr_kick_stats {
 struct pvr_kick_shader {
    uint64_t count;
    uint64_t total_ns;
+   uint64_t bytes;
+   uint32_t width;
+   uint32_t height;
    enum pvr_kick_kind kind;
    uint32_t origins;
    uint32_t hash[2];
@@ -1386,6 +1389,12 @@ static void pvr_kick_prof_record_compute(struct pvr_kick_prof *prof,
    }
    prof->shaders[i].count++;
    prof->shaders[i].total_ns += dur_ns;
+   prof->shaders[i].bytes += info->store_bytes;
+   if ((uint64_t)info->width * info->height >
+       (uint64_t)prof->shaders[i].width * prof->shaders[i].height) {
+      prof->shaders[i].width = info->width;
+      prof->shaders[i].height = info->height;
+   }
 }
 
 /* Loads in bits 0 and 1, stores in bits 2 and 3: color, then depth/stencil. */
@@ -1636,17 +1645,44 @@ static void pvr_kick_prof_emit(struct pvr_kick_prof *prof, uint64_t now_ns)
    }
    for (uint32_t i = 0U; i < prof->shader_count; i++) {
       const struct pvr_kick_shader *cs = &prof->shaders[i];
+      char xfer[64] = "";
+      if (cs->bytes != 0U) {
+         if (cs->width || cs->height) {
+            snprintf(xfer, sizeof(xfer), " bytes=%" PRIu64 " xfer=%ux%u",
+                     cs->bytes, cs->width, cs->height);
+         } else {
+            snprintf(xfer, sizeof(xfer), " bytes=%" PRIu64, cs->bytes);
+         }
+      }
       pvr_kick_prof_log("q=%u cs %s %s ms=%.3f n=%" PRIu64
-                        " first=%08x last=%08x",
+                        " first=%08x last=%08x%s",
                         prof->id, pvr_kick_kinds[cs->kind].name,
                         pvr_kick_origin_str(cs->origins, origins),
                         cs->total_ns / 1e6, cs->count, cs->hash[0],
-                        cs->hash[1]);
+                        cs->hash[1], xfer);
    }
    pvr_kick_prof_emit_frag(prof);
    for (uint32_t i = 0U; i < prof->top_count; i++) {
       const struct pvr_kick_record *rec = &prof->top[i].rec;
       const struct pvr_kick_info *info = &rec->info;
+      const bool is_comp_xfer =
+         (info->kind == PVR_KICK_COMP_MAIN ||
+          info->kind == PVR_KICK_COMP_PRE) &&
+         info->store_bytes != 0U;
+      char xfer[88] = "";
+      if (is_comp_xfer) {
+         if (info->width || info->height) {
+            snprintf(xfer, sizeof(xfer),
+                     " bytes=%" PRIu64 " xfer=%ux%u pao=%u ovl=%u",
+                     info->store_bytes, info->width, info->height,
+                     info->comp_pao ? 1U : 0U, info->comp_ovl ? 1U : 0U);
+         } else {
+            snprintf(xfer, sizeof(xfer),
+                     " bytes=%" PRIu64 " pao=%u ovl=%u",
+                     info->store_bytes,
+                     info->comp_pao ? 1U : 0U, info->comp_ovl ? 1U : 0U);
+         }
+      }
       static const char flag_names[] = "wblmxtr";
       char flags[sizeof(flag_names)];
       uint32_t n = 0U;
@@ -1657,17 +1693,19 @@ static void pvr_kick_prof_emit(struct pvr_kick_prof *prof, uint64_t now_ns)
       flags[n] = '\0';
       pvr_kick_prof_log("q=%u top%u %s ms=%.3f submit=%" PRIu64
                         " pass=%u job=%u rt=%ux%ux%u draws=%u disp=%u flags=%s"
-                        " wait_ms=%.3f first=%08x/%08x last=%08x/%08x%s%s",
+                        " wait_ms=%.3f first=%08x/%08x last=%08x/%08x%s%s%s",
                         prof->id, i + 1U, pvr_kick_kinds[info->kind].name,
                         prof->top[i].dur_ns / 1e6, rec->submit_id, rec->pass,
-                        info->job_num, info->width, info->height, info->samples,
+                        info->job_num, is_comp_xfer ? 0U : info->width,
+                        is_comp_xfer ? 0U : info->height, info->samples,
                         info->draws, info->dispatches, n != 0U ? flags : "-",
                         prof->top[i].wait_ns / 1e6, info->geom_hash[0],
                         info->frag_hash[0], info->geom_hash[1],
                         info->frag_hash[1], info->origins != 0U ? " src=" : "",
                         info->origins != 0U
                            ? pvr_kick_origin_str(info->origins, origins)
-                           : "");
+                           : "",
+                        xfer);
    }
 
    memset(prof->stats, 0, sizeof(prof->stats));

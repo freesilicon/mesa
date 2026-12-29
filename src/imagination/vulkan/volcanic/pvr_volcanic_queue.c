@@ -2913,8 +2913,13 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
          .submit_ns = kick_ns,
          .job_num = submit_info.job_num,
          .dispatches = sub_cmd->dispatch_count,
+         .width = sub_cmd->prof_xfer_w,
+         .height = sub_cmd->prof_xfer_h,
+         .store_bytes = sub_cmd->prof_xfer_bytes,
          .kind = sub_cmd->is_gs_pre_compute ? PVR_KICK_COMP_PRE
                                             : PVR_KICK_COMP_MAIN,
+         .comp_pao = submit_info.flags.prevent_all_overlap,
+         .comp_ovl = can_ovl && wait_sync != queue_opt->volcanic_wait_sync,
          /* An overlapping pre-pass or compute/transfer job does not wait for
           * the prior fragments unless firmware prevent_all_overlap serializes
           * it against all in-flight engines.

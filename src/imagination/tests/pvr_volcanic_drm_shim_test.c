@@ -57761,7 +57761,8 @@ run_twiddle_vec_and_copy3d_128b_child(void)
    assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
    assert(setenv("PVR_VOLCANIC_BVNC", bvnc, 1) == 0);
    assert(setenv("FREEPVR_KICK_PROFILE", "1", 1) == 0);
-   assert(setenv("PVR_VOLCANIC_FBCDC", "0", 1) == 0);
+   const bool test_fbcdc_raw = getenv("PVR_TEST_FBCDC_RAW_HASH") != NULL;
+   assert(setenv("PVR_VOLCANIC_FBCDC", test_fbcdc_raw ? "1" : "0", 1) == 0);
 
    /* 1. Branchless Morton parity: square, non-square rect, odd extents, 65536. */
    const struct { uint32_t w, h; } dims[] = {
@@ -57799,6 +57800,8 @@ run_twiddle_vec_and_copy3d_128b_child(void)
       PVR_KICK_HASH_PACK_IDX_IND,
       PVR_KICK_HASH_TWIDDLE_COPY, PVR_KICK_HASH_SUBDWORD_TWIDDLE,
       PVR_KICK_HASH_FBCDC_RAW_I2I,
+      PVR_KICK_HASH_FBCDC_RAW_I2I_NIR,
+      PVR_KICK_HASH_FBCDC_RAW_I2I_NIR16,
    };
    for (unsigned i = 0U; i < ARRAY_SIZE(hashes); i++) {
       assert(hashes[i] != 0U);
@@ -58079,6 +58082,103 @@ run_twiddle_vec_and_copy3d_128b_child(void)
 #endif
    assert(pvr_volcanic_pipeline_from_handle(pvr_dev->volcanic.twiddle_subdword_pipe)
              ->compute.prof_hash == PVR_KICK_HASH_SUBDWORD_TWIDDLE);
+
+   /* 7. FBCDC raw I2I disambiguation (runs in FBCDC=1 child): non-POT uses USC
+    *    (0xc091fb01), tiny (tw_tx/tw_ty < 8, e.g. 24x24 -> 32x32 phys) falls back
+    *    to NIR (0xc091fb02), and full POT routes to COPY_1D_128B (0xc0910180),
+    *    each recording xfer bytes/dims.
+    */
+   if (test_fbcdc_raw) {
+      if (!pvr_dev->volcanic.fbcdc_table)
+         inject_fbcdc_heap(pvr_dev);
+      assert(pvr_dev->volcanic.fbcdc_enable &&
+             pvr_dev->volcanic.fbcdc_table != NULL);
+      const VkExtent2D raw_extents[3] = {
+         { 256U, 256U }, { 128U, 96U }, { 24U, 24U },
+      };
+      const uint32_t exp_hashes[3] = {
+         PVR_KICK_HASH_COPY_1D_128B,
+         PVR_KICK_HASH_FBCDC_RAW_I2I,
+         PVR_KICK_HASH_FBCDC_RAW_I2I_NIR,
+      };
+      for (unsigned k = 0U; k < 3U; k++) {
+         VkImage ds_src = VK_NULL_HANDLE, ds_dst = VK_NULL_HANDLE;
+         VkDeviceMemory ds_smem = VK_NULL_HANDLE, ds_dmem = VK_NULL_HANDLE;
+         const VkImageCreateInfo ds_ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_D24_UNORM_S8_UINT,
+            .extent = { raw_extents[k].width, raw_extents[k].height, 1U },
+            .mipLevels = 1U,
+            .arrayLayers = 1U,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         };
+         assert(p_vkCreateImage(device, &ds_ci, NULL, &ds_src) == VK_SUCCESS);
+         assert(p_vkCreateImage(device, &ds_ci, NULL, &ds_dst) == VK_SUCCESS);
+         p_vkGetImageMemoryRequirements(device, ds_src, &mr);
+         mt = tw_find_mem_type(&mem_props, mr.memoryTypeBits,
+                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+         assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = mr.size, .memoryTypeIndex = mt,
+         }, NULL, &ds_smem) == VK_SUCCESS);
+         assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = mr.size, .memoryTypeIndex = mt,
+         }, NULL, &ds_dmem) == VK_SUCCESS);
+         assert(p_vkBindImageMemory(device, ds_src, ds_smem, 0U) == VK_SUCCESS);
+         assert(p_vkBindImageMemory(device, ds_dst, ds_dmem, 0U) == VK_SUCCESS);
+
+         const VkImageAspectFlags ds_asp =
+            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+         const VkImageCopy ds_cp = {
+            .srcSubresource = { ds_asp, 0U, 0U, 1U },
+            .dstSubresource = { ds_asp, 0U, 0U, 1U },
+            .extent = { raw_extents[k].width, raw_extents[k].height, 1U },
+         };
+         assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+         p_vkCmdCopyImage(cb, ds_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          ds_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          1U, &ds_cp);
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+         sc = list_first_entry(&drv_cb->sub_cmds,
+                               struct pvr_volcanic_sub_cmd, link);
+         assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
+         assert(sc->has_transfer_dispatch);
+         if (k == 2U)
+            assert(sc->has_compute_dispatch);
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+         if (sc->prof_geom_hash[0] != exp_hashes[k] ||
+             sc->prof_xfer_w != raw_extents[k].width ||
+             sc->prof_xfer_h != raw_extents[k].height ||
+             sc->prof_xfer_bytes == 0U) {
+            fprintf(stderr,
+                    "FBCDC_RAW_TEST k=%u hash=%08x(exp %08x) xfer=%ux%u(exp %ux%u) bytes=%" PRIu64 "\n",
+                    k, sc->prof_geom_hash[0], exp_hashes[k],
+                    sc->prof_xfer_w, sc->prof_xfer_h,
+                    raw_extents[k].width, raw_extents[k].height,
+                    sc->prof_xfer_bytes);
+         }
+         assert(sc->prof_geom_hash[0] == exp_hashes[k]);
+         assert(sc->prof_xfer_w == raw_extents[k].width);
+         assert(sc->prof_xfer_h == raw_extents[k].height);
+         assert(sc->prof_xfer_bytes > 0U);
+#endif
+         p_vkDestroyImage(device, ds_src, NULL);
+         p_vkDestroyImage(device, ds_dst, NULL);
+         p_vkFreeMemory(device, ds_smem, NULL);
+         p_vkFreeMemory(device, ds_dmem, NULL);
+      }
+      assert(pvr_dev->volcanic.fbcdc_table->raw_copy_pipe != VK_NULL_HANDLE);
+      assert(pvr_volcanic_pipeline_from_handle(
+                pvr_dev->volcanic.fbcdc_table->raw_copy_pipe)
+                ->compute.prof_hash == PVR_KICK_HASH_FBCDC_RAW_I2I_NIR);
+   }
 
    p_vkDestroyCommandPool(device, cp, NULL);
    p_vkDestroyImage(device, tw_r8, NULL);
@@ -59947,17 +60047,23 @@ check_sh_cache_512_and_push_const_pool(const char *bvnc)
 static void
 check_twiddle_vec_and_copy3d_128b(const char *bvnc)
 {
-   pid_t child = fork();
-   assert(child >= 0);
-   if (child == 0) {
-      assert(setenv("PVR_TEST_TWIDDLE_COPY3D_CHILD", "1", 1) == 0);
-      assert(setenv("PVR_TEST_TWIDDLE_COPY3D_BVNC", bvnc, 1) == 0);
-      execv("/proc/self/exe", (char *[]){ "/proc/self/exe", NULL });
-      _exit(127);
+   for (unsigned fb = 0U; fb < 2U; fb++) {
+      pid_t child = fork();
+      assert(child >= 0);
+      if (child == 0) {
+         assert(setenv("PVR_TEST_TWIDDLE_COPY3D_CHILD", "1", 1) == 0);
+         assert(setenv("PVR_TEST_TWIDDLE_COPY3D_BVNC", bvnc, 1) == 0);
+         if (fb)
+            assert(setenv("PVR_TEST_FBCDC_RAW_HASH", "1", 1) == 0);
+         else
+            assert(unsetenv("PVR_TEST_FBCDC_RAW_HASH") == 0);
+         execv("/proc/self/exe", (char *[]){ "/proc/self/exe", NULL });
+         _exit(127);
+      }
+      int status = 0;
+      assert(waitpid(child, &status, 0) == child);
+      assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
    }
-   int status = 0;
-   assert(waitpid(child, &status, 0) == child);
-   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 static void

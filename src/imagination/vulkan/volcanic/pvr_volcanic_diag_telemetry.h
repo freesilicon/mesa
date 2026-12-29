@@ -293,7 +293,9 @@ enum pvr_kick_origin {
 #define PVR_KICK_HASH_PACK_IDX_IND      0xc091d1d0U
 #define PVR_KICK_HASH_TWIDDLE_COPY      0xc0917201U
 #define PVR_KICK_HASH_SUBDWORD_TWIDDLE  0xc0917202U
-#define PVR_KICK_HASH_FBCDC_RAW_I2I     0xc091fb01U
+#define PVR_KICK_HASH_FBCDC_RAW_I2I       0xc091fb01U
+#define PVR_KICK_HASH_FBCDC_RAW_I2I_NIR   0xc091fb02U
+#define PVR_KICK_HASH_FBCDC_RAW_I2I_NIR16 0xc091fb03U
 
 /* Attachments, after one bit for each color attachment. */
 #define PVR_KICK_ATT_COLORS  0xffU
@@ -314,6 +316,8 @@ struct pvr_kick_info {
    uint32_t deps; /* PVR_KICK_DEP() mask of engines this kick waited on. */
    uint32_t flags; /* enum pvr_kick_flag */
    uint32_t origins; /* enum pvr_kick_origin mask, compute only. */
+   bool comp_pao; /* firmware prevent_all_overlap, compute only. */
+   bool comp_ovl; /* overlapped with graphics, compute only. */
    /* Attachments copied from memory to the tiles at the start of a render, and
     * back at the end, with their uncompressed sizes. Fragment kicks only.
     */

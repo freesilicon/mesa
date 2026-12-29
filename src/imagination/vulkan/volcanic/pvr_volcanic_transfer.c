@@ -7684,8 +7684,11 @@ static bool pvr_volcanic_ensure_fbcdc_raw_copy(struct pvr_device *device,
 
    struct pvr_volcanic_pipeline *pipe =
       pvr_volcanic_pipeline_from_handle(*pipe_slot);
-   if (pipe)
-      pipe->compute.prof_hash = PVR_KICK_HASH_FBCDC_RAW_I2I;
+   if (pipe) {
+      pipe->compute.prof_hash = wide_morton
+         ? PVR_KICK_HASH_FBCDC_RAW_I2I_NIR16
+         : PVR_KICK_HASH_FBCDC_RAW_I2I_NIR;
+   }
 
    *pl_out = *pl_slot;
    *pipe_out = *pipe_slot;
@@ -7820,9 +7823,17 @@ static bool pvr_volcanic_try_gpu_fbcdc_raw_i2i(
     * Morton payload in one streaming COPY_1D_128B dispatch (no Morton math).
     */
    if (pvr_volcanic_gpu_transfer_enabled(device)) {
-      if (occ_tx == tw_tx && occ_ty == tw_ty)
-         return pvr_volcanic_emit_gpu_linear_copy(cmd_buffer, src_va, dst_va,
-                                                  copy_bytes) == VK_SUCCESS;
+      if (occ_tx == tw_tx && occ_ty == tw_ty) {
+         if (pvr_volcanic_emit_gpu_linear_copy(cmd_buffer, src_va, dst_va,
+                                               copy_bytes) != VK_SUCCESS)
+            return false;
+         /* copy_bytes is already accounted by emit_gpu_linear_copy(). */
+         pvr_volcanic_prof_xfer(cmd_buffer,
+                                src_img->vk.extent.width,
+                                src_img->vk.extent.height,
+                                0U);
+         return true;
+      }
 
       const uint32_t raw_gx = DIV_ROUND_UP(occ_tx, 8U);
       const uint32_t raw_gy_occ = DIV_ROUND_UP(occ_ty, 8U);
@@ -7834,10 +7845,17 @@ static bool pvr_volcanic_try_gpu_fbcdc_raw_i2i(
           MIN2(tw_tx >> 3, tw_ty >> 3) <= 256U &&
           raw_gx <= 65535U &&
           raw_gy_occ + hdr_rows <= 65535U &&
-          (uint64_t)hdr_rows * raw_gx * 16384ULL <= UINT32_MAX)
-         return pvr_volcanic_emit_gpu_fbcdc_raw_copy(
-                   cmd_buffer, src_va, dst_va, header_size,
-                   occ_tx, occ_ty, tw_tx, tw_ty) == VK_SUCCESS;
+          (uint64_t)hdr_rows * raw_gx * 16384ULL <= UINT32_MAX) {
+         if (pvr_volcanic_emit_gpu_fbcdc_raw_copy(
+                cmd_buffer, src_va, dst_va, header_size,
+                occ_tx, occ_ty, tw_tx, tw_ty) != VK_SUCCESS)
+            return false;
+         pvr_volcanic_prof_xfer(cmd_buffer,
+                                src_img->vk.extent.width,
+                                src_img->vk.extent.height,
+                                copy_bytes);
+         return true;
+      }
    }
 
    const uint32_t min_dim = MIN2(tw_tx, tw_ty);
@@ -7862,6 +7880,10 @@ static bool pvr_volcanic_try_gpu_fbcdc_raw_i2i(
    };
    pvr_volcanic_dispatch_internal_compute(
       cmd_buffer, pipe, pl, &pc, sizeof(pc), occ_tx, gy, 1U);
+   pvr_volcanic_prof_xfer(cmd_buffer,
+                          src_img->vk.extent.width,
+                          src_img->vk.extent.height,
+                          copy_bytes);
    return true;
 }
 
