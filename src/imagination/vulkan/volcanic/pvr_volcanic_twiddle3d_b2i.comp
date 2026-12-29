@@ -11,8 +11,10 @@
  *
  * Callers verify src/dst BO ranges are strictly disjoint and each invocation
  * writes unique destination bytes (except partial sub-dword edge words, which
- * use coherent DstAtom32 read-modify-write), so non-atomic buffer references
- * omit coherent.
+ * use coherent DstAtom32 read-modify-write), so non-atomic 1B-8B buffer
+ * references omit coherent. 16B elements keep coherent Src128Coh/Dst128Coh
+ * so streaming 4x4x4 cube stores use write-through bypass rather than thrashing
+ * the MCU cache.
  *
  * Push constant flags:
  *   bit 0: vectorized tile fast path (aligned dst_va, dst_x0/y0, and src pitches):
@@ -32,6 +34,14 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Sr
 };
 
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Dst128 {
+   uvec4 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent readonly buffer Src128Coh {
+   uvec4 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent writeonly buffer Dst128Coh {
    uvec4 v;
 };
 
@@ -354,7 +364,7 @@ void main()
       sa = add_mul(sa, gx, pc.elem_bytes);
 
       if (pc.elem_bytes == 16u) {
-         Dst128(da).v = Src128(sa).v;
+         Dst128Coh(da).v = Src128Coh(sa).v;
       } else if (pc.elem_bytes == 8u) {
          Dst64(da).v = Src64(sa).v;
       } else {

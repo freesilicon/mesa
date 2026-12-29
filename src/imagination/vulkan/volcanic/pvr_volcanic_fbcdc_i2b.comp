@@ -15,22 +15,35 @@
  *   else (6): RGBA32    (4 dwords, bitcast)
  *
  * Flags:
- *   bit 0: destination address is 4-byte aligned (32-bit stores; else byte stores)
+ *   bit 0: destination address and row pitch are 4-byte aligned (32-bit stores)
+ *   bit 1: destination address and row pitch are 8-byte aligned (64-bit stores)
+ *   bit 2: destination address and row pitch are 16-byte aligned (128-bit stores)
+ *   bit 3: wide 16B-aligned tile:
+ *            mode 0/1 (RGBA8/BGRA8): 4 horizontal texels -> 1x DstU128 (width % 4 == 0)
+ *            mode 2   (RGBA16F):     2 horizontal texels -> 1x DstU128 (width % 2 == 0)
  */
 #version 450
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_8bit_storage : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D srcTex;
 
-layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer DstU32 {
-   uint data[];
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer DstU128 {
+   uvec4 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer DstU64 {
+   uvec2 v;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer DstU32 {
+   uint v;
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 1) writeonly buffer DstU8 {
@@ -38,7 +51,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 1) writeonly buffer Ds
 };
 
 layout(push_constant) uniform PC {
-   uint64_t dst_va;
+   uvec2 dst_va;
    uint dst_row_pitch;
    uint width;
    uint height;
@@ -47,6 +60,31 @@ layout(push_constant) uniform PC {
    uint mode;
    uint flags;
 } pc;
+
+uvec2 add_u32(uvec2 base, uint off)
+{
+   uint c;
+   uint rlo = uaddCarry(base.x, off, c);
+   return uvec2(rlo, base.y + c);
+}
+
+uvec2 add_mul(uvec2 base, uint a, uint b)
+{
+   uint hi;
+   uint lo;
+   umulExtended(a, b, hi, lo);
+   uint c;
+   uint rlo = uaddCarry(base.x, lo, c);
+   return uvec2(rlo, base.y + hi + c);
+}
+
+uint pack_rgba8(vec4 c, bool bgra)
+{
+   uvec4 q = uvec4(floor(clamp(c, 0.0, 1.0) * 255.0 + 0.5));
+   if (bgra)
+      q = q.bgra;
+   return q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+}
 
 uint pack_ufloat11(float v)
 {
@@ -68,59 +106,117 @@ uint pack_ufloat10(float v)
    return min(h >> 5, 0x3ffu);
 }
 
+void store_u32_bytes(uvec2 addr, uint w)
+{
+   DstU8 dst = DstU8(addr);
+   dst.data[0] = uint8_t(w & 0xffu);
+   dst.data[1] = uint8_t((w >> 8) & 0xffu);
+   dst.data[2] = uint8_t((w >> 16) & 0xffu);
+   dst.data[3] = uint8_t((w >> 24) & 0xffu);
+}
+
 void main()
 {
-   uint x = gl_GlobalInvocationID.x;
+   uint gx = gl_GlobalInvocationID.x;
    uint y = gl_GlobalInvocationID.y;
-   if (x >= pc.width || y >= pc.height)
+   if (y >= pc.height)
+      return;
+
+   if ((pc.flags & 8u) != 0u) {
+      uvec2 row_addr = add_mul(pc.dst_va, y, pc.dst_row_pitch);
+      int sy = int(pc.src_y0 + y);
+      if (pc.mode <= 1u) {
+         uint x = gx * 4u;
+         if (x >= pc.width)
+            return;
+         bool bgra = pc.mode == 1u;
+         int sx = int(pc.src_x0 + x);
+         uvec4 out_w;
+         out_w.x = pack_rgba8(texelFetch(srcTex, ivec2(sx + 0, sy), 0), bgra);
+         out_w.y = pack_rgba8(texelFetch(srcTex, ivec2(sx + 1, sy), 0), bgra);
+         out_w.z = pack_rgba8(texelFetch(srcTex, ivec2(sx + 2, sy), 0), bgra);
+         out_w.w = pack_rgba8(texelFetch(srcTex, ivec2(sx + 3, sy), 0), bgra);
+         DstU128(add_mul(row_addr, x, 4u)).v = out_w;
+         return;
+      } else if (pc.mode == 2u) {
+         uint x = gx * 2u;
+         if (x >= pc.width)
+            return;
+         int sx = int(pc.src_x0 + x);
+         vec4 c0 = texelFetch(srcTex, ivec2(sx + 0, sy), 0);
+         vec4 c1 = texelFetch(srcTex, ivec2(sx + 1, sy), 0);
+         uvec4 out_w = uvec4(packHalf2x16(c0.xy), packHalf2x16(c0.zw),
+                             packHalf2x16(c1.xy), packHalf2x16(c1.zw));
+         DstU128(add_mul(row_addr, x, 8u)).v = out_w;
+         return;
+      }
+   }
+
+   uint x = gx;
+   if (x >= pc.width)
       return;
 
    vec4 c = texelFetch(srcTex, ivec2(int(pc.src_x0 + x), int(pc.src_y0 + y)), 0);
-   uvec4 out_w = uvec4(0u);
-   uint nwords;
+   uvec2 row_addr = add_mul(pc.dst_va, y, pc.dst_row_pitch);
 
    if (pc.mode <= 1u) {
-      uvec4 q = uvec4(floor(clamp(c, 0.0, 1.0) * 255.0 + 0.5));
-      if (pc.mode == 1u)
-         q = q.bgra;
-      out_w.x = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
-      nwords = 1u;
+      uint w = pack_rgba8(c, pc.mode == 1u);
+      uvec2 addr = add_mul(row_addr, x, 4u);
+      if ((pc.flags & 1u) != 0u)
+         DstU32(addr).v = w;
+      else
+         store_u32_bytes(addr, w);
    } else if (pc.mode == 2u) {
-      out_w.x = packHalf2x16(c.xy);
-      out_w.y = packHalf2x16(c.zw);
-      nwords = 2u;
+      uvec2 w = uvec2(packHalf2x16(c.xy), packHalf2x16(c.zw));
+      uvec2 addr = add_mul(row_addr, x, 8u);
+      if ((pc.flags & 2u) != 0u) {
+         DstU64(addr).v = w;
+      } else if ((pc.flags & 1u) != 0u) {
+         DstU32(addr).v = w.x;
+         DstU32(add_u32(addr, 4u)).v = w.y;
+      } else {
+         store_u32_bytes(addr, w.x);
+         store_u32_bytes(add_u32(addr, 4u), w.y);
+      }
    } else if (pc.mode == 3u) {
-      out_w.x = pack_ufloat11(c.r) |
-                (pack_ufloat11(c.g) << 11) |
-                (pack_ufloat10(c.b) << 22);
-      nwords = 1u;
+      uint w = pack_ufloat11(c.r) |
+               (pack_ufloat11(c.g) << 11) |
+               (pack_ufloat10(c.b) << 22);
+      uvec2 addr = add_mul(row_addr, x, 4u);
+      if ((pc.flags & 1u) != 0u)
+         DstU32(addr).v = w;
+      else
+         store_u32_bytes(addr, w);
    } else if (pc.mode == 4u) {
       uvec4 q = uvec4(floor(clamp(c, 0.0, 1.0) * vec4(1023.0, 1023.0, 1023.0, 3.0) + 0.5));
-      out_w.x = q.x | (q.y << 10) | (q.z << 20) | (q.w << 30);
-      nwords = 1u;
+      uint w = q.x | (q.y << 10) | (q.z << 20) | (q.w << 30);
+      uvec2 addr = add_mul(row_addr, x, 4u);
+      if ((pc.flags & 1u) != 0u)
+         DstU32(addr).v = w;
+      else
+         store_u32_bytes(addr, w);
    } else if (pc.mode == 5u) {
-      out_w.x = floatBitsToUint(c.r);
-      nwords = 1u;
+      uint w = floatBitsToUint(c.r);
+      uvec2 addr = add_mul(row_addr, x, 4u);
+      if ((pc.flags & 1u) != 0u)
+         DstU32(addr).v = w;
+      else
+         store_u32_bytes(addr, w);
    } else {
-      out_w = floatBitsToUint(c);
-      nwords = 4u;
-   }
-
-   uint64_t addr = pc.dst_va +
-                   uint64_t(y) * uint64_t(pc.dst_row_pitch) +
-                   uint64_t(x) * uint64_t(nwords * 4u);
-
-   for (uint i = 0u; i < nwords; i++) {
-      uint64_t waddr = addr + uint64_t(i) * 4ul;
-      uint w = out_w[i];
-      if ((pc.flags & 1u) != 0u) {
-         DstU32(waddr).data[0] = w;
+      uvec4 w = floatBitsToUint(c);
+      uvec2 addr = add_mul(row_addr, x, 16u);
+      if ((pc.flags & 4u) != 0u) {
+         DstU128(addr).v = w;
+      } else if ((pc.flags & 1u) != 0u) {
+         DstU32(addr).v = w.x;
+         DstU32(add_u32(addr, 4u)).v = w.y;
+         DstU32(add_u32(addr, 8u)).v = w.z;
+         DstU32(add_u32(addr, 12u)).v = w.w;
       } else {
-         DstU8 dst = DstU8(waddr);
-         dst.data[0] = uint8_t(w & 0xffu);
-         dst.data[1] = uint8_t((w >> 8) & 0xffu);
-         dst.data[2] = uint8_t((w >> 16) & 0xffu);
-         dst.data[3] = uint8_t((w >> 24) & 0xffu);
+         store_u32_bytes(addr, w.x);
+         store_u32_bytes(add_u32(addr, 4u), w.y);
+         store_u32_bytes(add_u32(addr, 8u), w.z);
+         store_u32_bytes(add_u32(addr, 12u), w.w);
       }
    }
 }
