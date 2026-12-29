@@ -61,24 +61,34 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
     * and where modifiers might need to be applied on more than one source.
     */
    pco_foreach_func_in_shader (func, shader) {
-      pco_foreach_instr_in_func_safe (mod, func) {
-         /* Volcanic FOP.FADD/FMUL/FMAD have no hardware .flr input modifier,
-          * whereas FOP.FMOV natively computes src2.flr. Keep PCO_OP_FFLR
-          * intact on Volcanic so it lowers to a single FOP.FMOV instead of
-          * Rogue's fadd(flr(x), -0.0) pair or duplicated per-use floors.
-          */
-         if (mod->op != PCO_OP_FNEG && mod->op != PCO_OP_FABS &&
-             (volcanic || mod->op != PCO_OP_FFLR))
-            continue;
+      if (!func->next_ssa)
+         continue;
 
-         pco_foreach_instr_in_func_from (instr, mod) {
-            if (volcanic && mod->op == PCO_OP_FNEG &&
-                instr->op == PCO_OP_CSEL &&
-                !pco_ref_has_mods_set(mod->src[0]) &&
-                pco_ref_is_ssa(instr->src[0]) &&
-                instr->src[0].val == mod->dest[0].val &&
-                !pco_ref_has_mods_set(instr->src[0]) &&
-                pco_instr_get_tst_type_main(instr) == PCO_TST_TYPE_MAIN_F32) {
+      pco_instr **active_mod =
+         rzalloc_array_size(NULL, sizeof(*active_mod), func->next_ssa);
+      unsigned *active_order =
+         rzalloc_array_size(active_mod, sizeof(*active_order), func->next_ssa);
+      struct util_dynarray found_mods = UTIL_DYNARRAY_INIT;
+      unsigned next_order = 1U;
+
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_FNEG || instr->op == PCO_OP_FABS ||
+             (!volcanic && instr->op == PCO_OP_FFLR)) {
+            if (pco_ref_is_ssa(instr->dest[0])) {
+               active_mod[instr->dest[0].val] = instr;
+               active_order[instr->dest[0].val] = next_order++;
+            }
+            util_dynarray_append(&found_mods, instr);
+            continue;
+         }
+
+         if (volcanic && instr->op == PCO_OP_CSEL &&
+             pco_ref_is_ssa(instr->src[0]) &&
+             !pco_ref_has_mods_set(instr->src[0]) &&
+             pco_instr_get_tst_type_main(instr) == PCO_TST_TYPE_MAIN_F32) {
+            pco_instr *mod = active_mod[instr->src[0].val];
+            if (mod && mod->op == PCO_OP_FNEG &&
+                !pco_ref_has_mods_set(mod->src[0])) {
                enum pco_tst_op_main tst_op = pco_instr_get_tst_op_main(instr);
                enum pco_tst_op_main new_op = tst_op;
                if (tst_op == PCO_TST_OP_MAIN_GZERO)
@@ -94,12 +104,39 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
                pco_instr_set_tst_op_main(instr, new_op);
                instr->src[0] = mod->src[0];
                progress = true;
-               continue;
             }
+            continue;
+         }
 
-            if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL)
+         if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL)
+            continue;
+
+         /* Collect distinct active mods referenced by this instruction in
+          * original mod encounter order.
+          */
+         pco_instr *mods_hit[2] = { NULL, NULL };
+         unsigned orders_hit[2] = { 0U, 0U };
+         unsigned n_hit = 0U;
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            pco_instr *m = active_mod[psrc->val];
+            if (!m)
                continue;
+            if (n_hit == 0U || mods_hit[0] != m) {
+               if (n_hit < ARRAY_SIZE(mods_hit)) {
+                  mods_hit[n_hit] = m;
+                  orders_hit[n_hit] = active_order[psrc->val];
+                  n_hit++;
+               }
+            }
+         }
+         if (n_hit == 2U && orders_hit[1] < orders_hit[0]) {
+            pco_instr *tm = mods_hit[0];
+            mods_hit[0] = mods_hit[1];
+            mods_hit[1] = tm;
+         }
 
+         for (unsigned mi = 0U; mi < n_hit; ++mi) {
+            pco_instr *mod = mods_hit[mi];
             pco_ref *match_src = NULL;
             pco_ref *other_src = NULL;
             pco_foreach_instr_src (psrc, instr) {
@@ -158,6 +195,10 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
 
             progress = true;
          }
+      }
+
+      util_dynarray_foreach (&found_mods, pco_instr *, pmod) {
+         pco_instr *mod = *pmod;
 
          /* Rewrite the mod op to a mov. */
          pco_ref src = mod->src[0];
@@ -185,6 +226,9 @@ static inline bool pco_opt_prep_mods(pco_shader *shader,
 
          progress = true;
       }
+
+      util_dynarray_fini(&found_mods);
+      ralloc_free(active_mod);
    }
 
    return progress;
@@ -949,45 +993,38 @@ static inline bool pco_opt_fwd_prop(pco_shader *shader)
  * \param[in] from Instruction to try and propagate from.
  * \return True if propagation was successful.
  */
-static inline bool try_prop_hw_comp(pco_ref src, pco_ref repl, pco_instr *from)
-{
-   bool progress = false;
-
-   pco_foreach_instr_in_func_from (instr, from) {
-      pco_foreach_instr_src_ssa (psrc, instr) {
-         if (psrc->val != src.val)
-            continue;
-
-         /* Propagate the source. */
-         pco_ref _repl = repl;
-         if (psrc->flr)
-            _repl = pco_ref_flr(_repl);
-         else if (psrc->abs)
-            _repl = pco_ref_abs(_repl);
-
-         _repl.neg ^= psrc->neg;
-
-         /* TODO: types? */
-         *psrc = _repl;
-
-         progress = true;
-      }
-   }
-
-   return progress;
-}
-
-/**
- * \brief Pass to propagate comp instructions referencing hw registers.
- *
- * \param[in,out] shader PCO shader.
- * \return True if any hw reg propagations were performed.
- */
 static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
 {
    bool progress = false;
    pco_foreach_func_in_shader (func, shader) {
+      if (!func->next_ssa)
+         continue;
+
+      pco_ref *repl_map =
+         rzalloc_array_size(NULL, sizeof(*repl_map), func->next_ssa);
+      BITSET_WORD *is_repl = rzalloc_array_size(repl_map,
+                                                sizeof(*is_repl),
+                                                BITSET_WORDS(func->next_ssa));
+
       pco_foreach_instr_in_func_safe (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            if (!BITSET_TEST(is_repl, psrc->val))
+               continue;
+
+            pco_ref _repl = repl_map[psrc->val];
+            if (psrc->flr)
+               _repl = pco_ref_flr(_repl);
+            else if (psrc->abs)
+               _repl = pco_ref_abs(_repl);
+
+            _repl.neg ^= psrc->neg;
+
+            /* TODO: types? */
+            *psrc = _repl;
+
+            progress = true;
+         }
+
          if (instr->op != PCO_OP_COMP)
             continue;
 
@@ -1005,10 +1042,13 @@ static inline bool pco_opt_prop_hw_comps(pco_shader *shader)
          repl = pco_ref_chans(repl, 1);
          repl = pco_ref_offset(repl, offset);
 
-         progress |= try_prop_hw_comp(dest, repl, instr);
+         repl_map[dest.val] = repl;
+         BITSET_SET(is_repl, dest.val);
 
          pco_instr_delete(instr);
       }
+
+      ralloc_free(repl_map);
    }
 
    return progress;
@@ -1385,55 +1425,84 @@ bool pco_dce(pco_shader *shader)
  * \param[in,out] shader PCO shader.
  * \return True if the pass made progress.
  */
+struct shrink_vec_use {
+   unsigned chans_used;
+   unsigned min_use_chans;
+   bool any_use;
+   bool has_comp_use;
+   bool has_mod_use;
+};
+
 bool pco_shrink_vecs(pco_shader *shader)
 {
    bool progress = false;
 
    pco_foreach_func_in_shader (func, shader) {
-      pco_foreach_instr_in_func_safe (vec, func) {
-         if (vec->op != PCO_OP_VEC)
-            continue;
+      if (!func->next_ssa)
+         continue;
 
-         pco_ref *pdest = &vec->dest[0];
-         unsigned chans_used = 0;
-         unsigned chans = pco_ref_get_chans(*pdest);
-         bool any_use = false;
-         bool has_comp_use = false;
-         bool has_mod_use = false;
-         unsigned min_use_chans = chans;
+      struct shrink_vec_use *uses =
+         rzalloc_array_size(NULL, sizeof(*uses), func->next_ssa);
+      pco_ref *fwd_repl =
+         rzalloc_array_size(uses, sizeof(*fwd_repl), func->next_ssa);
+      BITSET_WORD *is_fwd = rzalloc_array_size(uses,
+                                               sizeof(*is_fwd),
+                                               BITSET_WORDS(func->next_ssa));
+      bool any_fwd = false;
 
-         pco_foreach_instr_in_func_from (instr, vec) {
-            if (instr->op == PCO_OP_COMP) {
-               pco_ref src = instr->src[0];
-               if (!pco_ref_is_ssa(src))
-                  continue;
-
-               if (src.val != pdest->val)
-                  continue;
-
-               any_use = true;
-               has_comp_use = true;
-               unsigned offset = pco_ref_get_imm(instr->src[1]);
-               chans_used = MAX2(chans_used, offset);
-
+      /* Single forward pass records uses of each SSA after its def. */
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_COMP) {
+            pco_ref src = instr->src[0];
+            if (!pco_ref_is_ssa(src))
                continue;
-            }
 
-            pco_foreach_instr_src_ssa (psrc, instr) {
-               if (psrc->val == pdest->val) {
-                  unsigned src_chans = pco_ref_get_chans(*psrc);
-                  any_use = true;
-                  has_mod_use |= pco_ref_has_mods_set(*psrc);
-                  min_use_chans = MIN2(min_use_chans, src_chans);
-                  chans_used = MAX2(chans_used, src_chans - 1);
+            unsigned offset = pco_ref_get_imm(instr->src[1]);
+            struct shrink_vec_use *u = &uses[src.val];
+            if (!u->any_use)
+               u->min_use_chans = ~0U;
+            u->any_use = true;
+            u->has_comp_use = true;
+            u->chans_used = MAX2(u->chans_used, offset);
+            continue;
+         }
+
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            unsigned src_chans = pco_ref_get_chans(*psrc);
+            struct shrink_vec_use *u = &uses[psrc->val];
+            if (!u->any_use)
+               u->min_use_chans = ~0U;
+            u->any_use = true;
+            u->has_mod_use |= pco_ref_has_mods_set(*psrc);
+            u->min_use_chans = MIN2(u->min_use_chans, src_chans);
+            u->chans_used = MAX2(u->chans_used, src_chans - 1);
+         }
+      }
+
+      pco_foreach_instr_in_func_safe (vec, func) {
+         if (any_fwd) {
+            pco_foreach_instr_src_ssa (psrc, vec) {
+               unsigned v = psrc->val;
+               if (BITSET_TEST(is_fwd, v)) {
+                  pco_ref r = fwd_repl[v];
+                  while (pco_ref_is_ssa(r) && BITSET_TEST(is_fwd, r.val))
+                     r = fwd_repl[r.val];
+                  *psrc = r;
                }
             }
          }
 
-         if (!any_use)
+         if (vec->op != PCO_OP_VEC)
             continue;
 
-         ++chans_used;
+         pco_ref *pdest = &vec->dest[0];
+         unsigned chans = pco_ref_get_chans(*pdest);
+         struct shrink_vec_use *u = &uses[pdest->val];
+
+         if (!u->any_use)
+            continue;
+
+         unsigned chans_used = u->chans_used + 1U;
          assert(chans_used <= chans);
 
          /* Find the exact source prefix covering chans_used channels. */
@@ -1450,19 +1519,16 @@ bool pco_shrink_vecs(pco_shader *shader)
          /* Identity single-source vector: forward the source directly and drop
           * the redundant vec so RA never allocates or copies padding lanes.
           */
-         if (new_num_srcs == 1 && !has_comp_use && !has_mod_use &&
-             min_use_chans == chans_used &&
+         if (new_num_srcs == 1 && !u->has_comp_use && !u->has_mod_use &&
+             u->min_use_chans == chans_used &&
              pco_ref_is_ssa(vec->src[0]) &&
              !pco_ref_has_mods_set(vec->src[0]) &&
              pco_ref_get_bits(vec->src[0]) == pco_ref_get_bits(*pdest) &&
              pco_ref_get_chans(vec->src[0]) == chans_used) {
             pco_ref repl = vec->src[0];
-            pco_foreach_instr_in_func_from (instr, vec) {
-               pco_foreach_instr_src_ssa (psrc, instr) {
-                  if (psrc->val == pdest->val)
-                     *psrc = repl;
-               }
-            }
+            fwd_repl[pdest->val] = repl;
+            BITSET_SET(is_fwd, pdest->val);
+            any_fwd = true;
             pco_instr_delete(vec);
             progress = true;
             continue;
@@ -1478,6 +1544,8 @@ bool pco_shrink_vecs(pco_shader *shader)
 
          progress = true;
       }
+
+      ralloc_free(uses);
    }
 
    return progress;
@@ -1488,41 +1556,41 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
    bool progress = false;
 
    pco_foreach_func_in_shader (func, shader) {
-      struct util_dynarray dead_vecs = UTIL_DYNARRAY_INIT;
+      if (!func->next_ssa)
+         continue;
 
+      BITSET_WORD *is_vec = rzalloc_array_size(NULL,
+                                               sizeof(*is_vec),
+                                               BITSET_WORDS(func->next_ssa));
+      BITSET_WORD *used_by_noncomps =
+         rzalloc_array_size(is_vec,
+                            sizeof(*used_by_noncomps),
+                            BITSET_WORDS(func->next_ssa));
+      pco_instr **dead_vec_of =
+         rzalloc_array_size(is_vec, sizeof(*dead_vec_of), func->next_ssa);
+
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_VEC && pco_ref_is_ssa(instr->dest[0])) {
+            BITSET_SET(is_vec, instr->dest[0].val);
+            pco_foreach_instr_src_ssa (psrc, instr)
+               BITSET_SET(used_by_noncomps, psrc->val);
+            continue;
+         }
+         if (instr->op == PCO_OP_COMP)
+            continue;
+
+         pco_foreach_instr_src_ssa (psrc, instr)
+            BITSET_SET(used_by_noncomps, psrc->val);
+      }
+
+      struct util_dynarray dead_vecs = UTIL_DYNARRAY_INIT;
       pco_foreach_instr_in_func (vec, func) {
          if (vec->op != PCO_OP_VEC)
             continue;
 
-         bool used_by_noncomps = false;
          pco_ref dest = vec->dest[0];
-
-         struct util_dynarray comps = UTIL_DYNARRAY_INIT;
-
-         pco_foreach_instr_in_func_from (instr, vec) {
-            if (instr->op == PCO_OP_COMP) {
-               if (instr->src[0].val == dest.val) {
-                  util_dynarray_append(&comps, instr);
-               }
-
-               continue;
-            }
-
-            pco_foreach_instr_src_ssa (psrc, instr) {
-               if (psrc->val == dest.val) {
-                  used_by_noncomps = true;
-                  break;
-               }
-            }
-
-            if (used_by_noncomps)
-               break;
-         }
-
-         if (used_by_noncomps) {
-            util_dynarray_fini(&comps);
+         if (BITSET_TEST(used_by_noncomps, dest.val))
             continue;
-         }
 
          /* Has collated vec, skip. */
          bool has_vector_src = false;
@@ -1532,35 +1600,51 @@ bool pco_opt_comp_only_vecs(pco_shader *shader)
                break;
             }
          }
-         if (has_vector_src) {
-            util_dynarray_fini(&comps);
+         if (has_vector_src)
             continue;
-         }
 
-         util_dynarray_foreach (&comps, pco_instr *, _comp) {
-            pco_instr *comp = *_comp;
-            pco_ref dest = comp->dest[0];
-            assert(pco_ref_is_ssa(dest));
+         dead_vec_of[dest.val] = vec;
+         util_dynarray_append(&dead_vecs, vec);
+         progress = true;
+      }
 
-            unsigned offset = pco_ref_get_imm(comp->src[1]);
+      if (progress) {
+         BITSET_WORD *seen_vec = rzalloc_array_size(is_vec,
+                                                    sizeof(*seen_vec),
+                                                    BITSET_WORDS(func->next_ssa));
+         pco_foreach_instr_in_func_safe (instr, func) {
+            if (instr->op == PCO_OP_VEC && dead_vec_of[instr->dest[0].val]) {
+               BITSET_SET(seen_vec, instr->dest[0].val);
+               continue;
+            }
+            if (instr->op != PCO_OP_COMP || !pco_ref_is_ssa(instr->src[0]))
+               continue;
+
+            unsigned v = instr->src[0].val;
+            if (!BITSET_TEST(seen_vec, v))
+               continue;
+
+            pco_instr *vec = dead_vec_of[v];
+            if (!vec)
+               continue;
+
+            assert(pco_ref_is_ssa(instr->dest[0]));
+            unsigned offset = pco_ref_get_imm(instr->src[1]);
             assert(offset < vec->num_srcs);
 
             pco_builder b =
-               pco_builder_create(func, pco_cursor_before_instr(comp));
-            pco_mov(&b, comp->dest[0], vec->src[offset]);
+               pco_builder_create(func, pco_cursor_before_instr(instr));
+            pco_mov(&b, instr->dest[0], vec->src[offset]);
 
-            pco_instr_delete(comp);
+            pco_instr_delete(instr);
          }
-
-         util_dynarray_append(&dead_vecs, vec);
-         util_dynarray_fini(&comps);
-         progress = true;
       }
 
       util_dynarray_foreach (&dead_vecs, pco_instr *, dead_vec)
          pco_instr_delete(*dead_vec);
 
       util_dynarray_fini(&dead_vecs);
+      ralloc_free(is_vec);
    }
 
    return progress;

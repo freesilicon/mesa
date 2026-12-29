@@ -22271,6 +22271,7 @@ static void test_volcanic_imm_sc_folding_and_lod_pool(pco_ctx *ctx);
 static void test_volcanic_u8_add_and_lsl_sc(pco_ctx *ctx);
 static void test_volcanic_split_shift_lsl_mask_and_int_sh_lru(pco_ctx *ctx);
 static void test_volcanic_fmov_andnot_lsl_split_and_u8_mov(pco_ctx *ctx);
+static void test_volcanic_sc_not_lsl_lsr_and_iadd(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22498,6 +22499,7 @@ int main(void)
    test_volcanic_u8_add_and_lsl_sc(volcanic_ctx);
    test_volcanic_split_shift_lsl_mask_and_int_sh_lru(volcanic_ctx);
    test_volcanic_fmov_andnot_lsl_split_and_u8_mov(volcanic_ctx);
+   test_volcanic_sc_not_lsl_lsr_and_iadd(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -29352,10 +29354,10 @@ int main(void)
                pco_iadd32(&b, pco_ref_hwreg(2U, PCO_REG_CLASS_TEMP), r0,
                           pco_ref_imm32(0x447fc000U), pco_ref_null());
                pco_iadd32(&b, pco_ref_hwreg(3U, PCO_REG_CLASS_TEMP), r0,
-                          pco_ref_imm32(0x100000U), pco_ref_null());
+                          pco_ref_imm32(0x447fd123U), pco_ref_null());
                pco_frcp(&b, pco_ref_hwreg(5U, PCO_REG_CLASS_TEMP), r1);
                pco_iadd32(&b, pco_ref_hwreg(4U, PCO_REG_CLASS_TEMP), r0,
-                          pco_ref_imm32(0x400U), pco_ref_null());
+                          pco_ref_imm32(0x447fe456U), pco_ref_null());
                pco_iadd32(&b, pco_ref_hwreg(6U, PCO_REG_CLASS_TEMP), r0,
                           pco_ref_imm32(0x447fc000U), pco_ref_null());
                pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), pco_ref_null(),
@@ -37802,4 +37804,92 @@ test_volcanic_fmov_andnot_lsl_split_and_u8_mov(pco_ctx *ctx)
    test_check(u8_adds == 2U, "0x40 and 0x48 emitted single-pkt INT.IADD U8 SC");
    ralloc_free(sh->nir);
    printf("PASS: volcanic_fmov_andnot_lsl_split_and_u8_mov\n");
+}
+
+static void
+test_volcanic_sc_not_lsl_lsr_and_iadd(pco_ctx *ctx)
+{
+   /* Verify zero-LIMM encodings:
+    * 1) MOVI32(~SC): 0xfffffff8 -> BIT.NOT (lut=0x5555, src0=SC[59])
+    * 2) MOVI32(SC<<SC): 0x100, 0x200 -> BIT.LSL (lut=0xcccc, src_sel=2)
+    * 3) MOVI32(SC>>SC): 0x3ff, 0xfff -> BIT.LSR (lut=0xaaaa, sh_c=2)
+    * 4) LOGICAL.AND(~(SC<<SC)): 0xff7fffff, 0x7f7fffff -> BIT.ANDNOT (0x2222)
+    * 5) IADD32(r0, 0x3c0) -> BIT.LSL(dst, SC[6], SC[15]) + INT.IADD(dst, r0, dst)
+    */
+   pco_builder b = volcanic_schedule_test_builder(
+      ctx, "volcanic_sc_not_lsl_lsr_and_iadd");
+   pco_shader *sh = b.func->parent_shader;
+   sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+   sh->is_internal = false;
+   memset(&sh->data.fs, 0, sizeof(sh->data.fs));
+   sh->data.volcanic.omit_ctrl_end = false;
+   sh->data.common.temps = 16U;
+   sh->data.common.shareds = 32U;
+
+   pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+   pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+   pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+   pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+   pco_ref r6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+   pco_ref r7 = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+   pco_ref r8 = pco_ref_hwreg(8, PCO_REG_CLASS_TEMP);
+
+   pco_movi32(&b, r1, pco_ref_imm32(0xfffffff8U));
+   pco_movi32(&b, r2, pco_ref_imm32(0x100U));
+   pco_movi32(&b, r3, pco_ref_imm32(0x200U));
+   pco_movi32(&b, r4, pco_ref_imm32(0x3ffU));
+   pco_movi32(&b, r5, pco_ref_imm32(0xfffU));
+   pco_logical(&b, r6, pco_ref_null(), r0, pco_ref_null(),
+               pco_ref_imm32(0xff7fffffU), .logiop = PCO_LOGIOP_AND);
+   pco_logical(&b, r7, pco_ref_null(), r0, pco_ref_null(),
+               pco_ref_imm32(0x7f7fffffU), .logiop = PCO_LOGIOP_AND);
+   pco_iadd32(&b, r8, r0, pco_ref_imm32(0x3c0U), pco_ref_null());
+   pco_nop(&b, .end = true);
+
+   pco_index(sh, false);
+   pco_encode_ir(ctx, sh);
+   test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+              "sc_not_lsl_lsr_and_iadd encodes cleanly");
+
+   const uint32_t *w = pco_shader_binary_data(sh);
+   const unsigned dw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+   unsigned limms = 0U, nots = 0U, lsls = 0U, lsrs = 0U, andnots = 0U;
+   for (unsigned off = 0U; off < dw; ) {
+      enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
+      unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+      if (fam == PCO_VOLCANIC_FAM_CTRL) {
+         struct pco_volcanic_ctrl c;
+         assert(pco_volcanic_decode_ctrl(w + off, dw - off, &c, NULL));
+         if (c.op == PCO_VOLCANIC_CTRL_LIMM)
+            limms++;
+      } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+         struct pco_volcanic_bit bt;
+         assert(pco_volcanic_decode_bit(w + off, dw - off, &bt, NULL));
+         if (bt.lut == 0x5555U && bt.src0.bank == PCO_VOLCANIC_BANK_SC &&
+             bt.src0.index == 59U)
+            nots++;
+         else if (bt.lut == 0xccccU && bt.src_sel == 2U && bt.sft2_mode == 0U &&
+                  bt.sh_c == 0U && bt.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                  bt.src1.bank == PCO_VOLCANIC_BANK_SC)
+            lsls++;
+         else if (bt.lut == 0xaaaaU && bt.sh_c == 2U && bt.mask_mode == 4U &&
+                  bt.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                  bt.src1.bank == PCO_VOLCANIC_BANK_SC)
+            lsrs++;
+         else if (bt.lut == 0x2222U && bt.src_sel == 2U && bt.sft2_mode == 8U &&
+                  bt.src1.bank == PCO_VOLCANIC_BANK_SC &&
+                  bt.src2.bank == PCO_VOLCANIC_BANK_SC)
+            andnots++;
+      }
+      off += len;
+   }
+   test_check(limms == 0U, "0 CTRL.LIMM emitted");
+   test_check(nots == 1U, "0xfffffff8 emitted BIT.NOT");
+   test_check(lsls == 3U, "0x100, 0x200, and 0x3c0 emitted 3 BIT.LSL");
+   test_check(lsrs == 2U, "0x3ff and 0xfff emitted 2 BIT.LSR");
+   test_check(andnots == 2U, "0xff7fffff and 0x7f7fffff emitted 2 BIT.ANDNOT");
+   ralloc_free(sh->nir);
+   printf("PASS: volcanic_sc_not_lsl_lsr_and_iadd\n");
 }
