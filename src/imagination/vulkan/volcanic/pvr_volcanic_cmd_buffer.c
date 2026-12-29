@@ -13276,6 +13276,90 @@ static bool pvr_volcanic_ensure_cache_words(const VkAllocationCallbacks *alloc,
    return true;
 }
 
+static bool
+pvr_volcanic_range_overlaps(uint64_t a0, uint64_t a_size,
+                            uint64_t b0, uint64_t b_size)
+{
+   if (a_size == 0U || b_size == 0U)
+      return false;
+   const uint64_t a1 = (a0 > UINT64_MAX - a_size) ? UINT64_MAX : a0 + a_size;
+   const uint64_t b1 = (b0 > UINT64_MAX - b_size) ? UINT64_MAX : b0 + b_size;
+   return a0 < b1 && b0 < a1;
+}
+
+static bool
+pvr_volcanic_fs_desc_may_alias_color(
+   const struct pvr_volcanic_cmd_buffer *cmd,
+   const struct pvr_volcanic_pipeline *pipe,
+   uint32_t color_load_mask)
+{
+   if (!pipe)
+      return true;
+
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      if (!pipe->graphics.fs_desc_set_used[s])
+         continue;
+      const struct pvr_descriptor_set *set = cmd->draw.gfx_desc_sets[s];
+      if (!set || !set->layout || set->layout->has_update_after_bind ||
+          set->layout->has_variable_descriptor_count ||
+          set->layout->has_mutable_descriptor)
+         return true;
+      for (uint32_t b = 0U; b < set->layout->binding_count; b++) {
+         const struct pvr_descriptor_set_layout_binding *binding =
+            &set->layout->bindings[b];
+         switch (binding->type) {
+         case VK_DESCRIPTOR_TYPE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+            continue;
+         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            break;
+         default:
+            /* Fail closed on INPUT_ATTACHMENT, STORAGE_IMAGE, MUTABLE, etc. */
+            return true;
+         }
+         if (binding->flags &
+             (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+              VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT))
+            return true;
+         if (!binding->descriptor_count ||
+             binding->descriptor_count > PVR_VOLCANIC_MAX_VS_DESC_ELEMS)
+            return true;
+         for (uint32_t e = 0U; e < binding->descriptor_count; e++) {
+            uint64_t addr = 0U, size = 0U;
+            if (!pvr_volcanic_sampled_slot_range(set, binding, e, &addr, &size))
+               return true;
+            if (size == 0U)
+               continue;
+            u_foreach_bit (c, color_load_mask) {
+               const struct pvr_image_view *iv = cmd->color_views[c];
+               if (!iv)
+                  return true;
+               const struct pvr_image *img = pvr_image_view_get_image(iv);
+               if (!img)
+                  return true;
+               if (pvr_volcanic_range_overlaps(addr, size,
+                                               img->dev_addr.addr,
+                                               img->total_size))
+                  return true;
+               if (img->fbcdc.bound &&
+                   pvr_volcanic_range_overlaps(addr, size,
+                                               img->fbcdc.encoded_addr.addr,
+                                               img->fbcdc.data_bytes))
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
 static uint32_t pvr_volcanic_get_color_write_enables(
    const struct pvr_volcanic_cmd_buffer *cmd_buffer,
    const struct pvr_volcanic_pipeline *pipe)
@@ -13297,6 +13381,167 @@ static uint32_t pvr_volcanic_get_color_write_enables(
          cwe_mask |= BITFIELD_BIT(loc_idx);
    }
    return cwe_mask;
+}
+
+static bool
+pvr_volcanic_try_elide_fullscreen_color_load(
+   struct pvr_volcanic_cmd_buffer *cmd,
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   const struct pvr_volcanic_pipeline *pipe,
+   VkPrimitiveTopology topology,
+   VkPolygonMode polygon_mode,
+   VkCullModeFlags cull_mode,
+   VkFrontFace front_face,
+   bool primitive_restart,
+   bool rasterizer_discard,
+   bool depth_test_enable,
+   bool depth_write_flag,
+   bool stencil_enable,
+   bool draw_writes_stencil,
+   bool indexed,
+   bool has_indirect,
+   const void *draw_data,
+   size_t draw_data_size,
+   bool sc_inactive,
+   uint32_t effective_vp_count,
+   VkViewport vp,
+   VkRect2D sc,
+   VkRect2D area,
+   uint32_t fb_w,
+   uint32_t fb_h)
+{
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
+       sub_cmd->draw_count != 0U ||
+       sub_cmd->has_inline_clear ||
+       sub_cmd->color_load_mask == 0U ||
+       sub_cmd->color_clear_mask != 0U ||
+       sub_cmd->hw_color_clear_active ||
+       sub_cmd->needs_bgnd_color_clear ||
+       sub_cmd->has_fused_fbcdc_recompress ||
+       sub_cmd->samples != VK_SAMPLE_COUNT_1_BIT ||
+       sub_cmd->has_resolve_attachment ||
+       sub_cmd->layers != 1U ||
+       sub_cmd->next_view != NULL ||
+       sub_cmd->view_index != 0U)
+      return false;
+
+   if (depth_test_enable || depth_write_flag ||
+       stencil_enable || draw_writes_stencil)
+      return false;
+
+   if (!pipe || pipe->graphics.is_tess || pipe->graphics.has_gs ||
+       pipe->graphics.has_xfb || !pipe->graphics.vs_fullscreen_cover ||
+       pipe->graphics.vs_has_psiz || pipe->graphics.vs_has_viewport ||
+       pipe->graphics.vs_has_layer || pipe->graphics.vs_clip_cull_planes != 0U ||
+       pipe->graphics.vs_writes_memory)
+      return false;
+
+   if (pipe->graphics.fs_has_discard_or_mask ||
+       pipe->graphics.fs_uses_discard ||
+       pipe->graphics.alpha_to_coverage ||
+       pipe->graphics.fs_uses_depth_feedback ||
+       pipe->graphics.is_translucent ||
+       pipe->graphics.fs_cb_dyn_unsafe ||
+       (pipe->graphics.sample_mask & 1U) == 0U)
+      return false;
+
+   const uint32_t load_mask = sub_cmd->color_load_mask;
+   const uint32_t raw_cwe = pipe->graphics.dynamic_color_write_enable
+      ? cmd->vk.dynamic_graphics_state.cb.color_write_enables
+      : pipe->graphics.color_write_enables;
+   if ((pipe->graphics.fs_uncond_color_mask & load_mask) != load_mask ||
+       (raw_cwe & load_mask) != load_mask)
+      return false;
+
+   if (rasterizer_discard || has_indirect || indexed || !draw_data ||
+       draw_data_size < sizeof(struct pvr_volcanic_dce_non_indexed_draw_data) ||
+       polygon_mode != VK_POLYGON_MODE_FILL || primitive_restart ||
+       cull_mode == VK_CULL_MODE_FRONT_AND_BACK ||
+       sc_inactive || effective_vp_count != 1U)
+      return false;
+
+   const struct pvr_volcanic_dce_non_indexed_draw_data *dr = draw_data;
+   if (dr->instance_count != 1U || dr->first_instance != 0U ||
+       dr->first_vertex != 0U)
+      return false;
+
+   const uint8_t cover = pipe->graphics.vs_fullscreen_cover;
+   bool ndc_pos_area = false;
+   if (dr->vertex_count == 3U &&
+       (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+        topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+        topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN)) {
+      if (cover & PVR_VOLCANIC_FS_COVER_TRI_POS_AREA)
+         ndc_pos_area = true;
+      else if (cover & PVR_VOLCANIC_FS_COVER_TRI_NEG_AREA)
+         ndc_pos_area = false;
+      else
+         return false;
+   } else if (dr->vertex_count == 4U &&
+              topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) {
+      if (cover & PVR_VOLCANIC_FS_COVER_QUAD_POS_AREA)
+         ndc_pos_area = true;
+      else if (cover & PVR_VOLCANIC_FS_COVER_QUAD_NEG_AREA)
+         ndc_pos_area = false;
+      else
+         return false;
+   } else {
+      return false;
+   }
+
+   if (!isfinite(vp.x) || !isfinite(vp.y) ||
+       !isfinite(vp.width) || !isfinite(vp.height) ||
+       !isfinite(vp.minDepth) || !isfinite(vp.maxDepth) ||
+       vp.width == 0.0f || vp.height == 0.0f ||
+       vp.minDepth < 0.0f || vp.minDepth > 1.0f ||
+       vp.maxDepth < 0.0f || vp.maxDepth > 1.0f)
+      return false;
+
+   const bool vp_flip = (vp.width < 0.0f) != (vp.height < 0.0f);
+   const bool is_cw = ndc_pos_area ? !vp_flip : vp_flip;
+   const bool is_front =
+      (front_face == VK_FRONT_FACE_CLOCKWISE) ? is_cw : !is_cw;
+   if ((cull_mode & VK_CULL_MODE_FRONT_BIT) && is_front)
+      return false;
+   if ((cull_mode & VK_CULL_MODE_BACK_BIT) && !is_front)
+      return false;
+
+   if (fb_w == 0U || fb_h == 0U ||
+       sub_cmd->render_area.offset.x != 0 ||
+       sub_cmd->render_area.offset.y != 0 ||
+       sub_cmd->render_area.extent.width != fb_w ||
+       sub_cmd->render_area.extent.height != fb_h ||
+       area.offset.x != 0 || area.offset.y != 0 ||
+       area.extent.width != fb_w || area.extent.height != fb_h)
+      return false;
+
+   u_foreach_bit (c, load_mask) {
+      const struct pvr_image_view *iv = cmd->color_views[c];
+      if (!iv || iv->vk.extent.width != fb_w || iv->vk.extent.height != fb_h)
+         return false;
+   }
+
+   const float vp_x0 = MIN2(vp.x, vp.x + vp.width);
+   const float vp_x1 = MAX2(vp.x, vp.x + vp.width);
+   const float vp_y0 = MIN2(vp.y, vp.y + vp.height);
+   const float vp_y1 = MAX2(vp.y, vp.y + vp.height);
+   if (vp_x0 > 0.0f || vp_x1 < (float)fb_w ||
+       vp_y0 > 0.0f || vp_y1 < (float)fb_h)
+      return false;
+
+   if (sc.offset.x > 0 || sc.offset.y > 0 ||
+       (int64_t)sc.offset.x + (int64_t)sc.extent.width < (int64_t)fb_w ||
+       (int64_t)sc.offset.y + (int64_t)sc.extent.height < (int64_t)fb_h)
+      return false;
+
+   if (pvr_volcanic_fs_desc_may_alias_color(cmd, pipe, load_mask))
+      return false;
+
+   /* Keep pds_pr_bgnd intact so SPM partial-render reload still works. */
+   sub_cmd->color_load_mask = 0U;
+   memset(sub_cmd->pds_bgnd, 0, sizeof(sub_cmd->pds_bgnd));
+   return true;
 }
 
 static uint32_t pvr_volcanic_build_fs_meta(
@@ -16057,6 +16302,16 @@ static void pvr_volcanic_emit_dce_draw_common(
       if (has_draw_bbox)
          pvr_volcanic_sub_cmd_extend_bbox(sub_cmd, draw_min_x, draw_min_y,
                                           draw_max_x, draw_max_y);
+      if (sub_cmd->draw_count == 0U && sub_cmd->color_load_mask != 0U &&
+          likely(!g4a2_bisect)) {
+         (void)pvr_volcanic_try_elide_fullscreen_color_load(
+            cmd_buffer, sub_cmd, pipe, topology, polygon_mode, cull_mode,
+            front_face, primitive_restart, rasterizer_discard,
+            depth_test_enable, depth_write_flag, stencil_enable,
+            draw_writes_stencil, indexed, hw_indirect != NULL,
+            draw_data, draw_data_size, sc_inactive, effective_vp_count,
+            vps[0], sc_count > 0U ? scs[0] : sc, area, fb_w, fb_h);
+      }
       if (pipe && pipe->graphics.vs_has_viewport && effective_vp_count > 1U)
          sub_cmd->load_tile_clip_uncertain = true;
 
@@ -24050,6 +24305,7 @@ static void clear_view(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       return;
 
    /* 3. Pack PPP state + DCE draw. */
+   sub_cmd->has_inline_clear = true;
    if (clear_depth)
       sub_cmd->any_draw_writes_depth = true;
    if (clear_stencil)

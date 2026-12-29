@@ -36,6 +36,16 @@
 #define PVR_VOLCANIC_MAX_VERTEX_BINDINGS 16U
 #define PVR_VOLCANIC_MAX_VERTEX_ATTRIBS 32U
 #define PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS 8U
+
+/* Bitmask of fullscreen NDC coverage proven statically from VS gl_Position.
+ * POS_AREA means 2x signed NDC area (x1-x0)*(y2-y0)-(y1-y0)*(x2-x0) > 0
+ * (CW in Y-down framebuffer when vp.width * vp.height > 0).
+ */
+#define PVR_VOLCANIC_FS_COVER_TRI_POS_AREA  (1U << 0)
+#define PVR_VOLCANIC_FS_COVER_TRI_NEG_AREA  (1U << 1)
+#define PVR_VOLCANIC_FS_COVER_QUAD_POS_AREA (1U << 2)
+#define PVR_VOLCANIC_FS_COVER_QUAD_NEG_AREA (1U << 3)
+#define PVR_VOLCANIC_FS_COVER_MASK          0x0fU
 /* Bindings at or above this index fail closed to used+writable. */
 #define PVR_VOLCANIC_STORAGE_BINDING_BITS 64U
 /* Limit of the shared registers used by one vertex or fragment shader. */
@@ -362,6 +372,11 @@ struct pvr_volcanic_pipeline {
          bool vs_has_layer;
          uint16_t vs_clip_cull_planes;
          uint32_t vs_output_clip_planes;
+         uint8_t vs_fullscreen_cover;
+         bool fs_has_discard_or_mask;
+         bool fs_cb_dyn_unsafe;
+         uint8_t fs_cb_opaque_full_mask;
+         uint8_t fs_uncond_color_mask;
 
          struct pvr_suballoc_bo *vs_shader_bo;
          struct pvr_suballoc_bo *fs_shader_bo;
@@ -1549,6 +1564,7 @@ struct pvr_volcanic_sub_cmd {
    bool any_draw_writes_depth;
    bool any_draw_reads_stencil;
    bool any_draw_writes_stencil;
+   bool has_inline_clear;
    VkFormat ds_format;
    VkClearDepthStencilValue ds_clear_value;
    uint64_t isp_zlsctl;

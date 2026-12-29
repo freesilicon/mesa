@@ -60,7 +60,7 @@
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC    0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC    0x50564745U /* "PVGE" */
 #define PVR_VOLCANIC_GPL_DEPTH_LTO_CACHE_MAGIC 0x50564744U /* "PVGD" */
-#define PVR_VOLCANIC_CACHE_VERSION             51U
+#define PVR_VOLCANIC_CACHE_VERSION             52U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -159,6 +159,7 @@ struct pvr_volcanic_gfx_cache_header {
    uint64_t vs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
    uint16_t vs_clip_cull_planes;
    uint32_t vs_output_clip_planes;
+   uint8_t vs_fullscreen_cover;
    pco_range vs_point_sampler;
    uint32_t vs_usc_temps;
    uint32_t vs_usc_vtxins;
@@ -205,8 +206,12 @@ struct pvr_volcanic_gfx_cache_header {
    bool fs_uses_z;
    bool fs_uses_depth_feedback;
    bool fs_uses_discard;
+   bool fs_has_discard_or_mask;
+   bool fs_cb_dyn_unsafe;
    bool fs_writes_memory;
    uint8_t fs_color_write_mask;
+   uint8_t fs_cb_opaque_full_mask;
+   uint8_t fs_uncond_color_mask;
    bool fs_sample_rate;
    bool fs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
    bool fs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
@@ -659,7 +664,9 @@ struct pvr_volcanic_cs_cache_wire_header {
 #define PVR_VOLCANIC_GFX_FS_FLAG_HAS_SCRATCH           (1U << 14)
 #define PVR_VOLCANIC_GFX_FS_FLAG_HAS_SPILL             (1U << 15)
 #define PVR_VOLCANIC_GFX_FS_FLAG_HAS_CONST_POOL        (1U << 16)
-#define PVR_VOLCANIC_GFX_FS_FLAG_MASK                  0x1ffffU
+#define PVR_VOLCANIC_GFX_FS_FLAG_HAS_DISCARD_OR_MASK   (1U << 17)
+#define PVR_VOLCANIC_GFX_FS_FLAG_CB_DYN_UNSAFE         (1U << 18)
+#define PVR_VOLCANIC_GFX_FS_FLAG_MASK                  0x7ffffU
 
 #define PVR_VOLCANIC_GFX_FS_RANGE_VIEW_INDEX           (1U << 0)
 #define PVR_VOLCANIC_GFX_FS_RANGE_POINT_SAMPLER        (1U << 1)
@@ -697,7 +704,8 @@ struct pvr_volcanic_gfx_vs_wire_header {
    uint8_t vs_desc_dyn_mask;
    uint8_t vs_ubo_sh_count;
    uint8_t vs_desc_sh_count;
-   uint8_t pad[3];
+   uint8_t vs_fullscreen_cover;
+   uint8_t pad[2];
 };
 
 struct pvr_volcanic_gfx_fs_wire_header {
@@ -708,12 +716,15 @@ struct pvr_volcanic_gfx_fs_wire_header {
    uint32_t fs_entry_offset;
    uint8_t fs_blend_consts_needed;
    uint8_t fs_color_write_mask;
+   uint8_t fs_cb_opaque_full_mask;
+   uint8_t fs_uncond_color_mask;
    uint8_t fs_range_mask;
    uint8_t fs_desc_used_mask;
    uint8_t fs_desc_in_memory_mask;
    uint8_t fs_desc_dyn_mask;
    uint8_t fs_ubo_sh_count;
    uint8_t fs_desc_sh_count;
+   uint8_t pad[2];
 };
 
 #define PVR_VOLCANIC_GFX_AUX_FLAG_HAS_GS               (1U << 0)
@@ -1301,6 +1312,7 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
          .xfb_buffers_written = hdr->xfb_buffers_written,
          .vs_ubo_sh_count = (uint8_t)hdr->vs_ubo_sh.count,
          .vs_desc_sh_count = (uint8_t)hdr->vs_ubo_sh.desc_count,
+         .vs_fullscreen_cover = hdr->vs_fullscreen_cover,
       };
       if (hdr->has_xfb)
          vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_XFB;
@@ -1451,9 +1463,15 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
          .fs_entry_offset = hdr->fs_entry_offset,
          .fs_blend_consts_needed = hdr->fs_blend_consts_needed,
          .fs_color_write_mask = hdr->fs_color_write_mask,
+         .fs_cb_opaque_full_mask = hdr->fs_cb_opaque_full_mask,
+         .fs_uncond_color_mask = hdr->fs_uncond_color_mask,
          .fs_ubo_sh_count = (uint8_t)hdr->fs_ubo_sh.count,
          .fs_desc_sh_count = (uint8_t)hdr->fs_ubo_sh.desc_count,
       };
+      if (hdr->fs_has_discard_or_mask)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_DISCARD_OR_MASK;
+      if (hdr->fs_cb_dyn_unsafe)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_CB_DYN_UNSAFE;
       if (hdr->generate_prim_id)
          fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_GEN_PRIM_ID;
       if (hdr->fs_uses_fbfetch)
@@ -1631,8 +1649,11 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
           (vw.vs_desc_dyn_mask & ~vw.vs_desc_used_mask) != 0U ||
           vw.vs_ubo_sh_count > ARRAY_SIZE(hdr->vs_ubo_sh.spans) ||
           vw.vs_desc_sh_count > ARRAY_SIZE(hdr->vs_ubo_sh.descs) ||
-          vw.pad[0] || vw.pad[1] || vw.pad[2])
+          (vw.vs_fullscreen_cover & ~PVR_VOLCANIC_FS_COVER_MASK) != 0U ||
+          vw.pad[0] || vw.pad[1])
          return false;
+
+      hdr->vs_fullscreen_cover = vw.vs_fullscreen_cover;
 
       hdr->has_xfb = (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_XFB) != 0U;
       hdr->xfb_buffers_written = vw.xfb_buffers_written;
@@ -1788,7 +1809,8 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
           (fw.fs_desc_in_memory_mask & ~fw.fs_desc_used_mask) != 0U ||
           (fw.fs_desc_dyn_mask & ~fw.fs_desc_used_mask) != 0U ||
           fw.fs_ubo_sh_count > ARRAY_SIZE(hdr->fs_ubo_sh.spans) ||
-          fw.fs_desc_sh_count > ARRAY_SIZE(hdr->fs_ubo_sh.descs))
+          fw.fs_desc_sh_count > ARRAY_SIZE(hdr->fs_ubo_sh.descs) ||
+          fw.pad[0] || fw.pad[1])
          return false;
 
       hdr->generate_prim_id = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_GEN_PRIM_ID) != 0U;
@@ -1797,6 +1819,10 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
       hdr->fs_uses_z = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_USES_Z) != 0U;
       hdr->fs_uses_depth_feedback = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_USES_DEPTH_FB) != 0U;
       hdr->fs_uses_discard = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_USES_DISCARD) != 0U;
+      hdr->fs_has_discard_or_mask =
+         (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_DISCARD_OR_MASK) != 0U;
+      hdr->fs_cb_dyn_unsafe =
+         (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_CB_DYN_UNSAFE) != 0U;
       hdr->fs_writes_memory = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_WRITES_MEM) != 0U;
       hdr->fs_sample_rate = (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_SAMPLE_RATE) != 0U;
       hdr->fs_usc_temps = fw.fs_usc_temps;
@@ -1805,6 +1831,8 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
       hdr->fs_entry_offset = fw.fs_entry_offset;
       hdr->fs_blend_consts_needed = fw.fs_blend_consts_needed;
       hdr->fs_color_write_mask = fw.fs_color_write_mask;
+      hdr->fs_cb_opaque_full_mask = fw.fs_cb_opaque_full_mask;
+      hdr->fs_uncond_color_mask = fw.fs_uncond_color_mask;
       hdr->fs_ubo_sh.count = fw.fs_ubo_sh_count;
       hdr->fs_ubo_sh.desc_count = fw.fs_desc_sh_count;
 
@@ -4121,10 +4149,27 @@ static void lower_fragment_ex(struct pvr_volcanic_pipeline *pipeline,
    pco_lower_nir(ctx, fs, data);
 }
 
+static bool pvr_volcanic_fs_analyze_uncond_color_and_discard(
+   const nir_shader *nir,
+   uint8_t comp_masks_out[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS]);
+static uint8_t pvr_volcanic_compute_fs_uncond_color_mask(
+   const struct pvr_volcanic_pipeline *pipeline,
+   const nir_shader *fs_nir,
+   bool has_discard_or_mask);
+
 static void lower_fragment(struct pvr_volcanic_pipeline *pipeline,
                            pco_ctx *ctx, nir_shader *vs, nir_shader *fs,
                            pco_data *data)
 {
+   if (pipeline && fs && !fs->info.internal) {
+      const bool pre_disc =
+         pipeline->graphics.alpha_to_coverage ||
+         pvr_volcanic_fs_analyze_uncond_color_and_discard(
+            fs, (uint8_t[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS]){ 0 });
+      pipeline->graphics.fs_has_discard_or_mask = pre_disc;
+      pipeline->graphics.fs_uncond_color_mask =
+         pvr_volcanic_compute_fs_uncond_color_mask(pipeline, fs, pre_disc);
+   }
    lower_fragment_ex(pipeline, ctx, vs, fs, data, false);
 }
 
@@ -4684,6 +4729,48 @@ static void pvr_volcanic_init_fragment_data(
       }
    }
    pipeline->graphics.is_translucent = translucent;
+   bool cb_dyn_unsafe = false;
+   if (info && info->pDynamicState && info->pDynamicState->pDynamicStates) {
+      for (unsigned i = 0U; i < info->pDynamicState->dynamicStateCount; i++) {
+         switch (info->pDynamicState->pDynamicStates[i]) {
+         case VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT:
+         case VK_DYNAMIC_STATE_LOGIC_OP_EXT:
+         case VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT:
+         case VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT:
+         case VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT:
+         case VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT:
+         case VK_DYNAMIC_STATE_SAMPLE_MASK_EXT:
+         case VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT:
+            cb_dyn_unsafe = true;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   uint8_t cb_opaque_full_mask = 0U;
+   if (!cb_dyn_unsafe && info && info->pColorBlendState &&
+       (!info->pColorBlendState->logicOpEnable ||
+        info->pColorBlendState->logicOp == VK_LOGIC_OP_COPY) &&
+       info->pColorBlendState->pAttachments) {
+      const uint32_t cb_count =
+         MIN3(rt_count, info->pColorBlendState->attachmentCount,
+              PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+      for (uint32_t u = 0U; u < cb_count; u++) {
+         const VkFormat fmt = pipeline->graphics.color_formats[u];
+         if (fmt == VK_FORMAT_UNDEFINED)
+            continue;
+         const uint32_t fmt_mask = pvr_volcanic_format_color_write_mask(fmt);
+         const VkPipelineColorBlendAttachmentState *att =
+            &info->pColorBlendState->pAttachments[u];
+         if (att->blendEnable == VK_FALSE &&
+             (att->colorWriteMask & fmt_mask) == fmt_mask &&
+             (pipeline->graphics.color_write_enables & BITFIELD_BIT(u)))
+            cb_opaque_full_mask |= (uint8_t)BITFIELD_BIT(u);
+      }
+   }
+   pipeline->graphics.fs_cb_dyn_unsafe = cb_dyn_unsafe;
+   pipeline->graphics.fs_cb_opaque_full_mask = cb_opaque_full_mask;
 
    for (uint32_t a = 0; a < rt_count; a++) {
       const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
@@ -5367,6 +5454,644 @@ static uint8_t pvr_volcanic_map_color_write_mask(
          att_mask |= BITFIELD_BIT(a);
    }
    return att_mask;
+}
+
+static bool pvr_fs_comp_may_be_undef(const nir_def *def, unsigned comp,
+                                     unsigned depth)
+{
+   if (!def || comp >= def->num_components || depth > 8U)
+      return true;
+   const nir_instr *instr = nir_def_instr(def);
+   switch (instr->type) {
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_phi: {
+      const nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_foreach_phi_src (psrc, phi) {
+         if (pvr_fs_comp_may_be_undef(psrc->src.ssa, comp, depth + 1U))
+            return true;
+      }
+      return false;
+   }
+   case nir_instr_type_alu: {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_mov) {
+         return pvr_fs_comp_may_be_undef(alu->src[0].src.ssa,
+                                         alu->src[0].swizzle[comp], depth + 1U);
+      }
+      if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
+          alu->op == nir_op_vec4) {
+         if (comp >= nir_op_infos[alu->op].num_inputs)
+            return true;
+         return pvr_fs_comp_may_be_undef(alu->src[comp].src.ssa,
+                                         alu->src[comp].swizzle[0], depth + 1U);
+      }
+      if (alu->op == nir_op_bcsel) {
+         return pvr_fs_comp_may_be_undef(alu->src[1].src.ssa,
+                                         alu->src[1].swizzle[comp], depth + 1U) ||
+                pvr_fs_comp_may_be_undef(alu->src[2].src.ssa,
+                                         alu->src[2].swizzle[comp], depth + 1U);
+      }
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool pvr_volcanic_fs_analyze_uncond_color_and_discard(
+   const nir_shader *nir,
+   uint8_t comp_masks_out[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS])
+{
+   memset(comp_masks_out, 0, PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+   if (!nir)
+      return true;
+
+   bool has_discard_or_mask = nir->info.fs.uses_discard;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_demote:
+            case nir_intrinsic_demote_if:
+            case nir_intrinsic_terminate:
+            case nir_intrinsic_terminate_if:
+               has_discard_or_mask = true;
+               break;
+            case nir_intrinsic_store_output:
+               if (nir_intrinsic_io_semantics(intr).location ==
+                   FRAG_RESULT_SAMPLE_MASK)
+                  has_discard_or_mask = true;
+               break;
+            case nir_intrinsic_store_deref: {
+               const nir_variable *var =
+                  nir_intrinsic_get_var(intr, 0);
+               if (var && var->data.mode == nir_var_shader_out &&
+                   var->data.location == FRAG_RESULT_SAMPLE_MASK)
+                  has_discard_or_mask = true;
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+   }
+   if (has_discard_or_mask)
+      return true;
+
+   const nir_function_impl *entry = nir_shader_get_entrypoint((nir_shader *)nir);
+   if (!entry)
+      return true;
+
+   foreach_list_typed (nir_cf_node, node, node, &entry->body) {
+      if (node->type != nir_cf_node_block)
+         continue;
+      const nir_block *block = nir_cf_node_as_block(node);
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         unsigned slot = ~0U;
+         unsigned base_comp = 0U;
+         const nir_def *src_def = NULL;
+         if (intr->intrinsic == nir_intrinsic_store_output) {
+            if (!nir_src_is_const(intr->src[1]) ||
+                nir_src_as_uint(intr->src[1]) != 0U)
+               continue;
+            const unsigned loc = nir_intrinsic_io_semantics(intr).location;
+            if (loc >= FRAG_RESULT_DATA0 &&
+                loc < FRAG_RESULT_DATA0 + PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS) {
+               slot = loc - FRAG_RESULT_DATA0;
+               base_comp = nir_intrinsic_component(intr);
+               src_def = intr->src[0].ssa;
+            }
+         } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+            const nir_variable *var = nir_intrinsic_get_var(intr, 0);
+            const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (var && deref && deref->deref_type == nir_deref_type_var &&
+                var->data.mode == nir_var_shader_out &&
+                var->data.location >= FRAG_RESULT_DATA0 &&
+                var->data.location < FRAG_RESULT_DATA0 + PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS) {
+               slot = var->data.location - FRAG_RESULT_DATA0;
+               base_comp = 0U;
+               src_def = intr->src[1].ssa;
+            }
+         }
+         if (slot >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS || !src_def)
+            continue;
+         const unsigned wm = nir_intrinsic_write_mask(intr);
+         for (unsigned c = 0U; c < 4U; c++) {
+            if (!(wm & BITFIELD_BIT(c)) || base_comp + c >= 4U)
+               continue;
+            if (!pvr_fs_comp_may_be_undef(src_def, c, 0U))
+               comp_masks_out[slot] |= (uint8_t)BITFIELD_BIT(base_comp + c);
+         }
+      }
+   }
+   return false;
+}
+
+static uint8_t pvr_volcanic_compute_fs_uncond_color_mask(
+   const struct pvr_volcanic_pipeline *pipeline,
+   const nir_shader *fs_nir,
+   bool has_discard_or_mask)
+{
+   if (has_discard_or_mask || pipeline->graphics.fs_cb_dyn_unsafe ||
+       !pipeline->graphics.fs_cb_opaque_full_mask)
+      return 0U;
+
+   uint8_t comp_masks[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   if (pvr_volcanic_fs_analyze_uncond_color_and_discard(fs_nir, comp_masks))
+      return 0U;
+
+   const uint32_t rt_count = MIN2(pipeline->graphics.color_attachment_count,
+                                  PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+   uint8_t mask = 0U;
+   for (uint32_t a = 0U; a < rt_count; a++) {
+      if (!(pipeline->graphics.fs_cb_opaque_full_mask & BITFIELD_BIT(a)))
+         continue;
+      const VkFormat fmt = pipeline->graphics.color_formats[a];
+      if (fmt == VK_FORMAT_UNDEFINED)
+         continue;
+      const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
+      if (loc_idx >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+         continue;
+      const uint32_t fmt_mask = pvr_volcanic_format_color_write_mask(fmt);
+      if ((comp_masks[loc_idx] & fmt_mask) == fmt_mask)
+         mask |= (uint8_t)BITFIELD_BIT(a);
+   }
+   return mask;
+}
+
+struct pvr_vs_eval_memo_entry {
+   const nir_def *def;
+   uint8_t comp;
+   uint8_t bit_size;
+   uint32_t val;
+};
+
+struct pvr_vs_eval_ctx {
+   uint32_t vid;
+   uint32_t count;
+   struct pvr_vs_eval_memo_entry entries[96];
+};
+
+static bool pvr_vs_bits_to_f32(uint32_t bits, float *out)
+{
+   memcpy(out, &bits, sizeof(*out));
+   return isfinite(*out);
+}
+
+static uint32_t pvr_vs_f32_to_bits(float val)
+{
+   uint32_t bits;
+   memcpy(&bits, &val, sizeof(bits));
+   return bits;
+}
+
+static bool pvr_vs_eval_scalar(const nir_def *def,
+                               unsigned comp,
+                               struct pvr_vs_eval_ctx *ctx,
+                               unsigned depth,
+                               uint32_t *val_out,
+                               uint8_t *bs_out)
+{
+   if (!def || comp >= def->num_components || depth > 24U)
+      return false;
+   const uint8_t bs = def->bit_size;
+   if (bs != 1U && bs != 32U)
+      return false;
+
+   for (uint32_t i = 0U; i < ctx->count; i++) {
+      if (ctx->entries[i].def == def && ctx->entries[i].comp == comp) {
+         *val_out = ctx->entries[i].val;
+         *bs_out = ctx->entries[i].bit_size;
+         return true;
+      }
+   }
+
+   uint32_t res = 0U;
+   const nir_instr *instr = nir_def_instr(def);
+   switch (instr->type) {
+   case nir_instr_type_load_const: {
+      const nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+      res = (bs == 1U) ? (lc->value[comp].b ? 1U : 0U) : lc->value[comp].u32;
+      break;
+   }
+   case nir_instr_type_intrinsic: {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if ((intr->intrinsic == nir_intrinsic_load_vertex_id ||
+           intr->intrinsic == nir_intrinsic_load_vertex_id_zero_base) &&
+          bs == 32U && comp == 0U) {
+         res = ctx->vid;
+         break;
+      }
+      return false;
+   }
+   case nir_instr_type_alu: {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+      if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
+          alu->op == nir_op_vec4) {
+         if (comp >= nsrc)
+            return false;
+         uint8_t sbs = 0U;
+         if (!pvr_vs_eval_scalar(alu->src[comp].src.ssa,
+                                 alu->src[comp].swizzle[0],
+                                 ctx, depth + 1U, &res, &sbs) ||
+             sbs != bs)
+            return false;
+         break;
+      }
+      if (alu->op == nir_op_mov) {
+         uint8_t sbs = 0U;
+         if (!pvr_vs_eval_scalar(alu->src[0].src.ssa,
+                                 alu->src[0].swizzle[comp],
+                                 ctx, depth + 1U, &res, &sbs) ||
+             sbs != bs)
+            return false;
+         break;
+      }
+      if (alu->op == nir_op_bcsel) {
+         uint32_t c = 0U;
+         uint8_t cbs = 0U;
+         if (!pvr_vs_eval_scalar(alu->src[0].src.ssa,
+                                 alu->src[0].swizzle[comp],
+                                 ctx, depth + 1U, &c, &cbs) ||
+             cbs != 1U)
+            return false;
+         const unsigned branch = (c & 1U) ? 1U : 2U;
+         uint8_t bbs = 0U;
+         if (!pvr_vs_eval_scalar(alu->src[branch].src.ssa,
+                                 alu->src[branch].swizzle[comp],
+                                 ctx, depth + 1U, &res, &bbs) ||
+             bbs != bs)
+            return false;
+         break;
+      }
+      if (nsrc == 0U || nsrc > 3U)
+         return false;
+      uint32_t s[3] = { 0U, 0U, 0U };
+      uint8_t sbs[3] = { 0U, 0U, 0U };
+      for (unsigned i = 0U; i < nsrc; i++) {
+         if (!pvr_vs_eval_scalar(alu->src[i].src.ssa,
+                                 alu->src[i].swizzle[comp],
+                                 ctx, depth + 1U, &s[i], &sbs[i]))
+            return false;
+      }
+      switch (alu->op) {
+      case nir_op_iand: res = (bs == 1U) ? ((s[0] & s[1]) & 1U) : (s[0] & s[1]); break;
+      case nir_op_ior:  res = (bs == 1U) ? ((s[0] | s[1]) & 1U) : (s[0] | s[1]); break;
+      case nir_op_ixor: res = (bs == 1U) ? ((s[0] ^ s[1]) & 1U) : (s[0] ^ s[1]); break;
+      case nir_op_inot: res = (bs == 1U) ? ((~s[0]) & 1U) : (~s[0]); break;
+      case nir_op_ishl:
+         if (bs != 32U) return false;
+         res = s[0] << (s[1] & 31U);
+         break;
+      case nir_op_ushr:
+         if (bs != 32U) return false;
+         res = s[0] >> (s[1] & 31U);
+         break;
+      case nir_op_ishr:
+         if (bs != 32U) return false;
+         res = (uint32_t)((int32_t)s[0] >> (s[1] & 31U));
+         break;
+      case nir_op_iadd: if (bs != 32U) return false; res = s[0] + s[1]; break;
+      case nir_op_isub: if (bs != 32U) return false; res = s[0] - s[1]; break;
+      case nir_op_imul: if (bs != 32U) return false; res = s[0] * s[1]; break;
+      case nir_op_ineg: if (bs != 32U) return false; res = 0U - s[0]; break;
+      case nir_op_ieq:  res = (s[0] == s[1]) ? 1U : 0U; break;
+      case nir_op_ine:  res = (s[0] != s[1]) ? 1U : 0U; break;
+      case nir_op_ilt:  res = ((int32_t)s[0] < (int32_t)s[1]) ? 1U : 0U; break;
+      case nir_op_ige:  res = ((int32_t)s[0] >= (int32_t)s[1]) ? 1U : 0U; break;
+      case nir_op_ult:  res = (s[0] < s[1]) ? 1U : 0U; break;
+      case nir_op_uge:  res = (s[0] >= s[1]) ? 1U : 0U; break;
+      case nir_op_i2f32:
+         if (sbs[0] != 32U || bs != 32U) return false;
+         res = pvr_vs_f32_to_bits((float)(int32_t)s[0]);
+         break;
+      case nir_op_u2f32:
+         if (sbs[0] != 32U || bs != 32U) return false;
+         res = pvr_vs_f32_to_bits((float)s[0]);
+         break;
+      case nir_op_b2f32:
+         if (sbs[0] != 1U || bs != 32U) return false;
+         res = pvr_vs_f32_to_bits((s[0] & 1U) ? 1.0f : 0.0f);
+         break;
+      case nir_op_b2i32:
+         if (sbs[0] != 1U || bs != 32U) return false;
+         res = s[0] & 1U;
+         break;
+      case nir_op_i2i1:
+         if (sbs[0] != 32U || bs != 1U) return false;
+         res = (s[0] & 1U);
+         break;
+      case nir_op_f2i32: {
+         float f;
+         if (sbs[0] != 32U || bs != 32U || !pvr_vs_bits_to_f32(s[0], &f) ||
+             f < -2147483648.0f || f >= 2147483648.0f)
+            return false;
+         res = (uint32_t)(int32_t)f;
+         break;
+      }
+      case nir_op_f2u32: {
+         float f;
+         if (sbs[0] != 32U || bs != 32U || !pvr_vs_bits_to_f32(s[0], &f) ||
+             f < 0.0f || f >= 4294967296.0f)
+            return false;
+         res = (uint32_t)f;
+         break;
+      }
+      case nir_op_fadd:
+      case nir_op_fsub:
+      case nir_op_fmul:
+      case nir_op_fdiv:
+      case nir_op_fmin:
+      case nir_op_fmax:
+      case nir_op_feq:
+      case nir_op_fneu:
+      case nir_op_flt:
+      case nir_op_fge: {
+         float a, b;
+         if (sbs[0] != 32U || sbs[1] != 32U ||
+             !pvr_vs_bits_to_f32(s[0], &a) || !pvr_vs_bits_to_f32(s[1], &b))
+            return false;
+         if (alu->op == nir_op_feq)  { res = (a == b) ? 1U : 0U; break; }
+         if (alu->op == nir_op_fneu) { res = (a != b) ? 1U : 0U; break; }
+         if (alu->op == nir_op_flt)  { res = (a < b)  ? 1U : 0U; break; }
+         if (alu->op == nir_op_fge)  { res = (a >= b) ? 1U : 0U; break; }
+         float out;
+         switch (alu->op) {
+         case nir_op_fadd: out = a + b; break;
+         case nir_op_fsub: out = a - b; break;
+         case nir_op_fmul: out = a * b; break;
+         case nir_op_fdiv: if (b == 0.0f) return false; out = a / b; break;
+         case nir_op_fmin: out = fminf(a, b); break;
+         case nir_op_fmax: out = fmaxf(a, b); break;
+         default: return false;
+         }
+         if (!isfinite(out))
+            return false;
+         res = pvr_vs_f32_to_bits(out);
+         break;
+      }
+      case nir_op_ffma: {
+         float a, b, c;
+         if (sbs[0] != 32U || sbs[1] != 32U || sbs[2] != 32U ||
+             !pvr_vs_bits_to_f32(s[0], &a) || !pvr_vs_bits_to_f32(s[1], &b) ||
+             !pvr_vs_bits_to_f32(s[2], &c))
+            return false;
+         float out = fmaf(a, b, c);
+         if (!isfinite(out))
+            return false;
+         res = pvr_vs_f32_to_bits(out);
+         break;
+      }
+      case nir_op_fneg: {
+         float a;
+         if (sbs[0] != 32U || !pvr_vs_bits_to_f32(s[0], &a))
+            return false;
+         res = pvr_vs_f32_to_bits(-a);
+         break;
+      }
+      case nir_op_fabs: {
+         float a;
+         if (sbs[0] != 32U || !pvr_vs_bits_to_f32(s[0], &a))
+            return false;
+         res = pvr_vs_f32_to_bits(fabsf(a));
+         break;
+      }
+      default:
+         return false;
+      }
+      break;
+   }
+   default:
+      return false;
+   }
+
+   if (ctx->count >= ARRAY_SIZE(ctx->entries))
+      return false;
+   ctx->entries[ctx->count++] = (struct pvr_vs_eval_memo_entry){
+      .def = def,
+      .comp = (uint8_t)comp,
+      .bit_size = bs,
+      .val = res,
+   };
+   *val_out = res;
+   *bs_out = bs;
+   return true;
+}
+
+static double pvr_vs_edge_cross(double ax, double ay,
+                                double bx, double by,
+                                double px, double py)
+{
+   return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+
+static bool pvr_vs_poly_covers_ndc_unit_square(const double (*pts)[2],
+                                               unsigned npts,
+                                               bool *pos_area_out)
+{
+   static const double corners[4][2] = {
+      { -1.0, -1.0 },
+      {  1.0, -1.0 },
+      {  1.0,  1.0 },
+      { -1.0,  1.0 },
+   };
+   bool have_sign = false;
+   bool pos_sign = false;
+   for (unsigned i = 0U; i < npts; i++) {
+      const unsigned j = (i + 1U) % npts;
+      const unsigned k = (i + 2U) % npts;
+      const double turn = pvr_vs_edge_cross(pts[i][0], pts[i][1],
+                                            pts[j][0], pts[j][1],
+                                            pts[k][0], pts[k][1]);
+      if (fabs(turn) <= 1e-6 || !isfinite(turn))
+         return false;
+      const bool cur_pos = turn > 0.0;
+      if (!have_sign) {
+         have_sign = true;
+         pos_sign = cur_pos;
+      } else if (cur_pos != pos_sign) {
+         return false;
+      }
+   }
+
+   for (unsigned c = 0U; c < 4U; c++) {
+      for (unsigned i = 0U; i < npts; i++) {
+         const unsigned j = (i + 1U) % npts;
+         const double e = pvr_vs_edge_cross(pts[i][0], pts[i][1],
+                                            pts[j][0], pts[j][1],
+                                            corners[c][0], corners[c][1]);
+         if (pos_sign ? (e < 0.0) : (e > 0.0))
+            return false;
+      }
+   }
+
+   *pos_area_out = pos_sign;
+   return true;
+}
+
+static uint8_t pvr_volcanic_vs_analyze_fullscreen_cover(const nir_shader *nir)
+{
+   if (!nir || nir->info.stage != MESA_SHADER_VERTEX)
+      return 0U;
+   if (nir->info.clip_distance_array_size || nir->info.cull_distance_array_size)
+      return 0U;
+   const uint64_t bad_outputs =
+      VARYING_BIT_PSIZ | VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER |
+      VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1;
+   if (nir->info.outputs_written & bad_outputs)
+      return 0U;
+   if (nir->xfb_info && nir->xfb_info->output_count > 0U)
+      return 0U;
+
+   const nir_function_impl *entry = nir_shader_get_entrypoint((nir_shader *)nir);
+   if (!entry)
+      return 0U;
+
+   unsigned total_pos_stores = 0U;
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_store_output &&
+                nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_POS) {
+               total_pos_stores++;
+            } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+               const nir_variable *var = nir_intrinsic_get_var(intr, 0);
+               if (var && var->data.mode == nir_var_shader_out &&
+                   var->data.location == VARYING_SLOT_POS)
+                  total_pos_stores++;
+            }
+         }
+      }
+   }
+   if (total_pos_stores == 0U || total_pos_stores > 4U)
+      return 0U;
+
+   unsigned top_pos_stores = 0U;
+   uint8_t pos_written = 0U;
+   const nir_def *pos_def[4] = { NULL, NULL, NULL, NULL };
+   uint8_t pos_comp[4] = { 0U, 0U, 0U, 0U };
+
+   foreach_list_typed (nir_cf_node, node, node, &entry->body) {
+      if (node->type != nir_cf_node_block)
+         continue;
+      const nir_block *block = nir_cf_node_as_block(node);
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         unsigned base_comp = 0U;
+         const nir_def *src_def = NULL;
+         if (intr->intrinsic == nir_intrinsic_store_output) {
+            if (nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_POS)
+               continue;
+            if (!nir_src_is_const(intr->src[1]) ||
+                nir_src_as_uint(intr->src[1]) != 0U)
+               return 0U;
+            base_comp = nir_intrinsic_component(intr);
+            src_def = intr->src[0].ssa;
+         } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+            const nir_variable *var = nir_intrinsic_get_var(intr, 0);
+            if (!var || var->data.mode != nir_var_shader_out ||
+                var->data.location != VARYING_SLOT_POS)
+               continue;
+            const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            if (!deref || deref->deref_type != nir_deref_type_var)
+               return 0U;
+            base_comp = 0U;
+            src_def = intr->src[1].ssa;
+         } else {
+            continue;
+         }
+         top_pos_stores++;
+         const unsigned wm = nir_intrinsic_write_mask(intr);
+         for (unsigned c = 0U; c < 4U; c++) {
+            if (!(wm & BITFIELD_BIT(c)))
+               continue;
+            const unsigned dst_c = base_comp + c;
+            if (dst_c >= 4U || c >= src_def->num_components ||
+                (pos_written & BITFIELD_BIT(dst_c)))
+               return 0U;
+            pos_written |= (uint8_t)BITFIELD_BIT(dst_c);
+            pos_def[dst_c] = src_def;
+            pos_comp[dst_c] = (uint8_t)c;
+         }
+      }
+   }
+
+   if (top_pos_stores != total_pos_stores || pos_written != 0xfU)
+      return 0U;
+
+   double ndc[4][2];
+   bool valid[4] = { false, false, false, false };
+   for (uint32_t v = 0U; v < 4U; v++) {
+      struct pvr_vs_eval_ctx ctx = { .vid = v, .count = 0U };
+      float xyzw[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+      bool ok = true;
+      for (unsigned c = 0U; c < 4U; c++) {
+         uint32_t bits = 0U;
+         uint8_t bs = 0U;
+         if (!pvr_vs_eval_scalar(pos_def[c], pos_comp[c], &ctx, 0U, &bits, &bs) ||
+             bs != 32U || !pvr_vs_bits_to_f32(bits, &xyzw[c])) {
+            ok = false;
+            break;
+         }
+      }
+      if (!ok || xyzw[3] <= 0.0f) {
+         if (v < 3U)
+            return 0U;
+         break;
+      }
+      const double w = (double)xyzw[3];
+      const double nz = (double)xyzw[2] / w;
+      if (!isfinite(nz) || nz < 0.0 || nz > 1.0) {
+         if (v < 3U)
+            return 0U;
+         break;
+      }
+      ndc[v][0] = (double)xyzw[0] / w;
+      ndc[v][1] = (double)xyzw[1] / w;
+      if (!isfinite(ndc[v][0]) || !isfinite(ndc[v][1])) {
+         if (v < 3U)
+            return 0U;
+         break;
+      }
+      valid[v] = true;
+   }
+
+   uint8_t cover = 0U;
+   bool pos_area = false;
+   if (valid[0] && valid[1] && valid[2] &&
+       pvr_vs_poly_covers_ndc_unit_square(ndc, 3U, &pos_area)) {
+      cover |= pos_area ? PVR_VOLCANIC_FS_COVER_TRI_POS_AREA
+                        : PVR_VOLCANIC_FS_COVER_TRI_NEG_AREA;
+   }
+
+   if (valid[0] && valid[1] && valid[2] && valid[3]) {
+      /* For TRIANGLE_STRIP (0,1,2) & (2,1,3), boundary loop is (0,1,3,2). */
+      const double strip_quad[4][2] = {
+         { ndc[0][0], ndc[0][1] },
+         { ndc[1][0], ndc[1][1] },
+         { ndc[3][0], ndc[3][1] },
+         { ndc[2][0], ndc[2][1] },
+      };
+      if (pvr_vs_poly_covers_ndc_unit_square(strip_quad, 4U, &pos_area)) {
+         cover |= pos_area ? PVR_VOLCANIC_FS_COVER_QUAD_POS_AREA
+                           : PVR_VOLCANIC_FS_COVER_QUAD_NEG_AREA;
+      }
+   }
+   return cover;
 }
 
 static uint32_t pvr_volcanic_count_nir_instrs(const nir_shader *nir)
@@ -9516,10 +10241,15 @@ pvr_volcanic_get_clamp_pipeline(struct pvr_device *device,
       !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.depth_feedback;
    cp->graphics.fs_uses_discard =
       !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.discard;
+   cp->graphics.fs_has_discard_or_mask |=
+      sdata->fs.uses.discard || sdata->fs.uses.fbfetch ||
+      cp->graphics.alpha_to_coverage;
    cp->graphics.fs_writes_memory = fs_nir->info.writes_memory;
    cp->graphics.fs_color_write_mask =
       pvr_volcanic_map_color_write_mask(
          cp, pvr_volcanic_fs_color_output_mask(fs_nir));
+   if (cp->graphics.fs_has_discard_or_mask)
+      cp->graphics.fs_uncond_color_mask = 0U;
    cp->graphics.is_translucent |= sdata->fs.uses.fbfetch;
    for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       cp->graphics.fs_desc_set_used[s] = sdata->common.desc_sets[s].used;
@@ -10137,6 +10867,7 @@ static VkResult pvr_volcanic_gpl_merge_library(
                 sizeof(dst->graphics.vs_non_ubo_bindings));
          dst->graphics.vs_clip_cull_planes = src->graphics.vs_clip_cull_planes;
          dst->graphics.vs_output_clip_planes = src->graphics.vs_output_clip_planes;
+         dst->graphics.vs_fullscreen_cover = src->graphics.vs_fullscreen_cover;
          dst->graphics.vs_point_sampler = src->graphics.vs_point_sampler;
          dst->graphics.vs_usc_temps = src->graphics.vs_usc_temps;
          dst->graphics.vs_usc_vtxins = src->graphics.vs_usc_vtxins;
@@ -10291,6 +11022,7 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.generate_prim_id = src->graphics.generate_prim_id;
          dst->graphics.fs_uses_depth_feedback = src->graphics.fs_uses_depth_feedback;
          dst->graphics.fs_uses_discard = src->graphics.fs_uses_discard;
+         dst->graphics.fs_has_discard_or_mask = src->graphics.fs_has_discard_or_mask;
          dst->graphics.fs_writes_memory = src->graphics.fs_writes_memory;
          dst->graphics.fs_sample_rate = src->graphics.fs_sample_rate;
          memcpy(dst->graphics.fs_desc_set_used, src->graphics.fs_desc_set_used,
@@ -10379,6 +11111,8 @@ static VkResult pvr_volcanic_gpl_merge_library(
       dst->graphics.dynamic_blend_constants = src->graphics.dynamic_blend_constants;
       dst->graphics.dynamic_color_write_enable = src->graphics.dynamic_color_write_enable;
       dst->graphics.color_write_enables = src->graphics.color_write_enables;
+      dst->graphics.fs_cb_dyn_unsafe = src->graphics.fs_cb_dyn_unsafe;
+      dst->graphics.fs_cb_opaque_full_mask = src->graphics.fs_cb_opaque_full_mask;
       dst->graphics.fout_rasterization_samples = src->graphics.fout_rasterization_samples;
       dst->graphics.fout_has_depth_stencil = src->graphics.fout_has_depth_stencil;
       dst->graphics.fout_single_sampled_pass = src->graphics.fout_single_sampled_pass;
@@ -10414,6 +11148,7 @@ struct pvr_volcanic_gpl_vs_cache_hdr {
    uint64_t vs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
    uint16_t vs_clip_cull_planes;
    uint32_t vs_output_clip_planes;
+   uint8_t vs_fullscreen_cover;
    pco_range vs_point_sampler;
    uint32_t vs_usc_temps;
    uint32_t vs_usc_vtxins;
@@ -10474,6 +11209,7 @@ struct pvr_volcanic_gpl_fs_cache_hdr {
    bool fs_uses_z;
    bool fs_uses_depth_feedback;
    bool fs_uses_discard;
+   bool fs_has_discard_or_mask;
    bool fs_writes_memory;
    bool fs_sample_rate;
    bool fs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
@@ -10574,6 +11310,7 @@ pvr_volcanic_gpl_fill_vs_cache_hdr(
           sizeof(hdr->vs_non_ubo_bindings));
    hdr->vs_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
    hdr->vs_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
+   hdr->vs_fullscreen_cover = pipeline->graphics.vs_fullscreen_cover;
    hdr->vs_point_sampler = pipeline->graphics.vs_point_sampler;
    hdr->vs_usc_temps = pipeline->graphics.vs_usc_temps;
    hdr->vs_usc_vtxins = pipeline->graphics.vs_usc_vtxins;
@@ -10647,6 +11384,7 @@ pvr_volcanic_gpl_apply_vs_cache_hdr(
           sizeof(hdr->vs_non_ubo_bindings));
    pipeline->graphics.vs_clip_cull_planes = hdr->vs_clip_cull_planes;
    pipeline->graphics.vs_output_clip_planes = hdr->vs_output_clip_planes;
+   pipeline->graphics.vs_fullscreen_cover = hdr->vs_fullscreen_cover;
    pipeline->graphics.vs_point_sampler = hdr->vs_point_sampler;
    pipeline->graphics.vs_usc_temps = hdr->vs_usc_temps;
    pipeline->graphics.vs_usc_vtxins = hdr->vs_usc_vtxins;
@@ -10890,6 +11628,8 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
    pvr_volcanic_apply_gpl_vs_attrib_formats(&vs_data, in_types, in_comps, in_used);
 
    pipeline->graphics.vs_nir_instr_count = pvr_volcanic_count_nir_instrs(vs_nir);
+   pipeline->graphics.vs_fullscreen_cover =
+      pvr_volcanic_vs_analyze_fullscreen_cover(vs_nir);
 
    bool vs_has_pre_lower = false;
    pco_data vs_pre_data = { 0 };
@@ -11260,6 +12000,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                   pipeline->graphics.fs_uses_z = hdr->fs_uses_z;
                   pipeline->graphics.fs_uses_depth_feedback = hdr->fs_uses_depth_feedback;
                   pipeline->graphics.fs_uses_discard = hdr->fs_uses_discard;
+                  pipeline->graphics.fs_has_discard_or_mask = hdr->fs_has_discard_or_mask;
                   pipeline->graphics.fs_writes_memory = hdr->fs_writes_memory;
                   pipeline->graphics.fs_sample_rate = hdr->fs_sample_rate;
                   memcpy(pipeline->graphics.fs_desc_set_used, hdr->fs_desc_set_used,
@@ -11667,6 +12408,11 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
       !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.depth_feedback;
    pipeline->graphics.fs_uses_discard =
       !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.discard;
+   pipeline->graphics.fs_has_discard_or_mask =
+      sdata->fs.uses.discard || sdata->fs.uses.fbfetch ||
+      pipeline->graphics.alpha_to_coverage ||
+      pvr_volcanic_fs_analyze_uncond_color_and_discard(
+         fs_nir, (uint8_t[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS]){ 0 });
    pipeline->graphics.fs_writes_memory = fs_nir->info.writes_memory;
    for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       pipeline->graphics.fs_desc_set_used[s] = sdata->common.desc_sets[s].used;
@@ -11752,6 +12498,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
          hdr->fs_uses_z = pipeline->graphics.fs_uses_z;
          hdr->fs_uses_depth_feedback = pipeline->graphics.fs_uses_depth_feedback;
          hdr->fs_uses_discard = pipeline->graphics.fs_uses_discard;
+         hdr->fs_has_discard_or_mask = pipeline->graphics.fs_has_discard_or_mask;
          hdr->fs_writes_memory = pipeline->graphics.fs_writes_memory;
          hdr->fs_sample_rate = pipeline->graphics.fs_sample_rate;
          memcpy(hdr->fs_desc_set_used, pipeline->graphics.fs_desc_set_used,
@@ -12577,6 +13324,7 @@ static VkResult pvr_volcanic_gpl_finish_fast_link_fs(
       }
       pipeline->graphics.fs_blend_consts_needed = ep_meta.blend_consts_needed;
       pipeline->graphics.fs_color_write_mask = ep_meta.fs_color_write_mask;
+      pipeline->graphics.fs_uncond_color_mask = 0U;
       pipeline->graphics.is_translucent |= ep_meta.uses_fbfetch;
    }
 
@@ -13048,6 +13796,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
 
    VkResult result = VK_SUCCESS;
    if (vs_nir) {
+      pipeline->graphics.vs_fullscreen_cover =
+         lto_has_aux ? 0U : pvr_volcanic_vs_analyze_fullscreen_cover(vs_nir);
       bool vs_has_pre_lower = false;
       struct pvr_volcanic_pre_pp_src vs_pre_lower_src = { 0 };
       pco_data vs_pre_data = { 0 };
@@ -13360,10 +14110,15 @@ static VkResult pvr_volcanic_gpl_link_lto(
          !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.depth_feedback;
       pipeline->graphics.fs_uses_discard =
          !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.discard;
+      pipeline->graphics.fs_has_discard_or_mask |=
+         sdata->fs.uses.discard || sdata->fs.uses.fbfetch ||
+         pipeline->graphics.alpha_to_coverage;
       pipeline->graphics.fs_writes_memory = fs_nir->info.writes_memory;
       pipeline->graphics.fs_color_write_mask =
          pvr_volcanic_map_color_write_mask(
             pipeline, pvr_volcanic_fs_color_output_mask(fs_nir));
+      if (pipeline->graphics.fs_has_discard_or_mask)
+         pipeline->graphics.fs_uncond_color_mask = 0U;
       pipeline->graphics.is_translucent |= sdata->fs.uses.fbfetch;
       for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
          pipeline->graphics.fs_desc_set_used[s] = sdata->common.desc_sets[s].used;
@@ -14108,6 +14863,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                             sizeof(hdr->vs_non_ubo_bindings));
                      pipeline->graphics.vs_clip_cull_planes = hdr->vs_clip_cull_planes;
                      pipeline->graphics.vs_output_clip_planes = hdr->vs_output_clip_planes;
+                     pipeline->graphics.vs_fullscreen_cover = hdr->vs_fullscreen_cover;
                      pipeline->graphics.vs_point_sampler = hdr->vs_point_sampler;
                      pipeline->graphics.vs_usc_temps = hdr->vs_usc_temps;
                      pipeline->graphics.vs_usc_vtxins = hdr->vs_usc_vtxins;
@@ -14201,8 +14957,17 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.generate_prim_id = hdr->generate_prim_id;
                      pipeline->graphics.fs_uses_depth_feedback = hdr->fs_uses_depth_feedback;
                      pipeline->graphics.fs_uses_discard = hdr->fs_uses_discard;
+                     pipeline->graphics.fs_has_discard_or_mask = hdr->fs_has_discard_or_mask;
+                     pipeline->graphics.fs_cb_dyn_unsafe |= hdr->fs_cb_dyn_unsafe;
                      pipeline->graphics.fs_writes_memory = hdr->fs_writes_memory;
                      pipeline->graphics.fs_color_write_mask = hdr->fs_color_write_mask;
+                     pipeline->graphics.fs_cb_opaque_full_mask &= hdr->fs_cb_opaque_full_mask;
+                     pipeline->graphics.fs_uncond_color_mask =
+                        (pipeline->graphics.fs_cb_dyn_unsafe ||
+                         pipeline->graphics.fs_has_discard_or_mask)
+                           ? 0U
+                           : (hdr->fs_uncond_color_mask &
+                              pipeline->graphics.fs_cb_opaque_full_mask);
                      pipeline->graphics.fs_sample_rate = hdr->fs_sample_rate;
                      memcpy(pipeline->graphics.fs_desc_set_used, hdr->fs_desc_set_used,
                             sizeof(hdr->fs_desc_set_used));
@@ -14664,6 +15429,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             }
             pvr_volcanic_save_draw_desc_data(&vs_pre_data, &vs_data, mem_ctx);
          }
+         pipeline->graphics.vs_fullscreen_cover =
+            has_aux_stages ? 0U : pvr_volcanic_vs_analyze_fullscreen_cover(vs_nir);
          pco_lower_nir(ctx, vs_nir, &vs_data);
          if (fs_nir) {
             PVR_DIAG_COMPILE_PHASE(PCO_COMPILE_PHASE_NIR_LINK);
@@ -14940,10 +15707,15 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.depth_feedback;
          pipeline->graphics.fs_uses_discard =
             !sdata->fs.uses.no_isp_feedback && sdata->fs.uses.discard;
+         pipeline->graphics.fs_has_discard_or_mask |=
+            sdata->fs.uses.discard || sdata->fs.uses.fbfetch ||
+            pipeline->graphics.alpha_to_coverage;
          pipeline->graphics.fs_writes_memory = fs_nir->info.writes_memory;
          pipeline->graphics.fs_color_write_mask =
             pvr_volcanic_map_color_write_mask(
                pipeline, pvr_volcanic_fs_color_output_mask(fs_nir));
+         if (pipeline->graphics.fs_has_discard_or_mask)
+            pipeline->graphics.fs_uncond_color_mask = 0U;
          fs_uses_fbfetch = sdata->fs.uses.fbfetch;
          pipeline->graphics.is_translucent |= fs_uses_fbfetch;
          /* Record per-set FS shared-register descriptor ranges and the
@@ -15145,6 +15917,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                    sizeof(gfx_hdr.vs_non_ubo_bindings));
             gfx_hdr.vs_clip_cull_planes = pipeline->graphics.vs_clip_cull_planes;
             gfx_hdr.vs_output_clip_planes = pipeline->graphics.vs_output_clip_planes;
+            gfx_hdr.vs_fullscreen_cover = pipeline->graphics.vs_fullscreen_cover;
             gfx_hdr.vs_point_sampler = pipeline->graphics.vs_point_sampler;
             gfx_hdr.vs_usc_temps = pipeline->graphics.vs_usc_temps;
             gfx_hdr.vs_usc_vtxins = pipeline->graphics.vs_usc_vtxins;
@@ -15215,8 +15988,12 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             gfx_hdr.generate_prim_id = pipeline->graphics.generate_prim_id;
             gfx_hdr.fs_uses_depth_feedback = pipeline->graphics.fs_uses_depth_feedback;
             gfx_hdr.fs_uses_discard = pipeline->graphics.fs_uses_discard;
+            gfx_hdr.fs_has_discard_or_mask = pipeline->graphics.fs_has_discard_or_mask;
+            gfx_hdr.fs_cb_dyn_unsafe = pipeline->graphics.fs_cb_dyn_unsafe;
             gfx_hdr.fs_writes_memory = pipeline->graphics.fs_writes_memory;
             gfx_hdr.fs_color_write_mask = pipeline->graphics.fs_color_write_mask;
+            gfx_hdr.fs_cb_opaque_full_mask = pipeline->graphics.fs_cb_opaque_full_mask;
+            gfx_hdr.fs_uncond_color_mask = pipeline->graphics.fs_uncond_color_mask;
             gfx_hdr.fs_sample_rate = pipeline->graphics.fs_sample_rate;
             memcpy(gfx_hdr.fs_desc_set_used, pipeline->graphics.fs_desc_set_used,
                    sizeof(gfx_hdr.fs_desc_set_used));
