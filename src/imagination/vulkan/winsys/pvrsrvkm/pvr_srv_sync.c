@@ -303,6 +303,19 @@ static VkResult pvr_srv_sync_get_status(struct vk_device *device,
       return VK_SUCCESS;
    }
    assert(srv_sync->fd >= 0);
+   /* Fast-path already-signaled fences without dup()/close(). */
+   const int fast_poll = pvr_sync_fd_poll_ready(srv_sync->fd);
+   if (fast_poll > 0) {
+      mtx_unlock(&srv_sync->mtx);
+      return VK_SUCCESS;
+   }
+   if (fast_poll < 0) {
+      const int saved_errno = errno;
+      mtx_unlock(&srv_sync->mtx);
+      return pvr_srv_sync_mark_lost(device,
+                                    "PVR Services sync poll failed",
+                                    saved_errno);
+   }
    fd = os_dupfd_cloexec(srv_sync->fd);
    mtx_unlock(&srv_sync->mtx);
 

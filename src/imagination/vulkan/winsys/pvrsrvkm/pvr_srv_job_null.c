@@ -31,8 +31,12 @@
 #include "pvr_srv_sync.h"
 #include "pvr_winsys.h"
 #include "util/libsync.h"
+#include "util/os_file.h"
 #include "vk_log.h"
 #include "vk_sync.h"
+
+#include <errno.h>
+#include <string.h>
 
 VkResult pvr_srv_winsys_null_job_submit(struct pvr_winsys *ws,
                                         struct vk_sync_wait *waits,
@@ -47,6 +51,55 @@ VkResult pvr_srv_winsys_null_job_submit(struct pvr_winsys *ws,
     */
    assert((signal->signal_value == 0) &&
           !(signal->sync->flags & VK_SYNC_IS_TIMELINE));
+
+   if (wait_count == 2U) {
+      struct pvr_srv_sync *a = to_srv_sync(waits[0].sync);
+      struct pvr_srv_sync *b = to_srv_sync(waits[1].sync);
+
+      assert((waits[0].wait_value == 0) &&
+             !(waits[0].sync->flags & VK_SYNC_IS_TIMELINE));
+      assert((waits[1].wait_value == 0) &&
+             !(waits[1].sync->flags & VK_SYNC_IS_TIMELINE));
+
+      if (a == b) {
+         VkResult dup_res = pvr_srv_sync_dup_fd(a, &fd);
+         if (dup_res != VK_SUCCESS)
+            return dup_res;
+      } else {
+         /* Lock in pointer order to avoid deadlock while borrowing both fds. */
+         struct pvr_srv_sync *lo = a < b ? a : b;
+         struct pvr_srv_sync *hi = a < b ? b : a;
+         mtx_lock(&lo->mtx);
+         mtx_lock(&hi->mtx);
+         const int fd_a = a->fd;
+         const int fd_b = b->fd;
+         if (fd_a >= 0 && fd_b >= 0) {
+            fd = sync_merge("", fd_a, fd_b);
+            if (fd < 0) {
+               mtx_unlock(&hi->mtx);
+               mtx_unlock(&lo->mtx);
+               return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+         } else if (fd_a >= 0 || fd_b >= 0) {
+            const int src_fd = fd_a >= 0 ? fd_a : fd_b;
+            fd = os_dupfd_cloexec(src_fd);
+            if (fd < 0) {
+               const int err = errno;
+               mtx_unlock(&hi->mtx);
+               mtx_unlock(&lo->mtx);
+               return vk_errorf(NULL,
+                                VK_ERROR_OUT_OF_HOST_MEMORY,
+                                "dup called on wait sync failed, Errno: %s",
+                                strerror(err));
+            }
+         }
+         mtx_unlock(&hi->mtx);
+         mtx_unlock(&lo->mtx);
+      }
+
+      pvr_srv_set_sync_payload(to_srv_sync(signal->sync), fd);
+      return VK_SUCCESS;
+   }
 
    for (uint32_t wait_idx = 0; wait_idx < wait_count; wait_idx++) {
       struct pvr_srv_sync *srv_wait_sync = to_srv_sync(waits[wait_idx].sync);

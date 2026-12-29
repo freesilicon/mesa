@@ -2912,7 +2912,7 @@ VkResult PVR_PER_ARCH(EndCommandBuffer)(VkCommandBuffer commandBuffer)
 
    if (cmd_buffer->status != VK_SUCCESS)
       vk_command_buffer_set_error(&cmd_buffer->vk, cmd_buffer->status);
-   else
+   else if (!(cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
       pvr_volcanic_cmd_buffer_build_submit_bo_cache(cmd_buffer);
    return vk_command_buffer_end(&cmd_buffer->vk);
 }

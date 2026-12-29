@@ -8192,10 +8192,13 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    bool imp_wait_pending = false;
    struct pvr_volcanic_imp_sync_set imp_sync = { 0 };
    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
-      pvr_volcanic_fbcdc_storage_submit(
+      struct pvr_volcanic_cmd_buffer *cmd_buffer =
          container_of(submit->command_buffers[i],
                       struct pvr_volcanic_cmd_buffer,
-                      vk));
+                      vk);
+      if (unlikely(cmd_buffer->has_fbcdc_shadow_copies ||
+                   cmd_buffer->fbcdc_shadows.size))
+         pvr_volcanic_fbcdc_storage_submit(cmd_buffer);
    }
    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
       struct pvr_volcanic_cmd_buffer *cmd_buffer =

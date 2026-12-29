@@ -25096,6 +25096,257 @@ static int run_bgnd_cache_and_bo_batch_child(void)
    return 0;
 }
 
+static int
+run_one_time_submit_skips_bo_cache_child(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+   assert(vk_lib);
+   PFN_vkGetInstanceProcAddr p_gipa =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_gipa);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_gipa(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance);
+
+   const VkApplicationInfo app = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .apiVersion = VK_API_VERSION_1_3,
+   };
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app,
+   }, NULL, &instance) == VK_SUCCESS);
+
+#define OT_INST(fn) \
+   PFN_##fn p_##fn = (PFN_##fn)p_gipa(instance, #fn); \
+   assert(p_##fn)
+   OT_INST(vkDestroyInstance);
+   OT_INST(vkEnumeratePhysicalDevices);
+   OT_INST(vkGetDeviceProcAddr);
+   OT_INST(vkCreateDevice);
+#undef OT_INST
+
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) ==
+             VK_SUCCESS && pdev_count == 1U);
+
+   const float qprio = 1.0f;
+   VkPhysicalDeviceVulkan13Features feat13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .synchronization2 = VK_TRUE,
+      .dynamicRendering = VK_TRUE,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &feat13,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U,
+         .queueCount = 1U,
+         .pQueuePriorities = &qprio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+#define OT_DEV(fn) \
+   PFN_##fn p_##fn = (PFN_##fn)p_vkGetDeviceProcAddr(device, #fn); \
+   assert(p_##fn)
+   OT_DEV(vkDestroyDevice);
+   OT_DEV(vkGetDeviceQueue);
+   OT_DEV(vkQueueSubmit);
+   OT_DEV(vkQueueWaitIdle);
+   OT_DEV(vkCreateFence);
+   OT_DEV(vkDestroyFence);
+   OT_DEV(vkWaitForFences);
+   OT_DEV(vkResetFences);
+   OT_DEV(vkCreateSemaphore);
+   OT_DEV(vkDestroySemaphore);
+   OT_DEV(vkCreateImage);
+   OT_DEV(vkDestroyImage);
+   OT_DEV(vkGetImageMemoryRequirements);
+   OT_DEV(vkCreateImageView);
+   OT_DEV(vkDestroyImageView);
+   OT_DEV(vkAllocateMemory);
+   OT_DEV(vkFreeMemory);
+   OT_DEV(vkBindImageMemory);
+   OT_DEV(vkCreateCommandPool);
+   OT_DEV(vkDestroyCommandPool);
+   OT_DEV(vkAllocateCommandBuffers);
+   OT_DEV(vkBeginCommandBuffer);
+   OT_DEV(vkEndCommandBuffer);
+   OT_DEV(vkResetCommandBuffer);
+   OT_DEV(vkCmdBeginRendering);
+   OT_DEV(vkCmdEndRendering);
+#undef OT_DEV
+
+   VkQueue queue = VK_NULL_HANDLE;
+   p_vkGetDeviceQueue(device, 0U, 0U, &queue);
+
+   VkImage img = VK_NULL_HANDLE;
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 64U, 64U, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 1U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   }, NULL, &img) == VK_SUCCESS);
+   VkMemoryRequirements mr;
+   p_vkGetImageMemoryRequirements(device, img, &mr);
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mr.size,
+      .memoryTypeIndex = 0U,
+   }, NULL, &mem) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, img, mem, 0U) == VK_SUCCESS);
+
+   VkImageView view = VK_NULL_HANDLE;
+   assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+   }, NULL, &view) == VK_SUCCESS);
+
+   VkCommandPool cp = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0U,
+   }, NULL, &cp) == VK_SUCCESS);
+
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cp,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+   struct pvr_volcanic_cmd_buffer *pvr_cb =
+      container_of((struct vk_command_buffer *)cb,
+                   struct pvr_volcanic_cmd_buffer, vk);
+
+   VkFence fence = VK_NULL_HANDLE;
+   assert(p_vkCreateFence(device, &(VkFenceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+   }, NULL, &fence) == VK_SUCCESS);
+
+   const VkRenderingAttachmentInfo ca = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = view,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const VkRenderingInfo ri = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 64U, 64U } },
+      .layerCount = 1U,
+      .colorAttachmentCount = 1U,
+      .pColorAttachments = &ca,
+   };
+
+   /* 1. ONE_TIME_SUBMIT_BIT skips submit_bo_cache at EndCommandBuffer, yet
+    * submits and waits cleanly (and re-waiting on the signaled fence succeeds).
+    */
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   }) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(!pvr_cb->submit_bo_cache_valid);
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1U,
+      .pCommandBuffers = &cb,
+   }, fence) == VK_SUCCESS);
+   assert(p_vkWaitForFences(device, 1U, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+   assert(p_vkWaitForFences(device, 1U, &fence, VK_TRUE, 1000000000ULL) == VK_SUCCESS);
+
+   /* 2. Reusable CB still populates submit_bo_cache_valid. */
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(pvr_cb->submit_bo_cache_valid);
+   assert(pvr_cb->submit_bo_cache_has_gpu_work);
+
+   /* 3. Two-semaphore merge via vkQueueSubmit. */
+   VkSemaphore sem_a = VK_NULL_HANDLE, sem_b = VK_NULL_HANDLE;
+   assert(p_vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+   }, NULL, &sem_a) == VK_SUCCESS);
+   assert(p_vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+   }, NULL, &sem_b) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .signalSemaphoreCount = 1U,
+      .pSignalSemaphores = &sem_a,
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .signalSemaphoreCount = 1U,
+      .pSignalSemaphores = &sem_b,
+   }, VK_NULL_HANDLE) == VK_SUCCESS);
+   VkSemaphore wait_sems[2] = { sem_a, sem_b };
+   VkPipelineStageFlags wait_stages[2] = {
+      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+   };
+   assert(p_vkResetFences(device, 1U, &fence) == VK_SUCCESS);
+   assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .waitSemaphoreCount = 2U,
+      .pWaitSemaphores = wait_sems,
+      .pWaitDstStageMask = wait_stages,
+   }, fence) == VK_SUCCESS);
+   assert(p_vkWaitForFences(device, 1U, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+   assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+
+   p_vkDestroySemaphore(device, sem_b, NULL);
+   p_vkDestroySemaphore(device, sem_a, NULL);
+   p_vkDestroyFence(device, fence, NULL);
+   p_vkDestroyCommandPool(device, cp, NULL);
+   p_vkDestroyImageView(device, view, NULL);
+   p_vkDestroyImage(device, img, NULL);
+   p_vkFreeMemory(device, mem, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   return 0;
+}
+
+static void
+check_one_time_submit_skips_bo_cache(const char *bvnc)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
+      assert(setenv("PVR_TEST_ONE_TIME_BO_CACHE_CHILD", "1", 1) == 0);
+      execl("/proc/self/exe", "pvr_volcanic_drm_shim_test", NULL);
+      _exit(127);
+   }
+   int status;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static void check_bgnd_cache_and_bo_batch(void)
 {
    pid_t child = fork();
@@ -67746,6 +67997,8 @@ int main(void)
       return run_depth_vs_strip_sh_cache_child();
    if (getenv("PVR_TEST_FMT_MASK_HSR_CHILD"))
       return run_format_channel_mask_hsr_child();
+   if (getenv("PVR_TEST_ONE_TIME_BO_CACHE_CHILD"))
+      return run_one_time_submit_skips_bo_cache_child();
    if (getenv("PVR_TEST_FRAG_WAIT_GEOM_OVERLAP_CHILD"))
       return run_frag_wait_geom_overlap_child();
    if (getenv("PVR_TEST_DYN_DEPTH_CLAMP_HSR_CHILD"))
@@ -67943,5 +68196,7 @@ int main(void)
    check_cs_sh_tmpl_cache("71.2.2448.1212");
    check_usc_prog_cache_512("70.3.2448.1042");
    check_usc_prog_cache_512("71.2.2448.1212");
+   check_one_time_submit_skips_bo_cache("70.3.2448.1042");
+   check_one_time_submit_skips_bo_cache("71.2.2448.1212");
    return 0;
 }
