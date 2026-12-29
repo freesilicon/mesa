@@ -461,6 +461,7 @@ typedef struct _pco_data {
       bool sample_schedule_applied; /**< Output: sample batching reordered IR. */
       bool disable_smp_war_pin; /**< Skip SMP source WAR avoidance in RA. */
       bool smp_war_pin_applied; /**< Output: RA avoided an SMP source WAR. */
+      bool occ_retry_hard_limit; /**< Abort RA early when temp_limit cannot be met. */
    } volcanic;
 } pco_data;
 

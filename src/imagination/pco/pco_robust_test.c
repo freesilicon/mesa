@@ -867,6 +867,56 @@ static void test_volcanic_slot_neg_and_logical_imm_cache(pco_ctx *ctx)
    }
    assert(mask_limms == 0U);
    ralloc_free(bl.shader);
+
+   /* (c) Direct FOP SC-synth (0x3e2aaaab = fmul(sc42, sc63) and
+    * 0x3d23d70a = fsub(sc60, sc62)) avoids CTRL.LIMM even after earlier SH
+    * operands populate int_sh[0..1].
+    */
+   nir_builder bf = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "dead_int_sh_sc_synth");
+   bf.shader->info.internal = false;
+   nir_variable *fi =
+      nir_variable_create(bf.shader, nir_var_shader_in, glsl_vec4_type(), "f");
+   fi->data.location = VARYING_SLOT_VAR0;
+   fi->data.interpolation = INTERP_MODE_FLAT;
+   nir_variable *fo =
+      nir_variable_create(bf.shader, nir_var_shader_out, glsl_vec4_type(), "o");
+   fo->data.location = FRAG_RESULT_DATA0;
+   nir_def *fv = nir_load_var(&bf, fi);
+   nir_def *u0 = nir_load_preamble(&bf, 1, 32, .base = 0);
+   nir_def *u1 = nir_load_preamble(&bf, 1, 32, .base = 1);
+   nir_def *sum_u = nir_i2f32(&bf, nir_iadd(&bf, u0, u1));
+   nir_def *m0 = nir_fmul(&bf, nir_channel(&bf, fv, 0), nir_imm_float(&bf, uif(0x3e2aaaabU)));
+   nir_def *m1 = nir_fmul(&bf, nir_channel(&bf, fv, 1), nir_imm_float(&bf, uif(0x3d23d70aU)));
+   nir_def *m2 = nir_fadd(&bf, nir_fadd(&bf, m0, m1), sum_u);
+   nir_def *m3 = nir_fmul(&bf, nir_channel(&bf, fv, 2), nir_imm_float(&bf, uif(0x3e2aaaabU)));
+   nir_store_var(&bf, fo, nir_vec4(&bf, m0, m1, m2, m3), 0xf);
+
+   pco_data df = { 0 };
+   df.common.shareds = 4U;
+   pco_preprocess_nir(ctx, bf.shader, &df);
+   pco_lower_nir(ctx, bf.shader, &df);
+   pco_postprocess_nir(ctx, bf.shader, &df);
+   pco_shader *shf = pco_trans_nir(ctx, bf.shader, &df, bf.shader);
+   assert(shf);
+   pco_process_ir(ctx, shf);
+   pco_encode_ir(ctx, shf);
+   assert(pco_shader_encode_status(shf) == PCO_ENCODE_STATUS_OK);
+
+   const uint32_t *wf = pco_shader_binary_data(shf);
+   unsigned cf = pco_shader_binary_size(shf) / sizeof(*wf);
+   unsigned synth_limms = 0U;
+   for (unsigned i = 0, len; i < cf; i += len) {
+      len = pco_volcanic_packet_len(wf + i, cf - i);
+      assert(len && len <= cf - i);
+      struct pco_volcanic_ctrl ctrl;
+      if (pco_volcanic_decode_ctrl(wf + i, len, &ctrl, NULL) &&
+          ctrl.op == PCO_VOLCANIC_CTRL_LIMM &&
+          (ctrl.imm == 0x3e2aaaabU || ctrl.imm == 0x3d23d70aU))
+         synth_limms++;
+   }
+   assert(synth_limms == 0U);
+   ralloc_free(bf.shader);
 }
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);

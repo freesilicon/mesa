@@ -38127,5 +38127,42 @@ test_volcanic_sc_synth_int_fop_and_ra_early_exit(pco_ctx *ctx)
       ralloc_free(sh->nir);
    }
 
+   /* (d) Opt-in occ_retry_hard_limit aborts RA early instead of falling back. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(
+         ctx, "volcanic_ra_occ_retry_hard_limit");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      sh->is_internal = false;
+      sh->data.volcanic.high_reg_pressure = true;
+      sh->data.volcanic.temp_limit = 4U;
+      sh->data.volcanic.occ_retry_hard_limit = true;
+
+      pco_ref acc[8];
+      for (unsigned i = 0U; i < 8U; ++i) {
+         acc[i] = pco_ref_new_ssa32(b.func);
+         pco_fmul(&b, acc[i],
+                  pco_ref_hwreg(i, PCO_REG_CLASS_SHARED),
+                  pco_ref_hwreg(i + 1U, PCO_REG_CLASS_SHARED));
+      }
+      pco_ref sum = acc[0];
+      for (unsigned i = 1U; i < 8U; ++i) {
+         pco_ref ns = pco_ref_new_ssa32(b.func);
+         pco_fadd(&b, ns, sum, acc[i]);
+         sum = ns;
+      }
+      pco_nop(&b, .end = true);
+      (void)sum;
+
+      pco_ra(sh);
+      test_check(pco_shader_encode_status(sh) ==
+                    PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA,
+                 "occ_retry_hard_limit aborts RA early past temp_limit");
+      test_check(sh->data.common.temps == 0U &&
+                    sh->data.common.spilled_temps == 0U,
+                 "occ_retry_hard_limit skips fallback allocation and spilling");
+      ralloc_free(sh->nir);
+   }
+
    printf("PASS: volcanic_sc_synth_int_fop_and_ra_early_exit\n");
 }

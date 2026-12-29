@@ -6257,11 +6257,23 @@ bool pco_ra(pco_shader *shader)
    const unsigned avail_opt_temps =
       opt_temps > reserved_temps ? (opt_temps - reserved_temps) : MIN2(avail_max_temps, 16U);
 
+   const unsigned limit = shader->data.volcanic.temp_limit;
+   const unsigned avail_limit =
+      limit > reserved_temps ? (limit - reserved_temps) : 0U;
+   const bool hard_limit =
+      shader->data.volcanic.occ_retry_hard_limit &&
+      limit > 0U && avail_limit < avail_max_temps;
+
    /* Perform register allocation for each function. */
    pco_foreach_func_in_shader (func, shader) {
       /* Skip preamble, has its own temps. */
       if (func->type == PCO_FUNC_TYPE_PREAMBLE)
          continue;
+
+      if (hard_limit && avail_limit == 0U) {
+         shader->encode_status = PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA;
+         break;
+      }
 
       ctx.temp_alloc_offset = reserved_temps;
       ctx.state = PCO_RA_CTX_STATE_OPTIMAL;
@@ -6271,7 +6283,10 @@ bool pco_ra(pco_shader *shader)
          retry_temps > reserved_temps ? (retry_temps - reserved_temps) : 0U;
       util_dynarray_clear(&ctx.unspillable_ssas);
       ctx.allocable_temps = avail_opt_temps;
-      if (alloc_max) {
+      if (hard_limit) {
+         ctx.allocable_temps =
+            alloc_max ? avail_limit : MIN2(ctx.allocable_temps, avail_limit);
+      } else if (alloc_max) {
          ctx.state = PCO_RA_CTX_STATE_MAXIMUM;
          ctx.allocable_temps = avail_max_temps;
       }
@@ -6292,9 +6307,6 @@ bool pco_ra(pco_shader *shader)
             continue;
 
          if (ctx.state == PCO_RA_CTX_STATE_OPTIMAL) {
-            unsigned limit = shader->data.volcanic.temp_limit;
-            unsigned avail_limit =
-               limit > reserved_temps ? (limit - reserved_temps) : 0U;
             if (ctx.allocable_temps < avail_limit && avail_limit < avail_max_temps) {
                /* Leave room for encoder scratch when the live ranges fit.
                 * Retry up to the limit before using the full register file.
@@ -6304,6 +6316,11 @@ bool pco_ra(pco_shader *shader)
                        avail_limit > 2U ? avail_limit - 2U : 0U);
                continue;
             }
+            if (hard_limit) {
+               shader->encode_status = PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA;
+               ctx.state = PCO_RA_CTX_STATE_DONE;
+               break;
+            }
             /* Fallback to maximum temp allocation in case optimal allocation
              * fails
              */
@@ -6311,6 +6328,13 @@ bool pco_ra(pco_shader *shader)
             ctx.state = PCO_RA_CTX_STATE_MAXIMUM;
          }
       }
+      if (hard_limit && shader->encode_status == PCO_ENCODE_STATUS_NOT_ENCODED &&
+          MAX2(func->temps, reserved_temps) > limit) {
+         shader->encode_status = PCO_ENCODE_STATUS_UNSUPPORTED_ARCH_ISA;
+         break;
+      }
+      if (shader->encode_status != PCO_ENCODE_STATUS_NOT_ENCODED)
+         break;
       shader->data.common.temps =
          MAX2(shader->data.common.temps, MAX2(func->temps, reserved_temps));
       shader->data.common.vtxins =
