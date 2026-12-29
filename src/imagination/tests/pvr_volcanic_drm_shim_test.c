@@ -63839,6 +63839,68 @@ run_vbo_pds_cache_multi_vb_child(void)
    p_vkCmdEndRendering(cb);
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
+   /* (e) 64B last_vbo_pds range fast path, OOB fallback, non-indexed
+    * draw-data 2-way cache, and geometric upload-chunk growth (4K -> 16K).
+    */
+   static_assert(sizeof(struct pvr_volcanic_last_vbo_pds) == 64U,
+                 "last_vbo_pds must fit in one 64B cache line");
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_static);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+   const VkDeviceSize single_off = 0U;
+   p_vkCmdBindVertexBuffers(cb, 0U, 1U, &vbo, &single_off);
+   /* Draw 0 at firstVertex=0 populates vbo_pds_cache; Draw 1 at firstVertex=4
+    * computes the lazy safe range; Draw 2 at firstVertex=8 must hit
+    * last_vbo_pds without uploading a new PDS program.
+    */
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   assert(!cmd->caches->last_vbo_pds.has_safe_vtx_range);
+   p_vkCmdDraw(cb, 3U, 1U, 4U, 0U);
+   assert(cmd->caches->last_vbo_pds.has_safe_vtx_range);
+   /* vs_2vb_spv reads gl_InstanceIndex, so ignore_first_instance must stay false. */
+   assert(!cmd->caches->last_vbo_pds.ignore_first_instance);
+   const uint32_t safe_max = cmd->caches->last_vbo_pds.max_safe_vtx_offset;
+   assert(safe_max >= 8U);
+   {
+      struct pvr_suballoc_bo *pds_bo0 = cmd->shared_pds_upload.bo;
+      uint32_t pds_off0 = cmd->shared_pds_upload.next_offset;
+      p_vkCmdDraw(cb, 3U, 1U, 8U, 0U);
+      assert(cmd->shared_pds_upload.bo == pds_bo0 &&
+             cmd->shared_pds_upload.next_offset == pds_off0);
+      /* Out-of-bounds firstVertex must bypass the safe range and not alias. */
+      p_vkCmdDraw(cb, 3U, 1U, safe_max + 1U, 0U);
+      assert(!cmd->caches->last_vbo_pds.has_safe_vtx_range);
+   }
+   /* Non-indexed draw-data 2-way cache: cycling 4 firstVertex values hits on replay. */
+   for (uint32_t i = 0U; i < 4U; i++)
+      p_vkCmdDraw(cb, 3U, 1U, i * 3U, 0U);
+   uint32_t nonidx_hits = 0U;
+   for (uint32_t i = 0U; i < 4U; i++) {
+      struct pvr_suballoc_bo *gen_bo0 = cmd->shared_regs_upload.bo;
+      uint32_t gen_off0 = cmd->shared_regs_upload.next_offset;
+      p_vkCmdDraw(cb, 3U, 1U, i * 3U, 0U);
+      if (cmd->shared_regs_upload.bo == gen_bo0 &&
+          cmd->shared_regs_upload.next_offset == gen_off0)
+         nonidx_hits++;
+   }
+   assert(nonidx_hits >= 3U);
+   /* Overflowing the initial 4 KiB general chunk grows the next chunk (>=16 KiB). */
+   uint32_t max_chunk_size = cmd->shared_regs_upload.bo
+                                ? (uint32_t)cmd->shared_regs_upload.bo->size
+                                : 0U;
+   for (uint32_t i = 0U; i < 320U; i++) {
+      p_vkCmdDraw(cb, 3U + i, 1U, i * 3U, 0U);
+      if (cmd->shared_regs_upload.bo &&
+          cmd->shared_regs_upload.bo->size > max_chunk_size)
+         max_chunk_size = (uint32_t)cmd->shared_regs_upload.bo->size;
+   }
+   assert(max_chunk_size >= 16384U && max_chunk_size <= 65536U);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
    p_vkDestroyCommandPool(device, cp, NULL);
    p_vkDestroyPipeline(device, pipe_dyn, NULL);
    p_vkDestroyPipeline(device, pipe_static, NULL);

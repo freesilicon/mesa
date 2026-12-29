@@ -2018,6 +2018,8 @@ struct pvr_volcanic_slot_bo {
 #define PVR_VOLCANIC_DRAW_DATA_CACHE_WAYS 2U
 #define PVR_VOLCANIC_DRAW_DATA_CACHE_SIZE 64U
 #define PVR_VOLCANIC_DRAW_DATA_CACHE_BUCKETS (PVR_VOLCANIC_DRAW_DATA_CACHE_SIZE / PVR_VOLCANIC_DRAW_DATA_CACHE_WAYS)
+#define PVR_VOLCANIC_NON_IDX_CACHE_SIZE 32U
+#define PVR_VOLCANIC_NON_IDX_CACHE_BUCKETS (PVR_VOLCANIC_NON_IDX_CACHE_SIZE / PVR_VOLCANIC_DRAW_DATA_CACHE_WAYS)
 #define PVR_VOLCANIC_RECORDED_BO_CACHE_SIZE 512U
 #define PVR_VOLCANIC_RECORDED_BO_CACHE_BUCKETS (PVR_VOLCANIC_RECORDED_BO_CACHE_SIZE / 2U)
 #define PVR_VOLCANIC_RECORDED_PIPE_CACHE_SIZE 512U
@@ -2104,6 +2106,13 @@ struct pvr_volcanic_indexed_draw_cache_entry {
    uint32_t pad;
 };
 
+struct pvr_volcanic_non_indexed_draw_cache_entry {
+   struct pvr_volcanic_dce_non_indexed_draw_data draw;
+   pvr_dev_addr_t addr;
+   uint32_t valid_gen;
+   uint32_t pad;
+};
+
 struct pvr_volcanic_last_vbo_pds {
    uint32_t valid_gen;
    uint32_t bindings_gen;
@@ -2112,11 +2121,15 @@ struct pvr_volcanic_last_vbo_pds {
    uint32_t raw_first_instance;
    uint32_t instance;
    uint32_t draw_id;
-   bool has_draw_id;
+   uint32_t max_safe_vtx_offset;
    pvr_dev_addr_t code_addr;
    pvr_dev_addr_t data_addr;
-   uint32_t data_size;
-   uint32_t temp_size;
+   uint16_t data_size;
+   uint16_t temp_size;
+   bool has_draw_id;
+   bool has_safe_vtx_range;
+   bool ignore_first_instance;
+   uint8_t pad;
 };
 
 struct pvr_volcanic_cmd_draw_caches {
@@ -2171,6 +2184,9 @@ struct pvr_volcanic_cmd_draw_caches {
    struct pvr_volcanic_cs_sh_tmpl
       cs_sh_tmpl[PVR_VOLCANIC_CS_SH_TMPL_CACHE_SIZE];
    struct pvr_volcanic_cs_sh_tmpl *last_cs_sh_tmpl;
+   struct pvr_volcanic_non_indexed_draw_cache_entry
+      non_indexed_draw_cache[PVR_VOLCANIC_NON_IDX_CACHE_SIZE];
+   uint32_t non_indexed_draw_cache_next;
 };
 
 #define PVR_VOLCANIC_MAX_DOUTD_BURSTS 32U
