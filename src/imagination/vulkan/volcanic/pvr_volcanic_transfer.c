@@ -3531,6 +3531,7 @@ static bool pvr_volcanic_xfer_ranges_overlap(uint64_t a_start,
 #define PVR_SUBDWORD_COPY_FLAG_DST_TWIDDLED  (1U << 1)
 #define PVR_SUBDWORD_COPY_FLAG_DST_ALIGN4    (1U << 2)
 #define PVR_SUBDWORD_COPY_FLAG_ELEM_2B       (1U << 3)
+#define PVR_SUBDWORD_COPY_FLAG_DST_TW_VEC    (1U << 4)
 
 struct subdword_copy_constants {
    uint32_t src_va[2];
@@ -3626,12 +3627,90 @@ static nir_shader *build_twiddle_subdword_copy_cs(void)
    nir_def *dst_tw = nir_i2b(&b, nir_iand_imm(&b, flags, PVR_SUBDWORD_COPY_FLAG_DST_TWIDDLED));
    nir_def *dst_align4 = nir_i2b(&b, nir_iand_imm(&b, flags, PVR_SUBDWORD_COPY_FLAG_DST_ALIGN4));
    nir_def *elem_2b = nir_i2b(&b, nir_iand_imm(&b, flags, PVR_SUBDWORD_COPY_FLAG_ELEM_2B));
+   nir_def *dst_tw_vec = nir_i2b(&b, nir_iand_imm(&b, flags, PVR_SUBDWORD_COPY_FLAG_DST_TW_VEC));
 
    nir_def *gid = nir_load_global_invocation_id(&b, 32);
    nir_def *lx = nir_channel(&b, gid, 0);
    nir_def *ly = nir_channel(&b, gid, 1);
    nir_def *lz = nir_channel(&b, gid, 2);
 
+   nir_push_if(&b, dst_tw_vec);
+   {
+      nir_def *tile_h = nir_bcsel(&b, elem_2b, nir_imm_int(&b, 2), nir_imm_int(&b, 4));
+      nir_def *tx_rel = nir_ishl_imm(&b, lx, 2);
+      nir_def *ty_rel = nir_imul(&b, ly, tile_h);
+      nir_push_if(&b, nir_iand(&b,
+                               nir_iand(&b, nir_ult(&b, tx_rel, width),
+                                        nir_ult(&b, ty_rel, height)),
+                               nir_ult(&b, lz, layers)));
+      {
+         nir_def *src_layer_va = nir_build_addr_iadd(&b, src_va,
+                                                     nir_address_format_2x32bit_global,
+                                                     nir_var_mem_global,
+                                                     nir_imul(&b, lz, src_layer_pitch));
+         nir_def *dst_layer_va = nir_build_addr_iadd(&b, dst_va,
+                                                     nir_address_format_2x32bit_global,
+                                                     nir_var_mem_global,
+                                                     nir_imul(&b, lz, dst_layer_pitch));
+         nir_def *daddr = subdword_pixel_addr(&b, dst_layer_va, dst_row_pitch,
+                                              dst_tw_w, dst_tw_h,
+                                              nir_imm_true(&b), elem_2b,
+                                              nir_iadd(&b, dst_x0, tx_rel),
+                                              nir_iadd(&b, dst_y0, ty_rel));
+         nir_def *sx_bytes = nir_bcsel(&b, elem_2b, nir_ishl_imm(&b, nir_iadd(&b, src_x0, tx_rel), 1),
+                                       nir_iadd(&b, src_x0, tx_rel));
+         nir_def *sa0 = nir_build_addr_iadd(&b, src_layer_va,
+                                            nir_address_format_2x32bit_global,
+                                            nir_var_mem_global,
+                                            nir_iadd(&b,
+                                                     nir_imul(&b, nir_iadd(&b, src_y0, ty_rel),
+                                                              src_row_pitch),
+                                                     sx_bytes));
+         nir_push_if(&b, elem_2b);
+         {
+            nir_def *sa1 = nir_build_addr_iadd(&b, sa0,
+                                               nir_address_format_2x32bit_global,
+                                               nir_var_mem_global, src_row_pitch);
+            nir_def *r0 = nir_load_global_2x32(&b, 2, 32, sa0, .align_mul = 8);
+            nir_def *r1 = nir_load_global_2x32(&b, 2, 32, sa1, .align_mul = 8);
+            nir_def *packed = nir_vec4(&b,
+                                       nir_channel(&b, r0, 0),
+                                       nir_channel(&b, r1, 0),
+                                       nir_channel(&b, r0, 1),
+                                       nir_channel(&b, r1, 1));
+            nir_store_global_2x32(&b, packed, daddr, .write_mask = 0xf, .align_mul = 16);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_def *sa1 = nir_build_addr_iadd(&b, sa0,
+                                               nir_address_format_2x32bit_global,
+                                               nir_var_mem_global, src_row_pitch);
+            nir_def *sa2 = nir_build_addr_iadd(&b, sa1,
+                                               nir_address_format_2x32bit_global,
+                                               nir_var_mem_global, src_row_pitch);
+            nir_def *sa3 = nir_build_addr_iadd(&b, sa2,
+                                               nir_address_format_2x32bit_global,
+                                               nir_var_mem_global, src_row_pitch);
+            nir_def *r0 = nir_load_global_2x32(&b, 1, 32, sa0, .align_mul = 4);
+            nir_def *r1 = nir_load_global_2x32(&b, 1, 32, sa1, .align_mul = 4);
+            nir_def *r2 = nir_load_global_2x32(&b, 1, 32, sa2, .align_mul = 4);
+            nir_def *r3 = nir_load_global_2x32(&b, 1, 32, sa3, .align_mul = 4);
+            nir_def *w0 = nir_ior(&b, nir_iand_imm(&b, r0, 0xffffU),
+                                  nir_ishl_imm(&b, r1, 16));
+            nir_def *w1 = nir_ior(&b, nir_ushr_imm(&b, r0, 16),
+                                  nir_iand_imm(&b, r1, 0xffff0000U));
+            nir_def *w2 = nir_ior(&b, nir_iand_imm(&b, r2, 0xffffU),
+                                  nir_ishl_imm(&b, r3, 16));
+            nir_def *w3 = nir_ior(&b, nir_ushr_imm(&b, r2, 16),
+                                  nir_iand_imm(&b, r3, 0xffff0000U));
+            nir_store_global_2x32(&b, nir_vec4(&b, w0, w1, w2, w3), daddr,
+                                  .write_mask = 0xf, .align_mul = 16);
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_push_else(&b, NULL);
    nir_push_if(&b, nir_iand(&b, nir_ult(&b, ly, height), nir_ult(&b, lz, layers)));
    {
       nir_def *src_layer_va = nir_build_addr_iadd(&b, src_va,
@@ -3760,6 +3839,7 @@ static nir_shader *build_twiddle_subdword_copy_cs(void)
       nir_pop_if(&b, NULL);
    }
    nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
 
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
@@ -3869,14 +3949,30 @@ static bool pvr_volcanic_dispatch_subdword_twiddle_copy(
                                         chk_dst_start, chk_dst_span))
       return false;
 
+   const uint32_t tile_h_tw = elem_bytes == 2U ? 2U : 4U;
+   const uint64_t src_align_mask = elem_bytes == 2U ? 7ULL : 3ULL;
+   const bool dst_tw_vec =
+      dst_tw && !src_tw &&
+      dst_tw_w >= 4U && dst_tw_w < 65536U &&
+      dst_tw_h >= tile_h_tw && dst_tw_h < 65536U &&
+      ((dst_va | dst_layer_pitch) & 15ULL) == 0ULL &&
+      (dst_x0 & 3U) == 0U && (dst_y0 & (tile_h_tw - 1U)) == 0U &&
+      (((src_va + (uint64_t)src_x0 * elem_bytes) | src_row_pitch |
+        src_layer_pitch) & src_align_mask) == 0ULL &&
+      width >= 4U && height >= tile_h_tw &&
+      (width & 3U) == 0U && (height & (tile_h_tw - 1U)) == 0U;
    const bool dst_align4 =
-      !dst_tw &&
+      !dst_tw_vec && !dst_tw &&
       ((dst_va | dst_row_pitch | dst_layer_pitch |
         ((uint64_t)dst_x0 * elem_bytes)) & 3ULL) == 0ULL;
    const uint32_t elems_per_dw = elem_bytes == 2U ? 2U : 4U;
-   const uint32_t lanes_x = dst_align4 ? DIV_ROUND_UP(width, elems_per_dw) : width;
+   const uint32_t lanes_x =
+      dst_tw_vec ? (width / 4U)
+                 : (dst_align4 ? DIV_ROUND_UP(width, elems_per_dw) : width);
+   const uint32_t lanes_y =
+      dst_tw_vec ? (height / tile_h_tw) : height;
    const uint32_t gx = DIV_ROUND_UP(lanes_x, 8U);
-   const uint32_t gy = DIV_ROUND_UP(height, 8U);
+   const uint32_t gy = DIV_ROUND_UP(lanes_y, 8U);
    if (gx == 0U || gy == 0U || gx > 65535U || gy > 65535U)
       return false;
 
@@ -3904,7 +4000,8 @@ static bool pvr_volcanic_dispatch_subdword_twiddle_copy(
       .flags = (src_tw ? PVR_SUBDWORD_COPY_FLAG_SRC_TWIDDLED : 0U) |
                (dst_tw ? PVR_SUBDWORD_COPY_FLAG_DST_TWIDDLED : 0U) |
                (dst_align4 ? PVR_SUBDWORD_COPY_FLAG_DST_ALIGN4 : 0U) |
-               (elem_bytes == 2U ? PVR_SUBDWORD_COPY_FLAG_ELEM_2B : 0U),
+               (elem_bytes == 2U ? PVR_SUBDWORD_COPY_FLAG_ELEM_2B : 0U) |
+               (dst_tw_vec ? PVR_SUBDWORD_COPY_FLAG_DST_TW_VEC : 0U),
    };
 
    pvr_volcanic_dispatch_internal_compute(
@@ -4376,6 +4473,7 @@ struct pvr_volcanic_twiddle3d_b2i_constants {
    uint32_t tw_h;
    uint32_t tw_d;
    uint32_t elem_bytes;
+   uint32_t flags;
 };
 
 static bool pvr_volcanic_ensure_twiddle3d_b2i(struct pvr_device *device)
@@ -4593,13 +4691,47 @@ bool pvr_volcanic_try_gpu_twiddle3d_b2i(
       return false;
    }
 
-   /* 1B texels pack aligned 2x2 quads and 2B texels pack aligned 2x1 pairs
-    * per invocation so full Dst32 words avoid serialized global atomics.
+   /* Vectorized tile fast path for aligned 3D uploads:
+    *   1B: 4x4 (16B), 2B: 4x2 (16B), 4B: 4x4 interleaved (64B), 8B: 2x1 (16B).
+    * Larger 16B elements keep the 1x1 4-register path to preserve occupancy.
+    */
+   bool vec_fast = false;
+   uint32_t tile_w = 1U;
+   uint32_t tile_h = 1U;
+   if ((dst_va & 15ULL) == 0ULL) {
+      const uint64_t src_align = src_va | buf_row_pitch | buf_depth_pitch;
+      if (bytes == 1U && ((ox | oy) & 3U) == 0U &&
+          (src_align & 3ULL) == 0ULL && w >= 4U && h >= 4U) {
+         vec_fast = true;
+         tile_w = 4U;
+         tile_h = 4U;
+      } else if (bytes == 2U && (ox & 3U) == 0U && (oy & 1U) == 0U &&
+                 (src_align & 7ULL) == 0ULL && w >= 4U && h >= 2U) {
+         vec_fast = true;
+         tile_w = 4U;
+         tile_h = 2U;
+      } else if (bytes == 4U && ((ox | oy) & 3U) == 0U &&
+                 (src_align & 15ULL) == 0ULL && w >= 4U && h >= 4U) {
+         vec_fast = true;
+         tile_w = 4U;
+         tile_h = 4U;
+      } else if (bytes == 8U && (ox & 1U) == 0U &&
+                 (src_align & 15ULL) == 0ULL && w >= 2U) {
+         vec_fast = true;
+         tile_w = 2U;
+         tile_h = 1U;
+      }
+   }
+
+   /* Fallback: 1B texels pack aligned 2x2 quads and 2B texels pack aligned 2x1
+    * pairs per invocation so full Dst32 words avoid serialized global atomics.
     */
    const uint32_t lanes_x =
-      bytes < 4U ? (((ox + w - 1U) >> 1U) - (ox >> 1U) + 1U) : w;
+      vec_fast ? DIV_ROUND_UP(w, tile_w)
+               : (bytes < 4U ? (((ox + w - 1U) >> 1U) - (ox >> 1U) + 1U) : w);
    const uint32_t lanes_y =
-      bytes == 1U ? (((oy + h - 1U) >> 1U) - (oy >> 1U) + 1U) : h;
+      vec_fast ? DIV_ROUND_UP(h, tile_h)
+               : (bytes == 1U ? (((oy + h - 1U) >> 1U) - (oy >> 1U) + 1U) : h);
    const uint32_t gx = DIV_ROUND_UP(lanes_x, 8U);
    const uint32_t gy = DIV_ROUND_UP(lanes_y, 8U);
    if (gx == 0U || gy == 0U || gx > 65535U || gy > 65535U || d > 65535U) {
@@ -4627,6 +4759,7 @@ bool pvr_volcanic_try_gpu_twiddle3d_b2i(
       .tw_h = tw_h,
       .tw_d = tw_d,
       .elem_bytes = bytes,
+      .flags = vec_fast ? 1U : 0U,
    };
 
    pvr_volcanic_dispatch_internal_compute(

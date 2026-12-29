@@ -20342,7 +20342,6 @@ static void check_twiddle3d_b2i_pipe(VkPipeline pipe)
       struct pco_volcanic_dma dma;
       assert(pco_volcanic_decode_dma(words + pos, len, &dma, NULL));
       if (dma.op == PCO_VOLCANIC_DMA_ST) {
-         assert(dma.cache_bypass && dma.cache_coherent);
          assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM);
          if (dma.burst_bytes.index == 4)
             st4++;
@@ -20355,8 +20354,9 @@ static void check_twiddle3d_b2i_pipe(VkPipeline pipe)
       }
    }
 
-   /* Non-atomic 4B/8B/16B stores cover full 1B/2B/4B/8B/16B words; ATOM32
-    * remains strictly for partial edge words.
+   /* Non-atomic 4B/8B/16B stores cover full 1B/2B/4B/8B/16B words without
+    * coherent (disjoint BOs, unique destination bytes); ATOM32 remains
+    * strictly for partial edge words.
     */
    assert(st4 >= 1 && st8 >= 1 && st16 >= 1 && atom32 >= 1);
 }
@@ -20721,15 +20721,15 @@ static int run_gpu_twiddle3d_b2i_child(const char *bvnc, const char *env,
       }, VK_NULL_HANDLE) == VK_SUCCESS);
       assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
 
-      /* Verify packed quad/pair CDM workgroup grids for 1B, 2B, and BC1. */
+      /* Verify vectorized 4x4/4x2 and fallback quad/pair CDM workgroup grids. */
       const VkBufferImageCopy grid_32x32x2 = {
          .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
          .imageExtent = { 32, 32, 2 },
       };
       check_twiddle3d_b2i_cdm_grid(p_vkGetDeviceProcAddr, device, cmd, buf,
-                                   imgs[11], &grid_32x32x2, 2U, 2U, 2U);
+                                   imgs[11], &grid_32x32x2, 1U, 1U, 2U);
       check_twiddle3d_b2i_cdm_grid(p_vkGetDeviceProcAddr, device, cmd, buf,
-                                   imgs[12], &grid_32x32x2, 2U, 4U, 2U);
+                                   imgs[12], &grid_32x32x2, 1U, 2U, 2U);
       const VkBufferImageCopy grid_odd = {
          .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
          .imageOffset = { 1, 1, 0 },
@@ -20741,6 +20741,7 @@ static int run_gpu_twiddle3d_b2i_child(const char *bvnc, const char *env,
          .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
          .imageExtent = { 17, 17, 1 },
       };
+      /* Unaligned row pitch (17B) stays on the 2x2 quad fallback. */
       check_twiddle3d_b2i_cdm_grid(p_vkGetDeviceProcAddr, device, cmd, buf,
                                    imgs[11], &grid_17, 2U, 2U, 1U);
       const VkBufferImageCopy grid_bc1 = {

@@ -9,10 +9,17 @@
  * X, then Y, then Z between cubes, matching twiddled_block() in
  * pvr_volcanic_transfer.c.
  *
- * For 1-byte and 2-byte texels, one invocation covers one aligned 2x2 quad
- * (1B) or 2x1 pair (2B) mapping to a single 32-bit Dst32 word. Fully covered
- * 4-byte-aligned words issue a single non-atomic Dst32 store; partial or
- * unaligned edge words fall back to DstAtom32 read-modify-write.
+ * Callers verify src/dst BO ranges are strictly disjoint and each invocation
+ * writes unique destination bytes (except partial sub-dword edge words, which
+ * use coherent DstAtom32 read-modify-write), so non-atomic buffer references
+ * omit coherent.
+ *
+ * Push constant flags:
+ *   bit 0: vectorized tile fast path (aligned dst_va, dst_x0/y0, and src pitches):
+ *            1B: 4x4 -> 4x Src32 -> 1x Dst128
+ *            2B: 4x2 -> 2x Src64 -> 1x Dst128
+ *            4B: 4x4 -> 2x2 row-pair interleaved (4x Src128 -> 4x Dst128)
+ *            8B: 2x1 -> 1x Src128 -> 1x Dst128
  */
 #version 450
 #extension GL_EXT_buffer_reference : require
@@ -20,27 +27,27 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 16) coherent readonly buffer Src128 {
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Src128 {
    uvec4 v;
 };
 
-layout(buffer_reference, std430, buffer_reference_align = 16) coherent writeonly buffer Dst128 {
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Dst128 {
    uvec4 v;
 };
 
-layout(buffer_reference, std430, buffer_reference_align = 8) coherent readonly buffer Src64 {
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Src64 {
    uvec2 v;
 };
 
-layout(buffer_reference, std430, buffer_reference_align = 8) coherent writeonly buffer Dst64 {
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Dst64 {
    uvec2 v;
 };
 
-layout(buffer_reference, std430, buffer_reference_align = 4) coherent readonly buffer Src32 {
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Src32 {
    uint v;
 };
 
-layout(buffer_reference, std430, buffer_reference_align = 4) coherent writeonly buffer Dst32 {
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Dst32 {
    uint v;
 };
 
@@ -63,6 +70,7 @@ layout(push_constant) uniform PC {
    uint tw_h;
    uint tw_d;
    uint elem_bytes;
+   uint flags;
 } pc;
 
 uint twiddle_3d(uint x, uint y, uint z, uint tw_w, uint tw_h, uint tw_d)
@@ -91,6 +99,18 @@ uint twiddle_3d(uint x, uint y, uint z, uint tw_w, uint tw_h, uint tw_d)
    }
 
    return idx;
+}
+
+uint twiddle_local_4x4(uint ox, uint oy)
+{
+   return (ox & 1u) | ((oy & 1u) << 1u) | ((ox & 2u) << 1u) | ((oy & 2u) << 2u);
+}
+
+uvec2 add_u32(uvec2 base, uint off)
+{
+   uint c;
+   uint rlo = uaddCarry(base.x, off, c);
+   return uvec2(rlo, base.y + c);
 }
 
 uvec2 add_mul(uvec2 base, uint a, uint b)
@@ -135,6 +155,160 @@ uint read_u16x2(uvec2 sa)
    return (w0 >> 16u) | ((w1 & 0xffffu) << 16u);
 }
 
+void main_vec(uint gx, uint gy, uint z, uint dz, uint end_x, uint end_y)
+{
+   uvec2 src_slice = add_mul(pc.src_va, z, pc.src_depth_pitch);
+
+   if (pc.elem_bytes == 4u) {
+      uint tx = pc.dst_x0 + gx * 4u;
+      uint ty = pc.dst_y0 + gy * 4u;
+      if (tx >= end_x || ty >= end_y)
+         return;
+      uint tw_idx = twiddle_3d(tx, ty, dz, pc.tw_w, pc.tw_h, pc.tw_d);
+      uvec2 da = add_mul(pc.dst_va, tw_idx, 4u);
+      uvec2 sa0 = add_mul(add_mul(src_slice, gy * 4u, pc.src_row_pitch),
+                          gx * 4u, 4u);
+
+      if (tx + 3u < end_x && ty + 3u < end_y) {
+         uvec2 sa1 = add_u32(sa0, pc.src_row_pitch);
+         uvec4 r0 = Src128(sa0).v;
+         uvec4 r1 = Src128(sa1).v;
+         Dst128(da).v = uvec4(r0.xy, r1.xy);
+         Dst128(add_u32(da, 16u)).v = uvec4(r0.zw, r1.zw);
+
+         uvec2 sa2 = add_u32(sa1, pc.src_row_pitch);
+         uvec2 sa3 = add_u32(sa2, pc.src_row_pitch);
+         uvec4 r2 = Src128(sa2).v;
+         uvec4 r3 = Src128(sa3).v;
+         Dst128(add_u32(da, 32u)).v = uvec4(r2.xy, r3.xy);
+         Dst128(add_u32(da, 48u)).v = uvec4(r2.zw, r3.zw);
+      } else {
+         for (uint oy = 0u; oy < 4u; oy++) {
+            if (ty + oy >= end_y)
+               break;
+            uvec2 sr = add_mul(sa0, oy, pc.src_row_pitch);
+            for (uint ox = 0u; ox < 4u; ox++) {
+               if (tx + ox >= end_x)
+                  break;
+               uint off = twiddle_local_4x4(ox, oy) * 4u;
+               Dst32(add_u32(da, off)).v = Src32(add_u32(sr, ox * 4u)).v;
+            }
+         }
+      }
+      return;
+   }
+
+   if (pc.elem_bytes == 8u) {
+      uint tx = pc.dst_x0 + gx * 2u;
+      uint ty = pc.dst_y0 + gy;
+      if (tx >= end_x || ty >= end_y)
+         return;
+      uint tw_idx = twiddle_3d(tx, ty, dz, pc.tw_w, pc.tw_h, pc.tw_d);
+      uvec2 da = add_mul(pc.dst_va, tw_idx, 8u);
+      uvec2 sa0 = add_mul(add_mul(src_slice, gy, pc.src_row_pitch),
+                          gx * 2u, 8u);
+      if (tx + 1u < end_x) {
+         Dst128(da).v = Src128(sa0).v;
+      } else {
+         Dst64(da).v = Src64(sa0).v;
+      }
+      return;
+   }
+
+   if (pc.elem_bytes == 2u) {
+      uint tx = pc.dst_x0 + gx * 4u;
+      uint ty = pc.dst_y0 + gy * 2u;
+      if (tx >= end_x || ty >= end_y)
+         return;
+      uint tw_idx = twiddle_3d(tx, ty, dz, pc.tw_w, pc.tw_h, pc.tw_d);
+      uvec2 da = add_mul(pc.dst_va, tw_idx, 2u);
+      uvec2 sa0 = add_mul(add_mul(src_slice, gy * 2u, pc.src_row_pitch),
+                          gx * 4u, 2u);
+      if (tx + 3u < end_x && ty + 1u < end_y) {
+         uvec2 r0 = Src64(sa0).v;
+         uvec2 r1 = Src64(add_u32(sa0, pc.src_row_pitch)).v;
+         Dst128(da).v = uvec4(r0.x, r1.x, r0.y, r1.y);
+      } else {
+         for (uint oy = 0u; oy < 2u; oy++) {
+            if (ty + oy >= end_y)
+               break;
+            uvec2 sr = add_mul(sa0, oy, pc.src_row_pitch);
+            for (uint qx = 0u; qx < 4u; qx += 2u) {
+               if (tx + qx >= end_x)
+                  break;
+               uvec2 qda = add_u32(da, (qx * 4u) + (oy * 4u));
+               uvec2 sq = add_u32(sr, qx * 2u);
+               if (tx + qx + 1u < end_x) {
+                  Dst32(qda).v = read_u16x2(sq);
+               } else {
+                  uint val = read_u16(sq);
+                  atomicAnd(DstAtom32(qda).v, 0xffff0000u);
+                  atomicOr(DstAtom32(qda).v, val);
+               }
+            }
+         }
+      }
+      return;
+   }
+
+   /* elem_bytes == 1u: 4x4 tile -> 4x Src32 -> 1x Dst128 */
+   uint tx = pc.dst_x0 + gx * 4u;
+   uint ty = pc.dst_y0 + gy * 4u;
+   if (tx >= end_x || ty >= end_y)
+      return;
+   uint tw_idx = twiddle_3d(tx, ty, dz, pc.tw_w, pc.tw_h, pc.tw_d);
+   uvec2 da = add_mul(pc.dst_va, tw_idx, 1u);
+   uvec2 sa0 = add_mul(add_mul(src_slice, gy * 4u, pc.src_row_pitch),
+                       gx * 4u, 1u);
+   if (tx + 3u < end_x && ty + 3u < end_y) {
+      uvec2 sa1 = add_u32(sa0, pc.src_row_pitch);
+      uvec2 sa2 = add_u32(sa1, pc.src_row_pitch);
+      uvec2 sa3 = add_u32(sa2, pc.src_row_pitch);
+      uint r0 = Src32(sa0).v;
+      uint r1 = Src32(sa1).v;
+      uint r2 = Src32(sa2).v;
+      uint r3 = Src32(sa3).v;
+      Dst128(da).v = uvec4(
+         (r0 & 0xffffu) | (r1 << 16u),
+         (r0 >> 16u) | (r1 & 0xffff0000u),
+         (r2 & 0xffffu) | (r3 << 16u),
+         (r2 >> 16u) | (r3 & 0xffff0000u));
+   } else {
+      for (uint qy = 0u; qy < 4u; qy += 2u) {
+         if (ty + qy >= end_y)
+            break;
+         for (uint qx = 0u; qx < 4u; qx += 2u) {
+            if (tx + qx >= end_x)
+               break;
+            uvec2 qda = add_u32(da, (qx << 1u) + (qy << 2u));
+            uvec2 sq0 = add_u32(add_mul(sa0, qy, pc.src_row_pitch), qx);
+            if (tx + qx + 1u < end_x && ty + qy + 1u < end_y) {
+               uvec2 sq1 = add_u32(sq0, pc.src_row_pitch);
+               Dst32(qda).v = read_u8x2(sq0) | (read_u8x2(sq1) << 16u);
+            } else {
+               uint mask = 0xffffffffu;
+               uint or_val = 0u;
+               for (uint oy = 0u; oy < 2u; oy++) {
+                  if (ty + qy + oy >= end_y)
+                     continue;
+                  uvec2 srow = add_mul(sq0, oy, pc.src_row_pitch);
+                  for (uint ox = 0u; ox < 2u; ox++) {
+                     if (tx + qx + ox >= end_x)
+                        continue;
+                     uint val = read_u8(add_u32(srow, ox));
+                     uint sh = (ox | (oy << 1u)) * 8u;
+                     mask &= ~(0xffu << sh);
+                     or_val |= val << sh;
+                  }
+               }
+               atomicAnd(DstAtom32(qda).v, mask);
+               atomicOr(DstAtom32(qda).v, or_val);
+            }
+         }
+      }
+   }
+}
+
 void main()
 {
    uint z = gl_GlobalInvocationID.z;
@@ -145,6 +319,12 @@ void main()
    uint gy = gl_GlobalInvocationID.y;
    uint end_x = pc.dst_x0 + pc.width;
    uint end_y = pc.dst_y0 + pc.height;
+   uint dz = pc.dst_z0 + z;
+
+   if ((pc.flags & 1u) != 0u) {
+      main_vec(gx, gy, z, dz, end_x, end_y);
+      return;
+   }
 
    uint tx;
    uint ty;
@@ -165,7 +345,6 @@ void main()
          return;
    }
 
-   uint dz = pc.dst_z0 + z;
    uint tw_idx = twiddle_3d(tx, ty, dz, pc.tw_w, pc.tw_h, pc.tw_d);
    uvec2 da = add_mul(pc.dst_va, tw_idx, pc.elem_bytes);
 
