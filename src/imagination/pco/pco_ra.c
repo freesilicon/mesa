@@ -2022,6 +2022,7 @@ struct war_avoid_prefs {
    unsigned temp_offset;
    unsigned allocable_temps;
    unsigned avoided;
+   bool saw_first_war_bad;
    bool use_packed;
    bool high_to_low;
    bool scalars_only;
@@ -2112,6 +2113,7 @@ static unsigned select_smp_war_avoid_reg(unsigned node, BITSET_WORD *available,
       for (unsigned c = 0U; c < node_chans; ++c) {
          if (first + c < 256U && BITSET_TEST(avoid, first + c)) {
             first_war_bad = true;
+            prefs->saw_first_war_bad = true;
             break;
          }
       }
@@ -2133,8 +2135,16 @@ static unsigned select_smp_war_avoid_reg(unsigned node, BITSET_WORD *available,
       struct bank_conflict_cost best_cost = { UINT64_MAX, UINT64_MAX };
       unsigned best_run = ~0U;
       for (unsigned r = 0U; r <= lim; ++r) {
-         if (!BITSET_TEST(available, r))
+         const unsigned w_idx = r / BITSET_WORDBITS;
+         const unsigned b_idx = r % BITSET_WORDBITS;
+         const BITSET_WORD rem = available[w_idx] >> b_idx;
+         if (!rem) {
+            r = (w_idx + 1U) * BITSET_WORDBITS - 1U;
             continue;
+         }
+         r += (unsigned)__builtin_ctz(rem);
+         if (r > lim)
+            break;
          const unsigned run_start = r;
          unsigned run_end = r;
          while (run_end < prefs->reg_count &&
@@ -2223,8 +2233,10 @@ static void build_volcanic_smp_war_edges(pco_func *func,
                                          unsigned num_vregs,
                                          unsigned max_pending,
                                          struct util_dynarray *neighbors,
-                                         bool *has_edges)
+                                         bool *has_edges,
+                                         unsigned *peak_smp_pending_out)
 {
+   unsigned peak_smp_pending = 0U;
    struct pending_smp {
       unsigned dst;
       unsigned srcs[2];
@@ -2243,6 +2255,8 @@ static void build_volcanic_smp_war_edges(pco_func *func,
 
          bool drains = false;
          if (pending_count > 0U) {
+            if (instr->op == PCO_OP_SMP && pending_count > peak_smp_pending)
+               peak_smp_pending = pending_count;
             if (!volcanic_op_keeps_d0_open(instr->op) ||
                 (instr->op == PCO_OP_SMP && pending_count >= pending_cap)) {
                drains = true;
@@ -2305,6 +2319,28 @@ static void build_volcanic_smp_war_edges(pco_func *func,
          }
       }
    }
+   if (peak_smp_pending_out)
+      *peak_smp_pending_out = peak_smp_pending;
+}
+
+static void classify_war_neighbors(const struct util_dynarray *war_neighbors,
+                                   const struct live_range *live_ranges,
+                                   unsigned num_vars,
+                                   bool *has_vec_out,
+                                   bool *has_scalar_out)
+{
+   bool has_vec = false, has_scalar = false;
+   for (unsigned v = 0U; v < num_vars && (!has_vec || !has_scalar); ++v) {
+      if (live_ranges[v].start == ~0U ||
+          util_dynarray_num_elements(&war_neighbors[v], unsigned) == 0U)
+         continue;
+      if (MAX2(live_ranges[v].channels, 1U) > 1U)
+         has_vec = true;
+      else
+         has_scalar = true;
+   }
+   *has_vec_out = has_vec;
+   *has_scalar_out = has_scalar;
 }
 
 static unsigned get_var_reg(struct ra_graph *graph,
@@ -4644,6 +4680,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    struct util_dynarray *war_neighbors = NULL;
    unsigned *saved_comp_origin = NULL;
    bool has_war_edges = false;
+   unsigned war_peak_pending_6 = 0U;
    if (volcanic && !shader->data.volcanic.disable_smp_war_pin &&
        (shader->stage == MESA_SHADER_FRAGMENT ||
         shader->stage == MESA_SHADER_VERTEX)) {
@@ -4652,7 +4689,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       for (unsigned v = 0U; v < num_vars; ++v)
          util_dynarray_init(&war_neighbors[v], ra_regs);
       build_volcanic_smp_war_edges(func, overrides, comp_origin, num_ssas,
-                                   num_vregs, 6U, war_neighbors, &has_war_edges);
+                                   num_vregs, 6U, war_neighbors, &has_war_edges,
+                                   &war_peak_pending_6);
       if (has_war_edges) {
          saved_comp_origin =
             ralloc_array_size(ra_regs, sizeof(unsigned), num_ssas);
@@ -5076,7 +5114,16 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             .has_edges = &has_war_edges,
          };
          bool war_ok = false;
+         unsigned *saved_base_regs = NULL;
          if (has_war_edges && !prefs.nodes) {
+            saved_base_regs =
+               ralloc_array_size(ra_regs, sizeof(unsigned), num_vars);
+            for (unsigned v = 0U; v < num_vars; ++v) {
+               saved_base_regs[v] =
+                  live_ranges[v].start != ~0U
+                     ? ra_get_node_reg(ra_graph, v)
+                     : ~0U;
+            }
             static const struct {
                bool force_packed;
                bool high_to_low;
@@ -5095,39 +5142,97 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                { false, false, true,  false, 6U },
             };
             unsigned cur_pending = 6U;
+            unsigned eff_pend_map[7] = { 0U, 1U, 2U, 3U, 4U, 5U, 6U };
+            if (war_peak_pending_6 < 3U)
+               eff_pend_map[3] = 6U;
+            if (war_peak_pending_6 < 2U)
+               eff_pend_map[2] = 6U;
+            bool has_war_vec = false, has_war_scalar = false;
+            classify_war_neighbors(war_neighbors, live_ranges, num_vars,
+                                   &has_war_vec, &has_war_scalar);
             bool wb_ok = false;
             unsigned wb_war_conflicts = ~0U;
             unsigned *wb_regs = NULL;
+            struct war_tried {
+               unsigned eff_pend;
+               bool packed, h2l, sc, vc;
+               bool zero_avoid;
+            };
             for (unsigned phase = has_bank_edges ? 0U : 1U;
                  phase < 2U && !war_ok; ++phase) {
                const bool use_bank = (phase == 0U);
                bool phase_ok = false;
+               struct war_tried tried[ARRAY_SIZE(war_attempts)];
+               unsigned num_tried = 0U;
+               bool no_war_hit_packed[2] = { false, false };
                for (unsigned attempt = 0U;
                     attempt < ARRAY_SIZE(war_attempts) && !phase_ok; ++attempt) {
                   const unsigned want_pending = war_attempts[attempt].max_pending;
-                  if (want_pending != cur_pending) {
+                  const unsigned want_eff_pend = eff_pend_map[want_pending];
+                  const bool eff_packed =
+                     war_attempts[attempt].force_packed ? true : used_packed;
+                  const bool eff_h2l = war_attempts[attempt].high_to_low;
+                  if (!use_bank && no_war_hit_packed[eff_packed])
+                     continue;
+                  if (want_eff_pend != cur_pending) {
                      for (unsigned v = 0U; v < num_vars; ++v)
                         util_dynarray_clear(&war_neighbors[v]);
                      bool sub_has_edges = false;
+                     unsigned sub_peak = 0U;
                      build_volcanic_smp_war_edges(func, overrides, saved_comp_origin,
-                                                  num_ssas, num_vregs, want_pending,
-                                                  war_neighbors, &sub_has_edges);
-                     cur_pending = want_pending;
+                                                  num_ssas, num_vregs, want_eff_pend,
+                                                  war_neighbors, &sub_has_edges,
+                                                  &sub_peak);
+                     cur_pending = want_eff_pend;
+                     if (want_eff_pend == 3U && sub_peak < 2U)
+                        eff_pend_map[2] = 3U;
                      if (!sub_has_edges)
                         continue;
+                     classify_war_neighbors(war_neighbors, live_ranges, num_vars,
+                                            &has_war_vec, &has_war_scalar);
                   }
+                  const unsigned cur_eff_pend = eff_pend_map[want_pending];
+                  const bool eff_sc =
+                     has_war_vec ? war_attempts[attempt].scalars_only : false;
+                  const bool eff_vc =
+                     has_war_scalar ? war_attempts[attempt].vecs_only : false;
+                  bool dup = false;
+                  for (unsigned t = 0U; t < num_tried; ++t) {
+                     if (tried[t].eff_pend == cur_eff_pend &&
+                         tried[t].packed == eff_packed &&
+                         tried[t].sc == eff_sc &&
+                         tried[t].vc == eff_vc &&
+                         (tried[t].h2l == eff_h2l ||
+                          (!use_bank && tried[t].zero_avoid && !tried[t].h2l))) {
+                        dup = true;
+                        break;
+                     }
+                  }
+                  if (dup)
+                     continue;
                   war_prefs.avoided = 0U;
-                  war_prefs.use_packed =
-                     war_attempts[attempt].force_packed ? true : used_packed;
-                  war_prefs.high_to_low = war_attempts[attempt].high_to_low;
-                  war_prefs.scalars_only = war_attempts[attempt].scalars_only;
-                  war_prefs.vecs_only = war_attempts[attempt].vecs_only;
+                  war_prefs.saw_first_war_bad = false;
+                  war_prefs.use_packed = eff_packed;
+                  war_prefs.high_to_low = eff_h2l;
+                  war_prefs.scalars_only = eff_sc;
+                  war_prefs.vecs_only = eff_vc;
                   war_prefs.bank_edges = use_bank ? bank_edges : NULL;
                   memset(war_prefs.assigned_reg, 0xff, sizeof(unsigned) * num_vars);
                   ra_set_select_reg_callback(ra_graph, select_smp_war_avoid_reg,
                                              &war_prefs);
                   if (!ra_allocate(ra_graph))
                      continue;
+                  if (!use_bank && !war_prefs.saw_first_war_bad &&
+                      cur_eff_pend == 6U && !eff_sc && !eff_vc)
+                     no_war_hit_packed[eff_packed] = true;
+                  tried[num_tried++] = (struct war_tried){
+                     .eff_pend = cur_eff_pend,
+                     .packed = eff_packed,
+                     .h2l = eff_h2l,
+                     .sc = eff_sc,
+                     .vc = eff_vc,
+                     .zero_avoid = (war_prefs.avoided == 0U),
+                  };
                   const unsigned war_used =
                      count_used_regs(ra_graph, live_ranges, num_vars);
                   const unsigned war_total = war_used + ctx->temp_alloc_offset;
@@ -5150,7 +5255,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                      bool sub_has_edges = false;
                      build_volcanic_smp_war_edges(func, overrides, saved_comp_origin,
                                                   num_ssas, num_vregs, 6U,
-                                                  war_neighbors, &sub_has_edges);
+                                                  war_neighbors, &sub_has_edges,
+                                                  NULL);
                      cur_pending = 6U;
                   }
                   wb_war_conflicts =
@@ -5182,7 +5288,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                   bool sub_has_edges = false;
                   build_volcanic_smp_war_edges(func, overrides, saved_comp_origin,
                                                num_ssas, num_vregs, 6U,
-                                               war_neighbors, &sub_has_edges);
+                                               war_neighbors, &sub_has_edges,
+                                               NULL);
                   cur_pending = 6U;
                }
                const unsigned pure_war_conflicts =
@@ -5201,7 +5308,12 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                ralloc_free(wb_regs);
             }
             assert(!wb_ok || war_ok);
-            if (!war_ok) {
+            if (!war_ok && !has_bank_edges) {
+               for (unsigned v = 0U; v < num_vars; ++v) {
+                  if (live_ranges[v].start != ~0U)
+                     ra_set_node_reg(ra_graph, v, saved_base_regs[v]);
+               }
+            } else if (!war_ok) {
                if (used_packed)
                   ra_set_select_reg_callback(ra_graph, select_packed_reg,
                                              &prefs.reg_count);
@@ -5210,6 +5322,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                allocated = ra_allocate(ra_graph);
             }
          }
+         ralloc_free(saved_base_regs);
 
          if (allocated && !war_ok && has_bank_edges) {
             const struct bank_conflict_cost base_bank_cost =

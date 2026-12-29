@@ -22272,6 +22272,7 @@ static void test_volcanic_u8_add_and_lsl_sc(pco_ctx *ctx);
 static void test_volcanic_split_shift_lsl_mask_and_int_sh_lru(pco_ctx *ctx);
 static void test_volcanic_fmov_andnot_lsl_split_and_u8_mov(pco_ctx *ctx);
 static void test_volcanic_sc_not_lsl_lsr_and_iadd(pco_ctx *ctx);
+static void test_volcanic_sc_synth_movi32(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22500,6 +22501,7 @@ int main(void)
    test_volcanic_split_shift_lsl_mask_and_int_sh_lru(volcanic_ctx);
    test_volcanic_fmov_andnot_lsl_split_and_u8_mov(volcanic_ctx);
    test_volcanic_sc_not_lsl_lsr_and_iadd(volcanic_ctx);
+   test_volcanic_sc_synth_movi32(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -37728,7 +37730,7 @@ test_volcanic_fmov_andnot_lsl_split_and_u8_mov(pco_ctx *ctx)
    pco_ref r10 = pco_ref_hwreg(10, PCO_REG_CLASS_TEMP);
    pco_ref r11 = pco_ref_hwreg(11, PCO_REG_CLASS_TEMP);
 
-   pco_movi32(&b, r1, pco_ref_imm32(0x3ec00000U)); /* 0.375f -> FOP.FMOV from pool SH */
+   pco_movi32(&b, r1, pco_ref_imm32(0x3e9b26caU)); /* non-SC F32 -> FOP.FMOV from pool SH */
    pco_logical(&b, r2, pco_ref_null(), r0, pco_ref_null(),
                pco_ref_imm32(0x7fffU), .logiop = PCO_LOGIOP_AND);
    pco_logical(&b, r3, pco_ref_null(), r0, pco_ref_null(),
@@ -37892,4 +37894,83 @@ test_volcanic_sc_not_lsl_lsr_and_iadd(pco_ctx *ctx)
    test_check(andnots == 2U, "0xff7fffff and 0x7f7fffff emitted 2 BIT.ANDNOT");
    ralloc_free(sh->nir);
    printf("PASS: volcanic_sc_not_lsl_lsr_and_iadd\n");
+}
+
+static void
+test_volcanic_sc_synth_movi32(pco_ctx *ctx)
+{
+   /* Verify single-packet SC-only MOVI32 synthesis (<=3 dw, 0 CTRL.LIMM)
+    * without integer-subtracting into normal F32 bit patterns (0x3f600000).
+    */
+   pco_builder b = volcanic_schedule_test_builder(
+      ctx, "volcanic_sc_synth_movi32");
+   pco_shader *sh = b.func->parent_shader;
+   sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+   sh->is_internal = false;
+   memset(&sh->data.fs, 0, sizeof(sh->data.fs));
+   sh->data.volcanic.omit_ctrl_end = false;
+   sh->data.common.temps = 16U;
+   sh->data.common.shareds = 32U;
+
+   const uint32_t vals[] = {
+      0x00000240U, /* BIT.AND(SC[20], SC[27]) */
+      0x00000260U, /* BIT.AND(SC[21], SC[102]) */
+      0x00000110U, /* BIT.AND(SC[31], SC[65]) */
+      0x00000103U, /* INT.IADD(SC[19].b0, SC[34]) */
+      0x3f8ccccdU, /* FOP.FMUL(SC, SC) */
+      0x3eb33333U, /* FOP.FSUB(SC, SC) */
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(vals); ++i)
+      pco_movi32(&b, pco_ref_hwreg(i + 1U, PCO_REG_CLASS_TEMP),
+                 pco_ref_imm32(vals[i]));
+   pco_nop(&b, .end = true);
+
+   pco_index(sh, false);
+   pco_encode_ir(ctx, sh);
+   test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+              "sc_synth_movi32 encodes cleanly");
+
+   const uint32_t *w = pco_shader_binary_data(sh);
+   const unsigned dw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+   unsigned limms = 0U, bit_ops = 0U, int_ops = 0U, fop_ops = 0U;
+   for (unsigned off = 0U; off < dw; ) {
+      enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
+      unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+      if (fam == PCO_VOLCANIC_FAM_CTRL) {
+         struct pco_volcanic_ctrl c;
+         assert(pco_volcanic_decode_ctrl(w + off, dw - off, &c, NULL));
+         if (c.op == PCO_VOLCANIC_CTRL_LIMM)
+            limms++;
+      } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+         struct pco_volcanic_bit bt;
+         assert(pco_volcanic_decode_bit(w + off, dw - off, &bt, NULL));
+         test_check(bt.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                    bt.src1.bank == PCO_VOLCANIC_BANK_SC && len <= 3U,
+                    "BIT SC-only synth stays <=3 dw");
+         bit_ops++;
+      } else if (fam == PCO_VOLCANIC_FAM_INT) {
+         struct pco_volcanic_int ii;
+         assert(pco_volcanic_decode_int(w + off, dw - off, &ii, NULL));
+         test_check(ii.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                    ii.src1.bank == PCO_VOLCANIC_BANK_SC && len <= 3U,
+                    "INT SC-only synth stays <=3 dw");
+         int_ops++;
+      } else if (fam == PCO_VOLCANIC_FAM_FOP) {
+         struct pco_volcanic_fop f;
+         assert(pco_volcanic_decode_fop(w + off, dw - off, &f, NULL));
+         test_check(f.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                    (f.src1.bank == PCO_VOLCANIC_BANK_SC ||
+                     f.src2.bank == PCO_VOLCANIC_BANK_SC) && len <= 3U,
+                    "FOP SC-only synth stays <=3 dw");
+         fop_ops++;
+      }
+      off += len;
+   }
+   test_check(limms == 0U, "0 CTRL.LIMM emitted");
+   test_check(bit_ops + int_ops + fop_ops == ARRAY_SIZE(vals),
+              "all 6 MOVI32 constants materialized in 1 packet each");
+   test_check(bit_ops >= 2U && int_ops >= 1U && fop_ops >= 1U,
+              "exercised BIT, INT, and FOP SC-only paths");
+   ralloc_free(sh->nir);
+   printf("PASS: volcanic_sc_synth_movi32\n");
 }
