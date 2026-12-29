@@ -72,6 +72,7 @@
 struct shadow_sync {
    bool active;
 
+   struct pvr_volcanic_sub_cmd *deferred_sub;
    bool in_render_pass;
    bool in_dynamic_rendering;
    uint32_t dyn_view_mask;
@@ -225,6 +226,27 @@ static void set_dirty(struct pvr_volcanic_cmd_buffer *cmd,
    state->dirty = dirty;
 }
 
+static bool
+can_defer_empty_render_sub(const struct pvr_volcanic_cmd_buffer *cmd,
+                           const struct pvr_volcanic_sub_cmd *sub)
+{
+   if (!sub || sub->type != PVR_SUB_CMD_TYPE_GRAPHICS)
+      return false;
+
+   const bool csb_empty =
+      sub->control_stream.stream_type == PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED
+         ? sub->control_stream.deferred_cs_mem.size == 0U
+         : pvr_csb_is_empty(&sub->control_stream);
+   return sub->draw_count == 0U && sub->indirect_draws.size == 0U &&
+          !sub->next_view && sub->query_ops.size == 0U &&
+          sub->pre_timestamp_ops.size == 0U &&
+          sub->post_timestamp_ops.size == 0U &&
+          sub->tess_resets.size == 0U && !sub->has_mid_rp_barrier &&
+          !sub->has_xfb_writes && !sub->has_fused_fbcdc_recompress &&
+          !sub->gs_pre_compute_sub_cmd && !cmd->xfb.active &&
+          !cmd->draw.occlusion_pool && csb_empty;
+}
+
 /* End the current job, or interrupt the render. The next draw resumes it. */
 static void begin_sync(struct pvr_volcanic_cmd_buffer *cmd,
                        struct shadow_sync *sync)
@@ -232,14 +254,27 @@ static void begin_sync(struct pvr_volcanic_cmd_buffer *cmd,
    if (sync->active)
       return;
 
+   struct pvr_volcanic_sub_cmd *deferred_sub = NULL;
    if (cmd->in_render_pass && cmd->current_sub_cmd &&
-       cmd->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
-      pvr_volcanic_split_render(cmd);
-   else
+       cmd->current_sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+      if (can_defer_empty_render_sub(cmd, cmd->current_sub_cmd)) {
+         /* No draw or side effect has been emitted yet: place the copy
+          * sub-commands before this untouched render sub-command instead of
+          * forcing a wasted CLEAR+STORE+LOAD split.
+          */
+         deferred_sub = cmd->current_sub_cmd;
+         list_delinit(&deferred_sub->link);
+         cmd->current_sub_cmd = NULL;
+      } else {
+         pvr_volcanic_split_render(cmd);
+      }
+   } else {
       pvr_volcanic_cmd_buffer_end_sub_cmd(cmd);
+   }
 
    *sync = (struct shadow_sync){
       .active = true,
+      .deferred_sub = deferred_sub,
       .in_render_pass = cmd->in_render_pass,
       .in_dynamic_rendering = cmd->in_dynamic_rendering,
       .dyn_view_mask = cmd->dyn_view_mask,
@@ -303,10 +338,24 @@ static void end_sync(struct pvr_volcanic_cmd_buffer *cmd,
    const bool can_check_draws =
       cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
       !(cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
-   cmd->wait_lanes_pending = sync->wait_lanes | PVR_VOLCANIC_LANE_COMPUTE;
-   cmd->wait_gfx_geom_safe_pending = false;
-   cmd->geom_wait_frag_pending = sync->geom_wait_frag || !can_check_draws;
-   cmd->geom_hazard_check_pending = sync->geom_hazard_check || can_check_draws;
+   if (sync->deferred_sub) {
+      struct pvr_volcanic_sub_cmd *sub = sync->deferred_sub;
+      list_addtail(&sub->link, &cmd->sub_cmds);
+      cmd->current_sub_cmd = sub;
+      sub->wait_lanes |= PVR_VOLCANIC_LANE_COMPUTE;
+      sub->wait_gfx_geom_safe = false;
+      sub->geom_wait_frag |= !can_check_draws;
+      sub->check_geom_hazard |= can_check_draws;
+      cmd->wait_lanes_pending = sync->wait_lanes;
+      cmd->wait_gfx_geom_safe_pending = false;
+      cmd->geom_wait_frag_pending = sync->geom_wait_frag;
+      cmd->geom_hazard_check_pending = sync->geom_hazard_check;
+   } else {
+      cmd->wait_lanes_pending = sync->wait_lanes | PVR_VOLCANIC_LANE_COMPUTE;
+      cmd->wait_gfx_geom_safe_pending = false;
+      cmd->geom_wait_frag_pending = sync->geom_wait_frag || !can_check_draws;
+      cmd->geom_hazard_check_pending = sync->geom_hazard_check || can_check_draws;
+   }
    cmd->da_wait_reasons_pending = sync->da_wait_reasons;
    cmd->da_wait_src_stage_pending = sync->da_wait_src_stage;
    cmd->da_wait_dst_stage_pending = sync->da_wait_dst_stage;
@@ -386,9 +435,8 @@ static void sync_moved(struct pvr_volcanic_cmd_buffer *cmd,
    set_dirty(cmd, state, false);
 }
 
-static void flush_all_except(struct pvr_volcanic_cmd_buffer *cmd,
-                             struct shadow_sync *sync,
-                             uint32_t skip_id)
+static void flush_all(struct pvr_volcanic_cmd_buffer *cmd,
+                      struct shadow_sync *sync)
 {
    if (!cmd->dirty_fbcdc_shadows)
       return;
@@ -396,16 +444,8 @@ static void flush_all_except(struct pvr_volcanic_cmd_buffer *cmd,
    util_dynarray_foreach (&cmd->fbcdc_shadows,
                           struct pvr_volcanic_fbcdc_shadow_state,
                           state) {
-      if (skip_id && state->id == skip_id)
-         continue;
       flush_state(cmd, sync, state);
    }
-}
-
-static void flush_all(struct pvr_volcanic_cmd_buffer *cmd,
-                      struct shadow_sync *sync)
-{
-   flush_all_except(cmd, sync, 0U);
 }
 
 void pvr_volcanic_fbcdc_storage_flush(struct pvr_volcanic_cmd_buffer *cmd)
@@ -970,10 +1010,12 @@ flush_for_render_pass(struct pvr_volcanic_cmd_buffer *cmd,
          ? candidate_img
          : NULL;
 
-   struct shadow_sync sync = { 0 };
-   flush_all_except(cmd, &sync, fused ? fused->fbcdc.storage_id : 0U);
-   end_sync(cmd, &sync);
-
+   /* Do not eagerly flush unrelated dirty shadows here: render passes that
+    * never sample them avoid a wasted recompress+decompress round-trip. Any
+    * render pass that does sample one flushes it lazily in sync_sets() (with
+    * empty-subcmd pre-insertion on draw 0), and its own attachments are flushed
+    * right after this call.
+    */
    if (fused) {
       if (cmd->status == VK_SUCCESS) {
          struct pvr_volcanic_fbcdc_shadow_state *state =
@@ -1117,8 +1159,13 @@ struct pvr_image *pvr_volcanic_fbcdc_storage_begin_render_pass(
                             cmd->render_area);
 
    for (uint32_t i = 0U; i < pass->attachment_count; i++) {
+      const struct pvr_image_view *view = cmd->attachments[i].view;
+      if (view) {
+         pvr_volcanic_fbcdc_storage_access(
+            cmd, container_of(view->vk.image, struct pvr_image, vk), true);
+      }
       cmd->attachments[i].view =
-         pvr_volcanic_fbcdc_storage_attachment(cmd, cmd->attachments[i].view);
+         pvr_volcanic_fbcdc_storage_attachment(cmd, view);
    }
    return fused;
 }

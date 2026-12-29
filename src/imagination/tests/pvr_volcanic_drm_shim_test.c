@@ -40212,7 +40212,10 @@ static void check_fbcdc_storage_fused_recompress(const char *bvnc)
    }
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
-   /* 4. Mixed dirty shadows: img[1] flushes standalone, img[0] fuses. */
+   /* 4. Mixed dirty shadows: img[0] fuses, unrelated img[1] stays dirty
+    * across the render pass so a following dispatch avoids re-decompressing
+    * it, and flushes once at EndCommandBuffer.
+    */
    FUSED_BEGIN(0U);
    FUSED_DISPATCH(0U);
    FUSED_DISPATCH(1U);
@@ -40226,11 +40229,19 @@ static void check_fbcdc_storage_fused_recompress(const char *bvnc)
    {
       const struct pvr_volcanic_cmd_buffer *cmd =
          pvr_volcanic_cmd_buffer_from_handle(cb);
-      assert(shadow_copies(cb) == 3U);
+      assert(shadow_copies(cb) == 2U);
       assert(fused_shadow_recompresses(cb) == 1U);
+      assert(cmd->dirty_fbcdc_shadows == 1U);
+   }
+   FUSED_DISPATCH(1U);
+   assert(shadow_copies(cb) == 2U);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   {
+      const struct pvr_volcanic_cmd_buffer *cmd =
+         pvr_volcanic_cmd_buffer_from_handle(cb);
+      assert(shadow_copies(cb) == 3U);
       assert(cmd->dirty_fbcdc_shadows == 0U);
    }
-   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
    /* 5. Fail-closed cases: standalone recompress emitted, zero fused draws. */
    /* 5a. sRGB view */
