@@ -114,7 +114,10 @@ void pvr_volcanic_rt_cache_promote_mru_locked(struct pvr_device *device,
    struct pvr_volcanic_rt_cache_entry *cache =
       &device->volcanic_rt_cache.entries[0];
    const uint32_t count = device->volcanic_rt_cache.count;
-   if (idx + 1U < count) {
+   /* Keep the two hottest entries in place to avoid memmove ping-pong on
+    * alternating passes (e.g. shadow atlas and main render target).
+    */
+   if (idx + 2U < count) {
       const struct pvr_volcanic_rt_cache_entry hit = cache[idx];
       memmove(&cache[idx],
               &cache[idx + 1U],
@@ -1338,7 +1341,9 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       memset(cmd_buffer->gfx_load_code_offsets,
              0,
              sizeof(cmd_buffer->gfx_load_code_offsets));
-   cmd_buffer->last_eot.usc_dwords = 0U;
+   for (uint32_t i = 0U; i < PVR_VOLCANIC_EOT_L1_CACHE_SLOTS; i++)
+      cmd_buffer->last_eot[i].usc_dwords = 0U;
+   cmd_buffer->last_eot_next = 0U;
    cmd_buffer->last_indexed_draw_addr = PVR_DEV_ADDR_INVALID;
    cmd_buffer->last_recorded_gfx_pipeline = NULL;
    if (cmd_buffer->attachments) {
@@ -10958,6 +10963,40 @@ pvr_volcanic_build_eot_cache_key(const struct pvr_volcanic_eot_rt *rts,
    return key_len;
 }
 
+static inline struct pvr_volcanic_eot_cache *
+pvr_volcanic_eot_l1_lookup(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                           const uint32_t state_words[3])
+{
+   for (uint32_t i = 0U; i < PVR_VOLCANIC_EOT_L1_CACHE_SLOTS; i++) {
+      struct pvr_volcanic_eot_cache *e = &cmd_buffer->last_eot[i];
+      if (e->usc_dwords &&
+          e->state_words[0] == state_words[0] &&
+          e->state_words[1] == state_words[1] &&
+          e->state_words[2] == state_words[2])
+         return e;
+   }
+   return NULL;
+}
+
+static inline struct pvr_volcanic_eot_cache *
+pvr_volcanic_eot_l1_insert_slot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                const uint32_t state_words[3])
+{
+   for (uint32_t i = 0U; i < PVR_VOLCANIC_EOT_L1_CACHE_SLOTS; i++) {
+      struct pvr_volcanic_eot_cache *e = &cmd_buffer->last_eot[i];
+      if (e->usc_dwords &&
+          e->state_words[0] == state_words[0] &&
+          e->state_words[1] == state_words[1] &&
+          e->state_words[2] == state_words[2])
+         return e;
+      if (!e->usc_dwords)
+         return e;
+   }
+   const uint32_t slot =
+      cmd_buffer->last_eot_next++ & (PVR_VOLCANIC_EOT_L1_CACHE_SLOTS - 1U);
+   return &cmd_buffer->last_eot[slot];
+}
+
 static __attribute__((noinline)) bool
 pvr_volcanic_setup_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                        struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -10966,19 +11005,23 @@ pvr_volcanic_setup_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                        uint32_t tile_buffer_regs)
 {
    struct pvr_device *device = cmd_buffer->device;
-   struct pvr_volcanic_eot_cache *l1_cache = &cmd_buffer->last_eot;
    struct pvr_winsys_heap *usc_heap = device->heaps.usc_heap;
    struct pvr_winsys_heap *pds_heap = device->heaps.pds_heap;
 
    const bool env_cacheable =
       device->volcanic.cache_env_opts && !device->volcanic.g4a2_bisect;
-   /* Lock-free L1 fast path for back-to-back single on-chip non-layered RTs. */
+   /* Lock-free 4-entry L1 cache for alternating single on-chip non-layered
+    * RTs (e.g. depth-only shadow atlas and color passes) with zero conflict
+    * misses for up to 4 active targets.
+    */
    const bool l1_cacheable =
       env_cacheable && rt_count == 1U && !rts[0].in_tile_buffer &&
       !rts[0].layer_stride;
-   if (l1_cacheable && l1_cache->usc_dwords &&
-       memcmp(l1_cache->state_words, rts[0].state_words,
-              sizeof(l1_cache->state_words)) == 0) {
+   struct pvr_volcanic_eot_cache *l1_cache =
+      l1_cacheable
+         ? pvr_volcanic_eot_l1_lookup(cmd_buffer, rts[0].state_words)
+         : NULL;
+   if (l1_cache) {
       sub_cmd->eot_usc_dwords = l1_cache->usc_dwords;
       memcpy(sub_cmd->eot_usc_words, l1_cache->usc_words,
              PVR_DW_TO_BYTES(l1_cache->usc_dwords));
@@ -11016,6 +11059,8 @@ pvr_volcanic_setup_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
             simple_mtx_unlock(&dev_cache->mtx);
             if (l1_cacheable &&
                 sub_cmd->eot_usc_dwords <= ARRAY_SIZE(l1_cache->usc_words)) {
+               l1_cache =
+                  pvr_volcanic_eot_l1_insert_slot(cmd_buffer, rts[0].state_words);
                memcpy(l1_cache->state_words, rts[0].state_words,
                       sizeof(l1_cache->state_words));
                memcpy(l1_cache->usc_words, sub_cmd->eot_usc_words,
@@ -11119,6 +11164,8 @@ pvr_volcanic_setup_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                   if (l1_cacheable &&
                       sub_cmd->eot_usc_dwords <=
                          ARRAY_SIZE(l1_cache->usc_words)) {
+                     l1_cache = pvr_volcanic_eot_l1_insert_slot(
+                        cmd_buffer, rts[0].state_words);
                      memcpy(l1_cache->state_words, rts[0].state_words,
                             sizeof(l1_cache->state_words));
                      memcpy(l1_cache->usc_words, sub_cmd->eot_usc_words,
@@ -11168,6 +11215,8 @@ pvr_volcanic_setup_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                   pvr_bo_free(device, new_pds_slab);
                if (l1_cacheable &&
                    sub_cmd->eot_usc_dwords <= ARRAY_SIZE(l1_cache->usc_words)) {
+                  l1_cache = pvr_volcanic_eot_l1_insert_slot(
+                     cmd_buffer, rts[0].state_words);
                   memcpy(l1_cache->state_words, rts[0].state_words,
                          sizeof(l1_cache->state_words));
                   memcpy(l1_cache->usc_words, sub_cmd->eot_usc_words,
@@ -11202,6 +11251,8 @@ pvr_volcanic_setup_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 
    if (l1_cacheable &&
        sub_cmd->eot_usc_dwords <= ARRAY_SIZE(l1_cache->usc_words)) {
+      l1_cache =
+         pvr_volcanic_eot_l1_insert_slot(cmd_buffer, rts[0].state_words);
       memcpy(l1_cache->state_words, rts[0].state_words,
              sizeof(l1_cache->state_words));
       memcpy(l1_cache->usc_words, sub_cmd->eot_usc_words,

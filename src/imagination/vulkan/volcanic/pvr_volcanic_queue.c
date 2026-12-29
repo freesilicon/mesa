@@ -6032,13 +6032,20 @@ pvr_volcanic_collect_cmd_bos(struct pvr_volcanic_bo_batch_builder *b,
       return true;
    }
 
-   if (require_gpu_work && !pvr_volcanic_cmd_buffer_has_gpu_work(cmd_buffer))
+   const bool single_cb_probe =
+      require_gpu_work && b->bo_count == 0U && b->rt_count == 0U && !b->seen;
+   bool has_gpu_work = !require_gpu_work;
+   if (require_gpu_work && !single_cb_probe &&
+       !pvr_volcanic_cmd_buffer_has_gpu_work(cmd_buffer))
       return true;
 
    list_for_each_entry (struct pvr_volcanic_sub_cmd,
                         sub_cmd,
                         &cmd_buffer->sub_cmds,
                         link) {
+      if (single_cb_probe && !has_gpu_work &&
+          pvr_volcanic_sub_cmd_has_gpu_work(sub_cmd))
+         has_gpu_work = true;
       if (sub_cmd->control_stream.stream_type != PVR_CMD_STREAM_TYPE_INVALID &&
           sub_cmd->control_stream.stream_type !=
              PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED) {
@@ -6055,6 +6062,22 @@ pvr_volcanic_collect_cmd_bos(struct pvr_volcanic_bo_batch_builder *b,
          if (!pvr_volcanic_bo_batch_builder_add_rt(b, sub_cmd->rt_dataset))
             return false;
       }
+   }
+   if (single_cb_probe && !has_gpu_work) {
+      b->bo_count = 0U;
+      b->rt_count = 0U;
+      b->last_bo = NULL;
+      b->prev_bo = NULL;
+      b->last_rt = NULL;
+      if (b->seen) {
+         if (!b->using_tls_seen)
+            vk_free(&b->device->vk.alloc, b->seen);
+         b->seen = NULL;
+         b->seen_cap = 0U;
+         b->seen_gen = 0U;
+         b->using_tls_seen = false;
+      }
+      return true;
    }
 
    /* Superseded slot BOs are on bo_list and superseded instance BOs in
@@ -7522,6 +7545,28 @@ static VkResult pvr_volcanic_execute_query_ops(
                pvr_volcanic_queue_ensure_wait_sync(device, queue);
             if (flush_res != VK_SUCCESS)
                return flush_res;
+            if (device->ws->features.volcanic_direct_kmd_info &&
+                queue->volcanic_wait_sync) {
+               /* Fast zero-timeout poll avoids export_sync_file() dup()/close()
+                * when the preceding render fence has already signaled.
+                */
+               VkResult ready_res = vk_sync_wait(&device->vk,
+                                                 queue->volcanic_wait_sync,
+                                                 0,
+                                                 VK_SYNC_WAIT_COMPLETE,
+                                                 0);
+               if (ready_res == VK_SUCCESS) {
+                  pvr_query_pool_clear_volcanic_ts(pool, op->first_query, count);
+                  uint32_t *available =
+                     pvr_bo_suballoc_get_map_addr(pool->availability_buffer);
+                  __sync_synchronize();
+                  for (uint32_t i = 0; i < count; i++)
+                     p_atomic_set(&available[op->first_query + i], 1U);
+                  break;
+               }
+               if (ready_res != VK_TIMEOUT)
+                  return ready_res;
+            }
             int sync_fd = -1;
             VkResult exp_res = vk_sync_export_sync_file(
                &device->vk, queue->volcanic_wait_sync, &sync_fd);

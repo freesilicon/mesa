@@ -2214,6 +2214,8 @@ pvr_volcanic_eot_usc_cache_get(const struct pvr_device *device);
 void pvr_volcanic_eot_usc_cache_fini(struct pvr_device *device,
                                      bool unquiesced);
 
+#define PVR_VOLCANIC_EOT_L1_CACHE_SLOTS 4U
+
 struct pvr_volcanic_eot_cache {
    uint32_t state_words[3];
    uint32_t usc_words[11]; /* Three LIMMs, WOP, EMITPIX and END. */
@@ -2305,7 +2307,8 @@ struct pvr_volcanic_cmd_buffer {
    /* Immutable shared-load PDS code for up to 32 DOUTD packets. */
    uint32_t shared_load_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
    uint32_t gfx_load_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
-   struct pvr_volcanic_eot_cache last_eot;
+   struct pvr_volcanic_eot_cache last_eot[PVR_VOLCANIC_EOT_L1_CACHE_SLOTS];
+   uint8_t last_eot_next;
    struct pvr_volcanic_eot_usc_cache *eot_cache;
    struct pvr_volcanic_dce_indexed_draw_data last_indexed_draw;
    pvr_dev_addr_t last_indexed_draw_addr;
