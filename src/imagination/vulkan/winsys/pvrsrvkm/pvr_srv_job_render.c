@@ -63,6 +63,14 @@
 
 #define PVR_VOLCANIC_PM_PAGE_SIZE 4096U
 #define PVR_VOLCANIC_PM_FREELIST_STATE_SIZE 32U
+
+/* DDK 25.3+ pvrsrvkm defaults to a 64 KiB client CCB (log2 = 16), which
+ * triggers PVR_SRV_ERROR_RETRY backpressure bursts under rapid unfenced
+ * render submissions. Request 256 KiB (log2 = 18) for both GEOM and FRAG
+ * client CCBs; max_log2 = 0 uses init_log2 as the fixed ring size.
+ */
+#define PVR_SRV_RENDER_CONTEXT_INITIAL_CCB_SIZE_LOG2 18U
+#define PVR_SRV_RENDER_CONTEXT_MAX_CCB_SIZE_LOG2 0U
 #define PVR_VOLCANIC_PM_RENDERSTATE_SIZE 256U
 #define PVR_VOLCANIC_PM_RENDERSTATE_ALIGN 128U
 #define PVR_VOLCANIC_PM_ADDR_SPACES 3U
@@ -852,6 +860,11 @@ VkResult pvr_srv_winsys_render_ctx_create(
       }
       memcpy(frag_ctx_data + 0x08, &ipp_state_va, sizeof(ipp_state_va));
 
+      const uint32_t packed_ccb_size =
+         PVR_U8888_TO_U32(PVR_SRV_RENDER_CONTEXT_INITIAL_CCB_SIZE_LOG2,
+                          PVR_SRV_RENDER_CONTEXT_MAX_CCB_SIZE_LOG2,
+                          PVR_SRV_RENDER_CONTEXT_INITIAL_CCB_SIZE_LOG2,
+                          PVR_SRV_RENDER_CONTEXT_MAX_CCB_SIZE_LOG2);
       result = pvr_srv_rgx_create_render_context_ddk25(
          ws->render_fd,
          srv_ws->abi,
@@ -863,12 +876,32 @@ VkResult pvr_srv_winsys_render_ctx_create(
          (const uint8_t *)&geom_ctx_data,
          sizeof(frag_ctx_data),
          frag_ctx_data,
-         0U,
+         packed_ccb_size,
          RGX_CONTEXT_FLAG_DISABLESLR,
          create_info->reset_status_addr,
          UINT_MAX,
          UINT_MAX,
          &srv_ctx->handle);
+      if (result != VK_SUCCESS) {
+         /* Fall back to kernel-default CCB sizing on older/stricter kernels. */
+         result = pvr_srv_rgx_create_render_context_ddk25(
+            ws->render_fd,
+            srv_ws->abi,
+            pvr_srv_from_winsys_priority(create_info->priority),
+            0U,
+            NULL,
+            srv_ws->server_memctx_data,
+            sizeof(geom_ctx_data),
+            (const uint8_t *)&geom_ctx_data,
+            sizeof(frag_ctx_data),
+            frag_ctx_data,
+            0U,
+            RGX_CONTEXT_FLAG_DISABLESLR,
+            create_info->reset_status_addr,
+            UINT_MAX,
+            UINT_MAX,
+            &srv_ctx->handle);
+      }
       if (result != VK_SUCCESS)
          goto err_unmap_dce_vma;
 
