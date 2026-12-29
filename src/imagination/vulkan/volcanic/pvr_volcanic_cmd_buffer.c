@@ -7009,15 +7009,15 @@ static unsigned pvr_volcanic_build_linear_copy_usc(uint32_t elem_bytes,
    };
    off += pco_volcanic_encode_ctrl(&nop_w0, out + off);
 
-   /* DMA.LD r2[..r5] <- [sh0:sh1 + r1] (D0, fset=1, fw=0, bypass+coh, cc=P0) */
+   /* DMA.LD r2[..r5] <- [sh0:sh1 + r1] (D0, fset=1, fw=0, cached, cc=P0) */
    struct pco_volcanic_dma ld = {
       .op = PCO_VOLCANIC_DMA_LD,
       .cc = PCO_VOLCANIC_CC_P0,
       .sf = 1U,
       .fence_set = 1U,
       .fence_wait = 0U,
-      .cache_bypass = true,
-      .cache_coherent = true,
+      .cache_bypass = false,
+      .cache_coherent = false,
       .data = pco_vreg_none(),
       .index = pco_vreg_none(),
       .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0),
@@ -7162,15 +7162,15 @@ static unsigned pvr_volcanic_build_burst_copy_usc(bool use_cs_wgid,
    };
    off += pco_volcanic_encode_ctrl(&nop_w1, out + off);
 
-   /* DMA.LD r2..r33 <- [sh0:sh1 + r1] (D0, fset=1, fw=0, bypass+coh, cc=P0) */
+   /* DMA.LD r2..r33 <- [sh0:sh1 + r1] (D0, fset=1, fw=0, cached, cc=P0) */
    struct pco_volcanic_dma dma = {
       .op = PCO_VOLCANIC_DMA_LD,
       .cc = PCO_VOLCANIC_CC_P0,
       .sf = 1U,
       .fence_set = 1U,
       .fence_wait = 0U,
-      .cache_bypass = true,
-      .cache_coherent = true,
+      .cache_bypass = false,
+      .cache_coherent = false,
       .data = pco_vreg_none(),
       .index = pco_vreg_none(),
       .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0),
@@ -7188,6 +7188,8 @@ static unsigned pvr_volcanic_build_burst_copy_usc(bool use_cs_wgid,
    dma.op = PCO_VOLCANIC_DMA_ST;
    dma.sf = 4U;
    dma.fence_set = 0U;
+   dma.cache_bypass = true;
+   dma.cache_coherent = true;
    dma.data = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2);
    dma.addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 8);
    dma.dst = pco_vreg_none();
@@ -7229,15 +7231,15 @@ static unsigned pvr_volcanic_build_strided_copy_usc(uint32_t elem_bytes,
    };
    off += pco_volcanic_encode_ctrl(&nop_w0, out + off);
 
-   /* DMA.LD r4[..r7] <- [sh0:sh1 + r3] (D0, fset=1, fw=0, bypass+coh, cc=P0) */
+   /* DMA.LD r4[..r7] <- [sh0:sh1 + r3] (D0, fset=1, fw=0, cached, cc=P0) */
    struct pco_volcanic_dma ld = {
       .op = PCO_VOLCANIC_DMA_LD,
       .cc = PCO_VOLCANIC_CC_P0,
       .sf = 1U,
       .fence_set = 1U,
       .fence_wait = 0U,
-      .cache_bypass = true,
-      .cache_coherent = true,
+      .cache_bypass = false,
+      .cache_coherent = false,
       .data = pco_vreg_none(),
       .index = pco_vreg_none(),
       .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0),
@@ -7398,15 +7400,15 @@ static unsigned pvr_volcanic_build_strided_burst_copy_usc(
    };
    off += pco_volcanic_encode_ctrl(&nop_w0, out + off);
 
-   /* DMA.LD r4..r35 <- [sh0:sh1 + r0] (D0, fset=1, fw=0, bypass+coh, cc=P0) */
+   /* DMA.LD r4..r35 <- [sh0:sh1 + r0] (D0, fset=1, fw=0, cached, cc=P0) */
    struct pco_volcanic_dma dma = {
       .op = PCO_VOLCANIC_DMA_LD,
       .cc = PCO_VOLCANIC_CC_P0,
       .sf = 1U,
       .fence_set = 1U,
       .fence_wait = 0U,
-      .cache_bypass = true,
-      .cache_coherent = true,
+      .cache_bypass = false,
+      .cache_coherent = false,
       .data = pco_vreg_none(),
       .index = pco_vreg_none(),
       .addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0),
@@ -7431,6 +7433,8 @@ static unsigned pvr_volcanic_build_strided_burst_copy_usc(
    dma.sf = 5U;
    dma.fence_set = 0U;
    dma.fence_wait = 1U;
+   dma.cache_bypass = true;
+   dma.cache_coherent = true;
    dma.data = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4);
    dma.addr_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 8);
    dma.dst = pco_vreg_none();

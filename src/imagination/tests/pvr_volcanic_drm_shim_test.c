@@ -5569,6 +5569,54 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(pvr_dev->volcanic.xfer_progs[i].usc_temps > 0U);
    }
 
+   /* 1b. Raw 1D/3D copy programs use cached non-coherent DMA.LD while keeping
+    *     streaming bypass+coherent DMA.ST to avoid RFO waste and tail hazards.
+    */
+   static const enum pvr_volcanic_transfer_prog_kind copy_progs[] = {
+      PVR_VOLCANIC_XFER_PROG_COPY_1D_1B,
+      PVR_VOLCANIC_XFER_PROG_COPY_1D_4B,
+      PVR_VOLCANIC_XFER_PROG_COPY_1D_16B,
+      PVR_VOLCANIC_XFER_PROG_COPY_1D_128B,
+      PVR_VOLCANIC_XFER_PROG_COPY_3D_1B,
+      PVR_VOLCANIC_XFER_PROG_COPY_3D_4B,
+      PVR_VOLCANIC_XFER_PROG_COPY_3D_16B,
+      PVR_VOLCANIC_XFER_PROG_COPY_3D_128B,
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(copy_progs); i++) {
+      struct pvr_suballoc_bo *bo =
+         pvr_dev->volcanic.xfer_progs[copy_progs[i]].usc_bo;
+      const uint32_t *words =
+         (const uint32_t *)((const uint8_t *)bo->bo->bo->map + bo->offset);
+      const unsigned count = bo->size / sizeof(*words);
+      unsigned loads = 0U, stores = 0U;
+      for (unsigned pos = 0U, len = 0U; pos < count; pos += len) {
+         len = pco_volcanic_packet_len(words + pos, count - pos);
+         assert(len && len <= count - pos);
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[pos]);
+         if (fam == PCO_VOLCANIC_FAM_DMA) {
+            struct pco_volcanic_dma dma;
+            assert(pco_volcanic_decode_dma(words + pos, len, &dma, NULL));
+            if (dma.op == PCO_VOLCANIC_DMA_LD &&
+                dma.addr_base.bank == PCO_VOLCANIC_BANK_SH &&
+                dma.addr_base.index == 0U) {
+               assert(!dma.cache_bypass && !dma.cache_coherent);
+               loads++;
+            } else if (dma.op == PCO_VOLCANIC_DMA_ST &&
+                       dma.addr_base.bank == PCO_VOLCANIC_BANK_SH &&
+                       dma.addr_base.index == 8U) {
+               assert(dma.cache_bypass && dma.cache_coherent);
+               stores++;
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl ctrl;
+            if (pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL) &&
+                ctrl.op == PCO_VOLCANIC_CTRL_END)
+               break;
+         }
+      }
+      assert(loads == 1U && stores == 1U);
+   }
+
    /* 2. Record GPU transfer ops covering 128B/16B/4B/1B copies, fill, update,
     *    1D-contiguous & 3D-strided buffer<->image copies, and linear image copy.
     */
