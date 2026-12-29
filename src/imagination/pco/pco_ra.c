@@ -2805,11 +2805,20 @@ repair_smp_war_dead_holes(pco_func *func,
       unsigned src_root[2];
    };
 
+   struct prev_war_batch {
+      unsigned start_pos;
+      unsigned end_pos;
+   };
+   struct util_dynarray prev_batches = UTIL_DYNARRAY_INIT;
+   util_dynarray_init(&prev_batches, mem_ctx);
+
    pco_foreach_block_in_func (block, func) {
       struct pending_phys_smp pending[6];
       unsigned pending_count = 0U;
       unsigned commit_count = 0U;
+      unsigned batch_start_pos = ~0U;
       util_dynarray_clear(&batch_moves);
+      util_dynarray_clear(&prev_batches);
 
       pco_foreach_instr_in_block (instr, block) {
          if (instr->op == PCO_OP_COMP || instr->op == PCO_OP_KEEP_DMA_OFFSET ||
@@ -3014,9 +3023,159 @@ repair_smp_war_dead_holes(pco_func *func,
                      }
                   }
                }
+               /* If no contiguous free hole exists for a vector coord root, try
+                * evicting up to 2 eligible 1-chan SSAs into distinct free 1-reg
+                * holes outside [cand, cand + move_chans) without colliding with
+                * any previously committed SMP batch's src_regs.
+                */
+               struct war_move_rec evicts[2];
+               unsigned evict_count = 0U;
+               if (found == ~0U && move_chans >= 2U && max_regs >= move_chans &&
+                   batch_start_pos != ~0U) {
+                  for (unsigned cand = 0U;
+                       cand <= max_regs - move_chans && found == ~0U; ++cand) {
+                     if (cand == old_base)
+                        continue;
+                     bool hard_bad = false;
+                     unsigned blockers[2];
+                     unsigned blocker_regs[2];
+                     unsigned nblk = 0U;
+                     for (unsigned c = 0U; c < move_chans && !hard_bad; ++c) {
+                        const unsigned rc = cand + c;
+                        if (BITSET_TEST(avoid_all, rc) ||
+                            BITSET_TEST(pinned, rc) ||
+                            BITSET_TEST(claimed, rc)) {
+                           hard_bad = true;
+                           break;
+                        }
+                        const unsigned slot = chan_start_off[s] + c;
+                        const unsigned cst = chan_start[slot];
+                        const unsigned cen = chan_end[slot];
+                        if (cst == ~0U)
+                           continue;
+                        util_dynarray_foreach (&reg_ivs[rc], struct war_reg_iv, iv) {
+                           if (iv->owner != ~0U && iv->owner == s)
+                              continue;
+                           if (!(iv->start <= cen && cst <= iv->end))
+                              continue;
+                           if (iv->owner == ~0U || iv->owner >= num_ssas ||
+                               !ssa_eligible[iv->owner]) {
+                              hard_bad = true;
+                              break;
+                           }
+                           /* Do not evict a blocker that was written inside an
+                            * already-committed earlier SMP batch (could reopen
+                            * a WAR drain if its old reg was reused there).
+                            */
+                           bool in_prev = false;
+                           util_dynarray_foreach (&prev_batches,
+                                                  struct prev_war_batch, pb) {
+                              if (ssa_start[iv->owner] <= pb->end_pos &&
+                                  pb->start_pos <= ssa_end[iv->owner]) {
+                                 in_prev = true;
+                                 break;
+                              }
+                           }
+                           if (in_prev) {
+                              hard_bad = true;
+                              break;
+                           }
+                           bool pend_b = false;
+                           for (unsigned k = 0U; k < pending_count; ++k) {
+                              if (pending[k].dst_root == iv->owner ||
+                                  pending[k].src_root[0] == iv->owner ||
+                                  pending[k].src_root[1] == iv->owner) {
+                                 pend_b = true;
+                                 break;
+                              }
+                           }
+                           if (pend_b) {
+                              hard_bad = true;
+                              break;
+                           }
+                           bool dup = false;
+                           for (unsigned bi = 0U; bi < nblk; ++bi) {
+                              if (blockers[bi] == iv->owner) {
+                                 dup = true;
+                                 break;
+                              }
+                           }
+                           if (!dup) {
+                              if (nblk >= ARRAY_SIZE(blockers)) {
+                                 hard_bad = true;
+                                 break;
+                              }
+                              blockers[nblk] = iv->owner;
+                              blocker_regs[nblk] = rc;
+                              nblk++;
+                           }
+                        }
+                     }
+                     if (hard_bad || nblk == 0U ||
+                         plan_count + nblk + 1U > ARRAY_SIZE(plan))
+                        continue;
+                     for (unsigned bi = 0U; bi < nblk && !hard_bad; ++bi) {
+                        for (unsigned pi = 0U; pi < plan_count; ++pi) {
+                           if (plan[pi].var == blockers[bi]) {
+                              hard_bad = true;
+                              break;
+                           }
+                        }
+                     }
+                     if (hard_bad)
+                        continue;
+                     BITSET_DECLARE(ev_claimed, 256);
+                     BITSET_COPY(ev_claimed, claimed);
+                     for (unsigned c = 0U; c < move_chans; ++c)
+                        BITSET_SET(ev_claimed, cand + c);
+                     unsigned ev_dst[2] = { ~0U, ~0U };
+                     for (unsigned bi = 0U; bi < nblk; ++bi) {
+                        const unsigned bv = blockers[bi];
+                        const unsigned bst = ssa_start[bv], ben = ssa_end[bv];
+                        for (unsigned h = 0U; h < max_regs; ++h) {
+                           if (BITSET_TEST(avoid_all, h) ||
+                               BITSET_TEST(pinned, h) ||
+                               BITSET_TEST(ev_claimed, h))
+                              continue;
+                           bool busy = false;
+                           util_dynarray_foreach (&reg_ivs[h], struct war_reg_iv, iv) {
+                              if ((iv->owner == ~0U || iv->owner != bv) &&
+                                  iv->start <= ben && bst <= iv->end) {
+                                 busy = true;
+                                 break;
+                              }
+                           }
+                           if (!busy) {
+                              ev_dst[bi] = h;
+                              BITSET_SET(ev_claimed, h);
+                              break;
+                           }
+                        }
+                        if (ev_dst[bi] == ~0U) {
+                           hard_bad = true;
+                           break;
+                        }
+                     }
+                     if (hard_bad)
+                        continue;
+                     found = cand;
+                     for (unsigned bi = 0U; bi < nblk; ++bi) {
+                        evicts[evict_count++] = (struct war_move_rec){
+                           .var = blockers[bi],
+                           .old_reg = blocker_regs[bi],
+                           .new_reg = ev_dst[bi],
+                           .chans = 1U,
+                        };
+                     }
+                  }
+               }
                if (found == ~0U) {
                   blocked = true;
                   break;
+               }
+               for (unsigned ei = 0U; ei < evict_count; ++ei) {
+                  BITSET_SET(claimed, evicts[ei].new_reg);
+                  plan[plan_count++] = evicts[ei];
                }
                for (unsigned c = 0U; c < move_chans; ++c)
                   BITSET_SET(claimed, found + c);
@@ -3042,13 +3201,26 @@ repair_smp_war_dead_holes(pco_func *func,
 
          if (drains) {
             rollback_war_moves(ra_graph, reg_ivs, &batch_moves, commit_count);
+            if (commit_count > 0U && batch_start_pos != ~0U) {
+               const struct prev_war_batch pb = {
+                  .start_pos = batch_start_pos,
+                  .end_pos = (unsigned)(uintptr_t)_mesa_hash_table_u64_search(
+                     instr_pos, (uintptr_t)instr),
+               };
+               util_dynarray_append(&prev_batches, pb);
+            }
             repaired += commit_count;
             util_dynarray_clear(&batch_moves);
             commit_count = 0U;
             pending_count = 0U;
+            batch_start_pos = ~0U;
          }
 
          if (instr->op == PCO_OP_SMP && pending_count < ARRAY_SIZE(pending)) {
+            if (pending_count == 0U)
+               batch_start_pos =
+                  (unsigned)(uintptr_t)_mesa_hash_table_u64_search(
+                     instr_pos, (uintptr_t)instr);
             struct pending_phys_smp entry;
             BITSET_ZERO(entry.dst_regs);
             BITSET_ZERO(entry.src_regs);
@@ -3686,6 +3858,40 @@ struct ra_if_span {
 };
 
 static bool
+ra_if_glue_safe(const struct list_head *list,
+                unsigned *min_ip, unsigned *max_ip)
+{
+   bool ok = true;
+   list_for_each_entry (pco_cf_node, cn, list, link) {
+      if (cn->type != PCO_CF_NODE_TYPE_BLOCK)
+         return false;
+      pco_block *blk = pco_cf_node_as_block(cn);
+      pco_foreach_instr_in_block (instr, blk) {
+         if (instr->index < *min_ip)
+            *min_ip = instr->index;
+         if (instr->index > *max_ip)
+            *max_ip = instr->index;
+         switch (instr->op) {
+         case PCO_OP_CNDST:
+         case PCO_OP_CNDEF:
+         case PCO_OP_CNDEND:
+         case PCO_OP_TSTZ:
+         case PCO_OP_BCMP:
+            break;
+         case PCO_OP_BR:
+            if (pco_instr_get_branch_cnd(instr) != PCO_BRANCH_CND_ALLINST)
+               ok = false;
+            break;
+         default:
+            ok = false;
+            break;
+         }
+      }
+   }
+   return ok;
+}
+
+static bool
 ra_cf_list_bounds(const struct list_head *list,
                   unsigned *min_ip, unsigned *max_ip,
                   bool check_then_safe)
@@ -3723,16 +3929,25 @@ ra_cf_list_bounds(const struct list_head *list,
             }
          }
       } else if (cn->type == PCO_CF_NODE_TYPE_IF) {
-         if (check_then_safe) {
-            ok = false;
-            continue;
-         }
          pco_if *sub = pco_cf_node_as_if(cn);
-         ra_cf_list_bounds(&sub->prologue, min_ip, max_ip, false);
-         ra_cf_list_bounds(&sub->then_body, min_ip, max_ip, false);
-         ra_cf_list_bounds(&sub->interlogue, min_ip, max_ip, false);
-         ra_cf_list_bounds(&sub->else_body, min_ip, max_ip, false);
-         ra_cf_list_bounds(&sub->epilogue, min_ip, max_ip, false);
+         if (check_then_safe) {
+            if (sub->pred_exec) {
+               ok = false;
+               continue;
+            }
+            if (!ra_if_glue_safe(&sub->prologue, min_ip, max_ip) ||
+                !ra_cf_list_bounds(&sub->then_body, min_ip, max_ip, true) ||
+                !ra_if_glue_safe(&sub->interlogue, min_ip, max_ip) ||
+                !ra_cf_list_bounds(&sub->else_body, min_ip, max_ip, true) ||
+                !ra_if_glue_safe(&sub->epilogue, min_ip, max_ip))
+               ok = false;
+         } else {
+            ra_cf_list_bounds(&sub->prologue, min_ip, max_ip, false);
+            ra_cf_list_bounds(&sub->then_body, min_ip, max_ip, false);
+            ra_cf_list_bounds(&sub->interlogue, min_ip, max_ip, false);
+            ra_cf_list_bounds(&sub->else_body, min_ip, max_ip, false);
+            ra_cf_list_bounds(&sub->epilogue, min_ip, max_ip, false);
+         }
       } else if (cn->type == PCO_CF_NODE_TYPE_LOOP) {
          if (check_then_safe) {
             ok = false;
@@ -3781,20 +3996,28 @@ ra_collect_if_spans(const struct list_head *list,
    }
 }
 
-/* True if SSA `a` (defined before then_body in the same enclosing loop, dead
- * by the end of else_body) has no uses in [cur.start .. else_start - 1], so
- * SSA `cur` (strictly local to then_body) cannot clobber `a` on any lane.
+/* True if var `a` (SSA or vreg defined before then_body in the same enclosing
+ * loop, dead by the end of else_body) has no uses (and, for vregs, no writes)
+ * in [cur.start .. else_start - 1], so `cur` (strictly local to then_body)
+ * cannot clobber `a` on any lane.
  */
 static bool
 ra_if_then_disjoint(const struct util_dynarray *spans,
                     const struct live_range *live_ranges,
                     struct hash_table_u64 *overrides,
                     unsigned num_ssas,
+                    unsigned num_vregs,
+                    bool vreg_read_before_def,
                     const pco_instr *const *instr_by_ip,
                     unsigned num_ips,
                     unsigned a, unsigned cur)
 {
-   if (a >= num_ssas || cur >= num_ssas)
+   const unsigned limit_v = num_ssas + num_vregs;
+   if (a >= limit_v || cur >= limit_v)
+      return false;
+   const bool a_is_vreg = a >= num_ssas;
+   const bool cur_is_vreg = cur >= num_ssas;
+   if ((a_is_vreg || cur_is_vreg) && vreg_read_before_def)
       return false;
    const struct live_range ra = live_ranges[a];
    const struct live_range rc = live_ranges[cur];
@@ -3812,12 +4035,35 @@ ra_if_then_disjoint(const struct util_dynarray *spans,
          const pco_instr *in = instr_by_ip[ip];
          if (!in)
             continue;
-         pco_foreach_instr_src_ssa (psrc, in) {
-            struct vec_override *ov =
-               _mesa_hash_table_u64_search(overrides, psrc->val);
-            if ((ov ? ov->ref.val : psrc->val) == a) {
-               used_late = true;
-               break;
+         if (!a_is_vreg) {
+            pco_foreach_instr_src_ssa (psrc, in) {
+               struct vec_override *ov =
+                  _mesa_hash_table_u64_search(overrides, psrc->val);
+               if ((ov ? ov->ref.val : psrc->val) == a) {
+                  used_late = true;
+                  break;
+               }
+            }
+         } else {
+            pco_foreach_instr_src_vreg (psrc, in) {
+               unsigned v = psrc->val + num_ssas;
+               struct vec_override *ov =
+                  _mesa_hash_table_u64_search(overrides, v);
+               if ((ov ? ov->ref.val : v) == a) {
+                  used_late = true;
+                  break;
+               }
+            }
+            if (!used_late) {
+               pco_foreach_instr_dest_vreg (pdest, in) {
+                  unsigned v = pdest->val + num_ssas;
+                  struct vec_override *ov =
+                     _mesa_hash_table_u64_search(overrides, v);
+                  if ((ov ? ov->ref.val : v) == a) {
+                     used_late = true;
+                     break;
+                  }
+               }
             }
          }
       }
@@ -4508,7 +4754,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                ra_add_node_interference(ra_graph, a, cur);
                if (instr_by_ip) {
                   if (ra_if_then_disjoint(&if_spans, live_ranges, overrides,
-                                          num_ssas, instr_by_ip, num_ips,
+                                          num_ssas, num_vregs,
+                                          vreg_read_before_definition,
+                                          instr_by_ip, num_ips,
                                           a, cur)) {
                      any_if_skip = true;
                   } else {
@@ -4668,7 +4916,23 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             ra_graph = if_graph;
             allocated = true;
             used_packed = if_packed;
-            if_used_cap = if_used;
+            const unsigned if_total = if_used + ctx->temp_alloc_offset;
+            const unsigned if_vtxins = func->parent_shader->data.common.vtxins;
+            const unsigned if_tv_ceil =
+               ALIGN_POT(MAX2(if_total + if_vtxins, 1U), 8U);
+            const unsigned if_tv_max =
+               if_tv_ceil > if_vtxins ? (if_tv_ceil - if_vtxins) : if_total;
+            const unsigned if_occ_ceil =
+               MIN2(ALIGN_POT(MAX2(if_total, 1U), 8U), if_tv_max);
+            unsigned cap = if_occ_ceil > ctx->temp_alloc_offset
+                              ? (if_occ_ceil - ctx->temp_alloc_offset)
+                              : 0U;
+            /* Keep 1 temp of encoder-scratch headroom below 8-reg bucket edges
+             * so WAR avoidance cannot spill an occupancy-cliff win back up.
+             */
+            if (if_total <= 128U && if_used < cap && (if_occ_ceil & 7U) == 0U)
+               cap -= 1U;
+            if_used_cap = cap;
          } else {
             ralloc_free(if_graph);
          }

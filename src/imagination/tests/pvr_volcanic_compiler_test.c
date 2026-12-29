@@ -21787,6 +21787,279 @@ static void test_volcanic_if_then_disjoint_ra(pco_ctx *ctx)
 
       ralloc_free(shader->nir);
    }
+
+   /* Case 4 (positive): nested structured non-pred_exec if inside then_body
+    * still allows then-local SSAs to reuse else-only pre-if temps.
+    * Case 5 (negative): nested pred_exec if inside then_body blocks reuse.
+    */
+   for (unsigned mode = 3U; mode < 5U; ++mode) {
+      pco_builder b = volcanic_schedule_test_builder(
+         ctx,
+         mode == 3U ? "volcanic_if_then_disjoint_nested_pos"
+                    : "volcanic_if_then_disjoint_nested_pred_neg");
+      pco_func *func = b.func;
+      pco_shader *shader = func->parent_shader;
+      pco_block *entry = pco_func_first_block(func);
+      pco_ref out_base = pco_ref_hwreg_vec(8, PCO_REG_CLASS_SHARED, 2);
+      pco_ref lane = pco_ref_hwreg(0, PCO_REG_CLASS_VTXIN);
+      pco_ref off = pco_ref_new_ssa32(func);
+      pco_ref cond = pco_ref_new_ssa32(func);
+      pco_ref inner_cond = pco_ref_new_ssa32(func);
+
+      b.cursor = pco_cursor_after_block(entry);
+      pco_iadd32(&b, off, lane, pco_ref_imm32(0U), pco_ref_null());
+      pco_iadd32(&b, cond, lane, pco_ref_imm32(1U), pco_ref_null());
+      pco_iadd32(&b, inner_cond, lane, pco_ref_imm32(2U), pco_ref_null());
+
+      pco_ref a[4], t[4];
+      for (unsigned i = 0U; i < 4U; ++i) {
+         a[i] = pco_ref_new_ssa32(func);
+         pco_iadd32(&b, a[i], lane, pco_ref_imm32(10U + i), pco_ref_null());
+      }
+
+      pco_if *pif = pco_if_create(func);
+      pif->cf_node.parent = &func->cf_node;
+      pif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      pif->cond = cond;
+      list_addtail(&pif->cf_node.link, &func->body);
+
+      pco_block *then_blk = pco_block_create(func);
+      then_blk->cf_node.parent = &pif->cf_node;
+      then_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&then_blk->cf_node.link, &pif->then_body);
+
+      pco_if *sub = pco_if_create(func);
+      sub->cf_node.parent = &pif->cf_node;
+      sub->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      sub->pred_exec = (mode == 4U);
+      sub->cond = pco_ref_null();
+      list_addtail(&sub->cf_node.link, &pif->then_body);
+
+      pco_block *sub_pro = pco_block_create(func);
+      sub_pro->cf_node.parent = &sub->cf_node;
+      sub_pro->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&sub_pro->cf_node.link, &sub->prologue);
+
+      pco_block *sub_then = pco_block_create(func);
+      sub_then->cf_node.parent = &sub->cf_node;
+      sub_then->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&sub_then->cf_node.link, &sub->then_body);
+
+      pco_block *sub_inter = pco_block_create(func);
+      sub_inter->cf_node.parent = &sub->cf_node;
+      sub_inter->cf_node.flag = PCO_CF_NODE_FLAG_INTERLOGUE;
+      list_addtail(&sub_inter->cf_node.link, &sub->interlogue);
+
+      pco_block *sub_else = pco_block_create(func);
+      sub_else->cf_node.parent = &sub->cf_node;
+      sub_else->cf_node.flag = PCO_CF_NODE_FLAG_IF_ELSE;
+      list_addtail(&sub_else->cf_node.link, &sub->else_body);
+
+      pco_block *sub_epi = pco_block_create(func);
+      sub_epi->cf_node.parent = &sub->cf_node;
+      sub_epi->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+      list_addtail(&sub_epi->cf_node.link, &sub->epilogue);
+
+      pco_block *then_after = pco_block_create(func);
+      then_after->cf_node.parent = &pif->cf_node;
+      then_after->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&then_after->cf_node.link, &pif->then_body);
+
+      pco_block *else_blk = pco_block_create(func);
+      else_blk->cf_node.parent = &pif->cf_node;
+      else_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_ELSE;
+      list_addtail(&else_blk->cf_node.link, &pif->else_body);
+
+      pco_block *merge_blk = pco_block_create(func);
+      merge_blk->cf_node.parent = &func->cf_node;
+      merge_blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&merge_blk->cf_node.link, &func->body);
+
+      b.cursor = pco_cursor_after_block(then_blk);
+      for (unsigned i = 0U; i < 4U; ++i) {
+         t[i] = pco_ref_new_ssa32(func);
+         pco_iadd32(&b, t[i], lane, pco_ref_imm32(20U + i), pco_ref_null());
+      }
+
+      b.cursor = pco_cursor_after_block(sub_pro);
+      pco_ref emc = pco_emc_ref(func, &b);
+      pco_tstz(&b, pco_ref_null(), pco_ref_pred(PCO_PRED_P0), inner_cond,
+               .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+      pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), emc, emc, pco_ref_imm8(1),
+                .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_FALSE);
+      pco_br(&b, &sub_inter->cf_node, .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+      b.cursor = pco_cursor_after_block(sub_then);
+      pco_ref t01 = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, t01, t[0], t[1], pco_ref_null());
+      pco_st32_buffer(&b, t01, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                      out_base, off);
+
+      b.cursor = pco_cursor_after_block(sub_inter);
+      pco_cndef(&b, pco_ref_pred(PCO_PRED_PE), emc, emc, pco_ref_imm8(1),
+                .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_ALWAYS);
+      pco_br(&b, &sub_epi->cf_node, .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+      b.cursor = pco_cursor_after_block(sub_else);
+      pco_ref t23 = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, t23, t[2], t[3], pco_ref_null());
+      pco_st32_buffer(&b, t23, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                      out_base, off);
+
+      b.cursor = pco_cursor_after_block(sub_epi);
+      pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), emc, emc, pco_ref_imm8(1),
+                 .exec_cnd = PCO_EXEC_CND_EX_ZX);
+
+      b.cursor = pco_cursor_after_block(else_blk);
+      pco_ref a01 = pco_ref_new_ssa32(func);
+      pco_ref a23 = pco_ref_new_ssa32(func);
+      pco_ref asum = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, a01, a[0], a[1], pco_ref_null());
+      pco_iadd32(&b, a23, a[2], a[3], pco_ref_null());
+      pco_iadd32(&b, asum, a01, a23, pco_ref_null());
+      pco_st32_buffer(&b, asum, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                      out_base, off);
+
+      pco_index(shader, true);
+      pco_ra(shader);
+
+      unsigned a_reg[4] = { 0 }, t_reg[4] = { 0 };
+      unsigned seen_entry = 0U, a_idx = 0U, t_idx = 0U;
+      pco_foreach_instr_in_block (in, entry) {
+         if (in->op == PCO_OP_IADD32) {
+            if (seen_entry >= 3U && a_idx < 4U)
+               a_reg[a_idx++] = pco_ref_get_temp(in->dest[0]);
+            seen_entry++;
+         }
+      }
+      pco_foreach_instr_in_block (in, then_blk) {
+         if (in->op == PCO_OP_IADD32 && t_idx < 4U)
+            t_reg[t_idx++] = pco_ref_get_temp(in->dest[0]);
+      }
+      test_check(a_idx == 4U && t_idx == 4U,
+                 "if_then_disjoint nested saw 4 a and 4 t defs");
+      bool reused = false;
+      for (unsigned i = 0U; i < 4U; ++i)
+         for (unsigned j = 0U; j < 4U; ++j)
+            if (a_reg[i] == t_reg[j])
+               reused = true;
+      if (mode == 3U) {
+         test_check(reused && shader->data.common.temps <= 9U,
+                    "if_then_disjoint nested non-pred_exec reuses pre-if temps");
+      } else {
+         test_check(!reused,
+                    "if_then_disjoint nested pred_exec keeps pre-if temps distinct");
+      }
+
+      ralloc_free(shader->nir);
+   }
+
+   /* Case 6 (positive): else-only pre-if vregs can be reused by then-local SSAs.
+    * Case 7 (negative): pre-if vreg written inside then_body stays distinct.
+    */
+   for (unsigned mode = 5U; mode < 7U; ++mode) {
+      pco_builder b = volcanic_schedule_test_builder(
+         ctx,
+         mode == 5U ? "volcanic_if_then_disjoint_vreg_pos"
+                    : "volcanic_if_then_disjoint_vreg_write_neg");
+      pco_func *func = b.func;
+      pco_shader *shader = func->parent_shader;
+      pco_block *entry = pco_func_first_block(func);
+      pco_ref out_base = pco_ref_hwreg_vec(8, PCO_REG_CLASS_SHARED, 2);
+      pco_ref lane = pco_ref_hwreg(0, PCO_REG_CLASS_VTXIN);
+      pco_ref off = pco_ref_new_ssa32(func);
+      pco_ref cond = pco_ref_new_ssa32(func);
+
+      b.cursor = pco_cursor_after_block(entry);
+      pco_iadd32(&b, off, lane, pco_ref_imm32(0U), pco_ref_null());
+      pco_iadd32(&b, cond, lane, pco_ref_imm32(1U), pco_ref_null());
+
+      pco_ref a[4], t[4];
+      for (unsigned i = 0U; i < 4U; ++i) {
+         a[i] = pco_ref_new_vreg(func);
+         pco_iadd32(&b, a[i], lane, pco_ref_imm32(30U + i), pco_ref_null());
+      }
+
+      pco_if *pif = pco_if_create(func);
+      pif->cf_node.parent = &func->cf_node;
+      pif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      pif->cond = cond;
+      list_addtail(&pif->cf_node.link, &func->body);
+
+      pco_block *then_blk = pco_block_create(func);
+      then_blk->cf_node.parent = &pif->cf_node;
+      then_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&then_blk->cf_node.link, &pif->then_body);
+
+      pco_block *else_blk = pco_block_create(func);
+      else_blk->cf_node.parent = &pif->cf_node;
+      else_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_ELSE;
+      list_addtail(&else_blk->cf_node.link, &pif->else_body);
+
+      pco_block *merge_blk = pco_block_create(func);
+      merge_blk->cf_node.parent = &func->cf_node;
+      merge_blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&merge_blk->cf_node.link, &func->body);
+
+      b.cursor = pco_cursor_after_block(then_blk);
+      for (unsigned i = 0U; i < 4U; ++i) {
+         t[i] = pco_ref_new_ssa32(func);
+         pco_iadd32(&b, t[i], lane, pco_ref_imm32(40U + i), pco_ref_null());
+      }
+      if (mode == 6U)
+         pco_iadd32(&b, a[0], lane, pco_ref_imm32(55U), pco_ref_null());
+      pco_ref t01 = pco_ref_new_ssa32(func);
+      pco_ref t23 = pco_ref_new_ssa32(func);
+      pco_ref tsum = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, t01, t[0], t[1], pco_ref_null());
+      pco_iadd32(&b, t23, t[2], t[3], pco_ref_null());
+      pco_iadd32(&b, tsum, t01, t23, pco_ref_null());
+      pco_st32_buffer(&b, tsum, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                      out_base, off);
+
+      b.cursor = pco_cursor_after_block(else_blk);
+      pco_ref a01 = pco_ref_new_ssa32(func);
+      pco_ref a23 = pco_ref_new_ssa32(func);
+      pco_ref asum = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, a01, a[0], a[1], pco_ref_null());
+      pco_iadd32(&b, a23, a[2], a[3], pco_ref_null());
+      pco_iadd32(&b, asum, a01, a23, pco_ref_null());
+      pco_st32_buffer(&b, asum, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                      out_base, off);
+
+      pco_index(shader, true);
+      pco_ra(shader);
+
+      unsigned a_reg[4] = { 0 }, t_reg[4] = { 0 };
+      unsigned seen_entry = 0U, a_idx = 0U, t_idx = 0U;
+      pco_foreach_instr_in_block (in, entry) {
+         if (in->op == PCO_OP_IADD32) {
+            if (seen_entry >= 2U && a_idx < 4U)
+               a_reg[a_idx++] = pco_ref_get_temp(in->dest[0]);
+            seen_entry++;
+         }
+      }
+      pco_foreach_instr_in_block (in, then_blk) {
+         if (in->op == PCO_OP_IADD32 && t_idx < 4U)
+            t_reg[t_idx++] = pco_ref_get_temp(in->dest[0]);
+      }
+      test_check(a_idx == 4U && t_idx == 4U,
+                 "if_then_disjoint vreg saw 4 a and 4 t defs");
+      if (mode == 5U) {
+         bool reused = false;
+         for (unsigned i = 0U; i < 4U; ++i)
+            for (unsigned j = 0U; j < 4U; ++j)
+               if (a_reg[i] == t_reg[j])
+                  reused = true;
+         test_check(reused && shader->data.common.temps <= 7U,
+                    "if_then_disjoint reuses else-only pre-if vregs");
+      } else {
+         test_check(a_reg[0] != t_reg[0],
+                    "if_then_disjoint keeps vreg written in then_body distinct");
+      }
+
+      ralloc_free(shader->nir);
+   }
 }
 
 static void test_volcanic_multi_dest_no_alias(pco_ctx *ctx)
