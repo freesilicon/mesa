@@ -12018,14 +12018,18 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
          sub_cmd->load_tile_clip_align_y =
             MAX2(sub_cmd->load_tile_clip_align_y, (uint16_t)img->fbcdc.store_h);
       }
-      pvr_volcanic_fbcdc_adjust_pbe_clip(
-         &img->fbcdc,
-         extent,
-         sub_cmd->color_load_mask & BITFIELD_BIT(i),
-         &pbe_info);
+      if (iview->vk.base_mip_level == 0U) {
+         pvr_volcanic_fbcdc_adjust_pbe_clip(
+            &img->fbcdc,
+            extent,
+            sub_cmd->color_load_mask & BITFIELD_BIT(i),
+            &pbe_info);
+      }
+      assert(!img->fbcdc.bound || layout.offset < img->fbcdc.data_bytes);
       pbe_info.surface_addr =
-         img->fbcdc.bound ? img->fbcdc.encoded_addr
-                          : PVR_DEV_ADDR_OFFSET(img->dev_addr, layout.offset);
+         img->fbcdc.bound
+            ? PVR_DEV_ADDR_OFFSET(img->fbcdc.encoded_addr, layout.offset)
+            : PVR_DEV_ADDR_OFFSET(img->dev_addr, layout.offset);
       const struct pvr_volcanic_pbe_format_props fmt_props =
          pvr_volcanic_get_pbe_format_props(format);
       pbe_info.packmode = fmt_props.packmode;
@@ -12041,13 +12045,19 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       pbe_info.gamma = false;
       pbe_info.gamma_reg = fmt_props.is_srgb ? 1U : 0U;
       pbe_info.linestride = layout.rowPitch / fmt_props.blocksize;
+      const uint32_t mip_phys_w =
+         MAX2(u_minify(img->planes[0].physical_extent.width,
+                       iview->vk.base_mip_level), 1U);
+      const uint32_t mip_phys_h =
+         MAX2(u_minify(img->planes[0].physical_extent.height,
+                       iview->vk.base_mip_level), 1U);
       pbe_info.size_x_log2 = util_logbase2_ceil(
          (img->fbcdc.bound && img->memlayout != PVR_MEMLAYOUT_LINEAR)
-            ? img->planes[0].physical_extent.width
+            ? mip_phys_w
             : extent.width);
       pbe_info.size_y_log2 = util_logbase2_ceil(
          (img->fbcdc.bound && img->memlayout != PVR_MEMLAYOUT_LINEAR)
-            ? img->planes[0].physical_extent.height
+            ? mip_phys_h
             : extent.height);
       if (volume) {
          /* Each mip is a grid of 4x4x4 cubes. PBE adds the render target

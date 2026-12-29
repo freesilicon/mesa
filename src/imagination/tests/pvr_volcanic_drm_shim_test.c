@@ -34652,23 +34652,66 @@ static void check_fbcdc_unaligned(void)
       p_vkDestroyImage(device, img, NULL);
    }
 
-   /* Single-plane D16_UNORM arrays share one indirect FBCDC slot; color and
-    * packed depth+stencil arrays stay uncompressed.
+   /* Single-plane D16_UNORM arrays, non-storage color arrays/cubes, and
+    * non-storage 2D color mip chains with every mip >= 1 tile share one
+    * indirect FBCDC slot; packed depth+stencil arrays, storage arrays/mips,
+    * combined mip+array, and sub-tile mip chains stay uncompressed.
     */
    assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
       VK_FORMAT_D16_UNORM, ds_usage, 0, 1, 4, VK_SAMPLE_COUNT_1_BIT, NULL, 0,
       false));
-   assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+   assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
       VK_FORMAT_R8G8B8A8_UNORM, usage, 0, 1, 4, VK_SAMPLE_COUNT_1_BIT, NULL, 0,
       false));
+   assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+      VK_FORMAT_R8G8B8A8_UNORM, usage, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+      1, 6, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
    assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
       VK_FORMAT_D24_UNORM_S8_UINT, ds_usage, 0, 1, 4, VK_SAMPLE_COUNT_1_BIT,
       NULL, 0, false));
 
-   /* STORAGE arrays stay uncompressed. */
+   /* STORAGE arrays/mips, combined mip+array, and sub-tile mips stay off. */
    assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
       VK_FORMAT_R8G8B8A8_UNORM, usage | VK_IMAGE_USAGE_STORAGE_BIT, 0, 1, 2,
       VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+   assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+      VK_FORMAT_R8G8B8A8_UNORM, usage | VK_IMAGE_USAGE_STORAGE_BIT, 0, 2, 1,
+      VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+   assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+      VK_FORMAT_R8G8B8A8_UNORM, usage, 0, 2, 2,
+      VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
+   {
+      const struct {
+         VkFormat fmt;
+         uint32_t w, h, mips;
+         bool expect;
+      } mip_cases[] = {
+         { VK_FORMAT_R16_SFLOAT, 2048, 2048, 2, true },
+         { VK_FORMAT_R16_SFLOAT, 640, 360, 2, true },
+         { VK_FORMAT_R8G8B8A8_UNORM, 256, 256, 6, true }, /* min mip 8x8 */
+         { VK_FORMAT_R8G8B8A8_UNORM, 256, 256, 7, false }, /* min mip 4x4 */
+         { VK_FORMAT_R8G8B8A8_UNORM, 128, 128, 8, false }, /* min mip 1x1 */
+      };
+      for (size_t i = 0; i < ARRAY_SIZE(mip_cases); i++) {
+         VkImage img = VK_NULL_HANDLE;
+         assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = mip_cases[i].fmt,
+            .extent = { mip_cases[i].w, mip_cases[i].h, 1 },
+            .mipLevels = mip_cases[i].mips,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = usage,
+         }, NULL, &img) == VK_SUCCESS);
+         const struct pvr_image *pi = pvr_image_from_handle(img);
+         assert(pi->fbcdc.requested == mip_cases[i].expect);
+         if (mip_cases[i].expect)
+            assert(!pi->fbcdc.packed_8x8);
+         p_vkDestroyImage(device, img, NULL);
+      }
+   }
 
    p_vkDestroyDevice(device, NULL);
    p_vkDestroyInstance(instance, NULL);
@@ -36050,9 +36093,12 @@ static void check_fbcdc_array_depth(void)
       VkImageUsageFlags usage;
       VkImageCreateFlags flags;
    } neg_cases[] = {
-      { VK_FORMAT_R8G8B8A8_UNORM, 128U, 128U, 1U, 4U, col_usage, 0U },
-      { VK_FORMAT_R8G8B8A8_UNORM, 128U, 128U, 1U, 6U, col_usage,
+      { VK_FORMAT_R8G8B8A8_UNORM, 128U, 128U, 1U, 4U,
+        col_usage | VK_IMAGE_USAGE_STORAGE_BIT, 0U },
+      { VK_FORMAT_R8G8B8A8_UNORM, 128U, 128U, 2U, 6U, col_usage,
         VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT },
+      { VK_FORMAT_R8G8B8A8_UNORM, 128U, 128U, 6U, 1U, col_usage, 0U },
+      { VK_FORMAT_R8G8B8A8_UNORM, 4096U, 4096U, 1U, 512U, col_usage, 0U },
       { VK_FORMAT_D24_UNORM_S8_UINT, 128U, 128U, 1U, 4U, ds_usage, 0U },
       { VK_FORMAT_D32_SFLOAT_S8_UINT, 128U, 128U, 1U, 4U, ds_usage, 0U },
       { VK_FORMAT_D16_UNORM, 128U, 128U, 2U, 6U, ds_usage, 0U },

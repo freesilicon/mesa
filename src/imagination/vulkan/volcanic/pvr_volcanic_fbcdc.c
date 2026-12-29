@@ -301,20 +301,33 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
       return false;                                                            \
    } while (0)
 
-   /* Keep mip_levels != 1, non-depth array_layers != 1, and MSAA gated:
+   /* Keep mip chains whose tail drops below one tile, packed/split D/S arrays,
+    * combined mip+array color images, storage arrays/mips, and MSAA gated:
     * - pvr_volcanic_fbcdc_image stores a single descriptor slot/encoded_addr.
-    *   Single-plane D16_UNORM/D32_SFLOAT arrays/cubes share one slot by adding
-    *   the 256B-aligned per-layer byte offset in ZLS and TPU; color, packed/split
-    *   D/S arrays, and mip chains (including tails < 8x8) stay gated.
+    *   Single-plane D16_UNORM/D32_SFLOAT arrays/cubes, non-storage color
+    *   arrays/cubes, and non-storage 2D color mip chains (with every mip level
+    *   spanning at least one 256B tile) share one slot by adding the
+    *   256B-aligned subresource byte offset in ZLS, PBE, and TPU.
+    * - Unpacked DIRECT_8X8 handles partial mip tiles (e.g. 320x180 R16F), so
+    *   mipmapped color images disable packed_8x8.
     * - MSAA resolve/PBE packing is not wired for compressed MSAA targets.
     */
+   const bool is_ds = vk_format_is_depth_or_stencil(image->vk.format);
+   const bool storage =
+      (image->vk.usage | image->vk.stencil_usage) & VK_IMAGE_USAGE_STORAGE_BIT;
    const bool array_depth_ok =
       image->vk.array_layers > 1U &&
       (image->vk.format == VK_FORMAT_D16_UNORM ||
        image->vk.format == VK_FORMAT_D32_SFLOAT);
-   if (image->vk.mip_levels != 1U)
+   const bool array_color_ok =
+      image->vk.array_layers > 1U && image->vk.mip_levels == 1U &&
+      !is_ds && !storage;
+   const bool mip_color_ok =
+      image->vk.mip_levels > 1U && image->vk.array_layers == 1U &&
+      !is_ds && !storage;
+   if (image->vk.mip_levels != 1U && !mip_color_ok)
       FBCDC_REJ(PVR_DA_FBCDC_REJ_MIP);
-   if (image->vk.array_layers != 1U && !array_depth_ok)
+   if (image->vk.array_layers != 1U && !array_depth_ok && !array_color_ok)
       FBCDC_REJ(PVR_DA_FBCDC_REJ_ARRAY);
    if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
        image->vk.image_type != VK_IMAGE_TYPE_2D ||
@@ -336,13 +349,10 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
       (!split_ds ||
        pvr_volcanic_fbcdc_format_info(VK_FORMAT_S8_UINT, &s_pixfmt, &s_swizzle));
 
-   const bool storage =
-      (image->vk.usage | image->vk.stencil_usage) & VK_IMAGE_USAGE_STORAGE_BIT;
    if (storage &&
        !pvr_volcanic_fbcdc_storage_supported(device, image, pCreateInfo))
       FBCDC_REJ(PVR_DA_FBCDC_REJ_STORAGE);
 
-   const bool is_ds = vk_format_is_depth_or_stencil(image->vk.format);
    const bool allow_gpu_xfer =
       (!is_ds || image->vk.format == VK_FORMAT_D32_SFLOAT ||
        image->vk.format == VK_FORMAT_D16_UNORM ||
@@ -363,7 +373,7 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    VkImageCreateFlags disallowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT |
       VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
-   if (!array_depth_ok)
+   if (!array_depth_ok && !array_color_ok)
       disallowed_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 
    if (!fmt_ok)
@@ -423,13 +433,24 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
 
    const uint32_t phys_w = util_next_power_of_two(image->vk.extent.width);
    const uint32_t phys_h = util_next_power_of_two(image->vk.extent.height);
+   if (mip_color_ok) {
+      const uint32_t last_mip = image->vk.mip_levels - 1U;
+      const uint32_t min_phys_w = u_minify(phys_w, last_mip);
+      const uint32_t min_phys_h = u_minify(phys_h, last_mip);
+      if (min_phys_w < block_w || min_phys_h < block_h)
+         FBCDC_REJ(PVR_DA_FBCDC_REJ_MIP);
+      /* Unpacked mip chains still need each mip offset 256B-aligned, which
+       * holds when the smallest mip covers at least one full 256B tile.
+       */
+      if ((uint64_t)min_phys_w * min_phys_h * cpp < VOLCANIC_FBCDC_TILE_BYTES)
+         FBCDC_REJ(PVR_DA_FBCDC_REJ_MIP);
+   }
    const uint64_t layer_bytes =
       align64((uint64_t)phys_w * phys_h * cpp, VOLCANIC_FBCDC_TILE_BYTES);
    uint64_t total_data_bytes = 0U;
+   const uint64_t mult = mip_color_ok ? 2ULL : (uint64_t)image->vk.array_layers;
    if (!phys_w || !phys_h || layer_bytes == 0U || layer_bytes > UINT32_MAX ||
-       __builtin_mul_overflow(layer_bytes,
-                              (uint64_t)image->vk.array_layers,
-                              &total_data_bytes) ||
+       __builtin_mul_overflow(layer_bytes, mult, &total_data_bytes) ||
        total_data_bytes == 0U ||
        total_data_bytes > (UINT64_C(1) << VOLCANIC_FBCDC_LARGE_SLOT_SHIFT))
       FBCDC_REJ(PVR_DA_FBCDC_REJ_OTHER);
@@ -452,10 +473,13 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
 
    /* Packed blocks have to fit in the image in both directions. Rendering to a
     * packed 16x272 R8 image causes page faults and corruption, for example.
+    * Mipmapped color chains stay unpacked so partial mip tiles (e.g. 320x180
+    * R16F) store cleanly without padding each mip level.
     */
    uint32_t packed_w, packed_h;
    pvr_volcanic_fbcdc_packed_block_dims(cpp * 8U, &packed_w, &packed_h);
    image->fbcdc.packed_8x8 =
+      !mip_color_ok &&
       (!is_ds || is_depth_only) &&
       image->vk.extent.width > 8U && image->vk.extent.height > 8U &&
       image->vk.extent.width >= packed_w &&
