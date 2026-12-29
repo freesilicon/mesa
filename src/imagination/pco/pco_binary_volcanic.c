@@ -2972,6 +2972,11 @@ struct vemit_ctx {
    unsigned ld_batch_tail;
    const pco_instr *paired_tile_add;
    uint16_t mul64_temp_scratch; /* UINT16_MAX until allocated; 8-temp scratch for IMADD64 */
+   struct {
+      uint32_t imm;
+      uint8_t miss_max_dw; /* highest max_dwords proven unsynthesizable (0 = empty) */
+      bool is_int;
+   } sc_synth_miss[128];
    struct vssbo_addr ssbo_addr[256]; /* per-block tracked SH+off32 SSBO pairs */
    struct vsh_copy temp_from_sh[256]; /* elided mbyp r_hi, sh_hi before ADD64_32 */
    struct {
@@ -4311,7 +4316,14 @@ static struct pco_volcanic_reg vemit_alloc_slot(struct vemit_ctx *vc);
 static bool vemit_limm(struct vemit_ctx *vc, uint32_t value,
                        struct pco_volcanic_reg slot);
 
+static bool vemit_sc_synth_u32_to_reg(struct vemit_ctx *vc,
+                                      enum pco_volcanic_cc cc,
+                                      struct pco_volcanic_reg dst,
+                                      uint32_t imm,
+                                      unsigned max_dwords);
+
 static bool vdemote_const_pool_sh(struct vemit_ctx *vc,
+                                  enum pco_volcanic_cc cc,
                                   struct pco_volcanic_reg sh_src,
                                   struct pco_volcanic_reg avoid0,
                                   struct pco_volcanic_reg avoid1,
@@ -4324,8 +4336,50 @@ static bool vdemote_const_pool_sh(struct vemit_ctx *vc,
       vc->scratch_slot_mask |= BITFIELD_BIT(avoid0.index);
    if (avoid1.bank == PCO_VOLCANIC_BANK_SLOT && avoid1.index < 4U)
       vc->scratch_slot_mask |= BITFIELD_BIT(avoid1.index);
+   if (sh_src.bank == PCO_VOLCANIC_BANK_SH &&
+       (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK)) {
+      for (uint16_t idx = 0U; idx < ARRAY_SIZE(vc->int_sh); ++idx) {
+         if ((avoid0.bank == PCO_VOLCANIC_BANK_INTERNAL && avoid0.index == idx) ||
+             (avoid1.bank == PCO_VOLCANIC_BANK_INTERNAL && avoid1.index == idx))
+            continue;
+         if (vc->int_sh[idx].valid &&
+             vc->int_sh[idx].sh_idx == sh_src.index &&
+             (vc->int_sh[idx].cc == PCO_VOLCANIC_CC_ALWAYS ||
+              vc->int_sh[idx].cc == cc)) {
+            vc->int_sh_lru = (uint8_t)idx;
+            *out = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, idx);
+            return true;
+         }
+      }
+   }
    if (vemit_find_slot_const(vc, val, out))
       return true;
+   /* Avoid CTRL.LIMM + SLOT clobber when an idle INTERNAL i0/i1 can hold a
+    * single-packet SC-synthesized constant (hardware-verified on DXT & CXTP).
+    */
+   if (!vc->in_int_promo_flush &&
+       pco_volcanic_sc_lookup(val) < 0) {
+      for (uint16_t idx = 0U; idx < ARRAY_SIZE(vc->int_sh); ++idx) {
+         if ((avoid0.bank == PCO_VOLCANIC_BANK_INTERNAL && avoid0.index == idx) ||
+             (avoid1.bank == PCO_VOLCANIC_BANK_INTERNAL && avoid1.index == idx))
+            continue;
+         if (vc->int_promo[idx].valid || vc->int_sh[idx].valid)
+            continue;
+         struct pco_volcanic_reg ireg = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, idx);
+         if (vemit_sc_synth_u32_to_reg(vc, cc, ireg, val, 3U)) {
+            if (sh_src.bank == PCO_VOLCANIC_BANK_SH &&
+                (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK)) {
+               vc->int_sh[idx].valid = true;
+               vc->int_sh[idx].sh_idx = sh_src.index;
+               vc->int_sh[idx].cc = cc;
+               vc->int_sh_lru = (uint8_t)idx;
+            }
+            *out = ireg;
+            return true;
+         }
+         break;
+      }
+   }
    *out = vemit_alloc_slot(vc);
    return vemit_limm(vc, val, *out);
 }
@@ -4343,7 +4397,7 @@ static bool vemit_stage_sh_to_int(struct vemit_ctx *vc,
                                   struct pco_volcanic_reg avoid1,
                                   struct pco_volcanic_reg *out)
 {
-   if (vdemote_const_pool_sh(vc, sh_src, avoid0, avoid1, out))
+   if (vdemote_const_pool_sh(vc, cc, sh_src, avoid0, avoid1, out))
       return true;
 
    if (sh_src.bank == PCO_VOLCANIC_BANK_SH &&
@@ -4979,7 +5033,7 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
         (b.src1.bank == PCO_VOLCANIC_BANK_SH && b.src1.index != b.src2.index))) {
       struct pco_volcanic_reg tmp;
       if (vconst_pool_sh_val(vc, b.src2, NULL)) {
-         if (!vdemote_const_pool_sh(vc, b.src2, b.src0, b.src1, &tmp))
+         if (!vdemote_const_pool_sh(vc, b.cc, b.src2, b.src0, b.src1, &tmp))
             return false;
       } else {
          tmp = vemit_pick_scratch_int(vc, b.src0, b.src1);
@@ -10659,15 +10713,29 @@ static bool vfind_lsr_sc_mask(uint32_t imm, int *sc_base_out, int *sc_sh_out)
    return false;
 }
 
-static bool vemit_sc_synth_u32_to_temp(struct vemit_ctx *vc,
-                                       enum pco_volcanic_cc cc,
-                                       struct pco_volcanic_reg dst,
-                                       uint32_t imm,
-                                       unsigned max_dwords)
+static bool vemit_sc_synth_u32_to_reg(struct vemit_ctx *vc,
+                                      enum pco_volcanic_cc cc,
+                                      struct pco_volcanic_reg dst,
+                                      uint32_t imm,
+                                      unsigned max_dwords)
 {
+   const bool is_int = (dst.bank == PCO_VOLCANIC_BANK_INTERNAL && dst.index < 2U);
    if (vc->shader->stage == MESA_SHADER_COMPUTE ||
-       dst.bank != PCO_VOLCANIC_BANK_TEMP ||
+       (dst.bank != PCO_VOLCANIC_BANK_TEMP && !is_int) ||
        max_dwords < 2U)
+      return false;
+
+   /* Per-shader negative memoization so repeated unsynthesizable constants
+    * do not re-scan the 128x128 SC pairs. Only cache misses when dst is low
+    * (<64) or INTERNAL, since high TEMP indices can encode 1 dword longer.
+    */
+   const bool can_memo = (is_int || dst.index < 64U) && max_dwords <= 4U;
+   const unsigned memo_slot = ((imm ^ (imm >> 16) ^ (imm >> 7)) * 2654435761U) &
+                              (ARRAY_SIZE(vc->sc_synth_miss) - 1U);
+   if (can_memo &&
+       vc->sc_synth_miss[memo_slot].imm == imm &&
+       vc->sc_synth_miss[memo_slot].is_int == is_int &&
+       vc->sc_synth_miss[memo_slot].miss_max_dw >= max_dwords)
       return false;
 
    enum {
@@ -10675,6 +10743,11 @@ static bool vemit_sc_synth_u32_to_temp(struct vemit_ctx *vc,
       SYN_BIT,
       SYN_BIT_ROL,
       SYN_INT_ADD_U8,
+      SYN_INT_ADD_U32,
+      SYN_INT_SUB_S32,
+      SYN_INT_MUL_U32,
+      SYN_INT_MUL_U8_S0,
+      SYN_INT_MUL_U8_S2,
       SYN_FOP_FMUL,
       SYN_FOP_FADD,
       SYN_FOP_FSUB,
@@ -10728,8 +10801,8 @@ static bool vemit_sc_synth_u32_to_temp(struct vemit_ctx *vc,
       }
    }
 
-   /* 2) Single-packet BIT.ROL(SC[a], SC[b]). */
-   for (unsigned b = 0U; b < PCO_VOLCANIC_SC_COUNT && best_len > 2U; ++b) {
+   /* 2) Single-packet BIT.ROL(SC[a], SC[b]) (TEMP destinations only). */
+   for (unsigned b = 0U; !is_int && b < PCO_VOLCANIC_SC_COUNT && best_len > 2U; ++b) {
       if (b == 115U)
          continue;
       const uint32_t sh = pco_volcanic_sc_table[b];
@@ -10760,9 +10833,71 @@ static bool vemit_sc_synth_u32_to_temp(struct vemit_ctx *vc,
       }
    }
 
-   /* 3) Single-packet INT: SC[b] + SC[a].b{e}.
-    * Skip 32-bit vemit_int_add/sub(SC, SC) because vemit_int_add() stages
-    * src0=SC into a scratch TEMP on graphics (2 packets, 5-6 dw).
+   /* 3) Single-packet INT: SC[a]+SC[b], SC[a]-SC[b], SC[a]*SC[b] (direct
+    * (SC, SC) encoding hardware-verified EXACT on both DXT-48-1536 and
+    * CXTP-48-1536, zero staging TEMP needed).
+    */
+   for (unsigned a = 0U; a < PCO_VOLCANIC_SC_COUNT && best_len > 2U; ++a) {
+      if (a == 115U)
+         continue;
+      const uint32_t va = pco_volcanic_sc_table[a];
+      for (unsigned b = 0U; b < PCO_VOLCANIC_SC_COUNT && best_len > 2U; ++b) {
+         if (b == 115U)
+            continue;
+         const uint32_t vb = pco_volcanic_sc_table[b];
+         if (va + vb == imm || va - vb == imm) {
+            const bool is_sub = (va + vb != imm);
+            struct pco_volcanic_int probe = {
+               .op = PCO_VOLCANIC_INT_TEST_NONE,
+               .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+               .cc = cc, .sf = PCO_VOLCANIC_SF_0,
+               .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+               .dst_fmt = is_sub ? PCO_VOLCANIC_INT_FMT_S32 : PCO_VOLCANIC_INT_FMT_U32,
+               .dest_mask = true,
+               .dst0 = dst, .dst1 = pco_vreg_none(),
+               .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)a),
+               .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)b),
+               .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+               .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+               .src0_fmt = is_sub ? PCO_VOLCANIC_INT_FMT_S32 : PCO_VOLCANIC_INT_FMT_U32,
+               .src1_fmt = is_sub ? PCO_VOLCANIC_INT_FMT_S32 : PCO_VOLCANIC_INT_FMT_U32,
+               .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
+               .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+               .src1_neg = is_sub,
+            };
+            unsigned len = pco_volcanic_encode_int(&probe, pw);
+            if (len && len < best_len) {
+               best_kind = is_sub ? SYN_INT_SUB_S32 : SYN_INT_ADD_U32;
+               best_len = len; best_a = (uint16_t)a; best_b = (uint16_t)b;
+            }
+         } else if (va * vb == imm) {
+            struct pco_volcanic_int probe = {
+               .op = PCO_VOLCANIC_INT_TEST_NONE,
+               .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+               .cc = cc, .sf = PCO_VOLCANIC_SF_0,
+               .res_fmt = PCO_VOLCANIC_INT_ALU_MUL,
+               .dst_fmt = PCO_VOLCANIC_INT_FMT_U32, .dest_mask = true,
+               .dst0 = dst, .dst1 = pco_vreg_none(),
+               .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)a),
+               .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+               .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)b),
+               .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+               .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
+               .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+            };
+            unsigned len = pco_volcanic_encode_int(&probe, pw);
+            if (len && len < best_len) {
+               best_kind = SYN_INT_MUL_U32;
+               best_len = len; best_a = (uint16_t)a; best_b = (uint16_t)b;
+            }
+         }
+      }
+   }
+
+   /* 4) Single-packet INT U8 byte-lane: SC[b] + SC[a].b{e}, SC[a].b{e} * SC[b],
+    * and SC[a] * SC[b].b{e} (unlocks 0x250/0x220/0x2d0/0x2e0/0x3ff/0x7000/0x0e00).
     */
    for (unsigned a = 0U; a < PCO_VOLCANIC_SC_COUNT && best_len > 2U; ++a) {
       if (a == 115U)
@@ -10797,6 +10932,45 @@ static bool vemit_sc_synth_u32_to_temp(struct vemit_ctx *vc,
                   best_kind = SYN_INT_ADD_U8; best_len = len;
                   best_a = (uint16_t)a; best_b = (uint16_t)b;
                   best_elem = (uint8_t)e;
+               }
+            } else if (ub * vb == imm) {
+               struct pco_volcanic_int p0 = {
+                  .op = PCO_VOLCANIC_INT_TEST_NONE,
+                  .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+                  .cc = cc, .sf = PCO_VOLCANIC_SF_0,
+                  .res_fmt = PCO_VOLCANIC_INT_ALU_MUL,
+                  .dst_fmt = PCO_VOLCANIC_INT_FMT_U32, .dest_mask = true,
+                  .dst0 = dst, .dst1 = pco_vreg_none(),
+                  .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)a),
+                  .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                  .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)b),
+                  .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+                  .src0_fmt = PCO_VOLCANIC_INT_FMT_U8,
+                  .src0_elem = (uint8_t)e,
+                  .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
+                  .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+                  .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+               };
+               unsigned len0 = pco_volcanic_encode_int(&p0, pw);
+               if (len0 && len0 < best_len) {
+                  best_kind = SYN_INT_MUL_U8_S0; best_len = len0;
+                  best_a = (uint16_t)a; best_b = (uint16_t)b;
+                  best_elem = (uint8_t)e;
+               }
+               if (best_len > 2U) {
+                  struct pco_volcanic_int p2 = p0;
+                  p2.src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)b);
+                  p2.src0_fmt = PCO_VOLCANIC_INT_FMT_U32;
+                  p2.src0_elem = 0U;
+                  p2.src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)a);
+                  p2.src2_fmt = PCO_VOLCANIC_INT_FMT_U8;
+                  p2.src2_elem = (uint8_t)e;
+                  unsigned len2 = pco_volcanic_encode_int(&p2, pw);
+                  if (len2 && len2 < best_len) {
+                     best_kind = SYN_INT_MUL_U8_S2; best_len = len2;
+                     best_a = (uint16_t)b; best_b = (uint16_t)a;
+                     best_elem = (uint8_t)e;
+                  }
                }
             }
          }
@@ -10913,6 +11087,81 @@ static bool vemit_sc_synth_u32_to_temp(struct vemit_ctx *vc,
          .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
          .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
       });
+   case SYN_INT_ADD_U32:
+   case SYN_INT_SUB_S32: {
+      const bool is_sub = (best_kind == SYN_INT_SUB_S32);
+      return vemit_int(vc, (struct pco_volcanic_int){
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = cc, .sf = PCO_VOLCANIC_SF_NONE,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+         .dst_fmt = is_sub ? PCO_VOLCANIC_INT_FMT_S32 : PCO_VOLCANIC_INT_FMT_U32,
+         .dest_mask = true,
+         .dst0 = dst, .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, best_a),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, best_b),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src0_fmt = is_sub ? PCO_VOLCANIC_INT_FMT_S32 : PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = is_sub ? PCO_VOLCANIC_INT_FMT_S32 : PCO_VOLCANIC_INT_FMT_U32,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src1_neg = is_sub,
+      });
+   }
+   case SYN_INT_MUL_U32:
+      return vemit_int(vc, (struct pco_volcanic_int){
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = cc, .sf = PCO_VOLCANIC_SF_NONE,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_MUL,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32, .dest_mask = true,
+         .dst0 = dst, .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, best_a),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, best_b),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      });
+   case SYN_INT_MUL_U8_S0:
+      return vemit_int(vc, (struct pco_volcanic_int){
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = cc, .sf = PCO_VOLCANIC_SF_NONE,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_MUL,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32, .dest_mask = true,
+         .dst0 = dst, .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, best_a),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, best_b),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src0_elem = best_elem,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      });
+   case SYN_INT_MUL_U8_S2:
+      return vemit_int(vc, (struct pco_volcanic_int){
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = cc, .sf = PCO_VOLCANIC_SF_NONE,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_MUL,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32, .dest_mask = true,
+         .dst0 = dst, .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, best_a),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, best_b),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src2_elem = best_elem,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      });
    case SYN_FOP_FMUL:
       return vemit_fop(vc, (struct pco_volcanic_fop){
          .op = PCO_VOLCANIC_FOP_FMUL, .cc = cc, .sf = PCO_VOLCANIC_SF_NONE,
@@ -10941,8 +11190,24 @@ static bool vemit_sc_synth_u32_to_temp(struct vemit_ctx *vc,
          .src2_neg = (best_kind == SYN_FOP_FSUB),
       });
    default:
+      if (can_memo) {
+         vc->sc_synth_miss[memo_slot].imm = imm;
+         vc->sc_synth_miss[memo_slot].is_int = is_int;
+         vc->sc_synth_miss[memo_slot].miss_max_dw = (uint8_t)max_dwords;
+      }
       return false;
    }
+}
+
+static bool vemit_sc_synth_u32_to_temp(struct vemit_ctx *vc,
+                                       enum pco_volcanic_cc cc,
+                                       struct pco_volcanic_reg dst,
+                                       uint32_t imm,
+                                       unsigned max_dwords)
+{
+   if (dst.bank != PCO_VOLCANIC_BANK_TEMP)
+      return false;
+   return vemit_sc_synth_u32_to_reg(vc, cc, dst, imm, max_dwords);
 }
 
 static bool vemit_bit_lut2(struct vemit_ctx *vc,
@@ -11494,6 +11759,17 @@ static bool vemit_pco_iadd32(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
                  };
             if (!vemit_bit(vc, sh))
                return false;
+            return vemit_int_add(vc, cc, fmt, dst, s1, false, false,
+                                 dst, false, false);
+         }
+         struct pco_volcanic_reg cached_slot;
+         if (vc->shader->stage != MESA_SHADER_COMPUTE &&
+             pco_volcanic_sc_lookup(imm) < 0 &&
+             vmap_ref(vc, var_ref, &s1) &&
+             s1.bank == PCO_VOLCANIC_BANK_TEMP &&
+             s1.index != dst.index &&
+             !vemit_find_slot_const(vc, imm, &cached_slot) &&
+             vemit_sc_synth_u32_to_temp(vc, cc, dst, imm, 4U)) {
             return vemit_int_add(vc, cc, fmt, dst, s1, false, false,
                                  dst, false, false);
          }
@@ -12550,7 +12826,7 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
              d.bank == PCO_VOLCANIC_BANK_TEMP &&
              pco_volcanic_sc_lookup(imm) < 0 &&
              !vemit_find_slot_const(vc, imm, &val_reg) &&
-             vemit_sc_synth_u32_to_temp(vc, cc, d, imm, 3U))
+             vemit_sc_synth_u32_to_temp(vc, cc, d, imm, 4U))
             continue;
          /* Preserve the SH pool reserve for implicit operands. */
          if (vemit_movi32_const(vc, imm, &val_reg)) {
@@ -14730,6 +15006,28 @@ imadd64_unfolded:
       }
       if (inv_sc >= 0) {
          s1 = pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)inv_sc);
+      } else if (vc->shader->stage != MESA_SHADER_COMPUTE && !allow_pool &&
+                 bit_dst.bank == PCO_VOLCANIC_BANK_TEMP &&
+                 pco_ref_is_imm(src_b) &&
+                 pco_volcanic_sc_lookup(pco_ref_get_imm(src_b)) < 0 &&
+                 !vemit_find_slot_const(vc, pco_ref_get_imm(src_b), &s1)) {
+         bool synth_ok = false;
+         if (!vc->in_int_promo_flush) {
+            for (uint16_t idx = 0U; idx < ARRAY_SIZE(vc->int_sh); ++idx) {
+               if (s0.bank == PCO_VOLCANIC_BANK_INTERNAL && s0.index == idx)
+                  continue;
+               if (vc->int_promo[idx].valid || vc->int_sh[idx].valid)
+                  continue;
+               struct pco_volcanic_reg ireg = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, idx);
+               if (vemit_sc_synth_u32_to_reg(vc, cc, ireg, pco_ref_get_imm(src_b), 3U)) {
+                  s1 = ireg;
+                  synth_ok = true;
+               }
+               break;
+            }
+         }
+         if (!synth_ok && !vmap_alu_ref_ex(vc, cc, src_b, allow_pool, &s1))
+            return false;
       } else if (!vmap_alu_ref_ex(vc, cc, src_b, allow_pool, &s1)) {
          return false;
       }

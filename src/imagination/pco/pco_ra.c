@@ -1861,6 +1861,7 @@ static inline void compute_node_bank_cost(const struct util_dynarray *bank_edges
 
 static struct bank_conflict_cost
 eval_bank_conflict_cost(struct ra_graph *ra_graph,
+                        const unsigned *override_regs,
                         const struct util_dynarray *bank_edges,
                         const struct live_range *live_ranges,
                         unsigned num_vars,
@@ -1872,13 +1873,15 @@ eval_bank_conflict_cost(struct ra_graph *ra_graph,
    for (unsigned v = 0U; v < num_vars; ++v) {
       if (live_ranges[v].start == ~0U)
          continue;
-      const unsigned r_v = ra_get_node_reg(ra_graph, v);
+      const unsigned r_v =
+         override_regs ? override_regs[v] : ra_get_node_reg(ra_graph, v);
       if (r_v >= allocable_temps)
          continue;
       util_dynarray_foreach (&bank_edges[v], struct bank_avoid_edge, e) {
          if (e->nb <= v || live_ranges[e->nb].start == ~0U)
             continue;
-         const unsigned r_nb = ra_get_node_reg(ra_graph, e->nb);
+         const unsigned r_nb =
+            override_regs ? override_regs[e->nb] : ra_get_node_reg(ra_graph, e->nb);
          if (r_nb >= allocable_temps)
             continue;
          const unsigned cb = (r_nb + e->delta) & 3U;
@@ -4995,14 +4998,35 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       bool used_packed = false;
       if (allocated && !prefs.nodes) {
          const unsigned used = count_used_regs(ra_graph, live_ranges, num_vars);
+         const bool need_later_ra =
+            (has_war_edges || has_bank_edges) &&
+            (ctx->sharing == PCO_RA_SHARING_OFF ||
+             ctx->sharing == PCO_RA_SHARING_ON);
+         unsigned *orig_regs = NULL;
+         if (!need_later_ra) {
+            orig_regs = ralloc_array_size(ra_regs, sizeof(unsigned), num_vars);
+            for (unsigned v = 0U; v < num_vars; ++v) {
+               orig_regs[v] = live_ranges[v].start != ~0U
+                                 ? ra_get_node_reg(ra_graph, v)
+                                 : ~0U;
+            }
+         }
          used_packed = true;
          ra_set_select_reg_callback(ra_graph, select_packed_reg, &prefs.reg_count);
          if (!ra_allocate(ra_graph) ||
              count_used_regs(ra_graph, live_ranges, num_vars) >= used) {
             used_packed = false;
             ra_set_select_reg_callback(ra_graph, NULL, NULL);
-            allocated = ra_allocate(ra_graph);
+            if (!need_later_ra) {
+               for (unsigned v = 0U; v < num_vars; ++v) {
+                  if (live_ranges[v].start != ~0U)
+                     ra_set_node_reg(ra_graph, v, orig_regs[v]);
+               }
+            } else {
+               allocated = ra_allocate(ra_graph);
+            }
          }
+         ralloc_free(orig_regs);
       }
 
       unsigned if_used_cap = ~0U;
@@ -5308,32 +5332,34 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                ralloc_free(wb_regs);
             }
             assert(!wb_ok || war_ok);
-            if (!war_ok && !has_bank_edges) {
-               for (unsigned v = 0U; v < num_vars; ++v) {
-                  if (live_ranges[v].start != ~0U)
-                     ra_set_node_reg(ra_graph, v, saved_base_regs[v]);
+            if (!war_ok) {
+               if (!has_bank_edges) {
+                  for (unsigned v = 0U; v < num_vars; ++v) {
+                     if (live_ranges[v].start != ~0U)
+                        ra_set_node_reg(ra_graph, v, saved_base_regs[v]);
+                  }
                }
-            } else if (!war_ok) {
-               if (used_packed)
-                  ra_set_select_reg_callback(ra_graph, select_packed_reg,
-                                             &prefs.reg_count);
-               else
-                  ra_set_select_reg_callback(ra_graph, NULL, NULL);
-               allocated = ra_allocate(ra_graph);
+               /* When has_bank_edges, saved_base_regs is passed directly to
+                * eval_bank_conflict_cost() and restored below if !bank_ok,
+                * avoiding a redundant ra_allocate() round-trip.
+                */
             }
          }
-         ralloc_free(saved_base_regs);
 
          if (allocated && !war_ok && has_bank_edges) {
             const struct bank_conflict_cost base_bank_cost =
-               eval_bank_conflict_cost(ra_graph, bank_edges, live_ranges,
-                                       num_vars, ctx->allocable_temps);
+               eval_bank_conflict_cost(ra_graph, saved_base_regs, bank_edges,
+                                       live_ranges, num_vars,
+                                       ctx->allocable_temps);
             if (base_bank_cost.mod2 > 0U || base_bank_cost.mod4 > 0U) {
-               unsigned *base_regs =
-                  ralloc_array_size(ra_regs, sizeof(unsigned), num_vars);
-               for (unsigned v = 0U; v < num_vars; ++v) {
-                  base_regs[v] =
-                     live_ranges[v].start != ~0U ? ra_get_node_reg(ra_graph, v) : ~0U;
+               unsigned *base_regs = saved_base_regs;
+               if (!base_regs) {
+                  base_regs =
+                     ralloc_array_size(ra_regs, sizeof(unsigned), num_vars);
+                  for (unsigned v = 0U; v < num_vars; ++v) {
+                     base_regs[v] =
+                        live_ranges[v].start != ~0U ? ra_get_node_reg(ra_graph, v) : ~0U;
+                  }
                }
 
                const unsigned occ_tv_vtxins =
@@ -5363,8 +5389,9 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                         count_used_regs(ra_graph, live_ranges, num_vars);
                      const unsigned bank_total = bank_used + ctx->temp_alloc_offset;
                      const struct bank_conflict_cost bank_cost =
-                        eval_bank_conflict_cost(ra_graph, bank_edges, live_ranges,
-                                                num_vars, ctx->allocable_temps);
+                        eval_bank_conflict_cost(ra_graph, NULL, bank_edges,
+                                                live_ranges, num_vars,
+                                                ctx->allocable_temps);
                      if (bank_used <= bank_occ_ceil &&
                          pco_volcanic_compute_occ_bucket(bank_total) >=
                             pco_volcanic_compute_occ_bucket(base_total) &&
@@ -5389,9 +5416,16 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                         ra_set_node_reg(ra_graph, v, base_regs[v]);
                   }
                }
-               ralloc_free(base_regs);
+               if (base_regs != saved_base_regs)
+                  ralloc_free(base_regs);
+            } else if (saved_base_regs) {
+               for (unsigned v = 0U; v < num_vars; ++v) {
+                  if (live_ranges[v].start != ~0U)
+                     ra_set_node_reg(ra_graph, v, saved_base_regs[v]);
+               }
             }
          }
+         ralloc_free(saved_base_regs);
 
          if (allocated && has_war_edges && !prefs.nodes &&
              !ctx->allocable_vtxins && ctx->temp_alloc_offset == 0U &&
