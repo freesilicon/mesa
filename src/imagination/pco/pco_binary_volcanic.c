@@ -2895,7 +2895,9 @@ struct vemit_ctx {
    struct vslot_const_entry {
       bool valid;
       uint32_t val;
+      uint32_t last_use;
    } slot_const[4];
+   uint32_t slot_use_seq;
    bool direct_limm, sc_f16, limm_drain_wf1;
    /* Cached indirect sampler bases staged into SLOT registers (sl0..sl3),
     * if both the slot and its source / SH+SH sum remain unchanged.
@@ -2918,9 +2920,11 @@ struct vemit_ctx {
    uint8_t next_scratch_int;   /* i0..i1 for per-lane scratch */
    struct {
       bool valid;
+      bool is_imm;
       uint16_t sh_idx;
+      uint32_t imm;
       enum pco_volcanic_cc cc;
-   } int_sh[2]; /* per-block cached SH -> i0/i1 staging */
+   } int_sh[2]; /* per-block cached SH or synthesized imm -> i0/i1 staging */
    uint8_t int_sh_lru;
    struct {
       bool valid;
@@ -3841,6 +3845,7 @@ static bool vemit_ctrl(struct vemit_ctx *vc, struct pco_volcanic_ctrl c)
       if (c.dst < ARRAY_SIZE(vc->slot_const)) {
          vc->slot_const[c.dst].valid = (c.bcc == 1);
          vc->slot_const[c.dst].val = c.imm;
+         vc->slot_const[c.dst].last_use = ++vc->slot_use_seq;
       }
       if (vc->p0_valid &&
           vreg_overlap(pco_vreg(PCO_VOLCANIC_BANK_SLOT, c.dst), 1, vc->p0_src, 1))
@@ -4259,7 +4264,9 @@ static bool vemit_sh_to_int(struct vemit_ctx *vc,
        sh_src.bank == PCO_VOLCANIC_BANK_SH &&
        (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK)) {
       vc->int_sh[dst_int.index].valid = true;
+      vc->int_sh[dst_int.index].is_imm = false;
       vc->int_sh[dst_int.index].sh_idx = sh_src.index;
+      vc->int_sh[dst_int.index].imm = 0U;
       vc->int_sh[dst_int.index].cc = cc;
       vc->int_sh_lru = (uint8_t)dst_int.index;
    }
@@ -4322,6 +4329,27 @@ static bool vemit_sc_synth_u32_to_reg(struct vemit_ctx *vc,
                                       uint32_t imm,
                                       unsigned max_dwords);
 
+static bool vfind_cached_int_imm(struct vemit_ctx *vc,
+                                 enum pco_volcanic_cc cc,
+                                 uint32_t imm,
+                                 struct pco_volcanic_reg *out)
+{
+   if (cc != PCO_VOLCANIC_CC_ALWAYS && cc != PCO_VOLCANIC_CC_EXEC_MASK)
+      return false;
+   for (uint16_t idx = 0U; idx < ARRAY_SIZE(vc->int_sh); ++idx) {
+      if (vc->int_sh[idx].valid &&
+          vc->int_sh[idx].is_imm &&
+          vc->int_sh[idx].imm == imm &&
+          (vc->int_sh[idx].cc == PCO_VOLCANIC_CC_ALWAYS ||
+           vc->int_sh[idx].cc == cc)) {
+         vc->int_sh_lru = (uint8_t)idx;
+         *out = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, idx);
+         return true;
+      }
+   }
+   return false;
+}
+
 static bool vdemote_const_pool_sh(struct vemit_ctx *vc,
                                   enum pco_volcanic_cc cc,
                                   struct pco_volcanic_reg sh_src,
@@ -4343,7 +4371,8 @@ static bool vdemote_const_pool_sh(struct vemit_ctx *vc,
              (avoid1.bank == PCO_VOLCANIC_BANK_INTERNAL && avoid1.index == idx))
             continue;
          if (vc->int_sh[idx].valid &&
-             vc->int_sh[idx].sh_idx == sh_src.index &&
+             ((vc->int_sh[idx].is_imm && vc->int_sh[idx].imm == val) ||
+              (!vc->int_sh[idx].is_imm && vc->int_sh[idx].sh_idx == sh_src.index)) &&
              (vc->int_sh[idx].cc == PCO_VOLCANIC_CC_ALWAYS ||
               vc->int_sh[idx].cc == cc)) {
             vc->int_sh_lru = (uint8_t)idx;
@@ -4370,7 +4399,9 @@ static bool vdemote_const_pool_sh(struct vemit_ctx *vc,
             if (sh_src.bank == PCO_VOLCANIC_BANK_SH &&
                 (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK)) {
                vc->int_sh[idx].valid = true;
+               vc->int_sh[idx].is_imm = true;
                vc->int_sh[idx].sh_idx = sh_src.index;
+               vc->int_sh[idx].imm = val;
                vc->int_sh[idx].cc = cc;
                vc->int_sh_lru = (uint8_t)idx;
             }
@@ -4404,6 +4435,7 @@ static bool vemit_stage_sh_to_int(struct vemit_ctx *vc,
        (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK)) {
       for (uint16_t idx = 0U; idx < ARRAY_SIZE(vc->int_sh); ++idx) {
          if (vc->int_sh[idx].valid &&
+             !vc->int_sh[idx].is_imm &&
              vc->int_sh[idx].sh_idx == sh_src.index &&
              (vc->int_sh[idx].cc == PCO_VOLCANIC_CC_ALWAYS ||
               vc->int_sh[idx].cc == cc)) {
@@ -4461,6 +4493,7 @@ static bool vfind_cached_int_sh(struct vemit_ctx *vc,
       return false;
    for (uint16_t idx = 0U; idx < ARRAY_SIZE(vc->int_sh); ++idx) {
       if (vc->int_sh[idx].valid &&
+          !vc->int_sh[idx].is_imm &&
           vc->int_sh[idx].sh_idx == sh_src.index &&
           (vc->int_sh[idx].cc == PCO_VOLCANIC_CC_ALWAYS ||
            vc->int_sh[idx].cc == cc)) {
@@ -6047,10 +6080,33 @@ static bool vemit_find_slot_const(struct vemit_ctx *vc,
       if (vc->brlt_slot_mask & BITFIELD_BIT(s))
          continue;
       if (vc->slot_const[s].valid && vc->slot_const[s].val == val) {
+         vc->slot_const[s].last_use = ++vc->slot_use_seq;
          vc->scratch_slot_mask |= BITFIELD_BIT(s);
          *out = pco_vreg(PCO_VOLCANIC_BANK_SLOT, s);
          return true;
       }
+   }
+   return false;
+}
+
+static bool vemit_find_slot_const_neg(struct vemit_ctx *vc,
+                                      uint32_t val,
+                                      struct pco_volcanic_reg *out,
+                                      bool *neg_out)
+{
+   if (vc->shader->stage == MESA_SHADER_COMPUTE || !vc->direct_limm)
+      return false;
+   if (vemit_find_slot_const(vc, val, out)) {
+      if (neg_out)
+         *neg_out = false;
+      return true;
+   }
+   if ((val & 0x7f800000U) == 0x7f800000U && (val & 0x007fffffU) != 0U)
+      return false;
+   if (vemit_find_slot_const(vc, val ^ 0x80000000U, out)) {
+      if (neg_out)
+         *neg_out = true;
+      return true;
    }
    return false;
 }
@@ -6077,6 +6133,7 @@ static struct pco_volcanic_reg vemit_alloc_slot(struct vemit_ctx *vc)
       unsigned base = vc->slot_alloc_cursor % count;
       unsigned pick = count;
       unsigned pick_rank = 16U;
+      uint32_t pick_lru = UINT32_MAX;
       for (unsigned i = 0U; i < count; ++i) {
          unsigned s = (base + i) % count;
          if ((vc->brlt_slot_mask | vc->scratch_slot_mask) & BITFIELD_BIT(s))
@@ -6088,9 +6145,11 @@ static struct pco_volcanic_reg vemit_alloc_slot(struct vemit_ctx *vc)
          bool cached = vc->slot_const[s].valid;
          unsigned rank = (d0_busy ? 8U : 0U) | (fenced ? 4U : 0U) |
                          (is_smp ? 2U : 0U) | (cached ? 1U : 0U);
-         if (rank < pick_rank) {
+         uint32_t lru = cached ? vc->slot_const[s].last_use : 0U;
+         if (rank < pick_rank || (rank == pick_rank && cached && lru < pick_lru)) {
             pick = s;
             pick_rank = rank;
+            pick_lru = lru;
             if (rank == 0U)
                break;
          }
@@ -10638,6 +10697,8 @@ static bool vmap_fop_alu_ref(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
       *reg = pco_vreg(PCO_VOLCANIC_BANK_SC, sc_idx);
       return true;
    }
+   if (allow_neg && vemit_find_slot_const_neg(vc, val, reg, neg))
+      return true;
    const bool saved = vc->limm_drain_wf1;
    vc->limm_drain_wf1 = vc->direct_limm && vc->shader->stage == MESA_SHADER_FRAGMENT &&
                         vc->wf_tail_enabled && vc->d0_waited_wf1 &&
@@ -15010,7 +15071,9 @@ imadd64_unfolded:
                  bit_dst.bank == PCO_VOLCANIC_BANK_TEMP &&
                  pco_ref_is_imm(src_b) &&
                  pco_volcanic_sc_lookup(pco_ref_get_imm(src_b)) < 0 &&
-                 !vemit_find_slot_const(vc, pco_ref_get_imm(src_b), &s1)) {
+                 !vfind_cached_int_imm(vc, cc, (uint32_t)pco_ref_get_imm(src_b), &s1) &&
+                 !vemit_find_slot_const(vc, (uint32_t)pco_ref_get_imm(src_b), &s1)) {
+         const uint32_t imm = (uint32_t)pco_ref_get_imm(src_b);
          bool synth_ok = false;
          if (!vc->in_int_promo_flush) {
             for (uint16_t idx = 0U; idx < ARRAY_SIZE(vc->int_sh); ++idx) {
@@ -15019,7 +15082,15 @@ imadd64_unfolded:
                if (vc->int_promo[idx].valid || vc->int_sh[idx].valid)
                   continue;
                struct pco_volcanic_reg ireg = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, idx);
-               if (vemit_sc_synth_u32_to_reg(vc, cc, ireg, pco_ref_get_imm(src_b), 3U)) {
+               if (vemit_sc_synth_u32_to_reg(vc, cc, ireg, imm, 3U)) {
+                  if (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK) {
+                     vc->int_sh[idx].valid = true;
+                     vc->int_sh[idx].is_imm = true;
+                     vc->int_sh[idx].sh_idx = 0U;
+                     vc->int_sh[idx].imm = imm;
+                     vc->int_sh[idx].cc = cc;
+                     vc->int_sh_lru = (uint8_t)idx;
+                  }
                   s1 = ireg;
                   synth_ok = true;
                }
@@ -18872,7 +18943,7 @@ static bool vtry_emit_shr_and_bit(struct vemit_ctx *vc, pco_instr *instr,
          if (!vc->int_sh[i].valid)
             continue;
          uint32_t iv = 0U;
-         const pco_common_data *cm = &vc->shader->data.common; uint16_t si = vc->int_sh[i].sh_idx; if ((vc->int_sh[i].cc == PCO_VOLCANIC_CC_ALWAYS || vc->int_sh[i].cc == cc) && cm->const_pool_count && si >= cm->const_pool_sh_start && si < cm->const_pool_sh_start + cm->const_pool_count && ((iv = cm->const_pool[si - cm->const_pool_sh_start]), true)) {
+         const pco_common_data *cm = &vc->shader->data.common; uint16_t si = vc->int_sh[i].sh_idx; if ((vc->int_sh[i].cc == PCO_VOLCANIC_CC_ALWAYS || vc->int_sh[i].cc == cc) && (vc->int_sh[i].is_imm ? ((iv = vc->int_sh[i].imm), true) : (cm->const_pool_count && si >= cm->const_pool_sh_start && si < cm->const_pool_sh_start + cm->const_pool_count && ((iv = cm->const_pool[si - cm->const_pool_sh_start]), true)))) {
             if (iv == pre_mask) {
                mask_reg = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, (uint16_t)i);
                lut = 0x8888U;
