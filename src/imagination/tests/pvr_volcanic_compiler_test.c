@@ -17075,6 +17075,90 @@ static void test_volcanic_ra_read_bank(pco_ctx *ctx)
                  "ra_frag_read_bank_war eliminates simultaneous FOP TEMP read-bank conflicts");
       ralloc_free(shader->nir);
    }
+
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "ra_post_recolor_int_read_bank");
+      pco_shader *shader = b.func->parent_shader;
+      shader->stage = MESA_SHADER_FRAGMENT;
+
+      pco_ref x = pco_ref_new_ssa32(b.func);
+      pco_ref y = pco_ref_new_ssa32(b.func);
+      pco_ref z = pco_ref_new_ssa32(b.func);
+      pco_ref w = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, x, pco_ref_hwreg(0, PCO_REG_CLASS_SHARED),
+               pco_ref_hwreg(8, PCO_REG_CLASS_SHARED));
+      pco_fadd(&b, y, pco_ref_hwreg(1, PCO_REG_CLASS_SHARED),
+               pco_ref_hwreg(9, PCO_REG_CLASS_SHARED));
+      pco_fadd(&b, z, pco_ref_hwreg(2, PCO_REG_CLASS_SHARED),
+               pco_ref_hwreg(10, PCO_REG_CLASS_SHARED));
+      pco_fadd(&b, w, pco_ref_hwreg(3, PCO_REG_CLASS_SHARED),
+               pco_ref_hwreg(11, PCO_REG_CLASS_SHARED));
+
+      pco_ref ix = pco_ref_new_ssa32(b.func);
+      pco_ref iy = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, ix, pco_ref_hwreg(4, PCO_REG_CLASS_SHARED),
+                 pco_ref_imm32(1U), pco_ref_null());
+      pco_iadd32(&b, iy, pco_ref_hwreg(5, PCO_REG_CLASS_SHARED),
+                 pco_ref_imm32(2U), pco_ref_null());
+
+      pco_ref acc = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, acc, pco_ref_hwreg(6, PCO_REG_CLASS_SHARED),
+               pco_ref_hwreg(12, PCO_REG_CLASS_SHARED));
+      for (unsigned k = 0U; k < 8U; ++k) {
+         pco_ref next_i = pco_ref_new_ssa32(b.func);
+         pco_iadd32(&b, next_i, ix, iy, pco_ref_null());
+         pco_ref next_a = pco_ref_new_ssa32(b.func);
+         pco_fmad(&b, next_a, (k & 1U) ? x : z, (k & 1U) ? y : w, acc);
+         acc = next_a;
+         ix = next_i;
+      }
+
+      pco_mbyp(&b, pco_ref_hwreg(0U, PCO_REG_CLASS_PIXOUT), acc);
+      pco_mbyp(&b, pco_ref_hwreg(1U, PCO_REG_CLASS_PIXOUT), ix);
+      pco_nop(&b, .end = true);
+
+      pco_ra(shader);
+      test_check(pco_encode_volcanic_shader(ctx, shader),
+                 "ra_post_recolor_int_read_bank encode ok");
+
+      const pco_data *sdata = pco_shader_data(shader);
+      const uint32_t *words = (const uint32_t *)shader->binary.data;
+      const unsigned nwords = shader->binary.size / sizeof(uint32_t);
+      unsigned int_cnt = 0U, int_sr2 = 0U, int_sr4 = 0U;
+      for (unsigned i = 0U; i < nwords; ) {
+         const unsigned len = pco_volcanic_packet_len(words + i, nwords - i);
+         test_check(len > 0U, "ra_post_recolor_int_read_bank valid packet len");
+         enum pco_volcanic_family fam = PCO_VOLCANIC_FAM_INVALID;
+         uint32_t unpacked[4];
+         unsigned ulen = 0U;
+         if (pco_volcanic_unpack_words(words + i, len, &fam, unpacked, &ulen) &&
+             fam == PCO_VOLCANIC_FAM_INT) {
+            struct pco_volcanic_int it;
+            if (pco_volcanic_decode_int(words + i, len, &it, NULL) &&
+                it.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                it.src1.bank == PCO_VOLCANIC_BANK_TEMP &&
+                it.src0.index != it.src1.index) {
+               int_cnt++;
+               if ((it.src0.index & 1U) == (it.src1.index & 1U))
+                  int_sr2++;
+               if ((it.src0.index & 3U) == (it.src1.index & 3U))
+                  int_sr4++;
+            }
+         }
+         i += len;
+      }
+
+      fprintf(stderr,
+              "ra_post_recolor_int_read_bank: ints=%u sr2=%u sr4=%u temps=%u spill=%u scratch=%u\n",
+              int_cnt, int_sr2, int_sr4, sdata->common.temps,
+              sdata->common.spilled_temps, sdata->common.scratch);
+      test_check(sdata->common.spilled_temps == 0U && !sdata->common.scratch,
+                 "ra_post_recolor_int_read_bank zero spill/scratch");
+      test_check(int_cnt >= 8U, "ra_post_recolor_int_read_bank emits expected INTs");
+      test_check(int_sr2 == 0U && int_sr4 == 0U,
+                 "ra_post_recolor_int_read_bank avoids INT TEMP read-bank collisions");
+      ralloc_free(shader->nir);
+   }
 }
 
 static pco_instr *emit_test_smp(pco_builder *b, pco_ref dst, pco_ref coords)
