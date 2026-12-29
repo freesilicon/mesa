@@ -1595,7 +1595,7 @@ static void pvr_volcanic_fill_cmd_3d_71(
    dst->zls_s_stride = parsed->sls_stride;
 }
 
-VkResult pvr_volcanic_srv_translate_render_cmds(
+static VkResult pvr_volcanic_srv_translate_render_cmds_ex(
    const struct pvr_device_info *dev_info,
    const struct pvr_volcanic_rt_meta *meta,
    const struct pvr_winsys_render_submit_info *submit_info,
@@ -1605,7 +1605,8 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
    struct pvr_volcanic_fwif_cmd_ta *geom_cmd_out,
    union pvr_volcanic_fwif_cmd_3d *pr_cmd_out,
    union pvr_volcanic_fwif_cmd_3d *frag_cmd_out,
-   uint32_t *cmd_3d_size_out)
+   uint32_t *cmd_3d_size_out,
+   bool *frag_eq_pr_out)
 {
    struct pvr_volcanic_parsed_geom geom;
    struct pvr_volcanic_parsed_frag pr_parsed;
@@ -1739,6 +1740,9 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
       pvr_volcanic_frag_flags(&submit_info->fragment) ==
          pvr_volcanic_frag_flags(&submit_info->fragment_pr);
 
+   if (frag_eq_pr_out)
+      *frag_eq_pr_out = frag_cmd_eq_pr;
+
    if (dev_info->ident.b == 70U) {
       pvr_volcanic_fill_cmd_3d_70(meta,
                                   &pr_view,
@@ -1749,7 +1753,8 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
                                   &pr_cmd_out->v70);
       if (submit_info->has_fragment_job) {
          if (frag_cmd_eq_pr) {
-            memcpy(&frag_cmd_out->v70, &pr_cmd_out->v70, sizeof(pr_cmd_out->v70));
+            if (frag_cmd_out && !frag_eq_pr_out)
+               memcpy(&frag_cmd_out->v70, &pr_cmd_out->v70, sizeof(pr_cmd_out->v70));
          } else {
             pvr_volcanic_fill_cmd_3d_70(meta,
                                         &frag_view,
@@ -1771,7 +1776,8 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
                                   &pr_cmd_out->v71);
       if (submit_info->has_fragment_job) {
          if (frag_cmd_eq_pr) {
-            memcpy(&frag_cmd_out->v71, &pr_cmd_out->v71, sizeof(pr_cmd_out->v71));
+            if (frag_cmd_out && !frag_eq_pr_out)
+               memcpy(&frag_cmd_out->v71, &pr_cmd_out->v71, sizeof(pr_cmd_out->v71));
          } else {
             pvr_volcanic_fill_cmd_3d_71(meta,
                                         &frag_view,
@@ -1786,6 +1792,31 @@ VkResult pvr_volcanic_srv_translate_render_cmds(
    }
 
    return VK_SUCCESS;
+}
+
+VkResult pvr_volcanic_srv_translate_render_cmds(
+   const struct pvr_device_info *dev_info,
+   const struct pvr_volcanic_rt_meta *meta,
+   const struct pvr_winsys_render_submit_info *submit_info,
+   uint64_t yuv_csc_va,
+   uint32_t pr_fence_ufo_fw_addr,
+   uint32_t pr_fence_value,
+   struct pvr_volcanic_fwif_cmd_ta *geom_cmd_out,
+   union pvr_volcanic_fwif_cmd_3d *pr_cmd_out,
+   union pvr_volcanic_fwif_cmd_3d *frag_cmd_out,
+   uint32_t *cmd_3d_size_out)
+{
+   return pvr_volcanic_srv_translate_render_cmds_ex(dev_info,
+                                                    meta,
+                                                    submit_info,
+                                                    yuv_csc_va,
+                                                    pr_fence_ufo_fw_addr,
+                                                    pr_fence_value,
+                                                    geom_cmd_out,
+                                                    pr_cmd_out,
+                                                    frag_cmd_out,
+                                                    cmd_3d_size_out,
+                                                    NULL);
 }
 
 VkResult pvr_volcanic_srv_winsys_render_submit(
@@ -1835,7 +1866,8 @@ VkResult pvr_volcanic_srv_winsys_render_submit(
             FWIF_GENERAL_HEAP_YUV_CSC_OFFSET_BYTES)
          : 0ULL;
 
-   result = pvr_volcanic_srv_translate_render_cmds(
+   bool frag_eq_pr = false;
+   result = pvr_volcanic_srv_translate_render_cmds_ex(
       dev_info,
       &volc_rt->meta,
       submit_info,
@@ -1845,12 +1877,13 @@ VkResult pvr_volcanic_srv_winsys_render_submit(
       &geom_cmd,
       &pr_cmd,
       &frag_cmd,
-      &cmd_3d_size);
+      &cmd_3d_size,
+      &frag_eq_pr);
    if (result != VK_SUCCESS)
       return result;
 
    if (submit_info->has_fragment_job) {
-      frag_cmd_ptr = (uint8_t *)&frag_cmd;
+      frag_cmd_ptr = frag_eq_pr ? (uint8_t *)&pr_cmd : (uint8_t *)&frag_cmd;
       frag_cmd_size = cmd_3d_size;
    }
 

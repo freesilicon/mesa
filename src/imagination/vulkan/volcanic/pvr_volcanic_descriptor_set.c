@@ -1052,11 +1052,16 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
    const VkCopyDescriptorSet *pDescriptorCopies)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
+   bool wrote_gpu_mem = false;
 
    for (uint32_t i = 0; i < descriptorWriteCount; i++) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[i];
       VK_FROM_HANDLE(pvr_descriptor_set, set, write->dstSet);
       pvr_volcanic_write_descriptor_set(device, set, write);
+      if (write->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
+          write->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+         wrote_gpu_mem = true;
+      }
    }
 
    for (uint32_t i = 0; i < descriptorCopyCount; i++) {
@@ -1086,6 +1091,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
             dst->dynamic_buffers[db->dynamic_buffer_idx + di] =
                src->dynamic_buffers[sb->dynamic_buffer_idx + si];
          } else {
+            wrote_gpu_mem = true;
             const bool src_mutable = sb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
             const bool dst_mutable = db->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
             const VkDescriptorType src_type =
@@ -1217,7 +1223,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
       pvr_volcanic_publish_run_flush(&run);
    }
 
-   if (descriptorWriteCount > 0U || descriptorCopyCount > 0U)
+   if (wrote_gpu_mem)
       pvr_volcanic_desc_write_barrier();
 }
 

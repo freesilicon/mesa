@@ -1957,6 +1957,8 @@ struct pvr_volcanic_stage_desc_template {
    uint8_t dyn_set_mask;
    bool xfb_active : 1;
    bool dyn_patches_sorted_valid : 1;
+   bool fast_mru_ok : 1;
+   bool pipe_has_xfb : 1;
    uint64_t static_gen;
    uint64_t scratch_addr;
    uint64_t spill_addr;

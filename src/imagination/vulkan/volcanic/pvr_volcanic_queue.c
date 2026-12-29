@@ -4180,7 +4180,9 @@ pvr_volcanic_rt_try_overflow_locked(struct pvr_queue *queue,
                                     bool *skipped_busy_out,
                                     bool *skipped_hint_out,
                                     uint32_t *slot_idx_out,
-                                    uint32_t *hit_idx_out)
+                                    uint32_t *hit_idx_out,
+                                    uint64_t wait_sync_seq,
+                                    bool *other_slot_covered_out)
 {
    struct pvr_device *device = queue->device;
    struct pvr_volcanic_rt_cache_entry *cache = device->volcanic_rt_cache.entries;
@@ -4351,8 +4353,16 @@ pvr_volcanic_rt_try_overflow_locked(struct pvr_queue *queue,
 
    if (first != UINT32_MAX) {
       *hit_idx_out = candidates[first];
-      *slot_idx_out =
-         pvr_volcanic_rt_slot_claim_locked(cache[*hit_idx_out].rt_dataset);
+      struct pvr_rt_dataset *chosen = cache[*hit_idx_out].rt_dataset;
+      const uint32_t claimed = pvr_volcanic_rt_slot_claim_locked(chosen);
+      *slot_idx_out = claimed;
+      if (other_slot_covered_out) {
+         STATIC_ASSERT(ARRAY_SIZE(chosen->rt_datas) == 2U);
+         const uint32_t other = claimed ^ 1U;
+         *other_slot_covered_out =
+            !chosen->rt_datas[other].slot_busy &&
+            chosen->rt_datas[other].inflight_seq <= wait_sync_seq;
+      }
    }
 
 out:
@@ -4568,7 +4578,9 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
                                              &skipped_busy,
                                              &skipped_hint,
                                              slot_idx_out,
-                                             &hit);
+                                             &hit,
+                                             wait_sync_seq,
+                                             other_slot_covered_out);
    if (res != VK_SUCCESS) {
       simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
       return res;
@@ -4578,6 +4590,8 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
       *active_rt_out = cache[hit].rt_dataset;
       pvr_volcanic_rt_cache_promote_mru_locked(device, hit);
       *borrowed_ref_out = true;
+      if (other_slot_covered_valid_out && other_slot_covered_out)
+         *other_slot_covered_valid_out = true;
       simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
       return VK_SUCCESS;
    }
@@ -4644,7 +4658,9 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
                                                 NULL,
                                                 NULL,
                                                 slot_idx_out,
-                                                &hit);
+                                                &hit,
+                                                wait_sync_seq,
+                                                other_slot_covered_out);
       if (res != VK_SUCCESS) {
          simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
          return res;
@@ -4654,6 +4670,8 @@ pvr_volcanic_rt_acquire_with_overflow(struct pvr_queue *queue,
          *active_rt_out = cache[hit].rt_dataset;
          pvr_volcanic_rt_cache_promote_mru_locked(device, hit);
          *borrowed_ref_out = true;
+         if (other_slot_covered_valid_out && other_slot_covered_out)
+            *other_slot_covered_valid_out = true;
          simple_mtx_unlock(&device->volcanic_rt_cache.mtx);
          return VK_SUCCESS;
       }
