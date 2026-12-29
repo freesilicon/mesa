@@ -9166,11 +9166,35 @@ enum vssbo_cf_res {
    VSSBO_CF_READ = 2,
 };
 
-static enum vssbo_cf_res
-vssbo_scan_reg_in_cf_list(const struct list_head *list,
-                          const pco_cf_node *start_after,
-                          uint16_t reg)
+static bool
+vssbo_is_ancestor_cf(const pco_cf_node *node, const pco_cf_node *cand)
 {
+   for (const pco_cf_node *p = node->parent; p; p = p->parent) {
+      if (p == cand)
+         return true;
+   }
+   return false;
+}
+
+static void
+vssbo_note_escape(const pco_cf_node **esc_loop, const pco_cf_node *target_loop)
+{
+   if (!esc_loop || !target_loop)
+      return;
+   if (!*esc_loop || vssbo_is_ancestor_cf(*esc_loop, target_loop))
+      *esc_loop = target_loop;
+}
+
+static enum vssbo_cf_res
+vssbo_scan_reg_in_cf_list_ex(const struct list_head *list,
+                             const pco_cf_node *start_after,
+                             const pco_cf_node *allowed_br_target,
+                             uint16_t reg,
+                             const pco_cf_node **esc_loop,
+                             unsigned init_max_fwd_idx)
+{
+   unsigned max_fwd_idx = init_max_fwd_idx;
+
    for (const struct list_head *pos = start_after ? start_after->link.next
                                                   : list->next;
         pos != list;
@@ -9178,12 +9202,32 @@ vssbo_scan_reg_in_cf_list(const struct list_head *list,
       const pco_cf_node *cf = list_entry(pos, pco_cf_node, link);
       if (cf->type == PCO_CF_NODE_TYPE_BLOCK) {
          const pco_block *b = pco_cf_node_as_block((pco_cf_node *)cf);
+         if (b->index >= max_fwd_idx)
+            max_fwd_idx = 0;
          pco_foreach_instr_in_block (ni, (pco_block *)b) {
             if (ni->op == PCO_OP_BR) {
                const pco_cf_node *t = ni->target_cf_node;
-               if (!t || t->type != PCO_CF_NODE_TYPE_BLOCK ||
-                   pco_cf_node_as_block((pco_cf_node *)t)->index <= b->index)
+               const bool ok_loop_br =
+                  allowed_br_target && t == allowed_br_target;
+               const bool ok_local_fwd =
+                  t && t->type == PCO_CF_NODE_TYPE_BLOCK &&
+                  t->parent == b->cf_node.parent &&
+                  pco_cf_node_as_block((pco_cf_node *)t)->index > b->index;
+               const bool ok_loop_exit =
+                  t && t->type == PCO_CF_NODE_TYPE_BLOCK &&
+                  t->parent && t->parent->type == PCO_CF_NODE_TYPE_LOOP &&
+                  t->flag == PCO_CF_NODE_FLAG_EPILOGUE &&
+                  vssbo_is_ancestor_cf(&b->cf_node, t->parent) &&
+                  pco_cf_node_as_block((pco_cf_node *)t)->index > b->index;
+               if (!ok_loop_br && !ok_local_fwd && !ok_loop_exit)
                   return VSSBO_CF_READ;
+               if (ok_local_fwd) {
+                  unsigned tidx = pco_cf_node_as_block((pco_cf_node *)t)->index;
+                  if (tidx > max_fwd_idx)
+                     max_fwd_idx = tidx;
+               }
+               if (ok_loop_exit)
+                  vssbo_note_escape(esc_loop, t->parent);
             }
             for (unsigned s = 0; s < ni->num_srcs; ++s) {
                unsigned sc = vinstr_src_chans(ni, s);
@@ -9194,8 +9238,9 @@ vssbo_scan_reg_in_cf_list(const struct list_head *list,
                pco_instr_has_exec_cnd(ni)
                   ? vmap_exec_cnd(pco_instr_get_exec_cnd(ni))
                   : PCO_VOLCANIC_CC_EXEC_MASK;
-            if (ncc == PCO_VOLCANIC_CC_ALWAYS ||
-                ncc == PCO_VOLCANIC_CC_EXEC_MASK) {
+            if (!max_fwd_idx &&
+                (ncc == PCO_VOLCANIC_CC_ALWAYS ||
+                 ncc == PCO_VOLCANIC_CC_EXEC_MASK)) {
                for (unsigned d = 0; d < ni->num_dests; ++d) {
                   unsigned dc = vinstr_dest_chans(ni, d);
                   if (vref_touches_temp(ni->dest[d], reg, dc))
@@ -9207,30 +9252,48 @@ vssbo_scan_reg_in_cf_list(const struct list_head *list,
          const pco_if *pif = pco_cf_node_as_if((pco_cf_node *)cf);
          if (vref_touches_temp(pif->cond, reg, 1U))
             return VSSBO_CF_READ;
+         const pco_cf_node *esc_pro = NULL, *esc_then = NULL,
+                           *esc_inter = NULL, *esc_else = NULL,
+                           *esc_epi = NULL;
          enum vssbo_cf_res r_pro =
-            vssbo_scan_reg_in_cf_list(&pif->prologue, NULL, reg);
-         if (r_pro != VSSBO_CF_PASS)
-            return r_pro;
+            vssbo_scan_reg_in_cf_list_ex(&pif->prologue, NULL, NULL, reg,
+                                         &esc_pro, 0);
+         vssbo_note_escape(esc_loop, esc_pro);
+         if (r_pro == VSSBO_CF_READ)
+            return VSSBO_CF_READ;
+         if (!max_fwd_idx && r_pro == VSSBO_CF_KILLED)
+            return VSSBO_CF_KILLED;
          enum vssbo_cf_res r_then =
-            vssbo_scan_reg_in_cf_list(&pif->then_body, NULL, reg);
+            vssbo_scan_reg_in_cf_list_ex(&pif->then_body, NULL, NULL, reg,
+                                         &esc_then, 0);
+         vssbo_note_escape(esc_loop, esc_then);
          if (r_then == VSSBO_CF_READ)
             return VSSBO_CF_READ;
          enum vssbo_cf_res r_inter =
-            vssbo_scan_reg_in_cf_list(&pif->interlogue, NULL, reg);
+            vssbo_scan_reg_in_cf_list_ex(&pif->interlogue, NULL, NULL, reg,
+                                         &esc_inter, 0);
+         vssbo_note_escape(esc_loop, esc_inter);
          if (r_inter == VSSBO_CF_READ)
             return VSSBO_CF_READ;
          enum vssbo_cf_res r_else =
             (r_inter == VSSBO_CF_KILLED)
                ? VSSBO_CF_KILLED
-               : vssbo_scan_reg_in_cf_list(&pif->else_body, NULL, reg);
+               : vssbo_scan_reg_in_cf_list_ex(&pif->else_body, NULL, NULL, reg,
+                                              &esc_else, 0);
+         vssbo_note_escape(esc_loop, esc_else);
          if (r_else == VSSBO_CF_READ)
             return VSSBO_CF_READ;
-         if (r_then == VSSBO_CF_KILLED && r_else == VSSBO_CF_KILLED)
+         if (!max_fwd_idx && r_then == VSSBO_CF_KILLED &&
+             r_else == VSSBO_CF_KILLED)
             return VSSBO_CF_KILLED;
          enum vssbo_cf_res r_epi =
-            vssbo_scan_reg_in_cf_list(&pif->epilogue, NULL, reg);
-         if (r_epi != VSSBO_CF_PASS)
-            return r_epi;
+            vssbo_scan_reg_in_cf_list_ex(&pif->epilogue, NULL, NULL, reg,
+                                         &esc_epi, 0);
+         vssbo_note_escape(esc_loop, esc_epi);
+         if (r_epi == VSSBO_CF_READ)
+            return VSSBO_CF_READ;
+         if (!max_fwd_idx && r_epi == VSSBO_CF_KILLED)
+            return VSSBO_CF_KILLED;
       } else {
          return VSSBO_CF_READ;
       }
@@ -9240,49 +9303,105 @@ vssbo_scan_reg_in_cf_list(const struct list_head *list,
 
 static bool vssbo_reg_dead_after_block(const pco_block *blk, uint16_t reg)
 {
+   const pco_cf_node *esc_loop = NULL;
+   unsigned blk_max_fwd_idx = 0;
    pco_foreach_instr_in_block (ni, (pco_block *)blk) {
       if (ni->op == PCO_OP_BR) {
          const pco_cf_node *t = ni->target_cf_node;
          if (!t || t->type != PCO_CF_NODE_TYPE_BLOCK ||
              pco_cf_node_as_block((pco_cf_node *)t)->index <= blk->index)
             return false;
+         if (t->parent && t->parent->type == PCO_CF_NODE_TYPE_LOOP &&
+             t->flag == PCO_CF_NODE_FLAG_EPILOGUE &&
+             vssbo_is_ancestor_cf(&blk->cf_node, t->parent))
+            vssbo_note_escape(&esc_loop, t->parent);
+         else if (t->parent != blk->cf_node.parent)
+            return false;
+         else {
+            unsigned tidx = pco_cf_node_as_block((pco_cf_node *)t)->index;
+            if (tidx > blk_max_fwd_idx)
+               blk_max_fwd_idx = tidx;
+         }
       }
    }
 
    const pco_cf_node *cur = &blk->cf_node;
    while (cur->parent) {
+      const unsigned init_fwd = (cur == &blk->cf_node) ? blk_max_fwd_idx : 0;
       const pco_cf_node *parent = cur->parent;
       if (parent->type == PCO_CF_NODE_TYPE_FUNC) {
          const pco_func *fn = pco_cf_node_as_func((pco_cf_node *)parent);
-         return vssbo_scan_reg_in_cf_list(&fn->body, cur, reg) != VSSBO_CF_READ;
+         return vssbo_scan_reg_in_cf_list_ex(&fn->body, cur, NULL, reg, NULL,
+                                             init_fwd) != VSSBO_CF_READ;
       } else if (parent->type == PCO_CF_NODE_TYPE_IF) {
          const pco_if *pif = pco_cf_node_as_if((pco_cf_node *)parent);
          enum vssbo_cf_res res = VSSBO_CF_PASS;
          if (cur->flag == PCO_CF_NODE_FLAG_IF_THEN) {
-            res = vssbo_scan_reg_in_cf_list(&pif->then_body, cur, reg);
+            res = vssbo_scan_reg_in_cf_list_ex(&pif->then_body, cur, NULL, reg,
+                                               &esc_loop, init_fwd);
             if (res == VSSBO_CF_READ)
                return false;
-            if (res == VSSBO_CF_KILLED)
+            if (res == VSSBO_CF_KILLED && !esc_loop)
                return true;
-            if (vssbo_scan_reg_in_cf_list(&pif->interlogue, NULL, reg) ==
-                VSSBO_CF_READ)
-               return false;
-            res = vssbo_scan_reg_in_cf_list(&pif->epilogue, NULL, reg);
+            if (res != VSSBO_CF_KILLED) {
+               if (vssbo_scan_reg_in_cf_list_ex(&pif->interlogue, NULL, NULL,
+                                                reg, &esc_loop,
+                                                0) == VSSBO_CF_READ)
+                  return false;
+               res = vssbo_scan_reg_in_cf_list_ex(&pif->epilogue, NULL, NULL,
+                                                  reg, &esc_loop, 0);
+            }
          } else if (cur->flag == PCO_CF_NODE_FLAG_IF_ELSE) {
-            res = vssbo_scan_reg_in_cf_list(&pif->else_body, cur, reg);
+            res = vssbo_scan_reg_in_cf_list_ex(&pif->else_body, cur, NULL, reg,
+                                               &esc_loop, init_fwd);
             if (res == VSSBO_CF_READ)
                return false;
-            if (res == VSSBO_CF_KILLED)
+            if (res == VSSBO_CF_KILLED && !esc_loop)
                return true;
-            res = vssbo_scan_reg_in_cf_list(&pif->epilogue, NULL, reg);
+            if (res != VSSBO_CF_KILLED)
+               res = vssbo_scan_reg_in_cf_list_ex(&pif->epilogue, NULL, NULL,
+                                                  reg, &esc_loop, 0);
          } else if (cur->flag == PCO_CF_NODE_FLAG_EPILOGUE) {
-            res = vssbo_scan_reg_in_cf_list(&pif->epilogue, cur, reg);
+            res = vssbo_scan_reg_in_cf_list_ex(&pif->epilogue, cur, NULL, reg,
+                                               &esc_loop, init_fwd);
          } else {
             return false;
          }
          if (res == VSSBO_CF_READ)
             return false;
-         if (res == VSSBO_CF_KILLED)
+         if (res == VSSBO_CF_KILLED && !esc_loop)
+            return true;
+         cur = parent;
+      } else if (parent->type == PCO_CF_NODE_TYPE_LOOP) {
+         const pco_loop *lp = pco_cf_node_as_loop((pco_cf_node *)parent);
+         if (cur->flag != PCO_CF_NODE_FLAG_BODY || list_is_empty(&lp->body))
+            return false;
+         const pco_cf_node *lp_hdr =
+            list_first_entry(&lp->body, pco_cf_node, link);
+         /* Require no read in the remainder of the loop body, the loop
+          * interlogue (allowing its backedge branch to lp_hdr), the full loop
+          * body (covering backedges and any forward continue bypassing a kill),
+          * or the loop epilogue. If the only loop-exit escape targets this
+          * loop's epilogue, clear it before checking lp->epilogue.
+          */
+         if (vssbo_scan_reg_in_cf_list_ex(&lp->body, cur, NULL, reg,
+                                          &esc_loop,
+                                          init_fwd) == VSSBO_CF_READ)
+            return false;
+         if (vssbo_scan_reg_in_cf_list_ex(&lp->interlogue, NULL, lp_hdr, reg,
+                                          &esc_loop, 0) == VSSBO_CF_READ)
+            return false;
+         if (vssbo_scan_reg_in_cf_list_ex(&lp->body, NULL, NULL, reg,
+                                          &esc_loop, 0) == VSSBO_CF_READ)
+            return false;
+         if (esc_loop == parent)
+            esc_loop = NULL;
+         enum vssbo_cf_res r_epi =
+            vssbo_scan_reg_in_cf_list_ex(&lp->epilogue, NULL, NULL, reg,
+                                         &esc_loop, 0);
+         if (r_epi == VSSBO_CF_READ)
+            return false;
+         if (r_epi == VSSBO_CF_KILLED && !esc_loop)
             return true;
          cur = parent;
       } else {

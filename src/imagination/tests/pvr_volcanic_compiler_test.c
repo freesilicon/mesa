@@ -22260,6 +22260,7 @@ static void test_volcanic_post_ra_mbyp(pco_ctx *ctx);
 static void test_volcanic_smp_slot_cache(pco_ctx *ctx);
 static void test_volcanic_temp_copy_elision(pco_ctx *ctx);
 static void test_volcanic_ld_vreg_sharing(pco_ctx *ctx, pco_ctx *rogue_ctx);
+static void test_volcanic_loop_add64_dma_fold(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22481,6 +22482,7 @@ int main(void)
    test_volcanic_smp_slot_cache(volcanic_ctx);
    test_volcanic_temp_copy_elision(volcanic_ctx);
    test_volcanic_ld_vreg_sharing(volcanic_ctx, rogue_ctx);
+   test_volcanic_loop_add64_dma_fold(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -37062,4 +37064,118 @@ test_volcanic_ld_vreg_sharing(pco_ctx *ctx, pco_ctx *rogue_ctx)
    }
 
    printf("PASS: volcanic_ld_vreg_sharing\n");
+}
+
+static void
+test_volcanic_loop_add64_dma_fold(pco_ctx *ctx)
+{
+   /* Verify vssbo_reg_dead_after_block() folds SH-based add64_32 -> DMA.LD
+    * inside a structured loop (including an interlogue backedge branch to
+    * lp_hdr) when the address pair is dead after the load, and stays
+    * fail-closed when the pair is read in the loop epilogue.
+    */
+   for (unsigned mode = 0U; mode < 2U; ++mode) {
+      const bool read_in_epilogue = (mode == 1U);
+      pco_builder bpre =
+         volcanic_schedule_test_builder(ctx,
+                                        read_in_epilogue
+                                           ? "loop_add64_live_epi"
+                                           : "loop_add64_dead");
+      pco_func *func = bpre.func;
+      pco_shader *sh = func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      sh->data.common.temps = 16U;
+
+      pco_loop *loop = pco_loop_create(func);
+      loop->cf_node.parent = &func->cf_node;
+      list_addtail(&loop->cf_node.link, &func->body);
+
+      pco_block *lp_pro = pco_block_create(func);
+      lp_pro->cf_node.parent = &loop->cf_node;
+      lp_pro->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&lp_pro->cf_node.link, &loop->prologue);
+      pco_builder bp = pco_builder_create(func, pco_cursor_after_block(lp_pro));
+      pco_nop(&bp);
+
+      pco_block *body = pco_block_create(func);
+      body->cf_node.parent = &loop->cf_node;
+      body->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&body->cf_node.link, &loop->body);
+
+      pco_block *inter = pco_block_create(func);
+      inter->cf_node.parent = &loop->cf_node;
+      inter->cf_node.flag = PCO_CF_NODE_FLAG_INTERLOGUE;
+      list_addtail(&inter->cf_node.link, &loop->interlogue);
+      pco_builder bi = pco_builder_create(func, pco_cursor_after_block(inter));
+      pco_br(&bi, &body->cf_node, .branch_cnd = PCO_BRANCH_CND_ANYINST);
+
+      pco_block *epi = pco_block_create(func);
+      epi->cf_node.parent = &loop->cf_node;
+      epi->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+      list_addtail(&epi->cf_node.link, &loop->epilogue);
+
+      pco_builder bb = pco_builder_create(func, pco_cursor_after_block(body));
+      pco_ref sh20 = pco_ref_hwreg(20, PCO_REG_CLASS_SHARED);
+      pco_ref sh21 = pco_ref_hwreg(21, PCO_REG_CLASS_SHARED);
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+      pco_ref r10 = pco_ref_hwreg(10, PCO_REG_CLASS_TEMP);
+      pco_ref r11 = pco_ref_hwreg(11, PCO_REG_CLASS_TEMP);
+      pco_ref r10_11 = pco_ref_hwreg_vec(10, PCO_REG_CLASS_TEMP, 2);
+      pco_ref r12_15 = pco_ref_hwreg_vec(12, PCO_REG_CLASS_TEMP, 4);
+
+      pco_mbyp(&bb, r0, sh21);
+      pco_add64_32(&bb, r10, r11, sh20, r0, r5, pco_ref_null());
+      pco_ld(&bb, r12_15, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U), r10_11,
+             .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
+      pco_wdf(&bb, pco_ref_drc(PCO_DRC_0));
+
+      pco_builder be = pco_builder_create(func, pco_cursor_after_block(epi));
+      if (read_in_epilogue)
+         pco_iadd32(&be, r5, r10, r5, pco_ref_null());
+      else
+         pco_nop(&be);
+
+      pco_block *exit_blk = pco_block_create(func);
+      exit_blk->cf_node.parent = &func->cf_node;
+      list_addtail(&exit_blk->cf_node.link, &func->body);
+      pco_builder bx = pco_builder_create(func, pco_cursor_after_block(exit_blk));
+      pco_nop(&bx, .end = true);
+
+      pco_index(sh, true);
+      pco_end(sh);
+      test_check(pco_encode_volcanic_shader(ctx, sh),
+                 "loop_add64_dma_fold encodes cleanly");
+
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned ndw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      validate_volcanic_binary_stream(words, ndw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned carry_cmps = 0U, dma_lds = 0U;
+      for (unsigned off = 0U, len; off < ndw; off += len) {
+         len = pco_volcanic_packet_len(words + off, ndw - off);
+         assert(len >= 1U);
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[off]);
+         if (fam == PCO_VOLCANIC_FAM_INT) {
+            struct pco_volcanic_int iv = { 0 };
+            assert(pco_volcanic_decode_int(words + off, len, &iv, NULL));
+            if (iv.pred_out_en)
+               carry_cmps++;
+         } else if (fam == PCO_VOLCANIC_FAM_DMA) {
+            dma_lds++;
+         }
+      }
+
+      test_check(dma_lds == 1U, "loop_add64_dma_fold emitted 1 DMA.LD");
+      if (read_in_epilogue) {
+         test_check(carry_cmps > 0U,
+                    "loop_add64_dma_fold keeps carry cmp when pair read in epilogue");
+      } else {
+         test_check(carry_cmps == 0U,
+                    "loop_add64_dma_fold folds dead pair inside loop");
+      }
+      ralloc_free(sh->nir);
+   }
+
+   printf("PASS: volcanic_loop_add64_dma_fold\n");
 }
