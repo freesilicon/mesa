@@ -377,6 +377,7 @@ struct pvr_volcanic_pipeline {
          bool fs_cb_dyn_unsafe;
          uint8_t fs_cb_opaque_full_mask;
          uint8_t fs_uncond_color_mask;
+         uint8_t fs_uncond_comp_masks[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
 
          struct pvr_suballoc_bo *vs_shader_bo;
          struct pvr_suballoc_bo *fs_shader_bo;

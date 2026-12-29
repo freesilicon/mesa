@@ -13300,38 +13300,72 @@ pvr_volcanic_fs_desc_may_alias_color(
       if (!pipe->graphics.fs_desc_set_used[s])
          continue;
       const struct pvr_descriptor_set *set = cmd->draw.gfx_desc_sets[s];
-      if (!set || !set->layout || set->layout->has_update_after_bind ||
-          set->layout->has_variable_descriptor_count ||
-          set->layout->has_mutable_descriptor)
+      if (!set || !set->layout)
          return true;
       for (uint32_t b = 0U; b < set->layout->binding_count; b++) {
          const struct pvr_descriptor_set_layout_binding *binding =
             &set->layout->bindings[b];
-         switch (binding->type) {
-         case VK_DESCRIPTOR_TYPE_SAMPLER:
-         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-         case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+         if (!(binding->stage_flags & VK_SHADER_STAGE_FRAGMENT_BIT))
             continue;
-         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-            break;
-         default:
-            /* Fail closed on INPUT_ATTACHMENT, STORAGE_IMAGE, MUTABLE, etc. */
-            return true;
+         const bool is_mutable = binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+         if (!is_mutable) {
+            switch (binding->type) {
+            case VK_DESCRIPTOR_TYPE_SAMPLER:
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+            case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+               continue;
+            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+               break;
+            default:
+               /* Fail closed on INPUT_ATTACHMENT, STORAGE_IMAGE, etc. */
+               return true;
+            }
          }
+         const uint32_t elem_count =
+            (binding->flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)
+               ? set->variable_descriptor_count
+               : binding->descriptor_count;
+         if (elem_count == 0U)
+            continue;
          if (binding->flags &
              (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
               VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT))
             return true;
-         if (!binding->descriptor_count ||
-             binding->descriptor_count > PVR_VOLCANIC_MAX_VS_DESC_ELEMS)
+         if (elem_count > binding->descriptor_count ||
+             elem_count > PVR_VOLCANIC_MAX_VS_DESC_ELEMS)
             return true;
-         for (uint32_t e = 0U; e < binding->descriptor_count; e++) {
+         for (uint32_t e = 0U; e < elem_count; e++) {
+            if (is_mutable) {
+               if (!set->mutable_types)
+                  return true;
+               const uint32_t mslot = binding->mutable_slot_offset + e;
+               if (mslot >= set->mutable_slot_count || !set->mutable_types[mslot])
+                  return true;
+               const VkDescriptorType resolved =
+                  (VkDescriptorType)(set->mutable_types[mslot] - 1U);
+               switch (resolved) {
+               case VK_DESCRIPTOR_TYPE_SAMPLER:
+               case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+               case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+               case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+               case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+               case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+                  continue;
+               case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+               case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+               case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+               case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                  break;
+               default:
+                  return true;
+               }
+            }
             uint64_t addr = 0U, size = 0U;
             if (!pvr_volcanic_sampled_slot_range(set, binding, e, &addr, &size))
                return true;
@@ -13430,9 +13464,13 @@ pvr_volcanic_try_elide_fullscreen_color_load(
        stencil_enable || draw_writes_stencil)
       return false;
 
+   /* vs_fullscreen_cover already proves VARYING_BIT_PSIZ is not written; do not
+    * reject vs_has_psiz here because GPL pre-rast libs and dynamic-topology
+    * pipelines reserve a dead PSIZ slot whenever gl_PerVertex declares it.
+    */
    if (!pipe || pipe->graphics.is_tess || pipe->graphics.has_gs ||
        pipe->graphics.has_xfb || !pipe->graphics.vs_fullscreen_cover ||
-       pipe->graphics.vs_has_psiz || pipe->graphics.vs_has_viewport ||
+       pipe->graphics.vs_has_viewport ||
        pipe->graphics.vs_has_layer || pipe->graphics.vs_clip_cull_planes != 0U ||
        pipe->graphics.vs_writes_memory)
       return false;
