@@ -3675,14 +3675,35 @@ static void share_vecs(pco_func *func,
 
          /* The coordinates of a sample can't be written until its result
           * arrives. Rather copy up to three of them than wait if nothing needs
-          * the result yet.
+          * the result yet. For adjacent PCO_OP_SMP coordinate vectors (e.g.
+          * 7-dword gradients.array sharing 6 of 7 channels), also keep separate
+          * coord ranges when the first result is not needed soon (> 16 instrs),
+          * while keeping the first vector's producers in place so it does not
+          * pay redundant copies.
           */
-         if (count < MIN2(vec->num_srcs, 4U) &&
-             user->parent_block == vec->parent_block && user->num_dests == 1U &&
-             pco_ref_is_ssa(user->dest[0]) &&
-             (!infos[user->dest[0].val].first_use ||
-              infos[user->dest[0].val].first_use > vec->index))
+         const bool unused_wait =
+            user->parent_block == vec->parent_block && user->num_dests == 1U &&
+            pco_ref_is_ssa(user->dest[0]) &&
+            (!infos[user->dest[0].val].first_use ||
+             infos[user->dest[0].val].first_use > vec->index);
+         const bool smp_grad_unshare =
+            unused_wait && user->op == PCO_OP_SMP && count >= 4U &&
+            count < vec->num_srcs && user->num_srcs > 2U &&
+            pco_ref_is_ssa(user->src[2]) &&
+            user->src[2].val == web->first->dest[0].val &&
+            user->index > web->first->index &&
+            user->index - web->first->index <= 2U &&
+            (!infos[user->dest[0].val].first_use ||
+             infos[user->dest[0].val].first_use - vec->index > 16U);
+         if ((unused_wait && count < MIN2(vec->num_srcs, 4U)) ||
+             smp_grad_unshare) {
+            if (smp_grad_unshare && !web->common) {
+               web->common = common;
+               add_to_web(web, web->first, infos, overrides, shared_vecs);
+               web->common = ~0U;
+            }
             continue;
+         }
 
          match = web;
          if (!web->common) {

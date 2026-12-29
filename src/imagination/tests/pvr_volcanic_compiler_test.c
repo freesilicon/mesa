@@ -22261,6 +22261,7 @@ static void test_volcanic_smp_slot_cache(pco_ctx *ctx);
 static void test_volcanic_temp_copy_elision(pco_ctx *ctx);
 static void test_volcanic_ld_vreg_sharing(pco_ctx *ctx, pco_ctx *rogue_ctx);
 static void test_volcanic_loop_add64_dma_fold(pco_ctx *ctx);
+static void test_volcanic_share_vecs_smp_gradients(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22483,6 +22484,7 @@ int main(void)
    test_volcanic_temp_copy_elision(volcanic_ctx);
    test_volcanic_ld_vreg_sharing(volcanic_ctx, rogue_ctx);
    test_volcanic_loop_add64_dma_fold(volcanic_ctx);
+   test_volcanic_share_vecs_smp_gradients(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -37178,4 +37180,107 @@ test_volcanic_loop_add64_dma_fold(pco_ctx *ctx)
    }
 
    printf("PASS: volcanic_loop_add64_dma_fold\n");
+}
+
+static void
+test_volcanic_share_vecs_smp_gradients(pco_ctx *ctx)
+{
+   /* Two adjacent 7-dword gradients.array SMPs sharing 6 of 7 channels keep
+    * separate coord registers when the first result is not used soon
+    * (> 16 instrs later), while preserving sharing when the first result is
+    * consumed immediately (<= 16 instrs later).
+    */
+   for (unsigned mode = 0U; mode < 2U; ++mode) {
+      const bool far_use = (mode == 0U);
+      pco_builder b =
+         volcanic_schedule_test_builder(ctx,
+                                        far_use
+                                           ? "share_vecs_smp_grad_far"
+                                           : "share_vecs_smp_grad_near");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      sh->data.common.temps = 64U;
+
+      pco_ref sh_img = pco_ref_hwreg_vec(32, PCO_REG_CLASS_SHARED, 4);
+      pco_ref sh_smp = pco_ref_hwreg_vec(40, PCO_REG_CLASS_SHARED, 4);
+      pco_ref common[6];
+      for (unsigned i = 0U; i < 6U; ++i) {
+         common[i] = pco_ref_new_ssa32(b.func);
+         pco_mbyp(&b, common[i], pco_ref_hwreg(8 + i, PCO_REG_CLASS_SHARED));
+      }
+
+      pco_ref l0 = pco_ref_new_ssa32(b.func);
+      pco_ref l1 = pco_ref_new_ssa32(b.func);
+      pco_movi32(&b, l0, pco_ref_imm32(0x00000000U));
+      pco_movi32(&b, l1, pco_ref_imm32(0x3f800000U));
+
+      pco_ref c0_srcs[7] = {
+         common[0], common[1], l0, common[2], common[3], common[4], common[5],
+      };
+      pco_ref c1_srcs[7] = {
+         common[0], common[1], l1, common[2], common[3], common[4], common[5],
+      };
+      pco_ref coord0 = pco_ref_chans(pco_ref_new_ssa32(b.func), 7U);
+      pco_ref coord1 = pco_ref_chans(pco_ref_new_ssa32(b.func), 7U);
+      pco_ref res0 = pco_ref_chans(pco_ref_new_ssa32(b.func), 4U);
+      pco_ref res1 = pco_ref_chans(pco_ref_new_ssa32(b.func), 4U);
+
+      pco_vec(&b, coord0, 7U, c0_srcs);
+      pco_smp(&b, res0, pco_ref_drc(PCO_DRC_0), sh_img, coord0, sh_smp,
+              pco_ref_null(), pco_ref_imm8(4U),
+              .dim = PCO_DIM_2D, .fcnorm = true, .array = true,
+              .lod_mode = PCO_LOD_MODE_GRADIENTS);
+      pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+
+      pco_vec(&b, coord1, 7U, c1_srcs);
+      pco_smp(&b, res1, pco_ref_drc(PCO_DRC_0), sh_img, coord1, sh_smp,
+              pco_ref_null(), pco_ref_imm8(4U),
+              .dim = PCO_DIM_2D, .fcnorm = true, .array = true,
+              .lod_mode = PCO_LOD_MODE_GRADIENTS);
+      pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+
+      if (far_use) {
+         pco_ref acc = pco_ref_hwreg(16, PCO_REG_CLASS_SHARED);
+         for (unsigned i = 0U; i < 18U; ++i) {
+            pco_ref tmp = pco_ref_new_ssa32(b.func);
+            pco_fadd(&b, tmp, acc, pco_ref_hwreg(17, PCO_REG_CLASS_SHARED));
+            acc = tmp;
+         }
+         pco_mbyp(&b, pco_ref_hwreg(1, PCO_REG_CLASS_TEMP), acc);
+      }
+
+      pco_ref r0c = pco_ref_new_ssa32(b.func);
+      pco_ref r1c = pco_ref_new_ssa32(b.func);
+      pco_comp(&b, r0c, res0, pco_ref_imm8(0U));
+      pco_comp(&b, r1c, res1, pco_ref_imm8(0U));
+      pco_fadd(&b, pco_ref_hwreg(0, PCO_REG_CLASS_TEMP), r0c, r1c);
+      pco_nop(&b, .end = true);
+
+      pco_index(sh, false);
+      pco_ra(sh);
+      test_check(sh->encode_status == PCO_ENCODE_STATUS_NOT_ENCODED,
+                 "share_vecs_smp_gradients RA succeeds");
+
+      unsigned smp_coord_base[2] = { ~0U, ~0U };
+      unsigned n_smp = 0U;
+      pco_foreach_instr_in_func (instr, b.func) {
+         if (instr->op == PCO_OP_SMP && n_smp < 2U) {
+            test_check(pco_ref_is_hwreg(instr->src[2]),
+                       "share_vecs_smp_gradients coord is hwreg");
+            smp_coord_base[n_smp++] = instr->src[2].val;
+         }
+      }
+      test_check(n_smp == 2U, "share_vecs_smp_gradients saw 2 SMPs");
+      if (far_use) {
+         test_check(smp_coord_base[0] != smp_coord_base[1],
+                    "share_vecs_smp_gradients keeps distinct coords when first_use is far");
+      } else {
+         test_check(smp_coord_base[0] == smp_coord_base[1],
+                    "share_vecs_smp_gradients preserves sharing when first_use is near");
+      }
+
+      ralloc_free(sh->nir);
+   }
+
+   printf("PASS: volcanic_share_vecs_smp_gradients\n");
 }
