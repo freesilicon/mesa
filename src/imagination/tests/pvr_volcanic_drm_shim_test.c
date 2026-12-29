@@ -5617,6 +5617,50 @@ static void check_async_gpu_transfer_and_pipelining(
       assert(loads == 1U && stores == 1U);
    }
 
+   /* 1c. Fill programs keep streaming bypass+coherent DMA.ST at sh0 with
+    *     4B scalar fallback and 128B burst widths.
+    */
+   static const struct {
+      enum pvr_volcanic_transfer_prog_kind kind;
+      uint16_t burst_bytes;
+   } fill_progs[] = {
+      { PVR_VOLCANIC_XFER_PROG_FILL_1D_4B, 4U },
+      { PVR_VOLCANIC_XFER_PROG_FILL_1D_128B, 128U },
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(fill_progs); i++) {
+      struct pvr_suballoc_bo *bo =
+         pvr_dev->volcanic.xfer_progs[fill_progs[i].kind].usc_bo;
+      const uint32_t *words =
+         (const uint32_t *)((const uint8_t *)bo->bo->bo->map + bo->offset);
+      const unsigned count = bo->size / sizeof(*words);
+      unsigned stores = 0U;
+      for (unsigned pos = 0U, len = 0U; pos < count; pos += len) {
+         len = pco_volcanic_packet_len(words + pos, count - pos);
+         assert(len && len <= count - pos);
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[pos]);
+         if (fam == PCO_VOLCANIC_FAM_DMA) {
+            struct pco_volcanic_dma dma;
+            assert(pco_volcanic_decode_dma(words + pos, len, &dma, NULL));
+            if (dma.op == PCO_VOLCANIC_DMA_ST &&
+                dma.addr_base.bank == PCO_VOLCANIC_BANK_SH &&
+                dma.addr_base.index == 0U) {
+               assert(dma.cache_bypass && dma.cache_coherent);
+               assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                      dma.burst_bytes.index == fill_progs[i].burst_bytes);
+               assert(dma.elem_count.bank == PCO_VOLCANIC_BANK_IMM &&
+                      dma.elem_count.index == 1U);
+               stores++;
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl ctrl;
+            if (pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL) &&
+                ctrl.op == PCO_VOLCANIC_CTRL_END)
+               break;
+         }
+      }
+      assert(stores == 1U);
+   }
+
    /* 2. Record GPU transfer ops covering 128B/16B/4B/1B copies, fill, update,
     *    1D-contiguous & 3D-strided buffer<->image copies, and linear image copy.
     */
@@ -5650,6 +5694,7 @@ static void check_async_gpu_transfer_and_pipelining(
    };
    p_vkCmdCopyBuffer(gpu_cb, buf, buf, ARRAY_SIZE(copies), copies);
    p_vkCmdFillBuffer(gpu_cb, buf, 1024, 256, 0xdeadbeefU);
+   p_vkCmdFillBuffer(gpu_cb, buf, 1280, 64, 0xcafebabeU);
    uint32_t upd[16];
    for (unsigned i = 0; i < ARRAY_SIZE(upd); i++)
       upd[i] = 0x11220000U + i;
@@ -5723,8 +5768,9 @@ static void check_async_gpu_transfer_and_pipelining(
    char line[2048];
    bool saw_cdm = false;
    bool saw_1d_128 = false, saw_1d_16 = false, saw_1d_4 = false, saw_1d_1 = false;
-   bool saw_fill = false, saw_3d = false;
-   char pat_1d_128[48], pat_1d_16[48], pat_1d_4[48], pat_1d_1[48], pat_fill[48];
+   bool saw_fill_128 = false, saw_fill_4 = false, saw_3d = false;
+   char pat_1d_128[48], pat_1d_16[48], pat_1d_4[48], pat_1d_1[48];
+   char pat_fill_128[48], pat_fill_4[48];
    char pat_3d_16[48], pat_3d_4[48], pat_3d_1[48];
    snprintf(pat_1d_128, sizeof(pat_1d_128), "pds_code_off=0x%" PRIx32 " groups=1x1x1",
             pvr_dev->volcanic.xfer_progs[PVR_VOLCANIC_XFER_PROG_COPY_1D_128B].pds_primary.code_offset);
@@ -5734,7 +5780,9 @@ static void check_async_gpu_transfer_and_pipelining(
             pvr_dev->volcanic.xfer_progs[PVR_VOLCANIC_XFER_PROG_COPY_1D_4B].pds_primary.code_offset);
    snprintf(pat_1d_1, sizeof(pat_1d_1), "pds_code_off=0x%" PRIx32,
             pvr_dev->volcanic.xfer_progs[PVR_VOLCANIC_XFER_PROG_COPY_1D_1B].pds_primary.code_offset);
-   snprintf(pat_fill, sizeof(pat_fill), "pds_code_off=0x%" PRIx32,
+   snprintf(pat_fill_128, sizeof(pat_fill_128), "pds_code_off=0x%" PRIx32,
+            pvr_dev->volcanic.xfer_progs[PVR_VOLCANIC_XFER_PROG_FILL_1D_128B].pds_primary.code_offset);
+   snprintf(pat_fill_4, sizeof(pat_fill_4), "pds_code_off=0x%" PRIx32,
             pvr_dev->volcanic.xfer_progs[PVR_VOLCANIC_XFER_PROG_FILL_1D_4B].pds_primary.code_offset);
    snprintf(pat_3d_16, sizeof(pat_3d_16), "pds_code_off=0x%" PRIx32,
             pvr_dev->volcanic.xfer_progs[PVR_VOLCANIC_XFER_PROG_COPY_3D_16B].pds_primary.code_offset);
@@ -5748,7 +5796,8 @@ static void check_async_gpu_transfer_and_pipelining(
       saw_1d_16 |= strstr(line, pat_1d_16) != NULL;
       saw_1d_4 |= strstr(line, pat_1d_4) != NULL;
       saw_1d_1 |= strstr(line, pat_1d_1) != NULL;
-      saw_fill |= strstr(line, pat_fill) != NULL;
+      saw_fill_128 |= strstr(line, pat_fill_128) != NULL;
+      saw_fill_4 |= strstr(line, pat_fill_4) != NULL;
       saw_3d |= strstr(line, pat_3d_16) != NULL ||
                 strstr(line, pat_3d_4) != NULL ||
                 strstr(line, pat_3d_1) != NULL;
@@ -5757,7 +5806,8 @@ static void check_async_gpu_transfer_and_pipelining(
    /* Verify CSF5 uses the MCU memory-flush USC drain program (not NOP). */
    assert(pvr_dev->nop_program.consts != NULL);
    assert(pvr_dev->nop_program.usc != NULL);
-   assert(saw_cdm && saw_1d_128 && saw_1d_16 && saw_1d_4 && saw_1d_1 && saw_fill && saw_3d);
+   assert(saw_cdm && saw_1d_128 && saw_1d_16 && saw_1d_4 && saw_1d_1 &&
+          saw_fill_128 && saw_fill_4 && saw_3d);
 
    /* 3. Automatic per-region CPU fallback under default GPU mode:
     *    overlapping CopyBuffer, unaligned 3D twiddled image, partial D24S8
