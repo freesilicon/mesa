@@ -537,10 +537,22 @@ static void pvr_volcanic_set_fbcdc_storage_ref(
    uint32_t ref)
 {
    if (!pvr_volcanic_tracks_fbcdc_storage(set, binding)) {
-      /* A copy of a descriptor for a shadow. */
-      if (ref & PVR_VOLCANIC_FBCDC_REF_SHADOW) {
-         p_atomic_set(&device->volcanic.fbcdc_table->storage_unknown_shadows,
-                      true);
+      /* An untracked descriptor referring to a storage-capable FBCDC image. */
+      if (ref && device->volcanic.fbcdc_table) {
+         if (ref & PVR_VOLCANIC_FBCDC_REF_SHADOW) {
+            p_atomic_set(&device->volcanic.fbcdc_table->storage_unknown_shadows,
+                         true);
+         }
+         /* Sampled/combined UAB descriptors always point to the compressed
+          * image; only poison storage_unknown_images once one actually refers
+          * to a storage-capable FBCDC image.
+          */
+         if ((binding->flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) &&
+             !(ref & 1U) &&
+             !p_atomic_read(&device->volcanic.fbcdc_table->storage_unknown_images)) {
+            p_atomic_set(&device->volcanic.fbcdc_table->storage_unknown_images,
+                         true);
+         }
       }
       return;
    }

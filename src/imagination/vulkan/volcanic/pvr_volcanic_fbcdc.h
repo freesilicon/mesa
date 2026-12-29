@@ -150,6 +150,11 @@ struct pvr_volcanic_fbcdc_image {
    uint32_t home_until;
    /* Other resources have used the same memory. */
    bool storage_aliased;
+   /* While moved, whether the compressed backing matches the shadow at the end
+    * of the last submitted command buffer touching this image. Protected by
+    * storage_mtx.
+    */
+   bool moved_compressed_valid;
    uint8_t tile_shape; /* VOLCANIC_FBCDC_TILE_SHAPE_*: 1=8x8, 2=16x4, 3=32x2 */
    uint8_t pixfmt;
    uint8_t swizzle;

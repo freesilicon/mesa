@@ -2793,6 +2793,105 @@ pvr_volcanic_storage_intrinsic_access(nir_intrinsic_op op)
    }
 }
 
+static bool
+pvr_volcanic_trace_res_index(nir_src src,
+                             unsigned depth,
+                             unsigned *set_out,
+                             unsigned *binding_out)
+{
+   if (depth > 8U || !src.ssa)
+      return false;
+
+   nir_instr *instr = nir_def_instr(src.ssa);
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+   switch (intrin->intrinsic) {
+   case nir_intrinsic_load_vulkan_descriptor:
+      return pvr_volcanic_trace_res_index(intrin->src[0], depth + 1U,
+                                          set_out, binding_out);
+   case nir_intrinsic_vulkan_resource_reindex:
+      if (!nir_src_is_const(intrin->src[1]))
+         return false;
+      return pvr_volcanic_trace_res_index(intrin->src[0], depth + 1U,
+                                          set_out, binding_out);
+   case nir_intrinsic_vulkan_resource_index:
+      if (!nir_src_is_const(intrin->src[0]))
+         return false;
+      *set_out = nir_intrinsic_desc_set(intrin);
+      *binding_out = nir_intrinsic_binding(intrin);
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Conservatively determine whether a constant-index STORAGE_IMAGE
+ * vulkan_resource_index can be written through any use chain. Any dynamic,
+ * aliased, or unrecognized use fails closed (returns true).
+ */
+static bool
+pvr_volcanic_res_index_may_write(nir_def *def, unsigned depth)
+{
+   if (depth > 8U)
+      return true;
+
+   nir_foreach_use_including_if (use, def) {
+      if (nir_src_is_if(use))
+         return true;
+
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->type == nir_instr_type_deref) {
+         nir_deref_instr *d = nir_instr_as_deref(parent);
+         if (d->deref_type == nir_deref_type_array &&
+             !nir_src_is_const(d->arr.index))
+            return true;
+         if (pvr_volcanic_res_index_may_write(&d->def, depth + 1U))
+            return true;
+         continue;
+      }
+      if (parent->type != nir_instr_type_intrinsic)
+         return true;
+
+      nir_intrinsic_instr *u = nir_instr_as_intrinsic(parent);
+      switch (u->intrinsic) {
+      case nir_intrinsic_load_vulkan_descriptor:
+         if (pvr_volcanic_res_index_may_write(&u->def, depth + 1U))
+            return true;
+         break;
+      case nir_intrinsic_vulkan_resource_reindex:
+         if (!nir_src_is_const(u->src[1]) ||
+             pvr_volcanic_res_index_may_write(&u->def, depth + 1U))
+            return true;
+         break;
+      case nir_intrinsic_bindless_image_load:
+      case nir_intrinsic_bindless_image_sparse_load:
+      case nir_intrinsic_bindless_image_size:
+      case nir_intrinsic_bindless_image_samples:
+      case nir_intrinsic_image_load:
+      case nir_intrinsic_image_sparse_load:
+      case nir_intrinsic_image_size:
+      case nir_intrinsic_image_samples:
+      case nir_intrinsic_image_levels:
+      case nir_intrinsic_image_deref_load:
+      case nir_intrinsic_image_deref_sparse_load:
+      case nir_intrinsic_image_deref_size:
+      case nir_intrinsic_image_deref_samples:
+      case nir_intrinsic_image_deref_levels:
+      case nir_intrinsic_image_deref_format:
+      case nir_intrinsic_image_deref_order:
+      case nir_intrinsic_image_deref_samples_identical:
+         if (use != &u->src[0])
+            return true;
+         break;
+      default:
+         return true;
+      }
+   }
+   return false;
+}
+
 /* Record which STORAGE_IMAGE bindings a shader uses, and which of those it
  * may write. Dynamic indices, bindless handles, mutable types, and bindings
  * at or above 64 fail closed.
@@ -2837,8 +2936,11 @@ pvr_volcanic_scan_storage_images(nir_shader *nir,
                   usage->unknown = true;
                   continue;
                }
+               const bool writable =
+                  type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT ||
+                  pvr_volcanic_res_index_may_write(&intrin->def, 0U);
                pvr_volcanic_mark_storage_binding(usage, layout, set, binding,
-                                                 true);
+                                                 writable);
                continue;
             }
 
@@ -2860,7 +2962,17 @@ pvr_volcanic_scan_storage_images(nir_shader *nir,
                 intrin->intrinsic == nir_intrinsic_image_size ||
                 intrin->intrinsic == nir_intrinsic_image_samples ||
                 intrin->intrinsic == nir_intrinsic_image_levels) {
-               usage->unknown = true;
+               unsigned set = 0U;
+               unsigned binding = 0U;
+               if (pvr_volcanic_trace_res_index(intrin->src[0], 0U,
+                                                &set, &binding)) {
+                  const bool writable =
+                     pvr_volcanic_storage_intrinsic_write(intrin->intrinsic);
+                  pvr_volcanic_mark_storage_binding(usage, layout, set, binding,
+                                                    writable);
+               } else {
+                  usage->unknown = true;
+               }
                continue;
             }
 

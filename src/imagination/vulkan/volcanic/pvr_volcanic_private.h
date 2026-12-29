@@ -1652,6 +1652,7 @@ struct pvr_volcanic_sub_cmd {
     * descriptor: then no shader can store to it.
     */
    uint32_t fbcdc_storage_id;
+   uint8_t fbcdc_storage_flags;
    bool fbcdc_storage_skip;
    bool has_fused_fbcdc_recompress;
    uint32_t global_shmem_active_stride;

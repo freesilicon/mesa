@@ -30,6 +30,12 @@ struct vk_queue_submit;
 /* Images that have to move back this often stay compressed. */
 #define PVR_VOLCANIC_FBCDC_MAX_EXPORTS 4U
 
+/* Per-sub-command flags describing a recorded FBCDC shadow copy. */
+#define PVR_FBCDC_COPY_UAB_ONLY         BITFIELD_BIT(0)
+#define PVR_FBCDC_COPY_MOVED_RECOMPRESS BITFIELD_BIT(1)
+#define PVR_FBCDC_COPY_MOVED_DIRTY      BITFIELD_BIT(2)
+#define PVR_FBCDC_COPY_MOVED_COMMIT     BITFIELD_BIT(3)
+
 /* What a command buffer knows about the storage shadow of an image. Without an
  * entry, only the compressed image is up to date, or only the shadow if the
  * image has moved. That is also the state in which every command buffer leaves
@@ -40,6 +46,7 @@ struct pvr_volcanic_fbcdc_shadow_state {
    bool valid; /* The shadow is up to date. */
    bool dirty; /* The shadow is newer than the compressed image. */
    bool moved; /* The contents stay in the shadow. */
+   bool moved_written; /* A moved image was written earlier in this command buffer. */
 };
 
 /* Command buffers inserted into a submission, see

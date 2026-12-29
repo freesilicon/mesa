@@ -39070,8 +39070,10 @@ static void check_fbcdc_storage_moves(uint32_t queue_count)
    END(cbs[2]);
    assert(!pvr_volcanic_fbcdc_storage_has_moved(img[3]));
 
-   /* 7. Descriptors that aren't tracked. The image has to move back, since these
-    * may refer to either of the two.
+   /* 7. Descriptors that aren't tracked. Sampled UAB descriptors pointing to
+    * non-storage images must neither poison storage_unknown_images nor evict
+    * moved images. A moved image queried via a pre-move sampled descriptor
+    * without any intervening write skips redundant recompresses on submit.
     */
    img[3]->fbcdc.storage_aliased = false;
    BEGIN(cbs[2]);
@@ -39082,6 +39084,65 @@ static void check_fbcdc_storage_moves(uint32_t queue_count)
    END(cbs[2]);
    assert(pvr_volcanic_fbcdc_storage_has_moved(img[3]));
    UPDATE(sets[7], views[2], views[3]);
+
+   /* 7a. sync_moved() skips redundant recompress when no new write occurred. */
+   BEGIN(cbs[2]);
+   DISPATCH(cbs[2], sets[5]);
+   END(cbs[2]);
+   assert(shadow_copies(cbs[2]) == 1U);
+   {
+      struct pvr_volcanic_cmd_buffer *cm =
+         pvr_volcanic_cmd_buffer_from_handle(cbs[2]);
+      /* First submit brings storage_submitted_gen up to img[3]'s generation and
+       * leaves compressed and shadow matching (skipping the redundant copy).
+       */
+      SUBMIT(1U, cbs[2]);
+      assert(img[3]->fbcdc.moved_compressed_valid);
+      bool saw = false;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sub, &cm->sub_cmds, link) {
+         if (sub->fbcdc_storage_id == img[3]->fbcdc.storage_id) {
+            assert(sub->fbcdc_storage_skip);
+            saw = true;
+         }
+      }
+      assert(saw);
+      /* Repeat submit with no intervening write still skips the GPU copy. */
+      SUBMIT(1U, cbs[2]);
+      saw = false;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sub, &cm->sub_cmds, link) {
+         if (sub->fbcdc_storage_id == img[3]->fbcdc.storage_id) {
+            assert(sub->fbcdc_storage_skip);
+            saw = true;
+         }
+      }
+      assert(saw);
+   }
+   /* A write-only CB invalidates moved_compressed_valid on submit. */
+   BEGIN(cbs[1]);
+   DISPATCH(cbs[1], sets[4]);
+   END(cbs[1]);
+   assert(shadow_copies(cbs[1]) == 0U);
+   SUBMIT(1U, cbs[1]);
+   assert(!img[3]->fbcdc.moved_compressed_valid);
+   {
+      struct pvr_volcanic_cmd_buffer *cm =
+         pvr_volcanic_cmd_buffer_from_handle(cbs[2]);
+      SUBMIT(1U, cbs[2]);
+      bool saw = false;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sub, &cm->sub_cmds, link) {
+         if (sub->fbcdc_storage_id == img[3]->fbcdc.storage_id) {
+            assert(!sub->fbcdc_storage_skip);
+            saw = true;
+         }
+      }
+      assert(saw && img[3]->fbcdc.moved_compressed_valid);
+   }
+
+   /* 7b. Sampled UAB set referencing a non-storage image does not poison
+    * storage_unknown_images or evict img[3]; its uab_only copy is skipped at
+    * submit time. Late update with a storage-capable image before submit
+    * poisons storage_unknown_images and un-skips that recorded copy.
+    */
    VkDescriptorSetLayout uab_dsl;
    assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -39116,11 +39177,52 @@ static void check_fbcdc_storage_moves(uint32_t queue_count)
       .descriptorSetCount = 1U,
       .pSetLayouts = &uab_dsl,
    }, &sets[1]) == VK_SUCCESS);
+   UPDATE(sets[1], views[2], views[2]);
+   assert(!table->storage_unknown_images);
+   BEGIN(cbs[2]);
+   DISPATCH(cbs[2], sets[4]);
+   assert(shadow_copies(cbs[2]) == 0U);
+   DISPATCH(cbs[2], sets[1]);
+   END(cbs[2]);
+   assert(!table->storage_unknown_images);
+   assert(pvr_volcanic_fbcdc_storage_has_moved(img[3]));
+   {
+      struct pvr_volcanic_cmd_buffer *cm =
+         pvr_volcanic_cmd_buffer_from_handle(cbs[2]);
+      bool saw_uab = false;
+      SUBMIT(1U, cbs[2]);
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sub, &cm->sub_cmds, link) {
+         if (sub->fbcdc_storage_flags & PVR_FBCDC_COPY_UAB_ONLY) {
+            assert(sub->fbcdc_storage_skip);
+            saw_uab = true;
+         }
+      }
+      assert(saw_uab);
+   }
+   /* Late write of storage-capable views[3] poisons storage_unknown_images and
+    * executes the previously recorded uab_only copy on submit.
+    */
    UPDATE(sets[1], views[2], views[3]);
+   assert(table->storage_unknown_images);
    assert(!memcmp(SAMPLED_DESC(1)->words,
                   pvr_image_view_from_handle(views[3])
                      ->image_state[PVR_TEXTURE_STATE_SAMPLE].words,
                   sizeof(SAMPLED_DESC(1)->words)));
+   {
+      struct pvr_volcanic_cmd_buffer *cm =
+         pvr_volcanic_cmd_buffer_from_handle(cbs[2]);
+      img[3]->fbcdc.moved_compressed_valid = false;
+      SUBMIT(1U, cbs[2]);
+      bool saw_uab = false;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, sub, &cm->sub_cmds, link) {
+         if (sub->fbcdc_storage_id == img[3]->fbcdc.storage_id &&
+             (sub->fbcdc_storage_flags & PVR_FBCDC_COPY_UAB_ONLY)) {
+            assert(!sub->fbcdc_storage_skip);
+            saw_uab = true;
+         }
+      }
+      assert(saw_uab);
+   }
    BEGIN(cbs[2]);
    DISPATCH(cbs[2], sets[4]);
    assert(shadow_copies(cbs[2]) == 0U);
