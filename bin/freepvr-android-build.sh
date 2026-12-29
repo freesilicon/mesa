@@ -548,13 +548,121 @@ package_artifacts() {
       --icd-filename "$lib_name" \
       --out "$icd_json"
 
+   # L-02: Require canonical license/exception texts before packaging.
+   local -a lic_rel_paths=(
+      "MIT"
+      "Apache-2.0"
+      "BSL-1.0"
+      "GPL-2.0-only"
+      "exceptions/LLVM-exception"
+      "exceptions/Linux-Syscall-Note"
+   )
+   local lic
+   for lic in "${lic_rel_paths[@]}"; do
+      [[ -f "$REPO_ROOT/licenses/$lic" ]] || die "Missing license file: $REPO_ROOT/licenses/$lic"
+   done
+   local notice_file="$tmp_dir/NOTICE.txt"
+   cat > "$notice_file" <<EOF
+FreePVR (Mesa PowerVR Volcanic Vulkan ICD) - Third-Party Notices
+Source ref: ${DRIVER_VERSION}
+
+Bundled components and applicable licenses:
+- Core Mesa (src/imagination/, src/vulkan/, src/compiler/, src/util/, src/android_stub/):
+  MIT (licenses/MIT)
+- libdrm 2.4.133 (subprojects/libdrm.wrap, statically linked, vendor drivers disabled):
+  MIT (licenses/MIT)
+- Vulkan headers and registry (include/vulkan/*.h, src/vulkan/registry/vk.xml):
+  Apache-2.0 OR MIT (licenses/Apache-2.0, licenses/MIT)
+- Android NDK libc++ (-static-libstdc++):
+  Apache-2.0 WITH LLVM-exception (licenses/Apache-2.0, licenses/exceptions/LLVM-exception)
+- C11 <time.h> and <threads.h> support (src/c11/impl/time.c, src/c11/threads.h):
+  BSL-1.0 (licenses/BSL-1.0). On Android API >= 30, thrd_create is provided by
+  Bionic so src/c11/impl/threads_posix.c is not compiled.
+- Linux DRM/UAPI headers (include/drm-uapi/drm.h, drm_fourcc.h, pvr_drm.h, dma-buf.h):
+  GPL-2.0-only WITH Linux-syscall-note / MIT
+  (licenses/GPL-2.0-only, licenses/exceptions/Linux-Syscall-Note, licenses/MIT)
+  Note: include/drm-uapi/sync_file.h (GPL-1.0-or-later WITH Linux-syscall-note)
+  is used only by host tests and is not included in the Android ICD.
+- BLAKE3 1.8.2 (src/util/blake3/):
+  CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception
+  (licenses/Apache-2.0, licenses/exceptions/LLVM-exception)
+- xxHash (src/util/xxhash.h): BSD-2-Clause (notice below)
+- Berkeley SoftFloat Release 3e (src/util/softfloat.c): BSD-3-Clause (notice below)
+
+Dynamic platform dependencies (not bundled; linked from Android via DT_NEEDED):
+- liblog.so, libnativewindow.so, libsync.so, libz.so, libm.so, libdl.so, libc.so
+
+Excluded optional dependencies (disabled at Android ICD configure time):
+- expat, llvm, zstd, glx (SGI-B-2.0), xmlconfig, android-libbacktrace
+
+------------------------------------------------------------------------------
+xxHash - Extremely Fast Hash algorithm (src/util/xxhash.h)
+Copyright (C) 2012-2023 Yann Collet
+
+BSD 2-Clause License (https://www.opensource.org/licenses/bsd-license.php)
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+  * Redistributions of source code must retain the above copyright notice,
+    this list of conditions and the following disclaimer.
+  * Redistributions in binary form must reproduce the above copyright notice,
+    this list of conditions and the following disclaimer in the documentation
+    and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+Berkeley SoftFloat Release 3e (src/util/softfloat.c)
+John R. Hauser, 2018 January 20
+
+Copyright 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018 The Regents of the
+University of California. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+  1. Redistributions of source code must retain the above copyright notice,
+     this list of conditions, and the following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions, and the following disclaimer in the
+     documentation and/or other materials provided with the distribution.
+  3. Neither the name of the University nor the names of its contributors
+     may be used to endorse or promote products derived from this software
+     without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS "AS IS" AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE, ARE
+DISCLAIMED. IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+EOF
+
    # Pack unaligned .adpkg.zip with libvulkan_powervr_mesa.so ZIP_STORED for 16 KiB zipalign.
-   python3 - "$DRIVER_NAME" "$DRIVER_VERSION" "$API_LEVEL" "$so_path" "$lib_name" "$unaligned_zip" <<'PY'
+   python3 - "$DRIVER_NAME" "$DRIVER_VERSION" "$API_LEVEL" "$so_path" "$lib_name" "$unaligned_zip" "$REPO_ROOT" "$notice_file" "${lic_rel_paths[@]}" <<'PY' || die "ZIP packaging failed"
 import json
 import sys
 import zipfile
 
-driver_name, driver_version, api_level, so_path, lib_name, out_zip = sys.argv[1:7]
+driver_name, driver_version, api_level, so_path, lib_name, out_zip, repo_root, notice_file = sys.argv[1:9]
+lic_rel_paths = sys.argv[9:]
+lic_entries = [(notice_file, "NOTICE.txt")] + [
+    (f"{repo_root}/licenses/{rel}", f"licenses/{rel}") for rel in lic_rel_paths
+]
 meta = {
     "schemaVersion": 1,
     "name": driver_name,
@@ -579,6 +687,12 @@ with zipfile.ZipFile(out_zip, "w") as zf:
     si.external_attr = 0o755 << 16
     with open(so_path, "rb") as f:
         zf.writestr(si, f.read())
+    for src_path, arc_name in lic_entries:
+        li = zipfile.ZipInfo(arc_name, date_time=(2026, 1, 1, 0, 0, 0))
+        li.compress_type = zipfile.ZIP_DEFLATED
+        li.external_attr = 0o644 << 16
+        with open(src_path, "rb") as lf:
+            zf.writestr(li, lf.read())
 PY
 
    mkdir -p "$(dirname "$ADPKG_OUT")" "$(dirname "$TERMUX_OUT")"
@@ -586,13 +700,18 @@ PY
    "$zipalign_exe" -c -P 16 4 "$ADPKG_OUT"
    echo "PASS [zipalign -P 16 4] $ADPKG_OUT"
 
-   # Build deterministic Termux tarball (libvulkan_powervr_mesa.so + freepvr_icd.aarch64.json).
-   python3 - "$so_path" "$icd_json" "$lib_name" "$TERMUX_OUT" <<'PY'
+   # Build deterministic Termux tarball (libvulkan_powervr_mesa.so + freepvr_icd.aarch64.json + notices).
+   python3 - "$so_path" "$icd_json" "$lib_name" "$TERMUX_OUT" "$REPO_ROOT" "$notice_file" "${lic_rel_paths[@]}" <<'PY' || die "Termux tar packaging failed"
+import gzip
 import io
 import sys
 import tarfile
 
-so_path, icd_json, lib_name, out_tar = sys.argv[1:5]
+so_path, icd_json, lib_name, out_tar, repo_root, notice_file = sys.argv[1:7]
+lic_rel_paths = sys.argv[7:]
+lic_entries = [(notice_file, "NOTICE.txt")] + [
+    (f"{repo_root}/licenses/{rel}", f"licenses/{rel}") for rel in lic_rel_paths
+]
 
 def add_bytes(tf, arcname, data, mode):
     ti = tarfile.TarInfo(name=arcname)
@@ -612,9 +731,13 @@ with open(icd_json, "rb") as f:
 if not json_bytes.endswith(b"\n"):
     json_bytes += b"\n"
 
-with tarfile.open(out_tar, "w:gz", format=tarfile.GNU_FORMAT) as tf:
-    add_bytes(tf, lib_name, so_bytes, 0o755)
-    add_bytes(tf, "freepvr_icd.aarch64.json", json_bytes, 0o644)
+with open(out_tar, "wb") as raw_out, gzip.GzipFile(filename="", fileobj=raw_out, mode="wb", mtime=0) as gz:
+    with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        add_bytes(tf, lib_name, so_bytes, 0o755)
+        add_bytes(tf, "freepvr_icd.aarch64.json", json_bytes, 0o644)
+        for src_path, arc_name in lic_entries:
+            with open(src_path, "rb") as lf:
+                add_bytes(tf, arc_name, lf.read(), 0o644)
 PY
 
    # Stage verified .so into OUT_DIR if not already there.
@@ -624,7 +747,7 @@ PY
    fi
 
    # Verify packaged archives + emit and self-verify SHA256SUMS.txt.
-   python3 - "$so_path" "$ADPKG_OUT" "$TERMUX_OUT" "$staged_so" "$OUT_DIR/SHA256SUMS.txt" "$DRIVER_NAME" "$API_LEVEL" <<'PY'
+   python3 - "$so_path" "$ADPKG_OUT" "$TERMUX_OUT" "$staged_so" "$OUT_DIR/SHA256SUMS.txt" "$DRIVER_NAME" "$API_LEVEL" "${lic_rel_paths[@]}" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -633,40 +756,50 @@ import tarfile
 import zipfile
 
 so_path, adpkg_path, termux_path, staged_so, sums_path, expected_name, api_level = sys.argv[1:8]
+expected_lic_entries = sorted(["NOTICE.txt"] + [f"licenses/{rel}" for rel in sys.argv[8:]])
 exp_so_sha = hashlib.sha256(pathlib.Path(so_path).read_bytes()).hexdigest()
 
-# Verify .adpkg.zip structure, metadata, STORED .so, and zero host path leaks.
+# Verify .adpkg.zip structure, metadata, STORED .so, DEFLATED notices, and zero host path leaks.
 with zipfile.ZipFile(adpkg_path, "r") as zf:
     names = sorted(zf.namelist())
-    assert names == ["libvulkan_powervr_mesa.so", "meta.json"], f"Unexpected ADPKG entries: {names}"
+    expected_zip_entries = sorted(["libvulkan_powervr_mesa.so", "meta.json"] + expected_lic_entries)
+    assert names == expected_zip_entries, f"Unexpected ADPKG entries: {names} != {expected_zip_entries}"
     so_info = zf.getinfo("libvulkan_powervr_mesa.so")
     assert so_info.compress_type == zipfile.ZIP_STORED, "libvulkan_powervr_mesa.so must be ZIP_STORED"
+    for lic_name in expected_lic_entries:
+        li = zf.getinfo(lic_name)
+        assert li.compress_type == zipfile.ZIP_DEFLATED, f"{lic_name} must be ZIP_DEFLATED"
     adpkg_so_sha = hashlib.sha256(zf.read("libvulkan_powervr_mesa.so")).hexdigest()
     assert adpkg_so_sha == exp_so_sha, "ADPKG .so SHA-256 mismatch"
     meta_raw = zf.read("meta.json").decode("utf-8")
     assert "/Users/" not in meta_raw and "/home/" not in meta_raw, "Host path leak in meta.json"
+    notice_raw = zf.read("NOTICE.txt").decode("utf-8")
+    assert "/Users/" not in notice_raw and "/home/" not in notice_raw, "Host path leak in NOTICE.txt"
     meta = json.loads(meta_raw)
     assert meta["schemaVersion"] == 1, f"Unexpected schemaVersion: {meta}"
     assert meta["name"] == expected_name, f"Unexpected meta.json name: {meta}"
     assert meta["libraryName"] == "libvulkan_powervr_mesa.so", f"Unexpected libraryName: {meta}"
     assert meta["minApi"] == int(api_level), f"Unexpected minApi: {meta}"
-print(f"PASS [ADPKG] {adpkg_path} (ZIP_STORED sha256={adpkg_so_sha[:16]}...)")
+print(f"PASS [ADPKG] {adpkg_path} (ZIP_STORED sha256={adpkg_so_sha[:16]}..., {len(expected_lic_entries)} notice/license entries ZIP_DEFLATED)")
 
-# Verify Termux tarball structure, ICD JSON, .so digest, and zero host path leaks.
+# Verify Termux tarball structure, ICD JSON, .so digest, notices, and zero host path leaks.
 with tarfile.open(termux_path, "r:gz") as tf:
     names = sorted(tf.getnames())
-    assert names == ["freepvr_icd.aarch64.json", "libvulkan_powervr_mesa.so"], (
-        f"Unexpected Termux tarball entries: {names}"
+    expected_tar_entries = sorted(["freepvr_icd.aarch64.json", "libvulkan_powervr_mesa.so"] + expected_lic_entries)
+    assert names == expected_tar_entries, (
+        f"Unexpected Termux tarball entries: {names} != {expected_tar_entries}"
     )
     tar_so_sha = hashlib.sha256(tf.extractfile("libvulkan_powervr_mesa.so").read()).hexdigest()
     assert tar_so_sha == exp_so_sha, "Termux tarball .so SHA-256 mismatch"
     icd_raw = tf.extractfile("freepvr_icd.aarch64.json").read().decode("utf-8")
     assert "/Users/" not in icd_raw and "/home/" not in icd_raw, "Host path leak in ICD JSON"
+    tar_notice_raw = tf.extractfile("NOTICE.txt").read().decode("utf-8")
+    assert "/Users/" not in tar_notice_raw and "/home/" not in tar_notice_raw, "Host path leak in tar NOTICE.txt"
     icd = json.loads(icd_raw)
     assert icd["file_format_version"] == "1.0.1", f"Unexpected ICD version: {icd}"
     assert icd["ICD"]["library_arch"] == "64", f"Unexpected ICD library_arch: {icd}"
     assert icd["ICD"]["library_path"].endswith("libvulkan_powervr_mesa.so"), f"Unexpected library_path: {icd}"
-print(f"PASS [Termux tarball] {termux_path}")
+print(f"PASS [Termux tarball] {termux_path} ({len(expected_lic_entries)} notice/license entries)")
 
 # Write SHA256SUMS.txt for all packaged outputs inside OUT_DIR and verify.
 out_dir = pathlib.Path(sums_path).parent.resolve()
