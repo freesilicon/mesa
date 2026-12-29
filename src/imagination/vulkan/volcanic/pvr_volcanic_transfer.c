@@ -3365,7 +3365,10 @@ static void pvr_volcanic_dispatch_internal_compute(
    const uint32_t saved_origin = cmd_buffer->prof_origin;
    if (saved_origin == 0U)
       cmd_buffer->prof_origin = PVR_KICK_ORIGIN_OTHER;
+   const bool saved_internal_xfer = cmd_buffer->in_internal_xfer;
+   cmd_buffer->in_internal_xfer = true;
    PVR_PER_ARCH(CmdDispatchBase)(cb_h, 0U, 0U, 0U, gx, gy, gz);
+   cmd_buffer->in_internal_xfer = saved_internal_xfer;
    cmd_buffer->prof_origin = saved_origin;
 
    cmd_buffer->compute_pipeline = saved_comp;

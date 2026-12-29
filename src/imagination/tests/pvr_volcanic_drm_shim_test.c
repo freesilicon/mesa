@@ -57871,6 +57871,7 @@ run_twiddle_vec_and_copy3d_128b_child(void)
    LOAD_DEV(vkBeginCommandBuffer);
    LOAD_DEV(vkEndCommandBuffer);
    LOAD_DEV(vkCmdCopyBuffer);
+   LOAD_DEV(vkCmdPipelineBarrier2);
    LOAD_DEV(vkCmdCopyBufferToImage);
    LOAD_DEV(vkCmdCopyImage);
 
@@ -58005,6 +58006,99 @@ run_twiddle_vec_and_copy3d_128b_child(void)
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
    assert(sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_1D_128B);
 #endif
+
+   /* 3b. Back-to-back unbarriered COPY_1D_128B dispatches reuse the cached
+    * cs_sh_load_pds[0] DOUTD+HALT code program and elide SD_TYPE_USC waits.
+    * Verify a TRANSFER->TRANSFER barrier still emits a drain/fence.
+    */
+   {
+      struct pvr_device *d = drv_cb->device;
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBuffer(cb, src_buf, dst_buf, 1U,
+                        &(VkBufferCopy){ .srcOffset = 0U, .dstOffset = 0U, .size = 256U });
+      p_vkCmdCopyBuffer(cb, src_buf, dst_buf, 1U,
+                        &(VkBufferCopy){ .srcOffset = 256U, .dstOffset = 256U, .size = 256U });
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(drv_cb->shared_load_code_offsets[0] != 0U);
+      assert((d->volcanic.cs_sh_load_pds_ready & 1U) != 0U);
+      const uint32_t cached_sh_code = drv_cb->shared_load_code_offsets[0];
+      assert(cached_sh_code == d->volcanic.cs_sh_load_pds[0].code_offset);
+
+      struct pvr_volcanic_sub_cmd *ub_sc =
+         list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(ub_sc->dispatch_count == 2U);
+      const uint32_t *w = (const uint32_t *)ub_sc->control_stream.start;
+      const uint32_t ndw = (uint32_t)((const uint8_t *)ub_sc->control_stream.next -
+                                      (const uint8_t *)ub_sc->control_stream.start) / 4U;
+      const uint64_t nop_code = d->nop_program.pds.code_offset;
+      unsigned sh_loads = 0U, usc_waits = 0U;
+      for (uint32_t off = 0U; off + 8U <= ndw; off += 8U) {
+         const struct VOLCANIC_CDMCTRL_KERNEL0 k0 =
+            pvr_csb_unpack(&w[off], CDMCTRL_KERNEL0);
+         if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_STREAM_LINK)
+            break;
+         if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL_EXT &&
+             k0.event_object_present)
+            break;
+         const struct VOLCANIC_CDMCTRL_KERNEL1 k1 =
+            pvr_csb_unpack(&w[off + 1U], CDMCTRL_KERNEL1);
+         const struct VOLCANIC_CDMCTRL_KERNEL2 k2 =
+            pvr_csb_unpack(&w[off + 2U], CDMCTRL_KERNEL2);
+         if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL &&
+             k1.usc_common_shared && k2.code_addr.addr != nop_code) {
+            assert(k2.code_addr.addr == cached_sh_code);
+            if (k1.sd_type == VOLCANIC_CDMCTRL_SD_TYPE_USC)
+               usc_waits++;
+            sh_loads++;
+         }
+      }
+      assert(sh_loads == 2U);
+      assert(usc_waits == 0U);
+
+      /* Barriered COPY_1D_128B pair must still fence before second dispatch. */
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBuffer(cb, src_buf, dst_buf, 1U,
+                        &(VkBufferCopy){ .srcOffset = 0U, .dstOffset = 0U, .size = 256U });
+      p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1U,
+         .pMemoryBarriers = &(VkMemoryBarrier2){
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+         },
+      });
+      p_vkCmdCopyBuffer(cb, src_buf, dst_buf, 1U,
+                        &(VkBufferCopy){ .srcOffset = 256U, .dstOffset = 256U, .size = 256U });
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      struct pvr_volcanic_sub_cmd *br_sc =
+         list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(br_sc->dispatch_count == 2U);
+      const uint32_t *bw = (const uint32_t *)br_sc->control_stream.start;
+      const uint32_t bndw = (uint32_t)((const uint8_t *)br_sc->control_stream.next -
+                                       (const uint8_t *)br_sc->control_stream.start) / 4U;
+      const uint64_t fence_code = d->pds_compute_fence_program.code_offset;
+      unsigned fences = 0U;
+      for (uint32_t off = 0U; off + 8U <= bndw; off += 8U) {
+         const struct VOLCANIC_CDMCTRL_KERNEL0 k0 =
+            pvr_csb_unpack(&bw[off], CDMCTRL_KERNEL0);
+         if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_STREAM_LINK)
+            break;
+         if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL_EXT &&
+             k0.event_object_present)
+            break;
+         const struct VOLCANIC_CDMCTRL_KERNEL2 k2 =
+            pvr_csb_unpack(&bw[off + 2U], CDMCTRL_KERNEL2);
+         if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL_EXT &&
+             !k0.event_object_present && k2.code_addr.addr == fence_code)
+            fences++;
+      }
+      assert(fences >= 1U);
+   }
 
    /* 4. COPY_3D_128B: row_bytes=300 (75*4), rows=4, 2 layers, row_pitch=320. */
    assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
@@ -58151,7 +58245,7 @@ run_twiddle_vec_and_copy3d_128b_child(void)
          assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
          assert(sc->has_transfer_dispatch);
          if (k == 2U)
-            assert(sc->has_compute_dispatch);
+            assert(!sc->has_compute_dispatch);
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
          if (sc->prof_geom_hash[0] != exp_hashes[k] ||
              sc->prof_xfer_w != raw_extents[k].width ||
