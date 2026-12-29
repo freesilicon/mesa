@@ -22259,6 +22259,7 @@ static void test_volcanic_ld_batch_end_guard(pco_ctx *ctx);
 static void test_volcanic_post_ra_mbyp(pco_ctx *ctx);
 static void test_volcanic_smp_slot_cache(pco_ctx *ctx);
 static void test_volcanic_temp_copy_elision(pco_ctx *ctx);
+static void test_volcanic_ld_vreg_sharing(pco_ctx *ctx, pco_ctx *rogue_ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22479,6 +22480,7 @@ int main(void)
    test_volcanic_post_ra_mbyp(volcanic_ctx);
    test_volcanic_smp_slot_cache(volcanic_ctx);
    test_volcanic_temp_copy_elision(volcanic_ctx);
+   test_volcanic_ld_vreg_sharing(volcanic_ctx, rogue_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -36906,4 +36908,158 @@ test_volcanic_temp_copy_elision(pco_ctx *ctx)
    }
 
    printf("PASS: volcanic_temp_copy_elision\n");
+}
+
+static void
+test_volcanic_ld_vreg_sharing(pco_ctx *ctx, pco_ctx *rogue_ctx)
+{
+   /* Case 1 (positive): Volcanic 4-dword PCO_OP_LD shares its dest with
+    * scalar 32-bit vreg phi copies, eliminating all 4 mbyp copies.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "ld_share_pos");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      pco_ref addr = pco_ref_chans(pco_ref_new_ssa32(b.func), 2U);
+      pco_ref ld = pco_ref_chans(pco_ref_new_ssa32(b.func), 4U);
+      pco_ref v[4];
+      pco_ref a0 = pco_ref_new_ssa32(b.func);
+      pco_ref a1 = pco_ref_new_ssa32(b.func);
+      pco_movi32(&b, a0, pco_ref_imm32(0U));
+      pco_movi32(&b, a1, pco_ref_imm32(0U));
+      pco_ref acomps[2] = { a0, a1 };
+      pco_vec(&b, addr, 2U, acomps);
+      pco_ld(&b, ld, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U), addr,
+             .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
+      pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+      for (unsigned i = 0U; i < 4U; ++i) {
+         pco_ref c = pco_ref_new_ssa32(b.func);
+         pco_comp(&b, c, ld, pco_ref_imm8(i));
+         v[i] = pco_ref_new_vreg(b.func);
+         pco_mbyp(&b, v[i], c);
+      }
+      pco_ref sum0 = pco_ref_new_ssa32(b.func);
+      pco_ref sum1 = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, sum0, v[0], v[1]);
+      pco_fadd(&b, sum1, v[2], v[3]);
+      pco_ref out = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_fadd(&b, out, sum0, sum1);
+      pco_nop(&b, .end = true);
+      pco_index(sh, false);
+      pco_ra(sh);
+      test_check(sh->encode_status == PCO_ENCODE_STATUS_NOT_ENCODED,
+                 "ld_vreg_sharing pos RA succeeds");
+      unsigned mbyp_left = 0U;
+      pco_foreach_instr_in_func (instr, b.func) {
+         if (instr->op == PCO_OP_MBYP &&
+             pco_ref_is_hwreg(instr->dest[0]) &&
+             pco_ref_is_hwreg(instr->src[0]) &&
+             pco_ref_get_reg_class(instr->dest[0]) == PCO_REG_CLASS_TEMP &&
+             pco_ref_get_reg_class(instr->src[0]) == PCO_REG_CLASS_TEMP &&
+             instr->dest[0].val != instr->src[0].val)
+            mbyp_left++;
+      }
+      test_check(mbyp_left == 0U,
+                 "ld_vreg_sharing eliminates all 4 LD->vreg mbyp copies");
+      ralloc_free(sh->nir);
+   }
+
+   /* Case 2 (negative): vreg read before copy prevents sharing. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "ld_share_war");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      pco_ref addr = pco_ref_chans(pco_ref_new_ssa32(b.func), 2U);
+      pco_ref ld = pco_ref_chans(pco_ref_new_ssa32(b.func), 4U);
+      pco_ref v[4];
+      for (unsigned i = 0U; i < 4U; ++i)
+         v[i] = pco_ref_new_vreg(b.func);
+      pco_ref a0 = pco_ref_new_ssa32(b.func);
+      pco_ref a1 = pco_ref_new_ssa32(b.func);
+      pco_movi32(&b, a0, pco_ref_imm32(0U));
+      pco_movi32(&b, a1, pco_ref_imm32(0U));
+      pco_ref acomps[2] = { a0, a1 };
+      pco_vec(&b, addr, 2U, acomps);
+      pco_ld(&b, ld, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U), addr,
+             .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
+      pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+      pco_ref keep = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, keep, v[0], v[1]);
+      for (unsigned i = 0U; i < 4U; ++i) {
+         pco_ref c = pco_ref_new_ssa32(b.func);
+         pco_comp(&b, c, ld, pco_ref_imm8(i));
+         pco_mbyp(&b, v[i], c);
+      }
+      pco_ref sum = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, sum, keep, v[2]);
+      pco_ref out = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_fadd(&b, out, sum, v[3]);
+      pco_nop(&b, .end = true);
+      pco_index(sh, false);
+      pco_ra(sh);
+      test_check(sh->encode_status == PCO_ENCODE_STATUS_NOT_ENCODED,
+                 "ld_vreg_sharing war RA succeeds");
+      unsigned mbyp_left = 0U;
+      pco_foreach_instr_in_func (instr, b.func) {
+         if (instr->op == PCO_OP_MBYP &&
+             pco_ref_is_hwreg(instr->dest[0]) &&
+             pco_ref_is_hwreg(instr->src[0]) &&
+             pco_ref_get_reg_class(instr->dest[0]) == PCO_REG_CLASS_TEMP &&
+             pco_ref_get_reg_class(instr->src[0]) == PCO_REG_CLASS_TEMP &&
+             instr->dest[0].val != instr->src[0].val)
+            mbyp_left++;
+      }
+      test_check(mbyp_left > 0U,
+                 "ld_vreg_sharing keeps mbyp copies when vreg read before copy");
+      ralloc_free(sh->nir);
+   }
+
+   /* Case 3 (negative): Rogue stays unshared for PCO_OP_LD. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(rogue_ctx, "ld_share_rogue");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      pco_ref addr = pco_ref_chans(pco_ref_new_ssa32(b.func), 2U);
+      pco_ref ld = pco_ref_chans(pco_ref_new_ssa32(b.func), 4U);
+      pco_ref v[4];
+      pco_ref a0 = pco_ref_new_ssa32(b.func);
+      pco_ref a1 = pco_ref_new_ssa32(b.func);
+      pco_movi32(&b, a0, pco_ref_imm32(0U));
+      pco_movi32(&b, a1, pco_ref_imm32(0U));
+      pco_ref acomps[2] = { a0, a1 };
+      pco_vec(&b, addr, 2U, acomps);
+      pco_ld(&b, ld, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U), addr,
+             .mcu_cache_mode_ld = PCO_MCU_CACHE_MODE_LD_NORMAL);
+      pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+      for (unsigned i = 0U; i < 4U; ++i) {
+         pco_ref c = pco_ref_new_ssa32(b.func);
+         pco_comp(&b, c, ld, pco_ref_imm8(i));
+         v[i] = pco_ref_new_vreg(b.func);
+         pco_mbyp(&b, v[i], c);
+      }
+      pco_ref sum = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, sum, v[0], v[1]);
+      pco_ref out = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_fadd(&b, out, sum, v[2]);
+      pco_nop(&b, .end = true);
+      pco_index(sh, false);
+      pco_ra(sh);
+      test_check(sh->encode_status == PCO_ENCODE_STATUS_NOT_ENCODED,
+                 "ld_vreg_sharing rogue RA succeeds");
+      unsigned mbyp_left = 0U;
+      pco_foreach_instr_in_func (instr, b.func) {
+         if (instr->op == PCO_OP_MBYP &&
+             pco_ref_is_hwreg(instr->dest[0]) &&
+             pco_ref_is_hwreg(instr->src[0]) &&
+             pco_ref_get_reg_class(instr->dest[0]) == PCO_REG_CLASS_TEMP &&
+             pco_ref_get_reg_class(instr->src[0]) == PCO_REG_CLASS_TEMP &&
+             instr->dest[0].val != instr->src[0].val)
+            mbyp_left++;
+      }
+      test_check(mbyp_left > 0U,
+                 "ld_vreg_sharing does not share PCO_OP_LD on Rogue");
+      ralloc_free(sh->nir);
+   }
+
+   printf("PASS: volcanic_ld_vreg_sharing\n");
 }

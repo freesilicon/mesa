@@ -3703,9 +3703,9 @@ static void share_vecs(pco_func *func,
    util_dynarray_fini(&webs);
 }
 
-/* Results of samples are copied to a vreg for each component if they are the
- * source of a phi. Let the sample write the vregs instead, if nothing uses their
- * previous values. Loads are left alone as they may write to inactive lanes.
+/* Results of samples (and EXEC_MASK-predicated Volcanic DMA.LD loads) are
+ * copied to a vreg for each component if they are the source of a phi. Let the
+ * instruction write the vregs instead, if nothing uses their previous values.
  */
 static void share_sample_results(pco_func *func,
                                  const pco_ra_ctx *ctx,
@@ -3718,7 +3718,14 @@ static void share_sample_results(pco_func *func,
       rzalloc_array_size(overrides, sizeof(*used), func->next_vreg);
 
    pco_foreach_instr_in_func (smp, func) {
-      if (smp->op != PCO_OP_SMP || !pco_ref_is_ssa(smp->dest[0]) ||
+      const bool is_ld =
+         smp->op == PCO_OP_LD &&
+         func->parent_shader->ctx->dev_info->ident.arch ==
+            PVR_DEVICE_ARCH_VOLCANIC &&
+         pco_ref_is_imm(smp->src[1]) &&
+         pco_ref_get_imm(smp->src[1]) == pco_ref_get_chans(smp->dest[0]);
+      if ((smp->op != PCO_OP_SMP && !is_ld) ||
+          !pco_ref_is_ssa(smp->dest[0]) ||
           !pco_instr_has_default_exec(smp))
          continue;
 
@@ -3742,12 +3749,19 @@ static void share_sample_results(pco_func *func,
             is_plain_copy(instr) ? &infos[instr->src[0].val] : NULL;
          if (src && src->def->op == PCO_OP_COMP &&
              src->def->src[0].val == smp->dest[0].val &&
-             pco_ref_is_vreg(instr->dest[0])) {
+             pco_ref_is_vreg(instr->dest[0]) &&
+             (!is_ld || (pco_ref_get_chans(instr->dest[0]) == 1U &&
+                         instr->dest[0].elem == 0U &&
+                         pco_ref_get_bits(instr->dest[0]) == 32U))) {
             const unsigned chan = pco_ref_get_imm(src->def->src[1]);
-            vregs[chan] = func->next_ssa + instr->dest[0].val;
-            valid = src->uses == 1U && used[instr->dest[0].val] != stamp &&
+            valid = chan < pco_ref_get_chans(smp->dest[0]) &&
+                    chan < ARRAY_SIZE(vregs) && src->uses == 1U &&
+                    used[instr->dest[0].val] != stamp &&
                     !(copied & BITFIELD_BIT(chan));
-            copied |= BITFIELD_BIT(chan);
+            if (valid) {
+               vregs[chan] = func->next_ssa + instr->dest[0].val;
+               copied |= BITFIELD_BIT(chan);
+            }
          }
 
          pco_foreach_instr_src_vreg (psrc, instr)
