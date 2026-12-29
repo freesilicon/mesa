@@ -7652,6 +7652,44 @@ static bool vemit_int_add(struct vemit_ctx *vc,
    return vemit_int_add_mod(vc, cc, fmt, dst, a, a_neg, a_abs, b, b_neg, b_abs, false);
 }
 
+/* Shipping DXT-48-1536 INT.IADD form (dst0=TEMP, src0=SC(U8).b{elem}, src1=TEMP)
+ * avoids CTRL.LIMM and SLOT clobbers for non-SC byte immediates added to a TEMP.
+ */
+static bool vemit_int_add_u8_sc(struct vemit_ctx *vc,
+                                enum pco_volcanic_cc cc,
+                                enum pco_volcanic_int_fmt fmt,
+                                struct pco_volcanic_reg dst,
+                                struct pco_volcanic_reg sc,
+                                uint8_t sc_elem,
+                                struct pco_volcanic_reg temp_src)
+{
+   assert(dst.bank == PCO_VOLCANIC_BANK_TEMP &&
+          sc.bank == PCO_VOLCANIC_BANK_SC &&
+          temp_src.bank == PCO_VOLCANIC_BANK_TEMP);
+   struct pco_volcanic_int add = {
+      .op = PCO_VOLCANIC_INT_TEST_NONE,
+      .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+      .cc = cc,
+      .sf = PCO_VOLCANIC_SF_NONE,
+      .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+      .dst_fmt = fmt,
+      .dest_mask = true,
+      .pred_out_en = false,
+      .dst0 = dst,
+      .dst1 = pco_vreg_none(),
+      .src0 = sc,
+      .src1 = temp_src,
+      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+      .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+      .src0_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      .src0_elem = sc_elem,
+      .src1_fmt = fmt,
+      .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
+      .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+   };
+   return vemit_int(vc, add);
+}
+
 /* Emit Volcanic ISA_INT 32-bit IMUL (alu_op=1: dst = src0 * src2) or
  * IMAD (alu_op=2: dst = src0 * src2 + src1).
  * Respects int_src2_ranges by swapping commutative multiplicands or staging into src2.
@@ -10739,6 +10777,33 @@ static bool vemit_pco_iadd32(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
          }
       }
    }
+   if (neg_sc < 0 && dst.bank == PCO_VOLCANIC_BANK_TEMP &&
+       (fmt == PCO_VOLCANIC_INT_FMT_U32 || fmt == PCO_VOLCANIC_INT_FMT_S32)) {
+      uint16_t u8_sc = 0U;
+      uint8_t u8_el = 0U;
+      pco_ref imm_ref = pco_ref_null(), var_ref = pco_ref_null();
+      if (pco_ref_is_imm(b) && !b.neg && !b.abs &&
+          !pco_ref_is_imm(a) && !a.neg && !a.abs) {
+         imm_ref = b;
+         var_ref = a;
+      } else if (pco_ref_is_imm(a) && !a.neg && !a.abs &&
+                 !pco_ref_is_imm(b) && !b.neg && !b.abs) {
+         imm_ref = a;
+         var_ref = b;
+      }
+      if (!pco_ref_is_null(imm_ref)) {
+         const uint32_t imm = pco_ref_get_imm(imm_ref);
+         if (pco_volcanic_sc_lookup(imm) < 0 &&
+             pco_volcanic_sc_lookup_u8(imm, &u8_sc, &u8_el) &&
+             vmap_ref(vc, var_ref, &s1) &&
+             s1.bank == PCO_VOLCANIC_BANK_TEMP) {
+            return vemit_int_add_u8_sc(vc, cc, fmt, dst,
+                                       pco_vreg(PCO_VOLCANIC_BANK_SC, u8_sc),
+                                       u8_el, s1);
+         }
+      }
+   }
+
    if (!vmap_alu_ref_ex(vc, cc, a, allow_pool, &s0))
       return false;
    if (neg_sc < 0 &&
@@ -13938,13 +14003,27 @@ imadd64_unfolded:
          return false;
 
       /* Constant power-of-2 LSL -> exact ISA_INT IMUL (x * (1 << shift)). */
+      int bit_lsl_sc = -1;
       if (sop == PCO_SHIFTOP_LSL) {
          uint32_t shift_imm = 0;
          bool is_const = vref_const_val(instr->src[1], &shift_imm);
-         /* SC already supplies 24 to both shifts in signed-byte unpacking.
-          * Use the BIT left shift below instead of staging a 1 << 24 multiplier.
+         /* When shift_imm is already in SC and (1 << shift_imm) is not
+          * (e.g. 8, 15, 16, 24), use the 1-pkt BIT left shift instead of
+          * staging CTRL.LIMM (1 << shift) + INT.IMUL. Also prefer 2-dw
+          * BIT.LSL over 3-dw U8 INT.IMUL when s0 is not SH/INTERNAL.
           */
-         if (is_const && shift_imm < 32U && shift_imm != 24U) {
+         if (is_const && shift_imm < 32U && s0.bank != PCO_VOLCANIC_BANK_SC) {
+            const int sc_sh = pco_volcanic_sc_lookup(shift_imm);
+            if (sc_sh >= 0) {
+               const uint32_t mul_val = 1U << shift_imm;
+               if (pco_volcanic_sc_lookup(mul_val) < 0 &&
+                   (!pco_volcanic_sc_lookup_u8(mul_val, NULL, NULL) ||
+                    (s0.bank != PCO_VOLCANIC_BANK_SH &&
+                     s0.bank != PCO_VOLCANIC_BANK_INTERNAL)))
+                  bit_lsl_sc = sc_sh;
+            }
+         }
+         if (is_const && shift_imm < 32U && bit_lsl_sc < 0) {
             const uint32_t mul_val = 1U << shift_imm;
             struct pco_volcanic_reg mul_c;
             int mul_u8_elem = -1;
@@ -13976,7 +14055,9 @@ imadd64_unfolded:
          }
       }
 
-      if (!vmap_ref(vc, instr->src[1], &s1))
+      if (bit_lsl_sc >= 0)
+         s1 = pco_vreg(PCO_VOLCANIC_BANK_SC, (uint16_t)bit_lsl_sc);
+      else if (!vmap_ref(vc, instr->src[1], &s1))
          return false;
 
       if (!vemit_stage_src(vc, cc, int_src01_ranges, ARRAY_SIZE(int_src01_ranges), &s0) ||

@@ -6254,6 +6254,11 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
                assert(b38.fence_wait == 0U);
                saw_after_ld_fw0 = true;
             }
+            if (prev_was_spill_ld) {
+               assert(b38.fence_wait == 0U);
+               saw_after_spill_fw0 = true;
+               prev_was_spill_ld = false;
+            }
             prev_was_dma_ld = false;
             prev_was_nop_drain = false;
          } else if (fam == PCO_VOLCANIC_FAM_FOP) {
@@ -6547,7 +6552,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
       const unsigned dw = pco_shader_binary_size(sh) / sizeof(uint32_t);
       validate_volcanic_binary_stream(w, dw, NULL, NULL, NULL, NULL, NULL);
 
-      bool saw_imul_sc1b2 = false;
+      bool saw_wg_lsl_sc59 = false;
       for (unsigned off_w = 0; off_w < dw; ) {
          enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off_w]);
          unsigned len = pco_volcanic_packet_len(w + off_w, dw - off_w);
@@ -6556,6 +6561,17 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
             struct pco_volcanic_ctrl ct;
             assert(pco_volcanic_decode_ctrl(w + off_w, dw - off_w, &ct, NULL));
             assert(ct.op != PCO_VOLCANIC_CTRL_LIMM);
+         } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+            struct pco_volcanic_bit bt;
+            assert(pco_volcanic_decode_bit(w + off_w, dw - off_w, &bt, NULL));
+            if (bt.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                bt.src_sel == 2U && bt.sh_c == 0U && !bt.mask_en &&
+                bt.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                bt.src0.index == 59U &&
+                bt.src1.bank == PCO_VOLCANIC_BANK_TEMP &&
+                len == 2U) {
+               saw_wg_lsl_sc59 = true;
+            }
          } else if (fam == PCO_VOLCANIC_FAM_INT) {
             struct pco_volcanic_int iv;
             assert(pco_volcanic_decode_int(w + off_w, dw - off_w, &iv, NULL));
@@ -6569,17 +6585,6 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
             } else if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_MUL) {
                assert(!(iv.src0.bank == PCO_VOLCANIC_BANK_SC &&
                         iv.src2.bank == PCO_VOLCANIC_BANK_SC));
-               /* Fence selection may change when the result feeds DMA. */
-               iv.sf = PCO_VOLCANIC_SF_0;
-               iv.fence_wait = 0;
-               uint32_t normalized[4];
-               if (pco_volcanic_encode_int(&iv, normalized) == 4U &&
-                   normalized[0] == 0x10102020U &&
-                   normalized[1] == 0x01902400U &&
-                   normalized[2] == 0x040c0a98U &&
-                   normalized[3] == 0x80008000U) {
-                  saw_imul_sc1b2 = true;
-               }
             }
          } else if (fam == PCO_VOLCANIC_FAM_FOP) {
             struct pco_volcanic_fop fv;
@@ -6591,7 +6596,7 @@ static void test_volcanic_compute_binary_e2e(pco_ctx *volcanic_ctx)
          }
          off_w += len;
       }
-      assert(saw_imul_sc1b2);
+      assert(saw_wg_lsl_sc59);
       ralloc_free(b.shader);
    }
 
@@ -22263,6 +22268,7 @@ static void test_volcanic_ld_vreg_sharing(pco_ctx *ctx, pco_ctx *rogue_ctx);
 static void test_volcanic_loop_add64_dma_fold(pco_ctx *ctx);
 static void test_volcanic_share_vecs_smp_gradients(pco_ctx *ctx);
 static void test_volcanic_imm_sc_folding_and_lod_pool(pco_ctx *ctx);
+static void test_volcanic_emc_dead_and_u8_add_and_lsl_sc(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22487,6 +22493,7 @@ int main(void)
    test_volcanic_loop_add64_dma_fold(volcanic_ctx);
    test_volcanic_share_vecs_smp_gradients(volcanic_ctx);
    test_volcanic_imm_sc_folding_and_lod_pool(volcanic_ctx);
+   test_volcanic_emc_dead_and_u8_add_and_lsl_sc(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -33067,13 +33074,13 @@ count_volcanic_limm_imm(pco_shader *shader, uint32_t imm)
 static void
 test_volcanic_ld_block_slot_const(pco_ctx *volcanic_ctx)
 {
-   const uint32_t k0 = 0x28U;
-   const uint32_t k1 = 0x2cU;
-   const uint32_t k2 = 0x30U;
-   const uint32_t k3 = 0x34U;
+   const uint32_t k0 = 0x123U;
+   const uint32_t k1 = 0x127U;
+   const uint32_t k2 = 0x12bU;
+   const uint32_t k3 = 0x12fU;
    const uint32_t k_all[4] = { k0, k1, k2, k3 };
 
-   /* 1) Back-to-back LD_BLOCK sharing non-SC constants (0x28 / 0x2c)
+   /* 1) Back-to-back LD_BLOCK sharing non-SC, non-U8 constants (0x123 / 0x127)
     * emits 1 CTRL.LIMM per constant instead of 2+.
     */
    {
@@ -37443,4 +37450,127 @@ test_volcanic_imm_sc_folding_and_lod_pool(pco_ctx *ctx)
    }
 
    printf("PASS: volcanic_imm_sc_folding_and_lod_pool\n");
+}
+
+static void
+test_volcanic_emc_dead_and_u8_add_and_lsl_sc(pco_ctx *ctx)
+{
+   /* 1. INT.IADD U8 SC + TEMP and BIT.LSL SC avoid CTRL.LIMM and SLOT clobbers. */
+   {
+      pco_builder b =
+         volcanic_schedule_test_builder(ctx, "volcanic_u8_add_and_lsl_sc");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      sh->data.common.temps = 8U;
+      sh->data.common.shareds = 16U;
+
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+      pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+      pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+
+      /* r1 = r0 + 0x20 (SC[29].b1), r2 = 0x34 + r0 (SC[4].b3) */
+      pco_iadd32(&b, r1, r0, pco_ref_imm32(0x20U), pco_ref_null());
+      pco_iadd32(&b, r2, pco_ref_imm32(0x34U), r0, pco_ref_null());
+      /* r3 = r0 << 8 (SC[46]), r4 = r0 << 16 (SC[39]), r5 = r0 << 6 (SC[79]) */
+      pco_shift(&b, r3, r0, pco_ref_imm32(8U), pco_ref_null(),
+                .shiftop = PCO_SHIFTOP_LSL);
+      pco_shift(&b, r4, r0, pco_ref_imm32(16U), pco_ref_null(),
+                .shiftop = PCO_SHIFTOP_LSL);
+      pco_shift(&b, r5, r0, pco_ref_imm32(6U), pco_ref_null(),
+                .shiftop = PCO_SHIFTOP_LSL);
+      pco_nop(&b, .end = true);
+
+      pco_index(sh, false);
+      pco_encode_ir(ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "u8_add_and_lsl_sc encodes cleanly");
+
+      const uint32_t *w = pco_shader_binary_data(sh);
+      const unsigned dw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      unsigned limms = 0U;
+      bool saw_add_20 = false, saw_add_34 = false;
+      bool saw_lsl_8 = false, saw_lsl_16 = false, saw_lsl_6 = false;
+      for (unsigned off = 0U; off < dw; ) {
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
+         unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+         if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            struct pco_volcanic_ctrl c;
+            assert(pco_volcanic_decode_ctrl(w + off, dw - off, &c, NULL));
+            if (c.op == PCO_VOLCANIC_CTRL_LIMM)
+               limms++;
+         } else if (fam == PCO_VOLCANIC_FAM_INT) {
+            struct pco_volcanic_int iv;
+            assert(pco_volcanic_decode_int(w + off, dw - off, &iv, NULL));
+            if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+                iv.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                iv.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                iv.src0_fmt == PCO_VOLCANIC_INT_FMT_U8 &&
+                iv.src1.bank == PCO_VOLCANIC_BANK_TEMP &&
+                iv.src1.index == 0U) {
+               if (iv.dst0.index == 1U && iv.src0.index == 29U && iv.src0_elem == 1U)
+                  saw_add_20 = true;
+               if (iv.dst0.index == 2U && iv.src0.index == 4U && iv.src0_elem == 3U)
+                  saw_add_34 = true;
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+            struct pco_volcanic_bit bt;
+            assert(pco_volcanic_decode_bit(w + off, dw - off, &bt, NULL));
+            if (bt.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                bt.src_sel == 2U && bt.sh_c == 0U && !bt.mask_en &&
+                bt.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                bt.src1.bank == PCO_VOLCANIC_BANK_TEMP &&
+                bt.src1.index == 0U && len == 2U) {
+               if (bt.dst0.index == 3U && bt.src0.index == 46U)
+                  saw_lsl_8 = true;
+               if (bt.dst0.index == 4U && bt.src0.index == 39U)
+                  saw_lsl_16 = true;
+               if (bt.dst0.index == 5U && bt.src0.index == 79U)
+                  saw_lsl_6 = true;
+            }
+         }
+         off += len;
+      }
+      test_check(limms == 0U, "u8_add_and_lsl_sc emitted 0 CTRL.LIMM");
+      test_check(saw_add_20 && saw_add_34,
+                 "u8_add_and_lsl_sc emitted INT.IADD U8 SC for 0x20 and 0x34");
+      test_check(saw_lsl_8 && saw_lsl_16 && saw_lsl_6,
+                 "u8_add_and_lsl_sc emitted 2-dw BIT.LSL SC for <<8, <<16, <<6");
+      ralloc_free(sh->nir);
+   }
+
+   /* 2. Dead func->emc elimination on Volcanic frees the CF counter TEMP. */
+   {
+      pco_builder b =
+         volcanic_schedule_test_builder(ctx, "volcanic_dead_emc");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      pco_func *fn = b.func;
+      pco_ref emc = pco_emc_ref(fn, &b);
+      pco_ref v0 = pco_ref_new_ssa32(fn);
+      pco_ref v1 = pco_ref_new_ssa32(fn);
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+      pco_cndst(&b, pco_ref_pred(PCO_PRED_PE), emc, emc, pco_ref_imm8(1),
+                .exec_cnd = PCO_EXEC_CND_EX_ZX, .cnd = PCO_CND_P0_FALSE);
+      pco_mbyp(&b, v0, sh0);
+      pco_mbyp(&b, v1, v0);
+      pco_cndend(&b, pco_ref_pred(PCO_PRED_PE), emc, emc, pco_ref_imm8(1),
+                 .exec_cnd = PCO_EXEC_CND_EX_ZX);
+      pco_nop(&b, .end = true);
+
+      pco_index(sh, false);
+      pco_ra(sh);
+      test_check(pco_ref_is_null(fn->emc),
+                 "dead_emc cleared func->emc on Volcanic");
+      test_check(sh->data.common.temps == 1U,
+                 "dead_emc used 1 TEMP instead of reserving a dead EMC TEMP");
+      pco_encode_ir(ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "dead_emc encodes cleanly");
+      ralloc_free(sh->nir);
+   }
+
+   printf("PASS: volcanic_emc_dead_and_u8_add_and_lsl_sc\n");
 }
