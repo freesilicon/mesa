@@ -4394,6 +4394,35 @@ static bool vint_sh_dead_in_block(const struct vemit_ctx *vc, uint16_t idx)
    return true;
 }
 
+static bool vimm_reused_in_block(const struct vemit_ctx *vc, uint32_t imm)
+{
+   if (!vc->cur_pco_instr || !vc->cur_pco_instr->parent_block)
+      return true;
+   const pco_common_data *cm = &vc->shader->data.common;
+   const unsigned max_scan = 256U;
+   unsigned scanned = 0U;
+   for (pco_instr *in = pco_next_instr(vc->cur_pco_instr);
+        in && in->parent_block == vc->cur_pco_instr->parent_block;
+        in = pco_next_instr(in)) {
+      if (++scanned > max_scan)
+         return true;
+      pco_foreach_instr_src (psrc, in) {
+         if (pco_ref_is_imm(*psrc) && (uint32_t)pco_ref_get_imm(*psrc) == imm)
+            return true;
+         if (cm->const_pool_count &&
+             pco_ref_is_hwreg(*psrc) &&
+             pco_ref_get_reg_class(*psrc) == PCO_REG_CLASS_SHARED) {
+            const unsigned ri = pco_ref_get_reg_index(*psrc);
+            if (ri >= cm->const_pool_sh_start &&
+                ri < cm->const_pool_sh_start + cm->const_pool_count &&
+                cm->const_pool[ri - cm->const_pool_sh_start] == imm)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static bool vdemote_const_pool_sh(struct vemit_ctx *vc,
                                   enum pco_volcanic_cc cc,
                                   struct pco_volcanic_reg sh_src,
@@ -10776,12 +10805,21 @@ static bool vmap_fop_alu_ref_avoid(struct vemit_ctx *vc, enum pco_volcanic_cc cc
              (avoid1.bank == PCO_VOLCANIC_BANK_INTERNAL && avoid1.index == idx))
             continue;
          if (vc->int_sh[idx].valid && vc->int_sh[idx].is_imm &&
-             vc->int_sh[idx].imm == val &&
              (vc->int_sh[idx].cc == PCO_VOLCANIC_CC_ALWAYS ||
               vc->int_sh[idx].cc == cc)) {
-            vc->int_sh_lru = (uint8_t)idx;
-            *reg = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, idx);
-            return true;
+            if (vc->int_sh[idx].imm == val) {
+               vc->int_sh_lru = (uint8_t)idx;
+               *reg = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, idx);
+               return true;
+            }
+            if (allow_neg &&
+                !((val & 0x7f800000U) == 0x7f800000U && (val & 0x007fffffU) != 0U) &&
+                vc->int_sh[idx].imm == (val ^ 0x80000000U)) {
+               vc->int_sh_lru = (uint8_t)idx;
+               *reg = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, idx);
+               *neg = true;
+               return true;
+            }
          }
       }
       if (!vshader_uses_const_pool(vc) || !vemit_const_pool_u32(vc, val, false, reg)) {
@@ -10951,8 +10989,10 @@ static bool vemit_sc_synth_u32_to_reg(struct vemit_ctx *vc,
    bool best_neg = false;
    uint32_t pw[4];
 
-   /* 1) Single-packet 2-input BIT: AND, OR, XOR, ANDNOT. */
-   static const uint16_t bit_luts[4] = { 0x8888U, 0xeeeeU, 0x6666U, 0x2222U };
+   /* 1) Single-packet 2-input BIT: AND, OR, XOR, ANDNOT, NOR, NAND, XNOR. */
+   static const uint16_t bit_luts[7] = {
+      0x8888U, 0xeeeeU, 0x6666U, 0x2222U, 0x1111U, 0x7777U, 0x9999U,
+   };
    for (unsigned a = 0U; a < PCO_VOLCANIC_SC_COUNT && best_len > 2U; ++a) {
       if (a == 115U)
          continue;
@@ -10961,13 +11001,16 @@ static bool vemit_sc_synth_u32_to_reg(struct vemit_ctx *vc,
          if (b == 115U)
             continue;
          const uint32_t vb = pco_volcanic_sc_table[b];
-         for (unsigned k = 0U; k < 4U; ++k) {
+         for (unsigned k = 0U; k < ARRAY_SIZE(bit_luts); ++k) {
             uint32_t res = 0U;
             switch (k) {
             case 0: res = va & vb; break;
             case 1: res = va | vb; break;
             case 2: res = va ^ vb; break;
-            default: res = va & ~vb; break;
+            case 3: res = va & ~vb; break;
+            case 4: res = ~(va | vb); break;
+            case 5: res = ~(va & vb); break;
+            default: res = ~(va ^ vb); break;
             }
             if (res != imm)
                continue;
@@ -15210,25 +15253,36 @@ imadd64_unfolded:
          const uint32_t imm = (uint32_t)pco_ref_get_imm(src_b);
          bool synth_ok = false;
          if (!vc->in_int_promo_flush) {
-            for (uint16_t idx = 0U; idx < ARRAY_SIZE(vc->int_sh); ++idx) {
-               if (s0.bank == PCO_VOLCANIC_BANK_INTERNAL && s0.index == idx)
-                  continue;
-               if (vc->int_promo[idx].valid || vc->int_sh[idx].valid)
-                  continue;
-               struct pco_volcanic_reg ireg = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, idx);
-               if (vemit_sc_synth_u32_to_reg(vc, cc, ireg, imm, 3U)) {
-                  if (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK) {
-                     vc->int_sh[idx].valid = true;
-                     vc->int_sh[idx].is_imm = true;
-                     vc->int_sh[idx].sh_idx = 0U;
-                     vc->int_sh[idx].imm = imm;
-                     vc->int_sh[idx].cc = cc;
-                     vc->int_sh_lru = (uint8_t)idx;
+            for (unsigned pass = 0U; pass < 2U && !synth_ok; ++pass) {
+               for (uint16_t idx = 0U; idx < ARRAY_SIZE(vc->int_sh); ++idx) {
+                  if (s0.bank == PCO_VOLCANIC_BANK_INTERNAL && s0.index == idx)
+                     continue;
+                  if (pass == 0U) {
+                     if (vc->int_promo[idx].valid || vc->int_sh[idx].valid)
+                        continue;
+                  } else if (!vint_sh_dead_in_block(vc, idx) ||
+                             vimm_reused_in_block(vc, imm)) {
+                     continue;
                   }
-                  s1 = ireg;
-                  synth_ok = true;
+                  struct pco_volcanic_reg ireg = pco_vreg(PCO_VOLCANIC_BANK_INTERNAL, idx);
+                  if (vemit_sc_synth_u32_to_reg(vc, cc, ireg, imm, pass == 0U ? 3U : 2U)) {
+                     if (cc == PCO_VOLCANIC_CC_ALWAYS || cc == PCO_VOLCANIC_CC_EXEC_MASK) {
+                        vc->int_sh[idx].valid = true;
+                        vc->int_sh[idx].is_imm = true;
+                        vc->int_sh[idx].sh_idx = UINT16_MAX;
+                        vc->int_sh[idx].imm = imm;
+                        vc->int_sh[idx].cc = cc;
+                        vc->int_sh_lru = (uint8_t)idx;
+                     } else {
+                        vc->int_sh[idx].valid = false;
+                     }
+                     s1 = ireg;
+                     synth_ok = true;
+                     break;
+                  }
+                  pass = 2U;
+                  break;
                }
-               break;
             }
          }
          if (!synth_ok && !vmap_alu_ref_ex(vc, cc, src_b, allow_pool, &s1))

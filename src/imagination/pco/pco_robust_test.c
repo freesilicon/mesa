@@ -917,6 +917,52 @@ static void test_volcanic_slot_neg_and_logical_imm_cache(pco_ctx *ctx)
    }
    assert(synth_limms == 0U);
    ralloc_free(bf.shader);
+
+   /* (d) XNOR BIT SC-synth (0xff7fffff = ~(-0.0f ^ ...)) avoids CTRL.LIMM
+    * and FOP sign-flip reuse hits cached int_sh immediates.
+    */
+   nir_builder bx = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, pco_ctx_nir_options(ctx), "xnor_sc_synth_and_neg");
+   bx.shader->info.internal = false;
+   nir_variable *xi =
+      nir_variable_create(bx.shader, nir_var_shader_in, glsl_vec4_type(), "x");
+   xi->data.location = VARYING_SLOT_VAR0;
+   xi->data.interpolation = INTERP_MODE_FLAT;
+   nir_variable *xo =
+      nir_variable_create(bx.shader, nir_var_shader_out, glsl_vec4_type(), "o");
+   xo->data.location = FRAG_RESULT_DATA0;
+   nir_def *xv = nir_load_var(&bx, xi);
+   nir_def *xm0 = nir_fmax(&bx, nir_channel(&bx, xv, 0), nir_imm_float(&bx, uif(0xff7fffffU)));
+   nir_def *xm1 = nir_fmul(&bx, nir_channel(&bx, xv, 1), nir_imm_float(&bx, uif(0x3e2aaaabU)));
+   nir_def *xm2 = nir_fmul(&bx, nir_channel(&bx, xv, 2), nir_imm_float(&bx, uif(0xbe2aaaabU)));
+   nir_store_var(&bx, xo, nir_vec4(&bx, xm0, xm1, xm2, xm0), 0xf);
+
+   pco_data dx = { 0 };
+   dx.common.shareds = 4U;
+   pco_preprocess_nir(ctx, bx.shader, &dx);
+   pco_lower_nir(ctx, bx.shader, &dx);
+   pco_postprocess_nir(ctx, bx.shader, &dx);
+   pco_shader *shx = pco_trans_nir(ctx, bx.shader, &dx, bx.shader);
+   assert(shx);
+   pco_process_ir(ctx, shx);
+   pco_encode_ir(ctx, shx);
+   assert(pco_shader_encode_status(shx) == PCO_ENCODE_STATUS_OK);
+
+   const uint32_t *wx = pco_shader_binary_data(shx);
+   unsigned cx = pco_shader_binary_size(shx) / sizeof(*wx);
+   unsigned xnor_limms = 0U;
+   for (unsigned i = 0, len; i < cx; i += len) {
+      len = pco_volcanic_packet_len(wx + i, cx - i);
+      assert(len && len <= cx - i);
+      struct pco_volcanic_ctrl ctrl;
+      if (pco_volcanic_decode_ctrl(wx + i, len, &ctrl, NULL) &&
+          ctrl.op == PCO_VOLCANIC_CTRL_LIMM &&
+          (ctrl.imm == 0xff7fffffU || ctrl.imm == 0x3e2aaaabU ||
+           ctrl.imm == 0xbe2aaaabU))
+         xnor_limms++;
+   }
+   assert(xnor_limms == 0U);
+   ralloc_free(bx.shader);
 }
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
