@@ -1509,19 +1509,47 @@ static unsigned select_packed_reg(UNUSED unsigned node, BITSET_WORD *available,
                                   void *data, UNUSED bool optimistic)
 {
    const unsigned reg_count = *(const unsigned *)data;
+   const unsigned words = BITSET_WORDS(reg_count);
    unsigned best = ~0U, best_len = ~0U;
 
-   for (unsigned r = 0; r < reg_count; ++r) {
-      if (!BITSET_TEST(available, r))
+   unsigned r = 0U;
+   while (r < reg_count) {
+      unsigned w = r / BITSET_WORDBITS;
+      unsigned b = r % BITSET_WORDBITS;
+      BITSET_WORD word = w < words ? (available[w] >> b) : 0U;
+      if (!word) {
+         r = (w + 1U) * BITSET_WORDBITS;
          continue;
-
-      const unsigned start = r;
-      while (r < reg_count && BITSET_TEST(available, r))
-         ++r;
-      if (r - start < best_len) {
-         best = start;
-         best_len = r - start;
       }
+
+      unsigned off = __builtin_ctzll((unsigned long long)word);
+      const unsigned start = r + off;
+      if (start >= reg_count)
+         break;
+
+      unsigned cur = start;
+      while (cur < reg_count) {
+         w = cur / BITSET_WORDBITS;
+         b = cur % BITSET_WORDBITS;
+         const unsigned rem = MIN2(BITSET_WORDBITS - b, reg_count - cur);
+         const BITSET_WORD shifted = available[w] >> b;
+         const BITSET_WORD inv = ~shifted;
+         const BITSET_WORD mask =
+            rem < BITSET_WORDBITS ? (((BITSET_WORD)1U << rem) - 1U) : ~((BITSET_WORD)0U);
+         const BITSET_WORD z = inv & mask;
+         if (z) {
+            cur += __builtin_ctzll((unsigned long long)z);
+            break;
+         }
+         cur += rem;
+      }
+
+      const unsigned len = cur - start;
+      if (len < best_len) {
+         best = start;
+         best_len = len;
+      }
+      r = cur;
    }
 
    return best;
@@ -4810,10 +4838,15 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    }
 
    /* Build interference graph from overlapping live ranges via sweep line. */
+   struct active_entry {
+      unsigned var;
+      unsigned end;
+   };
    unsigned order_count = 0;
    struct live_range_entry *order =
       rzalloc_array_size(ra_regs, sizeof(*order), num_vars);
-   unsigned *active = rzalloc_array_size(ra_regs, sizeof(*active), num_vars);
+   struct active_entry *active =
+      rzalloc_array_size(ra_regs, sizeof(*active), num_vars);
 
    for (unsigned var = 0; var < num_vars; ++var) {
       if (live_ranges[var].start == ~0U)
@@ -4855,16 +4888,19 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       unsigned cur = order[i].var;
       unsigned cur_start = order[i].start;
       unsigned cur_end = order[i].end;
+      const bool cur_in_if =
+         has_if_csr && cur < num_ssas + num_vregs &&
+         cur_start >= if_csr.min_ts &&
+         live_ranges[cur].end <= if_csr.max_te;
 
       for (unsigned j = 0; j < active_count;) {
-         unsigned a = active[j];
-         unsigned a_end =
-            live_range_sweep_end(live_ranges[a].start, live_ranges[a].end);
+         unsigned a = active[j].var;
+         unsigned a_end = active[j].end;
          if (a_end <= cur_start) {
             active[j] = active[--active_count];
             continue;
          }
-         if (live_ranges[a].start < cur_end) {
+         if (cur_start < cur_end || live_ranges[a].start < cur_end) {
             bool skip = false;
             if (vreg_gaps) {
                if (a >= num_ssas && a < num_ssas + num_vregs &&
@@ -4880,7 +4916,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             if (!skip) {
                ra_add_node_interference(ra_graph, a, cur);
                if (has_if_csr) {
-                  if (ra_if_then_disjoint(&if_spans, live_ranges, &if_csr,
+                  if (cur_in_if &&
+                      ra_if_then_disjoint(&if_spans, live_ranges, &if_csr,
                                           num_ssas, num_vregs,
                                           vreg_read_before_definition,
                                           num_ips, a, cur)) {
@@ -4896,7 +4933,7 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
       }
 
       if (cur_start < cur_end)
-         active[active_count++] = cur;
+         active[active_count++] = (struct active_entry){ .var = cur, .end = cur_end };
    }
 
    ralloc_free(active);
@@ -4996,41 +5033,47 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
        * Only keep the packed assignment if it uses fewer registers.
        */
       bool used_packed = false;
+      const bool need_later_ra =
+         (has_war_edges || has_bank_edges) &&
+         (ctx->sharing == PCO_RA_SHARING_OFF ||
+          ctx->sharing == PCO_RA_SHARING_ON);
+      unsigned *saved_ra_regs = NULL;
+      unsigned saved_ra_used = ~0U;
       if (allocated && !prefs.nodes) {
          const unsigned used = count_used_regs(ra_graph, live_ranges, num_vars);
-         const bool need_later_ra =
-            (has_war_edges || has_bank_edges) &&
-            (ctx->sharing == PCO_RA_SHARING_OFF ||
-             ctx->sharing == PCO_RA_SHARING_ON);
-         unsigned *orig_regs = NULL;
-         if (!need_later_ra) {
-            orig_regs = ralloc_array_size(ra_regs, sizeof(unsigned), num_vars);
-            for (unsigned v = 0U; v < num_vars; ++v) {
-               orig_regs[v] = live_ranges[v].start != ~0U
-                                 ? ra_get_node_reg(ra_graph, v)
-                                 : ~0U;
-            }
+         saved_ra_used = used;
+         unsigned *orig_regs = ralloc_array_size(ra_regs, sizeof(unsigned), num_vars);
+         for (unsigned v = 0U; v < num_vars; ++v) {
+            orig_regs[v] = live_ranges[v].start != ~0U
+                              ? ra_get_node_reg(ra_graph, v)
+                              : ~0U;
          }
          used_packed = true;
          ra_set_select_reg_callback(ra_graph, select_packed_reg, &prefs.reg_count);
-         if (!ra_allocate(ra_graph) ||
-             count_used_regs(ra_graph, live_ranges, num_vars) >= used) {
+         const bool packed_ok = ra_allocate(ra_graph);
+         const unsigned packed_used =
+            packed_ok ? count_used_regs(ra_graph, live_ranges, num_vars) : ~0U;
+         if (!packed_ok || packed_used >= used) {
             used_packed = false;
             ra_set_select_reg_callback(ra_graph, NULL, NULL);
-            if (!need_later_ra) {
-               for (unsigned v = 0U; v < num_vars; ++v) {
-                  if (live_ranges[v].start != ~0U)
-                     ra_set_node_reg(ra_graph, v, orig_regs[v]);
-               }
-            } else {
-               allocated = ra_allocate(ra_graph);
-            }
+            saved_ra_regs = orig_regs;
+         } else {
+            saved_ra_used = packed_used;
+            ralloc_free(orig_regs);
          }
-         ralloc_free(orig_regs);
       }
 
       unsigned if_used_cap = ~0U;
-      if (allocated && any_if_skip && node_classes) {
+      /* Under occ_retry_hard_limit, also try the if/else-disjoint graph when
+       * the baseline OPTIMAL allocation fails within temp_limit; otherwise
+       * shaders like gta_5c0611a1 (43->39) and w3_a535f94e (97->93) abort
+       * before if_graph can drop them below the occupancy cliff.
+       */
+      const bool try_if_on_fail =
+         ctx->state == PCO_RA_CTX_STATE_OPTIMAL &&
+         shader->data.volcanic.occ_retry_hard_limit &&
+         shader->data.volcanic.temp_limit > 0U;
+      if ((allocated || try_if_on_fail) && any_if_skip && node_classes) {
          struct ra_graph *if_graph =
             ra_alloc_interference_graph(ra_regs, num_vars);
          for (unsigned v = 0U; v < num_vars; ++v) {
@@ -5056,25 +5099,41 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
          bool if_packed = false;
          unsigned if_used =
             if_ok ? count_used_regs(if_graph, live_ranges, num_vars) : ~0U;
+         unsigned *orig_if_regs = NULL;
          if (if_ok && !prefs.nodes) {
+            orig_if_regs = ralloc_array_size(ra_regs, sizeof(unsigned), num_vars);
+            for (unsigned v = 0U; v < num_vars; ++v) {
+               orig_if_regs[v] = live_ranges[v].start != ~0U
+                                    ? ra_get_node_reg(if_graph, v)
+                                    : ~0U;
+            }
             ra_set_select_reg_callback(if_graph, select_packed_reg,
                                        &prefs.reg_count);
-            if (ra_allocate(if_graph) &&
-                count_used_regs(if_graph, live_ranges, num_vars) < if_used) {
-               if_used = count_used_regs(if_graph, live_ranges, num_vars);
+            const bool if_p_ok = ra_allocate(if_graph);
+            const unsigned if_p_used =
+               if_p_ok ? count_used_regs(if_graph, live_ranges, num_vars) : ~0U;
+            if (if_p_ok && if_p_used < if_used) {
+               if_used = if_p_used;
                if_packed = true;
+               ralloc_free(orig_if_regs);
+               orig_if_regs = NULL;
             } else {
                ra_set_select_reg_callback(if_graph, NULL, NULL);
-               if_ok = ra_allocate(if_graph);
             }
          }
          const unsigned base_used_if =
-            allocated ? count_used_regs(ra_graph, live_ranges, num_vars) : ~0U;
-         if (allocated && if_ok && if_used < base_used_if) {
+            !allocated ? ~0U
+                       : (saved_ra_used != ~0U
+                             ? saved_ra_used
+                             : count_used_regs(ra_graph, live_ranges, num_vars));
+         if (if_ok && (!allocated || if_used < base_used_if)) {
             ralloc_free(ra_graph);
             ra_graph = if_graph;
             allocated = true;
             used_packed = if_packed;
+            ralloc_free(saved_ra_regs);
+            saved_ra_regs = orig_if_regs;
+            saved_ra_used = if_used;
             const unsigned if_total = if_used + ctx->temp_alloc_offset;
             const unsigned if_vtxins = func->parent_shader->data.common.vtxins;
             const unsigned if_tv_ceil =
@@ -5093,17 +5152,29 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
                cap -= 1U;
             if_used_cap = cap;
          } else {
+            ralloc_free(orig_if_regs);
             ralloc_free(if_graph);
          }
       }
       util_dynarray_fini(&keep_edges);
       util_dynarray_fini(&if_spans);
 
+      if (saved_ra_regs && !need_later_ra) {
+         for (unsigned v = 0U; v < num_vars; ++v) {
+            if (live_ranges[v].start != ~0U)
+               ra_set_node_reg(ra_graph, v, saved_ra_regs[v]);
+         }
+         ralloc_free(saved_ra_regs);
+         saved_ra_regs = NULL;
+      }
+
       if (allocated && (has_war_edges || has_bank_edges) &&
           (ctx->sharing == PCO_RA_SHARING_OFF ||
            ctx->sharing == PCO_RA_SHARING_ON)) {
          const unsigned base_used =
-            count_used_regs(ra_graph, live_ranges, num_vars);
+            saved_ra_used != ~0U
+               ? saved_ra_used
+               : count_used_regs(ra_graph, live_ranges, num_vars);
          const unsigned base_total = base_used + ctx->temp_alloc_offset;
          const unsigned vtxins = func->parent_shader->data.common.vtxins;
          const unsigned tv_ceil = ALIGN_POT(MAX2(base_total + vtxins, 1U), 8U);
@@ -5138,15 +5209,18 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
             .has_edges = &has_war_edges,
          };
          bool war_ok = false;
-         unsigned *saved_base_regs = NULL;
+         unsigned *saved_base_regs = saved_ra_regs;
+         saved_ra_regs = NULL;
          if (has_war_edges && !prefs.nodes) {
-            saved_base_regs =
-               ralloc_array_size(ra_regs, sizeof(unsigned), num_vars);
-            for (unsigned v = 0U; v < num_vars; ++v) {
-               saved_base_regs[v] =
-                  live_ranges[v].start != ~0U
-                     ? ra_get_node_reg(ra_graph, v)
-                     : ~0U;
+            if (!saved_base_regs) {
+               saved_base_regs =
+                  ralloc_array_size(ra_regs, sizeof(unsigned), num_vars);
+               for (unsigned v = 0U; v < num_vars; ++v) {
+                  saved_base_regs[v] =
+                     live_ranges[v].start != ~0U
+                        ? ra_get_node_reg(ra_graph, v)
+                        : ~0U;
+               }
             }
             static const struct {
                bool force_packed;

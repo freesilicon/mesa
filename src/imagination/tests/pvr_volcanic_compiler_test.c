@@ -38164,5 +38164,94 @@ test_volcanic_sc_synth_int_fop_and_ra_early_exit(pco_ctx *ctx)
       ralloc_free(sh->nir);
    }
 
+   /* (e) Under occ_retry_hard_limit, try if_graph when baseline OPTIMAL RA
+    * fails so disjoint if/else SSAs still fit within temp_limit without
+    * falling back past the occupancy cliff.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(
+         ctx, "volcanic_ra_occ_retry_hard_limit_if_graph");
+      pco_func *func = b.func;
+      pco_shader *sh = func->parent_shader;
+      pco_block *entry = pco_func_first_block(func);
+      sh->stage = sh->nir->info.stage = MESA_SHADER_FRAGMENT;
+      sh->is_internal = false;
+      sh->data.volcanic.high_reg_pressure = true;
+      sh->data.volcanic.temp_limit = 6U;
+      sh->data.volcanic.occ_retry_hard_limit = true;
+
+      pco_ref out_base = pco_ref_hwreg_vec(8, PCO_REG_CLASS_SHARED, 2);
+      pco_ref lane = pco_ref_hwreg(0, PCO_REG_CLASS_VTXIN);
+      pco_ref off = pco_ref_new_ssa32(func);
+      pco_ref cond = pco_ref_new_ssa32(func);
+
+      b.cursor = pco_cursor_after_block(entry);
+      pco_iadd32(&b, off, lane, pco_ref_imm32(0U), pco_ref_null());
+      pco_iadd32(&b, cond, lane, pco_ref_imm32(1U), pco_ref_null());
+
+      pco_ref a[4], t[4];
+      for (unsigned i = 0U; i < 4U; ++i) {
+         a[i] = pco_ref_new_ssa32(func);
+         pco_iadd32(&b, a[i], lane, pco_ref_imm32(10U + i), pco_ref_null());
+      }
+
+      pco_if *pif = pco_if_create(func);
+      pif->cf_node.parent = &func->cf_node;
+      pif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      pif->cond = cond;
+      list_addtail(&pif->cf_node.link, &func->body);
+
+      pco_block *then_blk = pco_block_create(func);
+      then_blk->cf_node.parent = &pif->cf_node;
+      then_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&then_blk->cf_node.link, &pif->then_body);
+
+      pco_block *else_blk = pco_block_create(func);
+      else_blk->cf_node.parent = &pif->cf_node;
+      else_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_ELSE;
+      list_addtail(&else_blk->cf_node.link, &pif->else_body);
+
+      pco_block *merge_blk = pco_block_create(func);
+      merge_blk->cf_node.parent = &func->cf_node;
+      merge_blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&merge_blk->cf_node.link, &func->body);
+
+      b.cursor = pco_cursor_after_block(then_blk);
+      for (unsigned i = 0U; i < 4U; ++i) {
+         t[i] = pco_ref_new_ssa32(func);
+         pco_iadd32(&b, t[i], lane, pco_ref_imm32(20U + i), pco_ref_null());
+      }
+      pco_ref t01 = pco_ref_new_ssa32(func);
+      pco_ref t23 = pco_ref_new_ssa32(func);
+      pco_ref tsum = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, t01, t[0], t[1], pco_ref_null());
+      pco_iadd32(&b, t23, t[2], t[3], pco_ref_null());
+      pco_iadd32(&b, tsum, t01, t23, pco_ref_null());
+      pco_st32_buffer(&b, tsum, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                      out_base, off);
+
+      b.cursor = pco_cursor_after_block(else_blk);
+      pco_ref a01 = pco_ref_new_ssa32(func);
+      pco_ref a23 = pco_ref_new_ssa32(func);
+      pco_ref asum = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, a01, a[0], a[1], pco_ref_null());
+      pco_iadd32(&b, a23, a[2], a[3], pco_ref_null());
+      pco_iadd32(&b, asum, a01, a23, pco_ref_null());
+      pco_st32_buffer(&b, asum, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                      out_base, off);
+
+      b.cursor = pco_cursor_after_block(merge_blk);
+      pco_nop(&b, .end = true);
+
+      pco_index(sh, true);
+      pco_ra(sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_NOT_ENCODED,
+                 "occ_retry_hard_limit rescues disjoint if/else via if_graph");
+      test_check(sh->data.common.temps <= 6U &&
+                    sh->data.common.spilled_temps == 0U,
+                 "occ_retry_hard_limit if_graph fits within temp_limit without spilling");
+      ralloc_free(sh->nir);
+   }
+
    printf("PASS: volcanic_sc_synth_int_fop_and_ra_early_exit\n");
 }
