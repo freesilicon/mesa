@@ -64801,6 +64801,335 @@ check_lazy_gfx_spill_info(const char *bvnc)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static bool
+get_gfx_stage_exec_stats(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                         VkDevice device,
+                         VkPipeline pipe,
+                         const char *stage_name,
+                         uint64_t *temps_out,
+                         uint64_t *spills_out,
+                         uint64_t *scratch_out,
+                         uint64_t *size_out)
+{
+   LOAD_DEV(vkGetPipelineExecutablePropertiesKHR);
+   LOAD_DEV(vkGetPipelineExecutableStatisticsKHR);
+
+   const VkPipelineInfoKHR pinfo = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR,
+      .pipeline = pipe,
+   };
+   uint32_t exe_count = 0U;
+   assert(p_vkGetPipelineExecutablePropertiesKHR(device, &pinfo, &exe_count, NULL) == VK_SUCCESS);
+   if (exe_count == 0U)
+      return false;
+   VkPipelineExecutablePropertiesKHR *props = calloc(exe_count, sizeof(*props));
+   assert(props != NULL);
+   for (uint32_t i = 0U; i < exe_count; i++)
+      props[i].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+   assert(p_vkGetPipelineExecutablePropertiesKHR(device, &pinfo, &exe_count, props) == VK_SUCCESS);
+
+   bool found_stage = false;
+   for (uint32_t e = 0U; e < exe_count; e++) {
+      if (strcmp(props[e].name, stage_name) != 0)
+         continue;
+      const VkPipelineExecutableInfoKHR einfo = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR,
+         .pipeline = pipe,
+         .executableIndex = e,
+      };
+      uint32_t stat_count = 0U;
+      assert(p_vkGetPipelineExecutableStatisticsKHR(device, &einfo, &stat_count, NULL) == VK_SUCCESS);
+      VkPipelineExecutableStatisticKHR *stats = calloc(stat_count, sizeof(*stats));
+      assert(stats != NULL);
+      for (uint32_t s = 0U; s < stat_count; s++)
+         stats[s].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+      assert(p_vkGetPipelineExecutableStatisticsKHR(device, &einfo, &stat_count, stats) == VK_SUCCESS);
+      bool got_t = false, got_sp = false, got_sc = false, got_sz = false;
+      for (uint32_t s = 0U; s < stat_count; s++) {
+         if (strcmp(stats[s].name, "USC Temps") == 0) {
+            *temps_out = stats[s].value.u64;
+            got_t = true;
+         } else if (strcmp(stats[s].name, "USC Spill Count") == 0 ||
+                    strcmp(stats[s].name, "Spill Count") == 0) {
+            *spills_out = stats[s].value.u64;
+            got_sp = true;
+         } else if (strcmp(stats[s].name, "USC Scratch Size") == 0 ||
+                    strcmp(stats[s].name, "Scratch Size") == 0) {
+            *scratch_out = stats[s].value.u64;
+            got_sc = true;
+         } else if (strcmp(stats[s].name, "Volcanic USC Binary Size") == 0) {
+            *size_out = stats[s].value.u64;
+            got_sz = true;
+         }
+      }
+      free(stats);
+      assert(got_t && got_sz);
+      if (!got_sp)
+         *spills_out = 0U;
+      if (!got_sc)
+         *scratch_out = 0U;
+      found_stage = true;
+      break;
+   }
+   free(props);
+   return found_stage;
+}
+
+static int
+run_occ_retry_hard_limit_draw_child(void)
+{
+   const char *bvnc = getenv("PVR_SHIM_DEVICE_BVNC");
+   assert(bvnc != NULL);
+   assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
+
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(NULL, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+
+   uint32_t pd_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pd_count, &pdev) == VK_SUCCESS);
+   VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pe_feat = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
+      .pipelineExecutableInfo = VK_TRUE,
+   };
+   VkPhysicalDeviceVulkan13Features vk13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &pe_feat,
+      .dynamicRendering = VK_TRUE,
+   };
+   const char *dev_exts[] = { VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME };
+   const float qprio = 1.0f;
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &vk13,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueCount = 1U,
+         .pQueuePriorities = &qprio,
+      },
+      .enabledExtensionCount = ARRAY_SIZE(dev_exts),
+      .ppEnabledExtensionNames = dev_exts,
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateDescriptorSetLayout);
+   LOAD_DEV(vkDestroyDescriptorSetLayout);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkDestroyPipeline);
+
+   uint32_t spv_buf[8192];
+   VkShaderModule vs_plain = VK_NULL_HANDLE, fs_pass = VK_NULL_HANDLE;
+   uint32_t sz = build_sh_cache_test_vs_spv(spv_buf, ARRAY_SIZE(spv_buf));
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
+   }, NULL, &vs_plain) == VK_SUCCESS);
+   sz = build_passthrough_fs_spv(spv_buf, ARRAY_SIZE(spv_buf));
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sz, .pCode = spv_buf,
+   }, NULL, &fs_pass) == VK_SUCCESS);
+
+   VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+   assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 1U,
+      .pBindings = &(VkDescriptorSetLayoutBinding){
+         .binding = 0U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1U,
+         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      },
+   }, NULL, &dsl) == VK_SUCCESS);
+
+   VkPipelineLayout pl_ssbo = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1U,
+      .pSetLayouts = &dsl,
+   }, NULL, &pl_ssbo) == VK_SUCCESS);
+
+   const VkFormat color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+   const VkPipelineRenderingCreateInfo ri = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .colorAttachmentCount = 1U,
+      .pColorAttachmentFormats = &color_fmt,
+   };
+   const VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   const VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+   };
+   const VkViewport vp = { 0, 0, 64, 64, 0, 1 };
+   const VkRect2D sc = { { 0, 0 }, { 64, 64 } };
+   const VkPipelineViewportStateCreateInfo vps = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1U, .pViewports = &vp,
+      .scissorCount = 1U, .pScissors = &sc,
+   };
+   const VkPipelineRasterizationStateCreateInfo rs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .lineWidth = 1.0f,
+   };
+   const VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   const VkPipelineColorBlendAttachmentState cba = {
+      .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                        VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+   };
+   const VkPipelineColorBlendStateCreateInfo cb = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1U, .pAttachments = &cba,
+   };
+
+   const unsigned load_counts[] = { 10U, 12U, 14U, 16U, 18U, 20U, 22U, 24U };
+   bool saw_fs_cliff = false;
+   bool saw_vs_cliff = false;
+
+   for (unsigned i = 0U; i < ARRAY_SIZE(load_counts); i++) {
+      for (unsigned is_fs = 0U; is_fs < 2U; is_fs++) {
+         sz = build_spill_gfx_spv_n(spv_buf, ARRAY_SIZE(spv_buf),
+                                    is_fs != 0U, load_counts[i]);
+         VkShaderModule mod = VK_NULL_HANDLE;
+         assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = sz, .pCode = spv_buf,
+         }, NULL, &mod) == VK_SUCCESS);
+
+         const VkPipelineShaderStageCreateInfo stages[2] = {
+            {
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+               .stage = VK_SHADER_STAGE_VERTEX_BIT,
+               .module = is_fs ? vs_plain : mod,
+               .pName = "main",
+            },
+            {
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+               .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+               .module = is_fs ? mod : fs_pass,
+               .pName = "main",
+            },
+         };
+         VkPipeline pipe = VK_NULL_HANDLE;
+         assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &ri,
+               .flags = VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR,
+               .stageCount = 2U, .pStages = stages,
+               .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+               .pViewportState = &vps, .pRasterizationState = &rs,
+               .pMultisampleState = &ms, .pColorBlendState = &cb,
+               .layout = pl_ssbo,
+            }, NULL, &pipe) == VK_SUCCESS);
+
+         uint64_t temps = 0U, spills = 0U, scratch = 0U, code_sz = 0U;
+         assert(get_gfx_stage_exec_stats(p_vkGetDeviceProcAddr, device, pipe,
+                                         is_fs ? "fragment" : "vertex",
+                                         &temps, &spills, &scratch, &code_sz));
+         assert(code_sz > 0U && temps > 0U && spills == 0U && scratch == 0U);
+         if (pco_volcanic_next_occ_cliff_limit((unsigned)temps) >= 40U) {
+            if (is_fs)
+               saw_fs_cliff = true;
+            else
+               saw_vs_cliff = true;
+         }
+
+         p_vkDestroyPipeline(device, pipe, NULL);
+         p_vkDestroyShaderModule(device, mod, NULL);
+      }
+   }
+   assert(saw_fs_cliff);
+   assert(saw_vs_cliff);
+
+   /* Ensure the spilling fallback path (where occ_retry_hard_limit is false)
+    * still compiles cleanly.
+    */
+   sz = build_spill_gfx_spv(spv_buf, ARRAY_SIZE(spv_buf), true);
+   VkShaderModule fs_spill = VK_NULL_HANDLE;
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sz, .pCode = spv_buf,
+   }, NULL, &fs_spill) == VK_SUCCESS);
+   const VkPipelineShaderStageCreateInfo spill_stages[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_plain, .pName = "main",
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_spill, .pName = "main",
+      },
+   };
+   VkPipeline spill_pipe = VK_NULL_HANDLE;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
+      &(VkGraphicsPipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &ri,
+         .stageCount = 2U, .pStages = spill_stages,
+         .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+         .pViewportState = &vps, .pRasterizationState = &rs,
+         .pMultisampleState = &ms, .pColorBlendState = &cb,
+         .layout = pl_ssbo,
+      }, NULL, &spill_pipe) == VK_SUCCESS);
+
+   p_vkDestroyPipeline(device, spill_pipe, NULL);
+   p_vkDestroyShaderModule(device, fs_spill, NULL);
+   p_vkDestroyPipelineLayout(device, pl_ssbo, NULL);
+   p_vkDestroyDescriptorSetLayout(device, dsl, NULL);
+   p_vkDestroyShaderModule(device, fs_pass, NULL);
+   p_vkDestroyShaderModule(device, vs_plain, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   fprintf(stderr, "PASS: occ_retry_hard_limit draw/FS/VS paths (%s)\n", bvnc);
+   return 0;
+}
+
+static void
+check_occ_retry_hard_limit_draw(const char *bvnc)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
+      assert(setenv("PVR_TEST_OCC_HARD_LIMIT_CHILD", "1", 1) == 0);
+      execv("/proc/self/exe", (char *[]){ "/proc/self/exe", NULL });
+      _exit(127);
+   }
+   int status = 0;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static void
 check_per_stage_push_and_dyn_set_gen(const char *bvnc)
 {
@@ -69904,6 +70233,8 @@ int main(void)
       return run_hw_non_indexed_indirect_child();
    if (getenv("PVR_TEST_EXPLICIT_EXPORT_DRAIN_CHILD"))
       return run_explicit_export_drain_child();
+   if (getenv("PVR_TEST_OCC_HARD_LIMIT_CHILD"))
+      return run_occ_retry_hard_limit_draw_child();
    if (getenv("PVR_TEST_IMPORTED_SYNC_FILE_CHILD"))
       return run_imported_bo_sync_file_child();
    if (getenv("PVR_TEST_BGND_CACHE_BO_BATCH_CHILD"))
@@ -70091,5 +70422,7 @@ int main(void)
    check_fullscreen_load_elision("71.2.2448.1212");
    check_fsle_dxvk_gaps("70.3.2448.1042");
    check_fsle_dxvk_gaps("71.2.2448.1212");
+   check_occ_retry_hard_limit_draw("70.3.2448.1042");
+   check_occ_retry_hard_limit_draw("71.2.2448.1212");
    return 0;
 }

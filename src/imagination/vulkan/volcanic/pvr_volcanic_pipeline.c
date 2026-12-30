@@ -10021,6 +10021,7 @@ pvr_volcanic_compile_fragment_with_retry(
    pco_data retry_data = { 0 };
    pvr_volcanic_save_draw_desc_data(&retry_data, pre_pp_data, mem_ctx);
    retry_data.volcanic.temp_limit = tgt;
+   retry_data.volcanic.occ_retry_hard_limit = true;
    retry_data.volcanic.high_reg_pressure = true;
    pco_postprocess_nir(ctx, pre_pp_nir, &retry_data);
    if (is_gpl)
@@ -10179,6 +10180,7 @@ pvr_volcanic_compile_vertex_with_retry(
    pco_data retry_data = { 0 };
    pvr_volcanic_save_draw_desc_data(&retry_data, pre_pp_data, mem_ctx);
    retry_data.volcanic.temp_limit = tgt;
+   retry_data.volcanic.occ_retry_hard_limit = true;
    retry_data.volcanic.high_reg_pressure = true;
    pco_postprocess_nir(ctx, pre_pp_nir, &retry_data);
    if (strip_psiz)
