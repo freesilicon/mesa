@@ -3017,6 +3017,7 @@ static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
          return NULL;
       }
       push_set->set->track_fbcdc_storage = true;
+      push_set->set->fbcdc_storage_ref_first = UINT32_MAX;
    }
 
    if (push_set->bound && push_set->bound_set != set_idx &&
@@ -3087,6 +3088,9 @@ static struct pvr_descriptor_set *pvr_volcanic_push_set_prepare(
                 0,
                 push_set->set->fbcdc_storage_ref_count * sizeof(uint32_t));
          push_set->set->fbcdc_storage_refs_used = 0U;
+         push_set->set->fbcdc_storage_refs_storage_used = 0U;
+         push_set->set->fbcdc_storage_ref_first = UINT32_MAX;
+         push_set->set->fbcdc_storage_ref_last = 0U;
       }
       PVR_PER_ARCH(descriptor_set_write_immutable_samplers)(set_layout,
                                                             push_set->set);
@@ -3182,6 +3186,9 @@ pvr_volcanic_push_set_snapshot(struct pvr_volcanic_cmd_buffer *cmd,
    copy->fbcdc_storage_refs = NULL;
    copy->fbcdc_storage_ref_count = 0U;
    copy->fbcdc_storage_refs_used = 0U;
+   copy->fbcdc_storage_refs_storage_used = 0U;
+   copy->fbcdc_storage_ref_first = UINT32_MAX;
+   copy->fbcdc_storage_ref_last = 0U;
    if (set->mapping) {
       copy->mapping = mem + shadow_offset;
       memcpy(copy->mapping, set->mapping, set->size);
