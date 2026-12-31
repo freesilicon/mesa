@@ -84,6 +84,8 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
       return;
    pco_diag_set_phase(PCO_COMPILE_PHASE_LEGALIZE);
    PCO_PASS(_, shader, pco_post_ra_legalize);
+   if (ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      PCO_PASS(_, shader, pco_volcanic_opt_loops);
    PCO_PASS(_, shader, pco_end);
    if (ctx->dev_info->ident.arch != PVR_DEVICE_ARCH_VOLCANIC)
       PCO_PASS(_, shader, pco_group_instrs);

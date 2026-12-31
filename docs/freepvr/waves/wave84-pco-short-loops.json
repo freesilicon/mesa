@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave84-pco-short-loops",
+  "target_sha": "31bdddfcbc12219dc8659c6801cac4e85a6d8819",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-rotate-short-loops",
+      "title": "Repeat the exit test of short non-counted loops at the end of the loop",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vloop_rotate",
+      "attribution": "Loops which CTRL.BRLT can't handle took one branch for the exit test and another one back to the start in every iteration. Repeating the exit test in front of the branch back leaves one. Alone, w3_c6dad1f2 on DXT-48-1536: 13.5545 -> 13.0467 ms (-3.75%, 8/8 pairs).",
+      "independent": true
+    },
+    {
+      "id": "h2-drop-tail-branch",
+      "title": "Fall through short ALU tails after the last break of a loop",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vloop_drop_tail_branch",
+      "attribution": "The branch after the last break only skips a few ALU ops in the final iteration, but runs in all of them. On top of H1 and H3, w3_c6dad1f2 averaged over four code alignments: 13.0045 -> 12.5379 ms (paired median -2.50%, 19/24 pairs, faster at each alignment). Alone it is weaker (-0.97%, 5/8 pairs).",
+      "independent": true
+    },
+    {
+      "id": "h3-fold-select-of-phis",
+      "title": "Fold selects of loop results into phis if the exit fixes the condition",
+      "change_ref": "src/imagination/pco/pco_nir.c:volcanic_fold_select_of_phis",
+      "attribution": "A search loop which returns found ? index : -1 kept two phis, so each break had two predicated moves. One phi of the selected values replaces them. On top of H1 and H2, w3_c6dad1f2 averaged over four code alignments: 12.9522 -> 12.6164 ms (paired median -1.97%, 19/24 pairs, faster at each alignment). Alone it is within noise (+0.54% median, -0.44% paired, 6/8 pairs). 8 of 778 corpus fragment shaders change and all of them get smaller.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 31bdddfcbc12219dc8659c6801cac4e85a6d8819 touching src/imagination/pco/pco_binary_volcanic.c, src/imagination/pco/pco_internal.h, src/imagination/pco/pco_ir.c, src/imagination/pco/pco_nir.c, and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader w3_c6dad1f2 (slowest of the 11 measured game shaders; its hottest loop is a short texture search loop with two exits)",
+    "silicon_profile": "DXT-48-1536 (CSF5, unrooted, 4 rounds x fwd+rev = 8 paired runs, 48 reps)",
+    "matched_frame_time_ms": {
+      "baseline_median": 13.395,
+      "candidate_median": 12.4024,
+      "baseline_tail": 19.5478,
+      "candidate_tail": 18.035,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
