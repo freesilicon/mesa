@@ -13631,6 +13631,13 @@ pvr_volcanic_fs_desc_may_alias_color(
                const struct pvr_image *img = pvr_image_view_get_image(iv);
                if (!img)
                   return true;
+               uint64_t att_addr = 0U, att_size = 0U;
+               if (pvr_volcanic_image_view_byte_range(img, iv, true,
+                                                      &att_addr, &att_size)) {
+                  if (pvr_volcanic_range_overlaps(addr, size, att_addr, att_size))
+                     return true;
+                  continue;
+               }
                if (pvr_volcanic_range_overlaps(addr, size,
                                                img->dev_addr.addr,
                                                img->total_size))
@@ -13740,17 +13747,22 @@ pvr_volcanic_try_elide_fullscreen_color_load(
        pipe->graphics.fs_uses_discard ||
        pipe->graphics.alpha_to_coverage ||
        pipe->graphics.fs_uses_depth_feedback ||
-       pipe->graphics.is_translucent ||
        pipe->graphics.fs_cb_dyn_unsafe ||
        (pipe->graphics.sample_mask & 1U) == 0U)
       return false;
 
+   /* fs_uncond_color_mask already proves per-attachment opaque overwrite
+    * (blendEnable == false, full format colorWriteMask, logicOp COPY, and
+    * color_write_enable at pipeline creation), so allow partial MRT elision
+    * even when other attachments are blended or masked.
+    */
    const uint32_t load_mask = sub_cmd->color_load_mask;
    const uint32_t raw_cwe = pipe->graphics.dynamic_color_write_enable
       ? cmd->vk.dynamic_graphics_state.cb.color_write_enables
       : pipe->graphics.color_write_enables;
-   if ((pipe->graphics.fs_uncond_color_mask & load_mask) != load_mask ||
-       (raw_cwe & load_mask) != load_mask)
+   const uint32_t elided_mask =
+      load_mask & pipe->graphics.fs_uncond_color_mask & raw_cwe;
+   if (!elided_mask)
       return false;
 
    if (rasterizer_discard || has_indirect || indexed || !draw_data ||
@@ -13823,7 +13835,7 @@ pvr_volcanic_try_elide_fullscreen_color_load(
        area.extent.width != fb_w || area.extent.height != fb_h)
       return false;
 
-   u_foreach_bit (c, load_mask) {
+   u_foreach_bit (c, elided_mask) {
       const struct pvr_image_view *iv = cmd->color_views[c];
       if (!iv || iv->vk.extent.width != fb_w || iv->vk.extent.height != fb_h)
          return false;
@@ -13842,12 +13854,30 @@ pvr_volcanic_try_elide_fullscreen_color_load(
        (int64_t)sc.offset.y + (int64_t)sc.extent.height < (int64_t)fb_h)
       return false;
 
-   if (pvr_volcanic_fs_desc_may_alias_color(cmd, pipe, load_mask))
+   if (pvr_volcanic_fs_desc_may_alias_color(cmd, pipe, elided_mask))
       return false;
 
    /* Keep pds_pr_bgnd intact so SPM partial-render reload still works. */
-   sub_cmd->color_load_mask = 0U;
-   memset(sub_cmd->pds_bgnd, 0, sizeof(sub_cmd->pds_bgnd));
+   const uint32_t remaining_mask = load_mask & ~elided_mask;
+   if (remaining_mask == 0U) {
+      sub_cmd->color_load_mask = 0U;
+      memset(sub_cmd->pds_bgnd, 0, sizeof(sub_cmd->pds_bgnd));
+      return true;
+   }
+
+   struct pvr_volcanic_mrt_layout mrt;
+   pvr_volcanic_alloc_mrt_layout(&cmd->device->pdevice->dev_info,
+                                 sub_cmd->color_formats,
+                                 PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS,
+                                 &mrt);
+   uint64_t new_pds_bgnd[3] = { 0 };
+   pvr_volcanic_emit_bgnd_load_object(cmd, sub_cmd, &mrt,
+                                      0U, remaining_mask, false, new_pds_bgnd);
+   if (cmd->status != VK_SUCCESS || new_pds_bgnd[0] == 0ULL)
+      return false;
+
+   sub_cmd->color_load_mask = remaining_mask;
+   memcpy(sub_cmd->pds_bgnd, new_pds_bgnd, sizeof(new_pds_bgnd));
    return true;
 }
 
