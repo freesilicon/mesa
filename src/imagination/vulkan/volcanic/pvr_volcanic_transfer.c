@@ -2309,6 +2309,13 @@ void pvr_volcanic_finish_gpu_xfer(struct pvr_device *device, bool unquiesced)
    }
    device->volcanic.blit_pipe_count = 0U;
 
+   for (uint32_t i = 0U; i < device->volcanic.blit_layered_pipe_count; i++) {
+      pvr_volcanic_destroy_internal_pipeline(
+         device, device->volcanic.blit_layered_pipes[i].pipe, unquiesced);
+      device->volcanic.blit_layered_pipes[i].pipe = VK_NULL_HANDLE;
+   }
+   device->volcanic.blit_layered_pipe_count = 0U;
+
    for (uint32_t i = 0U; i < device->volcanic.fbcdc_b2i_pipe_count; i++) {
       pvr_volcanic_destroy_internal_pipeline(
          device, device->volcanic.fbcdc_b2i_pipes[i].pipe, unquiesced);
@@ -2899,27 +2906,80 @@ static VkPipeline pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
    return VK_NULL_HANDLE;
 }
 
-static nir_shader *build_d32_blit_fs(void)
+/* maxFramebufferLayers */
+#define PVR_VOLCANIC_XFER_MAX_PASS_LAYERS 256U
+/* Largest layers, in pixels, worth clearing or blitting in a layered pass. */
+#define PVR_VOLCANIC_XFER_LAYERED_MAX_PIXELS (512U * 512U)
+
+/* pvr_volcanic_blit.vert, drawing instance N to layer N. */
+static nir_shader *build_layered_blit_vs(void)
 {
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
-                                                  "pvr_d32_blit");
-   b.shader->info.internal = false;
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, NULL,
+                                                  "pvr_layered_blit_vs");
+   nir_def *dst_ndc = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0),
+                                             .range = 32);
+   nir_def *src_uv = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 16),
+                                            .range = 32);
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *corner =
+      nir_vec2(&b, nir_u2f32(&b, nir_iand_imm(&b, vid, 1U)),
+               nir_u2f32(&b, nir_iand_imm(&b, nir_ushr_imm(&b, vid, 1U), 1U)));
+   nir_def *xy = nir_fadd(&b, nir_channels(&b, dst_ndc, 0x3),
+                          nir_fmul(&b, corner, nir_channels(&b, dst_ndc, 0xc)));
+   nir_def *uv = nir_fadd(&b, nir_channels(&b, src_uv, 0x3),
+                          nir_fmul(&b, corner, nir_channels(&b, src_uv, 0xc)));
+
+   nir_variable *pos = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "gl_Position");
+   pos->data.location = VARYING_SLOT_POS;
+   nir_store_var(&b, pos,
+                 nir_vec4(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
+                          nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)),
+                 0xf);
+   nir_variable *uv_out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec2_type(), "vUv");
+   uv_out->data.location = VARYING_SLOT_VAR0;
+   uv_out->data.interpolation = INTERP_MODE_SMOOTH;
+   nir_store_var(&b, uv_out, uv, 0x3);
+   nir_variable *layer = nir_variable_create(b.shader, nir_var_shader_out,
+                                             glsl_int_type(), "gl_Layer");
+   layer->data.location = VARYING_SLOT_LAYER;
+   nir_store_var(&b, layer, nir_load_instance_id(&b), 1);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+/* Sample the source view, at the layer being rendered if it is an array. */
+static nir_shader *build_blit_fs(bool depth, bool layered)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, NULL,
+      depth ? (layered ? "pvr_d32_layered_blit" : "pvr_d32_blit")
+            : "pvr_layered_blit");
+   /* Depth needs the normal fragment ISP feedback lowering. */
+   if (depth)
+      b.shader->info.internal = false;
    nir_variable *uv = nir_variable_create(b.shader, nir_var_shader_in,
                                           glsl_vec2_type(), "vUv");
    uv->data.location = VARYING_SLOT_VAR0;
    uv->data.interpolation = INTERP_MODE_SMOOTH;
    nir_variable *tex = nir_variable_create(
       b.shader, nir_var_uniform,
-      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, layered, GLSL_TYPE_FLOAT),
       "texSrc");
    tex->data.binding = 0;
    tex->data.descriptor_set = 0;
-   nir_def *c = nir_tex(&b, nir_load_var(&b, uv),
-                        .texture_deref = nir_build_deref_var(&b, tex));
-   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
-                                           glsl_float_type(), "depth");
-   out->data.location = FRAG_RESULT_DEPTH;
-   nir_store_var(&b, out, nir_channel(&b, c, 0), 1);
+   nir_def *coord = nir_load_var(&b, uv);
+   if (layered) {
+      coord = nir_vec3(&b, nir_channel(&b, coord, 0), nir_channel(&b, coord, 1),
+                       nir_u2f32(&b, nir_load_layer_id(&b)));
+   }
+   nir_def *c = nir_tex(&b, coord, .texture_deref = nir_build_deref_var(&b, tex));
+   nir_variable *out = nir_variable_create(
+      b.shader, nir_var_shader_out,
+      depth ? glsl_float_type() : glsl_vec4_type(), depth ? "depth" : "outColor");
+   out->data.location = depth ? FRAG_RESULT_DEPTH : FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, depth ? nir_channel(&b, c, 0) : c, depth ? 0x1 : 0xf);
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
    return b.shader;
 }
@@ -2928,28 +2988,61 @@ static VkPipeline pvr_volcanic_get_gpu_blit_pipeline(struct pvr_device *device,
                                                      VkFormat dst_fmt,
                                                      VkSampleCountFlagBits samples,
                                                      VkImageAspectFlags aspect,
-                                                     VkResolveModeFlagBits mode)
+                                                     VkResolveModeFlagBits mode,
+                                                     bool layered)
 {
+   assert(!layered || samples == VK_SAMPLE_COUNT_1_BIT);
+   struct pvr_volcanic_xfer_pipeline *cache =
+      layered ? device->volcanic.blit_layered_pipes : device->volcanic.blit_pipes;
+   uint32_t *cache_count = layered ? &device->volcanic.blit_layered_pipe_count
+                                   : &device->volcanic.blit_pipe_count;
+   const uint32_t cache_cap =
+      layered ? ARRAY_SIZE(device->volcanic.blit_layered_pipes)
+              : ARRAY_SIZE(device->volcanic.blit_pipes);
+
    simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
-   VkPipeline pipe = VK_NULL_HANDLE;
-   if (pvr_volcanic_ensure_gpu_blit_locked(device)) {
-      nir_shader *d32_nir = NULL;
-      struct vk_shader_module d32_mod;
-      VkShaderModule fs_mod = device->volcanic.blit_fs;
-      if (samples == VK_SAMPLE_COUNT_1_BIT &&
-          aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
-         d32_nir = build_d32_blit_fs();
-         d32_mod = vk_shader_module_from_nir(d32_nir);
-         fs_mod = vk_shader_module_to_handle(&d32_mod);
+   VkPipeline pipe = pvr_volcanic_find_cached_gfx_xfer_pipeline_locked(
+      cache, *cache_count, dst_fmt, samples, aspect, mode);
+   if (pipe == VK_NULL_HANDLE && pvr_volcanic_ensure_gpu_blit_locked(device)) {
+      const bool depth = samples == VK_SAMPLE_COUNT_1_BIT &&
+                         aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
+      nir_shader *vs_nir = NULL, *fs_nir = NULL;
+      struct vk_shader_module vs_mod, fs_mod;
+      VkShaderModule vs = VK_NULL_HANDLE, fs = device->volcanic.blit_fs;
+      if (layered) {
+         vs_nir = build_layered_blit_vs();
+         vs_mod = vk_shader_module_from_nir(vs_nir);
+         vs = vk_shader_module_to_handle(&vs_mod);
+      }
+      if (layered || depth) {
+         fs_nir = build_blit_fs(depth, layered);
+         fs_mod = vk_shader_module_from_nir(fs_nir);
+         fs = vk_shader_module_to_handle(&fs_mod);
       }
       pipe = pvr_volcanic_get_cached_gfx_xfer_pipeline_locked(
-         device, dst_fmt, VK_NULL_HANDLE, fs_mod, device->volcanic.blit_pl,
-         device->volcanic.blit_pipes, &device->volcanic.blit_pipe_count,
-         ARRAY_SIZE(device->volcanic.blit_pipes), samples, aspect, mode);
-      ralloc_free(d32_nir);
+         device, dst_fmt, vs, fs, device->volcanic.blit_pl, cache, cache_count,
+         cache_cap, samples, aspect, mode);
+      ralloc_free(vs_nir);
+      ralloc_free(fs_nir);
    }
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
    return pipe;
+}
+
+/* How many layers each internal render pass covers. A layered pass saves the
+ * fixed cost of a render per layer. With few or large layers that is less than
+ * what separate renders gain by binning one layer while shading another, and
+ * from the clear color registers that layered passes can't use.
+ */
+static uint32_t
+pvr_volcanic_xfer_pass_layers(const struct pvr_image *dst, VkExtent3D extent,
+                              uint32_t layers)
+{
+   if (layers < 3U || dst->memlayout == PVR_MEMLAYOUT_LINEAR ||
+       (uint64_t)extent.width * extent.height >
+          PVR_VOLCANIC_XFER_LAYERED_MAX_PIXELS)
+      return 1U;
+   return MIN2(layers, PVR_VOLCANIC_XFER_MAX_PASS_LAYERS);
 }
 
 bool pvr_volcanic_try_gpu_clear_color(struct pvr_volcanic_cmd_buffer *cmd_buffer,
@@ -2983,19 +3076,23 @@ bool pvr_volcanic_try_gpu_clear_color(struct pvr_volcanic_cmd_buffer *cmd_buffer
    for (uint32_t m = 0U; m < mips; m++) {
       const uint32_t mip = range->baseMipLevel + m;
       const VkExtent3D ext = vk_image_mip_level_extent(&img->vk, mip);
-      for (uint32_t l = 0U; l < layers; l++) {
+      const uint32_t pass_layers =
+         pvr_volcanic_xfer_pass_layers(img, ext, layers);
+      for (uint32_t l = 0U; l < layers; l += pass_layers) {
+         const uint32_t count = MIN2(pass_layers, layers - l);
          const uint32_t layer = range->baseArrayLayer + l;
          const VkImageViewCreateInfo ivci = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image = imageHandle,
-            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .viewType = count > 1U ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                                  : VK_IMAGE_VIEW_TYPE_2D,
             .format = img->vk.format,
             .subresourceRange = {
                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                .baseMipLevel = mip,
                .levelCount = 1U,
                .baseArrayLayer = layer,
-               .layerCount = 1U,
+               .layerCount = count,
             },
          };
          VkImageView iv = VK_NULL_HANDLE;
@@ -3013,7 +3110,7 @@ bool pvr_volcanic_try_gpu_clear_color(struct pvr_volcanic_cmd_buffer *cmd_buffer
          const VkRenderingInfo ri = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
             .renderArea = { { 0, 0 }, { ext.width, ext.height } },
-            .layerCount = 1U,
+            .layerCount = count,
             .colorAttachmentCount = 1U,
             .pColorAttachments = &att,
          };
@@ -3058,19 +3155,23 @@ bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    for (uint32_t m = 0U; m < mips; m++) {
       const uint32_t mip = range->baseMipLevel + m;
       const VkExtent3D ext = vk_image_mip_level_extent(&img->vk, mip);
-      for (uint32_t l = 0U; l < layers; l++) {
+      const uint32_t pass_layers =
+         pvr_volcanic_xfer_pass_layers(img, ext, layers);
+      for (uint32_t l = 0U; l < layers; l += pass_layers) {
+         const uint32_t count = MIN2(pass_layers, layers - l);
          const uint32_t layer = range->baseArrayLayer + l;
          const VkImageViewCreateInfo ivci = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
             .image = imageHandle,
-            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .viewType = count > 1U ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                                  : VK_IMAGE_VIEW_TYPE_2D,
             .format = img->vk.format,
             .subresourceRange = {
                .aspectMask = img->vk.aspects,
                .baseMipLevel = mip,
                .levelCount = 1U,
                .baseArrayLayer = layer,
-               .layerCount = 1U,
+               .layerCount = count,
             },
          };
          VkImageView iv = VK_NULL_HANDLE;
@@ -3098,7 +3199,7 @@ bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          const VkRenderingInfo ri = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
             .renderArea = { { 0, 0 }, { ext.width, ext.height } },
-            .layerCount = 1U,
+            .layerCount = count,
             .pDepthAttachment = has_d ? &depth_att : NULL,
             .pStencilAttachment = has_s ? &stencil_att : NULL,
          };
@@ -3199,14 +3300,41 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
 
    const VkFormat src_fmt = resolve ? resolve_format : src->vk.format;
    const VkFormat dst_fmt = resolve ? resolve_format : dst->vk.format;
-   VkPipeline pipe = pvr_volcanic_get_gpu_blit_pipeline(device, dst_fmt,
-                                                       src->vk.samples, aspect, mode);
-   if (pipe == VK_NULL_HANDLE)
-      return false;
-
    const bool full_cover =
       sc_x0 == 0 && sc_y0 == 0 &&
       sc_x1 == (int32_t)dst_ext.width && sc_y1 == (int32_t)dst_ext.height;
+
+   /* Blit all layers in one pass. Array sampling needs a twiddled source, and
+    * the background program only loads the first layer of a color target. A
+    * mip that is both read and written must not overlap across layers.
+    */
+   const bool same_mip = src == dst &&
+      r->srcSubresource.mipLevel == r->dstSubresource.mipLevel;
+   const uint32_t src_base = r->srcSubresource.baseArrayLayer;
+   const uint32_t dst_base = r->dstSubresource.baseArrayLayer;
+   uint32_t pass_layers = 1U;
+   if (!resolve && (full_cover || depth) &&
+       src->memlayout != PVR_MEMLAYOUT_LINEAR &&
+       (!same_mip || src_base + layers <= dst_base ||
+        dst_base + layers <= src_base))
+      pass_layers = pvr_volcanic_xfer_pass_layers(dst, dst_ext, layers);
+
+   VkPipeline pipe = VK_NULL_HANDLE;
+   if (pass_layers > 1U) {
+      pipe = pvr_volcanic_get_gpu_blit_pipeline(device, dst_fmt, src->vk.samples,
+                                                aspect, mode, true);
+      if (pipe == VK_NULL_HANDLE)
+         pass_layers = 1U;
+   }
+   const bool layered = pass_layers > 1U;
+   if (!layered) {
+      pipe = pvr_volcanic_get_gpu_blit_pipeline(device, dst_fmt, src->vk.samples,
+                                                aspect, mode, false);
+   }
+   if (pipe == VK_NULL_HANDLE)
+      return false;
+   const VkImageViewType view_type =
+      layered ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
 
    /* The two halves of a strip can round the same interpolated coordinate
     * to opposite sides of a texel boundary. For scaled blits, cover the
@@ -3262,31 +3390,32 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       device->volcanic.blit_samplers[filter == VK_FILTER_LINEAR ? 1U : 0U];
    cmd_buffer->draw.framebuffer = NULL;
 
-   for (uint32_t l = 0U; l < layers; l++) {
+   for (uint32_t l = 0U; l < layers; l += pass_layers) {
+      const uint32_t count = MIN2(pass_layers, layers - l);
       const VkImageViewCreateInfo src_ivci = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
          .image = srcImage,
-         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .viewType = view_type,
          .format = src_fmt,
          .subresourceRange = {
             .aspectMask = aspect,
             .baseMipLevel = r->srcSubresource.mipLevel,
             .levelCount = 1U,
-            .baseArrayLayer = r->srcSubresource.baseArrayLayer + l,
-            .layerCount = 1U,
+            .baseArrayLayer = src_base + l,
+            .layerCount = count,
          },
       };
       const VkImageViewCreateInfo dst_ivci = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
          .image = dstImage,
-         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .viewType = view_type,
          .format = dst_fmt,
          .subresourceRange = {
             .aspectMask = aspect,
             .baseMipLevel = r->dstSubresource.mipLevel,
             .levelCount = 1U,
-            .baseArrayLayer = r->dstSubresource.baseArrayLayer + l,
-            .layerCount = 1U,
+            .baseArrayLayer = dst_base + l,
+            .layerCount = count,
          },
       };
       VkImageView src_iv = VK_NULL_HANDLE, dst_iv = VK_NULL_HANDLE;
@@ -3340,7 +3469,7 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
          .renderArea = (ds && !depth_blit) ? scissor :
             (VkRect2D){ { 0, 0 }, { dst_ext.width, dst_ext.height } },
-         .layerCount = 1U,
+         .layerCount = count,
          .colorAttachmentCount = !ds,
          .pColorAttachments = ds ? NULL : &att,
          .pDepthAttachment = depth ? &att : NULL,
@@ -3381,7 +3510,7 @@ bool pvr_volcanic_try_gpu_blit_2d(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       }
 
       cmd_buffer->draw.gfx_desc_sets[0] = &tmp_set;
-      PVR_PER_ARCH(CmdDraw)(cb_h, triangle ? 3U : 4U, 1U, 0U, 0U);
+      PVR_PER_ARCH(CmdDraw)(cb_h, triangle ? 3U : 4U, count, 0U, 0U);
       pvr_volcanic_cmd_end_rendering_now(cmd_buffer);
 
 destroy_views:
