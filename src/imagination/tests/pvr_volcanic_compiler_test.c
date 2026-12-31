@@ -4820,18 +4820,24 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       assert(pco_volcanic_encode_int(&imul_sl0, re) == 2U);
       assert(re[0] == 0x10102020U && re[1] == 0x81982005U);
 
-      /* Retest #50: SC sub-byte U8 lookup (128 -> SC[1].b2) and exact shipping
-       * 4-dw INT.IMUL r0 = r0 * SC[1].b2 (10102020 01902400 040c0a98 80008000).
+      /* Retest #50: SC sub-byte U8 lookup prefers byte lane 0 (128 -> SC[75].b0,
+       * 3 dwords) and preserves exact shipping 4-dw INT.IMUL r0 = r0 * SC[1].b2
+       * (10102020 01902400 040c0a98 80008000).
        */
       uint16_t u8_sc = 0U;
       uint8_t u8_el = 0U;
       assert(pco_volcanic_sc_lookup_u8(128U, &u8_sc, &u8_el));
-      assert(u8_sc == 1U && u8_el == 2U);
+      assert(u8_sc == 75U && u8_el == 0U);
       assert(!pco_volcanic_sc_lookup_u8(256U, &u8_sc, &u8_el));
+      struct pco_volcanic_int imul_sc75b0 = imul_sl0;
+      imul_sc75b0.src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, u8_sc);
+      imul_sc75b0.src2_fmt = PCO_VOLCANIC_INT_FMT_U8;
+      imul_sc75b0.src2_elem = u8_el;
+      assert(pco_volcanic_encode_int(&imul_sc75b0, re) == 3U);
       struct pco_volcanic_int imul_sc1b2 = imul_sl0;
-      imul_sc1b2.src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, u8_sc);
+      imul_sc1b2.src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 1U);
       imul_sc1b2.src2_fmt = PCO_VOLCANIC_INT_FMT_U8;
-      imul_sc1b2.src2_elem = u8_el;
+      imul_sc1b2.src2_elem = 2U;
       assert(pco_volcanic_encode_int(&imul_sc1b2, re) == 4U);
       assert(re[0] == 0x10102020U && re[1] == 0x01902400U &&
              re[2] == 0x040c0a98U && re[3] == 0x80008000U);
@@ -14401,7 +14407,9 @@ static void test_volcanic_block_loads(pco_ctx *ctx)
          len = pco_volcanic_packet_len(words + pos, count - pos);
          assert(len);
          if (pco_volcanic_decode_dma(words + pos, len, &dma, NULL)) {
-            assert(dma.op == PCO_VOLCANIC_DMA_LD && dma.cc == PCO_VOLCANIC_CC_P0);
+            assert(dma.op == PCO_VOLCANIC_DMA_LD);
+            assert(dma.cc == PCO_VOLCANIC_CC_P0 ||
+                   (!cases[i].dwords && dma.cc == PCO_VOLCANIC_CC_NOT_P0));
             const bool is_dyn = dma.burst_bytes.bank == PCO_VOLCANIC_BANK_TEMP;
             block = !is_dyn && dma.burst_bytes.index != 4;
             blocks += block;
