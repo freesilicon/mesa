@@ -4749,11 +4749,10 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(_, nir, pco_nir_lower_vs_intrinsics);
    }
 
-   if (!nir->info.internal && PCO_DEBUG(PREAMBLE)) {
-      NIR_PASS(_, nir, nir_opt_reassociate, nir_reassociate_scalar_math |
-                                            nir_reassociate_cse_heuristic);
+   if (!nir->info.internal && !is_volcanic && PCO_DEBUG(PREAMBLE)) {
+      NIR_PASS(_, nir, nir_opt_reassociate, nir_reassociate_cse_heuristic);
 
-      NIR_PASS(_, nir, pco_nir_opt_preamble, data);
+      NIR_PASS(_, nir, pco_nir_opt_preamble, data, false);
       NIR_PASS(_, nir, pco_nir_lower_preamble_to_scalar);
    }
 
@@ -10605,6 +10604,16 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       NIR_PASS(remat_inputs, nir, remat_volcanic_block_inputs);
       if (remat_inputs)
          NIR_PASS(_, nir, nir_opt_dce);
+   }
+
+   if (!internal && volcanic && PCO_DEBUG(PREAMBLE)) {
+      bool preamble_progress = false;
+      NIR_PASS(preamble_progress, nir, pco_nir_opt_preamble, data, true);
+      if (preamble_progress) {
+         NIR_PASS(_, nir, pco_nir_lower_preamble_to_scalar);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
    }
 
    if (!internal) {

@@ -47,8 +47,24 @@ static void def_size(nir_def *def,
    *class = nir_preamble_class_general;
 }
 
-static float instr_cost(UNUSED nir_instr *instr, UNUSED const void *data)
+static float instr_cost(nir_instr *instr, UNUSED const void *data)
 {
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return 0.0f;
+
+   case nir_instr_type_intrinsic:
+      /* Push constants already reside in shared registers. */
+      if (nir_instr_as_intrinsic(instr)->intrinsic ==
+          nir_intrinsic_load_push_constant)
+         return 0.0f;
+      break;
+
+   default:
+      break;
+   }
+
    /* TODO: add an actual cost calculation. */
    return 1.0f;
 }
@@ -62,9 +78,27 @@ static float rewrite_cost(UNUSED nir_def *def, UNUSED const void *data)
 static bool avoid_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
 {
    switch (intr->intrinsic) {
-   /* These just copy from coeff regs anyway, no point copying to shareds. */
+   /* These just copy from coeff/vtxin regs or may be unallocated at preamble
+    * lowering time; don't hoist them into preamble shared registers.
+    */
    case nir_intrinsic_load_num_workgroups:
    case nir_intrinsic_load_workgroup_id:
+   case nir_intrinsic_load_base_instance:
+   case nir_intrinsic_load_base_vertex:
+   case nir_intrinsic_load_first_vertex:
+   case nir_intrinsic_load_draw_id:
+   case nir_intrinsic_load_view_index:
+   case nir_intrinsic_load_vertex_id:
+   case nir_intrinsic_load_instance_id:
+   case nir_intrinsic_load_local_invocation_index:
+   /* Push constants already reside in shared registers; avoid copying bare
+    * loads into a second shared slot (ALU derived from them can still hoist).
+    */
+   case nir_intrinsic_load_push_constant:
+   /* Keep descriptor indexing intact for pco_trans_nir. */
+   case nir_intrinsic_vulkan_resource_index:
+   case nir_intrinsic_vulkan_resource_reindex:
+   case nir_intrinsic_load_vulkan_descriptor:
       return true;
 
    default:
@@ -80,6 +114,10 @@ static bool avoid_instr(const nir_instr *instr, const void *data)
    case nir_instr_type_intrinsic:
       return avoid_intr(nir_instr_as_intrinsic(instr), data);
 
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+
    default:
       break;
    }
@@ -87,15 +125,62 @@ static bool avoid_instr(const nir_instr *instr, const void *data)
    return false;
 }
 
-bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data)
+bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data, bool is_volcanic)
 {
+   unsigned preamble_start = data->common.preamble.start;
+   unsigned init_count = data->common.preamble.count;
+   unsigned budget = MAX_PREAMBLE_REGS;
+
+   if (is_volcanic) {
+      /* Preserve trailing SH headroom for the Volcanic constant pool and stay
+       * within the fast draw shared ceiling when the shader already fits.
+       */
+      const bool is_compute = shader->info.stage == MESA_SHADER_COMPUTE;
+      const unsigned max_stage_sh = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      const unsigned sh_limit =
+         is_compute ? max_stage_sh
+                    : ((data->common.shareds <= 448U) ? 448U : max_stage_sh);
+
+      if (init_count > 0U) {
+         /* Existing nir_load_preamble ops already use [preamble_start,
+          * preamble_start + init_count). Bail out if later allocations
+          * already extend past that range to avoid aliasing.
+          */
+         if (preamble_start + init_count < data->common.shareds)
+            return false;
+         unsigned used_end = preamble_start + init_count;
+         unsigned avail = (sh_limit > used_end) ? (sh_limit - used_end) : 0U;
+         if (!avail)
+            return false;
+         budget = init_count + MIN2(MAX_PREAMBLE_REGS, avail);
+      } else {
+         preamble_start = data->common.shareds;
+         /* Preserve sh4..sh7 WGID spill BO layout when WorkGroupID is used. */
+         if (is_compute &&
+             data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U &&
+             preamble_start < 8U) {
+            preamble_start = 8U;
+         }
+         unsigned avail =
+            (sh_limit > preamble_start) ? (sh_limit - preamble_start) : 0U;
+         if (!avail)
+            return false;
+         budget = MIN2(MAX_PREAMBLE_REGS, avail);
+      }
+   } else if (init_count == 0U && data->common.shareds > 0U) {
+      preamble_start = data->common.shareds;
+   }
+
    nir_opt_preamble_options options = {
-      .drawid_uniform = true,
+      /* On PowerVR, draw/instance/vertex base sysvals live in vtxin regs
+       * which are unavailable in the preamble shader.
+       */
+      .drawid_uniform = false,
       .subgroup_size_uniform = true,
       .load_workgroup_size_allowed = true,
       .def_size = def_size,
       .preamble_storage_size = {
-         [nir_preamble_class_general] = MAX_PREAMBLE_REGS,
+         [nir_preamble_class_general] = budget,
          [nir_preamble_class_image] = 0u,
          [nir_preamble_class_sampler] = 0u,
       },
@@ -105,7 +190,7 @@ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data)
       .cb_data = data,
    };
 
-   unsigned size[nir_preamble_num_classes] = { data->common.preamble.count };
+   unsigned size[nir_preamble_num_classes] = { init_count };
    bool progress = false;
 
    NIR_PASS(progress, shader, nir_opt_preamble, &options, size);
@@ -117,8 +202,11 @@ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data)
 
    data->common.uses.preamble = true;
    data->common.preamble = (pco_range){
+      .start = preamble_start,
       .count = size[nir_preamble_class_general],
    };
+   data->common.shareds = MAX2(data->common.shareds,
+                               preamble_start + size[nir_preamble_class_general]);
 
    return true;
 }
@@ -137,7 +225,7 @@ static bool lower_vec_load_preamble(nir_builder *b, nir_intrinsic_instr *intr)
    for (unsigned c = 0u; c < num_components; ++c) {
       loads[c] = nir_load_preamble(b,
                                    1u,
-                                   32u,
+                                   intr->def.bit_size,
                                    .base = base + c,
                                    .preamble_class = preamble_class);
    }
