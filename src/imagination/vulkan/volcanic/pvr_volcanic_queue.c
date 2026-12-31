@@ -8037,45 +8037,21 @@ pvr_volcanic_replay_tess_guard(struct pvr_queue *queue,
 }
 
 static VkResult
-pvr_volcanic_queue_resolve_tess_guards_ex(struct pvr_queue *queue,
-                                          bool wait,
-                                          bool cdm_only,
-                                          bool submit_mtx_held)
+pvr_volcanic_drain_tess_guard_lists(struct pvr_queue *queue,
+                                    bool wait,
+                                    bool cdm_only,
+                                    bool submit_mtx_held,
+                                    struct list_head *to_replay,
+                                    struct list_head *to_free)
 {
-   if (p_atomic_read(&queue->volcanic_tess_ovf_guard_count) == 0)
-      return VK_SUCCESS;
-
    struct pvr_device *device = queue->device;
-   struct list_head to_free;
-   struct list_head to_replay;
-   list_inithead(&to_free);
-   list_inithead(&to_replay);
-
-   simple_mtx_lock(&queue->volcanic_tess_ovf_guard_mtx);
-   list_for_each_entry_safe (struct pvr_volcanic_tess_ovf_guard,
-                             guard,
-                             &queue->volcanic_tess_ovf_guards,
-                             link) {
-      const int fd = cdm_only ? guard->cdm_sync_fd : guard->done_sync_fd;
-      if (!wait && !pvr_volcanic_sync_fd_is_ready(fd))
-         continue;
-      list_del(&guard->link);
-      if (wait)
-         list_addtail(&guard->link, &to_replay);
-      else if (pvr_volcanic_tess_guard_overflowed(guard))
-         list_addtail(&guard->link, &to_replay);
-      else
-         list_addtail(&guard->link, &to_free);
-   }
-   simple_mtx_unlock(&queue->volcanic_tess_ovf_guard_mtx);
-
    VkResult result = VK_SUCCESS;
-   if (!list_is_empty(&to_replay)) {
+   if (!list_is_empty(to_replay)) {
       if (!submit_mtx_held)
          simple_mtx_lock(&queue->volcanic_tess_submit_mtx);
       list_for_each_entry_safe (struct pvr_volcanic_tess_ovf_guard,
                                 guard,
-                                &to_replay,
+                                to_replay,
                                 link) {
          if (result == VK_SUCCESS) {
             if (wait) {
@@ -8113,13 +8089,53 @@ pvr_volcanic_queue_resolve_tess_guards_ex(struct pvr_queue *queue,
 
    list_for_each_entry_safe (struct pvr_volcanic_tess_ovf_guard,
                              guard,
-                             &to_free,
+                             to_free,
                              link) {
       list_del(&guard->link);
       p_atomic_dec(&queue->volcanic_tess_ovf_guard_count);
       pvr_volcanic_free_tess_guard(device, guard);
    }
    return result;
+}
+
+static VkResult
+pvr_volcanic_queue_resolve_tess_guards_ex(struct pvr_queue *queue,
+                                          bool wait,
+                                          bool cdm_only,
+                                          bool submit_mtx_held)
+{
+   if (p_atomic_read(&queue->volcanic_tess_ovf_guard_count) == 0)
+      return VK_SUCCESS;
+
+   struct list_head to_free;
+   struct list_head to_replay;
+   list_inithead(&to_free);
+   list_inithead(&to_replay);
+
+   simple_mtx_lock(&queue->volcanic_tess_ovf_guard_mtx);
+   list_for_each_entry_safe (struct pvr_volcanic_tess_ovf_guard,
+                             guard,
+                             &queue->volcanic_tess_ovf_guards,
+                             link) {
+      const int fd = cdm_only ? guard->cdm_sync_fd : guard->done_sync_fd;
+      if (!wait && !pvr_volcanic_sync_fd_is_ready(fd))
+         continue;
+      list_del(&guard->link);
+      if (wait)
+         list_addtail(&guard->link, &to_replay);
+      else if (pvr_volcanic_tess_guard_overflowed(guard))
+         list_addtail(&guard->link, &to_replay);
+      else
+         list_addtail(&guard->link, &to_free);
+   }
+   simple_mtx_unlock(&queue->volcanic_tess_ovf_guard_mtx);
+
+   return pvr_volcanic_drain_tess_guard_lists(queue,
+                                              wait,
+                                              cdm_only,
+                                              submit_mtx_held,
+                                              &to_replay,
+                                              &to_free);
 }
 
 static VkResult
@@ -8162,61 +8178,71 @@ pvr_volcanic_queue_resolve_tess_guards_for_sub_cmd(
    uint64_t submit_id,
    uint32_t submit_cb_idx)
 {
-   const int32_t count = p_atomic_read(&queue->volcanic_tess_ovf_guard_count);
-   if (count == 0)
+   if (p_atomic_read(&queue->volcanic_tess_ovf_guard_count) == 0)
       return VK_SUCCESS;
 
-   bool must_wait = (count >= (int32_t)PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER);
-   if (!must_wait) {
-      simple_mtx_lock(&queue->volcanic_tess_ovf_guard_mtx);
-      list_for_each_entry (struct pvr_volcanic_tess_ovf_guard,
-                           guard,
-                           &queue->volcanic_tess_ovf_guards,
-                           link) {
-         if (pvr_volcanic_tess_guard_conflicts_sub_cmd(guard,
-                                                       cmd_buffer,
-                                                       sub_cmd,
-                                                       ordered,
-                                                       needs_cpu_arg_wait,
-                                                       submit_id,
-                                                       submit_cb_idx)) {
-            must_wait = true;
-            break;
-         }
-      }
-      simple_mtx_unlock(&queue->volcanic_tess_ovf_guard_mtx);
-   }
-
-   if (must_wait)
-      return pvr_volcanic_queue_resolve_tess_guards_ex(queue, true, true, true);
-
-   /* Opportunistically retire already-signaled non-overflowed head guards
-    * without stalling the CPU submit thread.
+   /* Resolve only guards that conflict with sub_cmd, opportunistically reap
+    * any already-signaled non-overflowed guard (even behind a pending guard),
+    * and if still at the deferral cap retire only the oldest guard(s) needed
+    * to free a slot.
     */
-   struct pvr_device *device = queue->device;
+   struct list_head to_replay;
+   struct list_head to_evict;
    struct list_head to_free;
+   list_inithead(&to_replay);
+   list_inithead(&to_evict);
    list_inithead(&to_free);
+   uint32_t remaining = 0U;
+
    simple_mtx_lock(&queue->volcanic_tess_ovf_guard_mtx);
    list_for_each_entry_safe (struct pvr_volcanic_tess_ovf_guard,
                              guard,
                              &queue->volcanic_tess_ovf_guards,
                              link) {
-      if (!pvr_volcanic_sync_fd_is_ready(guard->cdm_sync_fd) ||
-          pvr_volcanic_tess_guard_overflowed(guard))
-         break;
-      list_del(&guard->link);
-      list_addtail(&guard->link, &to_free);
+      if (pvr_volcanic_tess_guard_conflicts_sub_cmd(guard,
+                                                    cmd_buffer,
+                                                    sub_cmd,
+                                                    ordered,
+                                                    needs_cpu_arg_wait,
+                                                    submit_id,
+                                                    submit_cb_idx)) {
+         list_del(&guard->link);
+         list_addtail(&guard->link, &to_replay);
+      } else {
+         const int poll_ret = guard->cdm_sync_fd < 0
+                                 ? 1
+                                 : pvr_sync_fd_poll_ready(guard->cdm_sync_fd);
+         if (poll_ret < 0) {
+            list_del(&guard->link);
+            list_addtail(&guard->link, &to_replay);
+         } else if (poll_ret > 0 && !pvr_volcanic_tess_guard_overflowed(guard)) {
+            list_del(&guard->link);
+            list_addtail(&guard->link, &to_free);
+         } else {
+            remaining++;
+         }
+      }
    }
+   while (remaining >= PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER &&
+          !list_is_empty(&queue->volcanic_tess_ovf_guards)) {
+      struct pvr_volcanic_tess_ovf_guard *oldest =
+         list_first_entry(&queue->volcanic_tess_ovf_guards,
+                          struct pvr_volcanic_tess_ovf_guard,
+                          link);
+      list_del(&oldest->link);
+      list_addtail(&oldest->link, &to_evict);
+      remaining--;
+   }
+   if (!list_is_empty(&to_evict))
+      list_splice(&to_evict, &to_replay);
    simple_mtx_unlock(&queue->volcanic_tess_ovf_guard_mtx);
-   list_for_each_entry_safe (struct pvr_volcanic_tess_ovf_guard,
-                             guard,
-                             &to_free,
-                             link) {
-      list_del(&guard->link);
-      p_atomic_dec(&queue->volcanic_tess_ovf_guard_count);
-      pvr_volcanic_free_tess_guard(device, guard);
-   }
-   return VK_SUCCESS;
+
+   return pvr_volcanic_drain_tess_guard_lists(queue,
+                                              true,
+                                              true,
+                                              true,
+                                              &to_replay,
+                                              &to_free);
 }
 
 static VkResult
@@ -8582,12 +8608,16 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
          /* An overflowed pass is replayed in full, so wait before any
           * sub-command that could alias its attachments, read its outputs,
           * mutate app memory/images, or resubmit its command buffer.
-          * Independent pre-compute passes and provably disjoint graphics
-          * passes continue without stalling on cdm_sync_fd.
+          * Independent pre-compute passes, disjoint speculative tess passes
+          * (which never perform the CPU arg wait), and provably disjoint
+          * graphics passes continue without stalling on cdm_sync_fd.
           */
          if (p_atomic_read(&queue->volcanic_tess_ovf_guard_count) > 0) {
+            const bool guard_needs_cpu_arg_wait =
+               needs_cpu_arg_wait &&
+               !pvr_volcanic_sub_cmd_can_speculate_tess(sub_cmd);
             result = pvr_volcanic_queue_resolve_tess_guards_for_sub_cmd(
-               queue, cmd_buffer, sub_cmd, ordered, needs_cpu_arg_wait,
+               queue, cmd_buffer, sub_cmd, ordered, guard_needs_cpu_arg_wait,
                tess_submit_id, i);
             if (result != VK_SUCCESS)
                goto out;
