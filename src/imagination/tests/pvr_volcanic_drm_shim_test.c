@@ -5198,9 +5198,9 @@ static void check_color_write_enable(
    assert(drv->caches != NULL);
    const uint32_t meta_off = pdyn->graphics.fs_meta_start;
    uint32_t seen_cwe_bits = 0U;
-   for (unsigned i = 0U; i < ARRAY_SIZE(drv->caches->gfx->fs_desc_tmpl); i++) {
+   for (unsigned i = 0U; i < ARRAY_SIZE(drv->caches->fs_stage->desc_tmpl); i++) {
       const struct pvr_volcanic_stage_desc_template *t =
-         &drv->caches->gfx->fs_desc_tmpl[i];
+         &drv->caches->fs_stage->desc_tmpl[i];
       if (t->valid_gen == drv->cache_gen && t->pipe == pdyn && t->words) {
          const uint32_t cwe_val =
             (t->words[meta_off] >> PVR_FS_META_COLOR_WRITE_ENABLE_OFFSET) & 0xffU;
@@ -5244,9 +5244,9 @@ static void check_color_write_enable(
    assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
    drv = pvr_volcanic_cmd_buffer_from_handle(cmd);
    bool saw_static_02 = false;
-   for (unsigned i = 0U; i < ARRAY_SIZE(drv->caches->gfx->fs_desc_tmpl); i++) {
+   for (unsigned i = 0U; i < ARRAY_SIZE(drv->caches->fs_stage->desc_tmpl); i++) {
       const struct pvr_volcanic_stage_desc_template *t =
-         &drv->caches->gfx->fs_desc_tmpl[i];
+         &drv->caches->fs_stage->desc_tmpl[i];
       if (t->valid_gen == drv->cache_gen && t->pipe == pstat && t->words) {
          const uint32_t cwe_val =
             (t->words[pstat->graphics.fs_meta_start] >>
@@ -13811,7 +13811,7 @@ static int run_shim_test_cache(enum fence_mode mode,
                   bool same = memcmp(packet, sub->last_vs_sh_qws, sizeof(packet)) == 0;
                   assert(same == (i == 1));
                }
-               const struct pvr_volcanic_vs_push_upload *push = &cmd->caches->gfx->vs_push;
+               const struct pvr_volcanic_vs_push_upload *push = &cmd->caches->vs_stage->push;
                assert(push->valid_gen == cmd->cache_gen && push->push_dw == 4);
                assert(memcmp(push->words, pos, sizeof(pos)) == 0);
                for (unsigned j = push->push_dw; j < push->total_dw; j++)
@@ -13820,7 +13820,7 @@ static int run_shim_test_cache(enum fence_mode mode,
             p_vkCmdEndRenderPass(cb);
             assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
             assert(p_vkResetCommandPool(device, cpool, 0) == VK_SUCCESS);
-            assert(!cmd->caches || !cmd->caches->gfx || cmd->caches->gfx->vs_push.valid_gen != cmd->cache_gen);
+            assert(!cmd->caches || !cmd->caches->vs_stage || cmd->caches->vs_stage->push.valid_gen != cmd->cache_gen);
          }
          p_vkDestroyPipeline(device, pipe, NULL);
          p_vkDestroyShaderModule(device, stages[0].module, NULL);
@@ -49414,7 +49414,7 @@ static void check_dynamic_offset_in_address(const char *bvnc, bool game)
       const struct pvr_volcanic_pipeline *pipe = pvr_volcanic_pipeline_from_handle(pipes[l]);
       for (unsigned fs = 0; fs < 2; fs++) {
          const struct pvr_volcanic_stage_sh_cache *cache =
-            fs ? cmd->caches->gfx->fs_sh_cache : cmd->caches->gfx->vs_sh_cache;
+            fs ? cmd->caches->fs_stage->sh_cache : cmd->caches->vs_stage->sh_cache;
          const unsigned start = fs ? pipe->graphics.fs_desc_set_dyn_sh_start[0]
                                    : pipe->graphics.vs_desc_set_dyn_sh_start[0];
          unsigned images = 0, seen = 0;
@@ -50446,7 +50446,7 @@ static uint64_t test_subgroup_scratch_addr(const struct pvr_volcanic_cmd_buffer 
                                            bool fs)
 {
    const struct pvr_volcanic_stage_sh_cache *cache =
-      fs ? cmd->caches->gfx->fs_sh_cache : cmd->caches->gfx->vs_sh_cache;
+      fs ? cmd->caches->fs_stage->sh_cache : cmd->caches->vs_stage->sh_cache;
    const pco_gfx_ubo_sh *ubo_sh = fs ? &pipe->graphics.fs_ubo_sh : &pipe->graphics.vs_ubo_sh;
    const unsigned start = fs ? pipe->graphics.fs_sg_shmem_start
                              : pipe->graphics.vs_sg_shmem_start;
@@ -50460,7 +50460,7 @@ static uint64_t test_subgroup_scratch_addr(const struct pvr_volcanic_cmd_buffer 
       addr = cache[i].words[start] | ((uint64_t)cache[i].words[start + 1] << 32);
    }
    const struct pvr_volcanic_stage_desc_template *tmpls =
-      fs ? cmd->caches->gfx->fs_desc_tmpl : cmd->caches->gfx->vs_desc_tmpl;
+      fs ? cmd->caches->fs_stage->desc_tmpl : cmd->caches->vs_stage->desc_tmpl;
    for (unsigned i = 0; i < PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE; i++) {
       if (tmpls[i].valid_gen != cmd->cache_gen || tmpls[i].pipe != pipe)
          continue;
@@ -52590,8 +52590,8 @@ run_depth_vs_strip_sh_cache_child(void)
 
    unsigned large_sh_entries = 0U;
    for (unsigned i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
-      if (dcb->caches->gfx->vs_sh_cache[i].valid_gen == dcb->cache_gen &&
-          dcb->caches->gfx->vs_sh_cache[i].total_dw == pdyn->graphics.vs_usc_shareds)
+      if (dcb->caches->vs_stage->sh_cache[i].valid_gen == dcb->cache_gen &&
+          dcb->caches->vs_stage->sh_cache[i].total_dw == pdyn->graphics.vs_usc_shareds)
          large_sh_entries++;
    }
    assert(large_sh_entries >= 2U);
@@ -59920,7 +59920,7 @@ sh_cache_find_entry(const struct pvr_volcanic_cmd_buffer *cmd,
    const pco_gfx_ubo_sh *ubo_sh = &pipe->graphics.fs_ubo_sh;
    const uint32_t total_dw = pipe->graphics.fs_usc_shareds;
    for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
-      const struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->gfx->fs_sh_cache[i];
+      const struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->fs_stage->sh_cache[i];
       if (sc->valid_gen != cmd->cache_gen || sc->ubo_sh != ubo_sh ||
           sc->total_dw != total_dw || !sc->words)
          continue;
@@ -59943,7 +59943,7 @@ sh_cache_count_entries(const struct pvr_volcanic_cmd_buffer *cmd,
    const pco_gfx_ubo_sh *ubo_sh = &pipe->graphics.fs_ubo_sh;
    uint32_t n = 0U;
    for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
-      const struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->gfx->fs_sh_cache[i];
+      const struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->fs_stage->sh_cache[i];
       if (sc->valid_gen == cmd->cache_gen && sc->ubo_sh == ubo_sh)
          n++;
    }
@@ -60324,7 +60324,7 @@ run_sh_cache_512_and_push_const_pool_child(void)
    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_a);
    p_vkCmdPushConstants(cb, pl_push, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(pc_v1), pc_v1);
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
-   const struct pvr_volcanic_vs_push_upload *fp = &cmd->caches->gfx->fs_push;
+   const struct pvr_volcanic_vs_push_upload *fp = &cmd->caches->fs_stage->push;
    if (expect_push_only) {
       assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pa);
       assert(fp->const_pool_count == pa->graphics.fs_const_pool_count);
@@ -60582,7 +60582,7 @@ run_sh_cache_512_and_push_const_pool_child(void)
        * SH cache entry without returning the sentinel. */
       struct pvr_volcanic_stage_sh_cache *sc_hit = NULL;
       for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
-         struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->gfx->fs_sh_cache[i];
+         struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->fs_stage->sh_cache[i];
          if (sc->valid_gen == cmd->cache_gen && sc->ubo_sh == ubo_sh &&
              sc->total_dw == total_dw &&
              sc->code_off.addr == bc3_code && sc->data_off.addr == bc3_data) {
@@ -60610,7 +60610,7 @@ run_sh_cache_512_and_push_const_pool_child(void)
          /* Invalidate the previously populated entry and test a single poisoned
           * matching-hash entry for each region. */
          for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
-            struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->gfx->fs_sh_cache[i];
+            struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->fs_stage->sh_cache[i];
             if (sc->valid_gen == cmd->cache_gen && sc->ubo_sh == ubo_sh &&
                 sc->total_dw == total_dw && sc->hash == sc_hit->hash &&
                 sc != sc_hit) {
@@ -60638,7 +60638,7 @@ run_sh_cache_512_and_push_const_pool_child(void)
       /* Drop the extra entries created by collision probes and verify restoring
        * sc_hit lets a fresh dyn_offset_gen draw hit the sentinel directly. */
       for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
-         struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->gfx->fs_sh_cache[i];
+         struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->fs_stage->sh_cache[i];
          if (sc->valid_gen == cmd->cache_gen && sc->ubo_sh == ubo_sh &&
              sc->total_dw == total_dw && sc->hash == sc_hit->hash &&
              sc != sc_hit) {
@@ -62459,7 +62459,7 @@ find_fs_sh_cache_entry(struct pvr_volcanic_cmd_buffer *cmd,
    const pco_gfx_ubo_sh *ubo_sh = &pipe->graphics.fs_ubo_sh;
    const uint32_t total_dw = pipe->graphics.fs_usc_shareds;
    for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
-      struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->gfx->fs_sh_cache[i];
+      struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->fs_stage->sh_cache[i];
       if (sc->valid_gen == cmd->cache_gen && sc->ubo_sh == ubo_sh &&
           sc->total_dw == total_dw &&
           sc->code_off.addr == code_off && sc->data_off.addr == data_off)
@@ -63123,7 +63123,7 @@ find_vbo_cache_entry(const struct pvr_volcanic_cmd_buffer *cmd,
       pvr_volcanic_pipeline_from_handle(pipe_h);
    for (uint32_t i = 0U; i < PVR_VOLCANIC_VBO_PDS_CACHE_SIZE; i++) {
       const struct pvr_volcanic_vbo_pds_cache *e =
-         &cmd->caches->gfx->vbo_pds_cache[i];
+         &cmd->caches->vbo->vbo_pds_cache[i];
       if (e->valid_gen == cmd->cache_gen && e->pipe == pipe &&
           e->vtx_offset == vtx_offset &&
           e->first_instance == first_instance)
@@ -63594,7 +63594,7 @@ run_vtx_base_binding_map_child(void)
          find_vbo_cache_entry(cmd, pipe_mixed, vo, 0U);
       if (e) {
          present++;
-         const uint32_t idx = (uint32_t)(e - cmd->caches->gfx->vbo_pds_cache);
+         const uint32_t idx = (uint32_t)(e - cmd->caches->vbo->vbo_pds_cache);
          const uint32_t bucket = idx / PVR_VOLCANIC_VBO_PDS_CACHE_WAYS;
          bool dup = false;
          for (uint32_t j = 0U; j < seen_buckets; j++) {
@@ -64196,7 +64196,7 @@ run_per_stage_push_and_dyn_set_gen_child(void)
    const uint32_t fs_gen0 = cmd->draw.fs_push_const_gen;
    const uint32_t vs_gen0 = cmd->draw.vs_push_const_gen;
    assert(fs_tmpl->push_gen == fs_gen0);
-   assert(cmd->caches->gfx->vs_push.push_gen == vs_gen0);
+   assert(cmd->caches->vs_stage->push.push_gen == vs_gen0);
 
    /* (a) VS-only push with new bytes updates VS gen and leaves FS tmpl->push_gen
     * intact across draw without touching FS cache! */
@@ -64209,20 +64209,20 @@ run_per_stage_push_and_dyn_set_gen_child(void)
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(fs_tmpl->code_offset == sentinel);
    assert(fs_tmpl->push_gen == fs_gen0);
-   assert(cmd->caches->gfx->vs_push.push_gen == cmd->draw.vs_push_const_gen);
+   assert(cmd->caches->vs_stage->push.push_gen == cmd->draw.vs_push_const_gen);
 
    /* (a2) FS-only push with new bytes invalidates FS tmpl and leaves VS push_gen intact. */
    const uint32_t vs_gen1 = cmd->draw.vs_push_const_gen;
-   const uint32_t saved_vs_code = cmd->caches->gfx->vs_push.code_offset;
-   cmd->caches->gfx->vs_push.code_offset = sentinel;
+   const uint32_t saved_vs_code = cmd->caches->vs_stage->push.code_offset;
+   cmd->caches->vs_stage->push.code_offset = sentinel;
    p_vkCmdPushConstants(cb, pl_both, VK_SHADER_STAGE_FRAGMENT_BIT, 16U, sizeof(fs_b), fs_b);
    assert(cmd->draw.fs_push_const_gen > fs_gen0);
    assert(cmd->draw.vs_push_const_gen == vs_gen1);
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(fs_tmpl->code_offset != sentinel);
    assert(fs_tmpl->push_gen == cmd->draw.fs_push_const_gen);
-   assert(cmd->caches->gfx->vs_push.code_offset == sentinel);
-   cmd->caches->gfx->vs_push.code_offset = saved_vs_code;
+   assert(cmd->caches->vs_stage->push.code_offset == sentinel);
+   cmd->caches->vs_stage->push.code_offset = saved_vs_code;
 
    /* (c) Unrecognized / ALL / ALL_GRAPHICS / 0 stageFlags fail closed and bump both. */
    const VkShaderStageFlags fail_closed_flags[] = {
@@ -65219,11 +65219,19 @@ run_vbo_pds_cache_multi_vb_child(void)
    assert(bvnc != NULL);
    assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
 
+   static_assert(sizeof(struct pvr_volcanic_vbo_pds_cache) == 384U,
+                 "vbo_pds_cache entry must stay packed at 384B");
+   static_assert(sizeof(struct pvr_volcanic_cmd_gfx_caches) <= 20480U,
+                 "cmd_gfx_caches core must stay lazy and compact");
    fprintf(stderr,
            "SIZE: vbo_pds_cache_entry=%zu vbo_pds_cache_array=%zu "
+           "cmd_gfx_caches=%zu cmd_stage_caches=%zu cmd_vbo_caches=%zu "
            "cmd_draw_caches=%zu cmd_buffer=%zu\n",
            sizeof(struct pvr_volcanic_vbo_pds_cache),
-           sizeof(((struct pvr_volcanic_cmd_gfx_caches *)0)->vbo_pds_cache),
+           sizeof(((struct pvr_volcanic_cmd_vbo_caches *)0)->vbo_pds_cache),
+           sizeof(struct pvr_volcanic_cmd_gfx_caches),
+           sizeof(struct pvr_volcanic_cmd_stage_caches),
+           sizeof(struct pvr_volcanic_cmd_vbo_caches),
            sizeof(struct pvr_volcanic_cmd_draw_caches),
            sizeof(struct pvr_volcanic_cmd_buffer));
 
@@ -65564,7 +65572,7 @@ run_vbo_pds_cache_multi_vb_child(void)
    uint32_t occupied_buckets = 0U;
    for (uint32_t b = 0U; b < PVR_VOLCANIC_VBO_PDS_CACHE_BUCKETS; b++) {
       for (uint32_t w = 0U; w < PVR_VOLCANIC_VBO_PDS_CACHE_WAYS; w++) {
-         if (cmd->caches->gfx->vbo_pds_cache[b * PVR_VOLCANIC_VBO_PDS_CACHE_WAYS + w].valid_gen ==
+         if (cmd->caches->vbo->vbo_pds_cache[b * PVR_VOLCANIC_VBO_PDS_CACHE_WAYS + w].valid_gen ==
              cmd->cache_gen) {
             occupied_buckets++;
             break;
@@ -65626,7 +65634,7 @@ run_vbo_pds_cache_multi_vb_child(void)
    for (uint32_t b = 0U; b < PVR_VOLCANIC_VBO_PDS_CACHE_BUCKETS; b++) {
       bool seen = false;
       for (uint32_t w = 0U; w < PVR_VOLCANIC_VBO_PDS_CACHE_WAYS; w++) {
-         if (cmd->caches->gfx->vbo_pds_cache[b * PVR_VOLCANIC_VBO_PDS_CACHE_WAYS + w].valid_gen ==
+         if (cmd->caches->vbo->vbo_pds_cache[b * PVR_VOLCANIC_VBO_PDS_CACHE_WAYS + w].valid_gen ==
              cmd->cache_gen) {
             stride_entries++;
             seen = true;
@@ -65688,7 +65696,7 @@ run_vbo_pds_cache_multi_vb_child(void)
    for (uint32_t b = 0U; b < PVR_VOLCANIC_VBO_PDS_CACHE_BUCKETS; b++) {
       uint32_t occ = 0U;
       for (uint32_t w = 0U; w < PVR_VOLCANIC_VBO_PDS_CACHE_WAYS; w++) {
-         if (cmd->caches->gfx->vbo_pds_cache[b * PVR_VOLCANIC_VBO_PDS_CACHE_WAYS + w].valid_gen ==
+         if (cmd->caches->vbo->vbo_pds_cache[b * PVR_VOLCANIC_VBO_PDS_CACHE_WAYS + w].valid_gen ==
              cmd->cache_gen)
             occ++;
       }
@@ -65733,7 +65741,7 @@ run_vbo_pds_cache_multi_vb_child(void)
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    uint32_t mask_entries = 0U;
    for (uint32_t i = 0U; i < PVR_VOLCANIC_VBO_PDS_CACHE_SIZE; i++) {
-      if (cmd->caches->gfx->vbo_pds_cache[i].valid_gen == cmd->cache_gen)
+      if (cmd->caches->vbo->vbo_pds_cache[i].valid_gen == cmd->cache_gen)
          mask_entries++;
    }
    assert(mask_entries == 2U);
@@ -65758,12 +65766,12 @@ run_vbo_pds_cache_multi_vb_child(void)
     * last_vbo_pds without uploading a new PDS program.
     */
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
-   assert(!cmd->caches->gfx->last_vbo_pds.has_safe_vtx_range);
+   assert(!cmd->caches->vbo->last_vbo_pds.has_safe_vtx_range);
    p_vkCmdDraw(cb, 3U, 1U, 4U, 0U);
-   assert(cmd->caches->gfx->last_vbo_pds.has_safe_vtx_range);
+   assert(cmd->caches->vbo->last_vbo_pds.has_safe_vtx_range);
    /* vs_2vb_spv reads gl_InstanceIndex, so ignore_first_instance must stay false. */
-   assert(!cmd->caches->gfx->last_vbo_pds.ignore_first_instance);
-   const uint32_t safe_max = cmd->caches->gfx->last_vbo_pds.max_safe_vtx_offset;
+   assert(!cmd->caches->vbo->last_vbo_pds.ignore_first_instance);
+   const uint32_t safe_max = cmd->caches->vbo->last_vbo_pds.max_safe_vtx_offset;
    assert(safe_max >= 8U);
    {
       struct pvr_suballoc_bo *pds_bo0 = cmd->shared_pds_upload.bo;
@@ -65773,7 +65781,7 @@ run_vbo_pds_cache_multi_vb_child(void)
              cmd->shared_pds_upload.next_offset == pds_off0);
       /* Out-of-bounds firstVertex must bypass the safe range and not alias. */
       p_vkCmdDraw(cb, 3U, 1U, safe_max + 1U, 0U);
-      assert(!cmd->caches->gfx->last_vbo_pds.has_safe_vtx_range);
+      assert(!cmd->caches->vbo->last_vbo_pds.has_safe_vtx_range);
    }
    /* Non-indexed draw-data 2-way cache: cycling 4 firstVertex values hits on replay. */
    for (uint32_t i = 0U; i < 4U; i++)
@@ -65801,6 +65809,20 @@ run_vbo_pds_cache_multi_vb_child(void)
    assert(max_chunk_size >= 16384U && max_chunk_size <= 65536U);
    p_vkCmdEndRendering(cb);
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   /* Lazy gfx sub-cache isolation: a rendering-only CB with no draws must not
+    * allocate vs_stage, fs_stage, or vbo caches, and release resets caches to NULL.
+    */
+   assert(p_vkResetCommandBuffer(cb, VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
+   assert(cmd->caches == NULL);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &ri);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   assert(!cmd->caches || (!cmd->caches->vs_stage && !cmd->caches->fs_stage && !cmd->caches->vbo));
+   assert(p_vkResetCommandBuffer(cb, VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
+   assert(cmd->caches == NULL);
+
 
    p_vkDestroyCommandPool(device, cp, NULL);
    p_vkDestroyPipeline(device, pipe_dyn, NULL);
@@ -67220,7 +67242,7 @@ run_sh_cache_static_skip_child(void)
        * push/dyn words and trigger a fresh miss to prove static bytes are
        * preserved and push/dyn words are updated accurately. */
       for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
-         struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->gfx->fs_sh_cache[i];
+         struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->fs_stage->sh_cache[i];
          if (sc->valid_gen == cmd->cache_gen &&
              sc->ubo_sh == &p->graphics.fs_ubo_sh &&
              sc->total_dw == total_sh_dw &&
@@ -67745,7 +67767,7 @@ run_desc_tmpl_hash_sets_child(void)
          uint32_t occ = 0U;
          for (uint32_t w = 0U; w < PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS; w++) {
             const struct pvr_volcanic_stage_desc_template *t =
-               &cmd->caches->gfx->fs_desc_tmpl[b * PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS + w];
+               &cmd->caches->fs_stage->desc_tmpl[b * PVR_VOLCANIC_STAGE_TMPL_CACHE_WAYS + w];
             if (t->valid_gen == cmd->cache_gen)
                occ++;
          }
@@ -69061,7 +69083,7 @@ run_desc_tmpl_scratch_spill_child(void)
                         0U, sizeof(pc0), pc0);
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    CHECK_STAGE_PARITY(cmd->caches->last_fs_desc_tmpl, P_FS_SPILL_PC, true);
-   assert(cmd->caches->gfx->fs_push.valid_gen != cmd->cache_gen);
+   assert(!cmd->caches->fs_stage || cmd->caches->fs_stage->push.valid_gen != cmd->cache_gen);
 
    /* 3. Mid-cmdbuf real driver stride growth for FS scratch invalidates old template. */
    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[P_FS_SCRATCH]);
