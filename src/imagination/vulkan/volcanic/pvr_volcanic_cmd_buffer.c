@@ -825,11 +825,17 @@ pvr_volcanic_alloc_tess_gpu(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                             uint64_t size,
                             uint64_t *va_out)
 {
+   struct pvr_volcanic_upload_chunk *chunk = &cmd_buffer->tess_gpu_upload;
+   const uint64_t want = ALIGN_POT(MAX2(size, 65536ULL), 65536ULL);
+   const uint64_t grown =
+      chunk->bo ? MAX2((uint64_t)chunk->bo->size * 4ULL, want) : want;
+   const uint32_t chunk_size =
+      (uint32_t)MIN2(grown, (uint64_t)PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE);
    const pvr_dev_addr_t addr = pvr_volcanic_alloc_arena_aligned(
       cmd_buffer,
-      &cmd_buffer->tess_gpu_upload,
+      chunk,
       &cmd_buffer->device->suballoc_tess_gpu,
-      PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE,
+      chunk_size,
       (size_t)MAX2(size, 64ULL),
       64U,
       NULL);
@@ -869,11 +875,17 @@ pvr_volcanic_alloc_gs_scratch(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                               void **map_out)
 {
    void *map = NULL;
+   struct pvr_volcanic_upload_chunk *chunk = &cmd_buffer->gs_scratch_upload;
+   const uint64_t want = ALIGN_POT(MAX2(size, 65536ULL), 65536ULL);
+   const uint64_t grown =
+      chunk->bo ? MAX2((uint64_t)chunk->bo->size * 4ULL, want) : want;
+   const uint32_t chunk_size =
+      (uint32_t)MIN2(grown, (uint64_t)PVR_VOLCANIC_GS_SCRATCH_SUBALLOCATOR_SIZE);
    const pvr_dev_addr_t addr = pvr_volcanic_alloc_arena_aligned(
       cmd_buffer,
-      &cmd_buffer->gs_scratch_upload,
+      chunk,
       &cmd_buffer->device->suballoc_gs_scratch,
-      PVR_VOLCANIC_GS_SCRATCH_SUBALLOCATOR_SIZE,
+      chunk_size,
       (size_t)MAX2(size, 64ULL),
       64U,
       &map);
@@ -1416,12 +1428,7 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       struct pvr_suballoc_bo *kept_bos[ARRAY_SIZE(upload_chunks)];
       uint32_t kept_count = 0U;
       for (unsigned k = 0U; k < ARRAY_SIZE(upload_chunks); k++) {
-         const uint32_t keep_cap =
-            (upload_chunks[k] == &cmd_buffer->tess_gpu_upload)
-               ? PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE
-               : (upload_chunks[k] == &cmd_buffer->gs_scratch_upload)
-                    ? PVR_VOLCANIC_GS_SCRATCH_SUBALLOCATOR_SIZE
-                    : 65536U;
+         const uint32_t keep_cap = 65536U;
          if (upload_chunks[k]->bo && upload_chunks[k]->bo->size > keep_cap)
             upload_chunks[k]->bo = NULL;
          if (upload_chunks[k]->bo) {
