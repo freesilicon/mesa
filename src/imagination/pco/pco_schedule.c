@@ -1630,6 +1630,192 @@ static bool schedule_volcanic_selects(pco_func *func)
    return progress;
 }
 
+#define VOLCANIC_COND_CHAIN_MAX 8U
+#define VOLCANIC_COND_CHAIN_MAX_BODY 16U
+
+struct volcanic_cond_chain {
+   pco_instr *cmps[VOLCANIC_COND_CHAIN_MAX];
+   pco_instr *joins[VOLCANIC_COND_CHAIN_MAX];
+   unsigned num_cmps;
+   unsigned num_joins;
+};
+
+/* Collect the compares ANDed together in ref. They move to the end of the
+ * block, so only allow sources which nothing in between can overwrite.
+ */
+static bool collect_volcanic_cond_chain(struct volcanic_cond_chain *chain,
+                                        pco_instr **defs, const unsigned *uses,
+                                        const pco_block *block, pco_ref ref)
+{
+   if (!pco_ref_is_ssa(ref) || !pco_ref_is_scalar(ref) ||
+       pco_ref_has_mods_set(ref) || uses[ref.val] != 1U)
+      return false;
+
+   pco_instr *def = defs[ref.val];
+   if (!def || def->parent_block != block || !pco_instr_has_default_exec(def) ||
+       pco_instr_get_rpt(def) != 1U || pco_instr_get_atom(def) ||
+       pco_instr_get_end(def))
+      return false;
+
+   if (def->op == PCO_OP_LOGICAL) {
+      if (pco_instr_get_logiop(def) != PCO_LOGIOP_AND ||
+          !pco_ref_is_null(def->src[0]) || !pco_ref_is_null(def->src[2]) ||
+          chain->num_joins == ARRAY_SIZE(chain->joins))
+         return false;
+      chain->joins[chain->num_joins++] = def;
+      return collect_volcanic_cond_chain(chain, defs, uses, block,
+                                         def->src[1]) &&
+             collect_volcanic_cond_chain(chain, defs, uses, block, def->src[3]);
+   }
+
+   if (def->op != PCO_OP_BCMP || chain->num_cmps == ARRAY_SIZE(chain->cmps))
+      return false;
+
+   switch (pco_instr_get_tst_type_main(def)) {
+   case PCO_TST_TYPE_MAIN_F32:
+   case PCO_TST_TYPE_MAIN_S32:
+   case PCO_TST_TYPE_MAIN_U32:
+      break;
+   default:
+      return false;
+   }
+
+   pco_foreach_instr_src (src, def) {
+      if (pco_ref_is_ssa(*src) || pco_ref_is_imm(*src))
+         continue;
+      if (!pco_ref_is_hwreg(*src))
+         return false;
+      switch (pco_ref_get_reg_class(*src)) {
+      case PCO_REG_CLASS_SHARED:
+      case PCO_REG_CLASS_CONST:
+      case PCO_REG_CLASS_VOLCANIC_CONST:
+         break;
+      default:
+         return false;
+      }
+   }
+
+   chain->cmps[chain->num_cmps++] = def;
+   return true;
+}
+
+static bool volcanic_if_body_is_short(pco_if *pif)
+{
+   if (!list_is_singular(&pif->then_body))
+      return false;
+
+   pco_cf_node *body = pco_cf_node_head(&pif->then_body);
+   return body->type == PCO_CF_NODE_TYPE_BLOCK &&
+          list_length(&pco_cf_node_as_block(body)->instrs) <=
+             VOLCANIC_COND_CHAIN_MAX_BODY;
+}
+
+static bool chain_volcanic_if_cond(pco_block *prologue, pco_instr **defs,
+                                   const unsigned *uses)
+{
+   if (!volcanic_if_body_is_short(pco_cf_node_as_if(prologue->cf_node.parent)))
+      return false;
+
+   pco_instr *tst = pco_first_instr(prologue);
+
+   /* The first use of the EMC initializes it, which emits no code. */
+   if (tst && tst->op == PCO_OP_CNDST &&
+       pco_instr_get_cnd(tst) == PCO_CND_ALWAYS)
+      tst = pco_next_instr(tst);
+
+   if (!tst || tst->op != PCO_OP_TSTZ || !pco_ref_is_null(tst->dest[0]) ||
+       !pco_instr_has_default_exec(tst) || !pco_ref_is_ssa(tst->src[0]))
+      return false;
+
+   pco_instr *cndst = pco_next_instr(tst);
+   if (!cndst || cndst->op != PCO_OP_CNDST)
+      return false;
+
+   const enum pco_cnd cnd = pco_instr_get_cnd(cndst);
+   if (cnd != PCO_CND_P0_FALSE && cnd != PCO_CND_P0_TRUE)
+      return false;
+
+   const pco_instr *def = defs[tst->src[0].val];
+   if (!def)
+      return false;
+
+   /* The IF has to follow the block directly, for both to run the same lanes. */
+   const pco_cf_node *pif = prologue->cf_node.parent;
+   const pco_cf_node *prev = &def->parent_block->cf_node;
+   if (prev->parent != pif->parent || prev->flag != pif->flag ||
+       prev->link.next != &pif->link)
+      return false;
+
+   struct volcanic_cond_chain chain = { 0 };
+   if (!collect_volcanic_cond_chain(&chain, defs, uses, def->parent_block,
+                                    tst->src[0]) ||
+       chain.num_cmps < 2U)
+      return false;
+
+   for (unsigned i = 0U; i < chain.num_cmps; ++i) {
+      pco_instr *cmp = chain.cmps[i];
+      cmp->dest[0] = pco_p0;
+      if (i)
+         pco_instr_set_exec_cnd(cmp, PCO_EXEC_CND_E1_Z1);
+
+      pco_builder b = pco_builder_create(prologue->parent_func,
+                                         pco_cursor_before_instr(tst));
+      list_del(&cmp->link);
+      pco_builder_insert_instr(&b, cmp);
+   }
+
+   /* TSTZ sets P0 if the condition is false, but the chain if it is true. */
+   pco_instr_set_cnd(cndst,
+                     cnd == PCO_CND_P0_FALSE ? PCO_CND_P0_TRUE
+                                             : PCO_CND_P0_FALSE);
+
+   pco_instr_delete(tst);
+   for (unsigned i = 0U; i < chain.num_joins; ++i)
+      pco_instr_delete(chain.joins[i]);
+   return true;
+}
+
+/* The condition of an IF such as a < b && c < d normally goes through TEMPs:
+ * each compare writes P0 and selects 0/~0 into a register, BIT ops join those,
+ * and TSTZ gets the result back to P0. The steps are on different pipes, so
+ * each one waits for a fence.
+ *
+ * CNDST only needs P0, so keep it there: run every compare after the first
+ * only in the lanes where P0 is still set. The other lanes keep P0 clear.
+ *
+ * This needs all the terms to be compares only used here. Testing a bool which
+ * is in a register anyway just adds another serialized write of P0. Also limit
+ * it to IFs around a short block, where the condition is much of the cost: ones
+ * around a large body didn't get faster, and some got slightly slower.
+ */
+static bool chain_volcanic_if_conds(pco_func *func)
+{
+   if (!func->next_ssa)
+      return false;
+
+   bool progress = false;
+   void *mem_ctx = ralloc_context(NULL);
+   pco_instr **defs =
+      rzalloc_array_size(mem_ctx, sizeof(*defs), func->next_ssa);
+   unsigned *uses = rzalloc_array_size(mem_ctx, sizeof(*uses), func->next_ssa);
+
+   pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_dest_ssa (dest, instr)
+         defs[dest->val] = instr;
+      pco_foreach_instr_src_ssa (src, instr)
+         uses[src->val]++;
+   }
+
+   pco_foreach_block_in_func (block, func) {
+      if (block->cf_node.flag == PCO_CF_NODE_FLAG_PROLOGUE &&
+          block->cf_node.parent->type == PCO_CF_NODE_TYPE_IF)
+         progress |= chain_volcanic_if_cond(block, defs, uses);
+   }
+
+   ralloc_free(mem_ctx);
+   return progress;
+}
+
 /**
  * \brief Schedules instructions and inserts waits.
  *
@@ -3637,6 +3823,10 @@ bool pco_schedule(pco_shader *shader)
       progress |= schedule_volcanic_upck_dma_cover(shader);
       progress |= fold_volcanic_vreg_acc_wrappers(shader);
       progress |= schedule_volcanic_fop_ilp(shader, 3U, 0U);
+   }
+   if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      pco_foreach_func_in_shader (func, shader)
+         progress |= chain_volcanic_if_conds(func);
    }
    if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        pco_volcanic_wf_tail_enabled()) {

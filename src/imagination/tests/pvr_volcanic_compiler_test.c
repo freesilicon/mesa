@@ -1855,6 +1855,152 @@ static void test_volcanic_select_group(pco_ctx *ctx, mesa_shader_stage stage,
    ralloc_free(shader->nir);
 }
 
+/* a && b && c as the condition of an IF stays in P0: one compare per term,
+ * where each one after the first only runs in the lanes with P0 still set.
+ */
+static void test_volcanic_cond_chain(pco_ctx *ctx)
+{
+   enum {
+      CHAINED,
+      /* a & b isn't a != 0 && b != 0 for integers. */
+      NOT_COMPARE,
+      /* The joined bool has another use, so it is needed in a register. */
+      SHARED_COND,
+      SHARED_COMPARE,
+      /* A register may be overwritten before the end of the block. */
+      MUTABLE_SOURCE,
+      /* A lane which fails the first compare can still pass the others. */
+      JOINED_BY_OR,
+      /* The compares ran in lanes which may have been masked off since. */
+      OTHER_BLOCK,
+      /* The condition hardly matters next to the body. */
+      LONG_BODY,
+      MODE_COUNT,
+   };
+
+   for (unsigned mode = CHAINED; mode < MODE_COUNT; ++mode) {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "cond_chain");
+      pco_func *func = b.func;
+      pco_shader *shader = func->parent_shader;
+      shader->stage = shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+      memset(&shader->data.cs, 0, sizeof(shader->data.cs));
+      pco_func_first_block(func)->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+
+      const pco_ref sh = pco_ref_hwreg(0U, PCO_REG_CLASS_SHARED);
+      const pco_ref out = pco_ref_hwreg(0U, PCO_REG_CLASS_PIXOUT);
+      pco_ref term[3];
+      for (unsigned i = 0U; i < ARRAY_SIZE(term); ++i) {
+         pco_ref x = mode == MUTABLE_SOURCE && i == 1U
+                        ? pco_ref_hwreg(8U, PCO_REG_CLASS_TEMP)
+                        : pco_ref_new_ssa32(func);
+         pco_fadd(&b, x, sh, pco_ref_hwreg(1U + i, PCO_REG_CLASS_SHARED));
+         term[i] = pco_ref_new_ssa32(func);
+         if (mode == NOT_COMPARE && i == 1U)
+            pco_logical(&b, term[i], pco_ref_null(), x, pco_ref_null(),
+                        pco_ref_imm32(1U), .logiop = PCO_LOGIOP_AND);
+         else
+            pco_bcmp(&b, term[i], x, sh,
+                     .tst_type_main = i == 2U ? PCO_TST_TYPE_MAIN_U32
+                                              : PCO_TST_TYPE_MAIN_F32,
+                     .tst_op_main = PCO_TST_OP_MAIN_LESS);
+      }
+      const enum pco_logiop join =
+         mode == JOINED_BY_OR ? PCO_LOGIOP_OR : PCO_LOGIOP_AND;
+      pco_ref some = pco_ref_new_ssa32(func);
+      pco_ref cond = pco_ref_new_ssa32(func);
+      pco_logical(&b, some, pco_ref_null(), term[0], pco_ref_null(), term[1],
+                  .logiop = join);
+      pco_logical(&b, cond, pco_ref_null(), some, pco_ref_null(), term[2],
+                  .logiop = join);
+
+      if (mode == OTHER_BLOCK) {
+         pco_block *between = pco_block_create(func);
+         between->cf_node.parent = &func->cf_node;
+         between->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+         list_addtail(&between->cf_node.link, &func->body);
+         b.cursor = pco_cursor_after_block(between);
+         pco_mbyp(&b, out, sh);
+      }
+
+      pco_if *pif = pco_if_create(func);
+      pif->cf_node.parent = &func->cf_node;
+      pif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      pif->cond = cond;
+      list_addtail(&pif->cf_node.link, &func->body);
+
+      pco_block *then_blk = pco_block_create(func);
+      then_blk->cf_node.parent = &pif->cf_node;
+      then_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&then_blk->cf_node.link, &pif->then_body);
+      b.cursor = pco_cursor_after_block(then_blk);
+      for (unsigned i = 0U; i < (mode == LONG_BODY ? 17U : 16U); ++i)
+         pco_mbyp(&b, out, sh);
+
+      pco_block *merge = pco_block_create(func);
+      merge->cf_node.parent = &func->cf_node;
+      merge->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&merge->cf_node.link, &func->body);
+      b.cursor = pco_cursor_after_block(merge);
+      if (mode == SHARED_COND || mode == SHARED_COMPARE)
+         pco_mbyp(&b, out, mode == SHARED_COND ? cond : term[1]);
+      pco_mbyp(&b, out, sh);
+      pco_nop(&b, .end = true);
+
+      pco_cf(shader);
+      pco_schedule(shader);
+
+      unsigned compares = 0U, chained = 0U, joins = 0U, tests = 0U;
+      enum pco_cnd cnd = PCO_CND_NEVER;
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_BCMP && pco_ref_is_pred(instr->dest[0])) {
+            const enum pco_exec_cnd exec_cnd = pco_instr_get_exec_cnd(instr);
+            test_check(exec_cnd ==
+                          (compares ? PCO_EXEC_CND_E1_Z1 : PCO_EXEC_CND_E1_ZX),
+                       "cond_chain only runs the later compares where p0 is set");
+            chained += exec_cnd == PCO_EXEC_CND_E1_Z1;
+            compares++;
+         }
+         joins += instr->op == PCO_OP_LOGICAL && pco_ref_is_ssa(instr->src[3]);
+         tests += instr->op == PCO_OP_TSTZ;
+         if (instr->op == PCO_OP_CNDST &&
+             pco_instr_get_cnd(instr) != PCO_CND_ALWAYS)
+            cnd = pco_instr_get_cnd(instr);
+      }
+
+      if (mode != CHAINED) {
+         test_check(!compares && joins == 2U && tests == 1U &&
+                       cnd == PCO_CND_P0_FALSE,
+                    "cond_chain keeps the bools");
+         ralloc_free(shader->nir);
+         continue;
+      }
+
+      test_check(compares == 3U && chained == 2U && !joins && !tests &&
+                    cnd == PCO_CND_P0_TRUE,
+                 "cond_chain evaluates every term in p0");
+
+      pco_ra(shader);
+      test_check(pco_encode_volcanic_shader(ctx, shader), "cond_chain encodes");
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+      unsigned fcomps = 0U, icomps = 0U;
+      for (unsigned i = 0U, len; i < count; i += len) {
+         len = pco_volcanic_packet_len(words + i, count - i);
+         test_check(len && len <= count - i, "cond_chain packet length");
+         struct pco_volcanic_fop f;
+         struct pco_volcanic_int n;
+         if (pco_volcanic_decode_fop(words + i, len, &f, NULL))
+            fcomps += f.op == PCO_VOLCANIC_FOP_FCOMP &&
+                      f.cc == PCO_VOLCANIC_CC_P0;
+         else if (pco_volcanic_decode_int(words + i, len, &n, NULL))
+            icomps += n.pred_out_en && n.cc == PCO_VOLCANIC_CC_P0;
+      }
+      test_check(fcomps == 1U && icomps == 1U,
+                 "cond_chain predicates the encoded compares");
+      ralloc_free(shader->nir);
+   }
+}
+
 /* Non-shmem compute selects lower to tail-fence-shareable FMOVC_PRED,
  * including when dst aliases true_val or false_val; CC_ALWAYS keeps its
  * predicated copy path.
@@ -22372,6 +22518,7 @@ int main(void)
       test_volcanic_select_group(volcanic_ctx, select_stages[i], true, false);
       test_volcanic_select_group(volcanic_ctx, select_stages[i], false, true);
    }
+   test_volcanic_cond_chain(volcanic_ctx);
    test_volcanic_select_group_non_shmem_compute(volcanic_ctx);
    for (unsigned is_max = 0; is_max < 2; is_max++) {
       test_volcanic_fminmax_encoding(volcanic_ctx, is_max, PCO_TST_TYPE_MAIN_F32);
