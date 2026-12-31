@@ -2465,6 +2465,16 @@ void pvr_volcanic_finish_gpu_xfer(struct pvr_device *device, bool unquiesced)
       vk_common_DestroyPipelineLayout(dev_h, device->volcanic.d32s8_copy_pl, NULL);
       device->volcanic.d32s8_copy_pl = VK_NULL_HANDLE;
    }
+   pvr_volcanic_destroy_internal_pipeline(
+      device, device->volcanic.packed_ds_i2i_pipe, unquiesced);
+   device->volcanic.packed_ds_i2i_pipe = VK_NULL_HANDLE;
+   pvr_volcanic_destroy_internal_pipeline(
+      device, device->volcanic.packed_ds_i2i_lin_pipe, unquiesced);
+   device->volcanic.packed_ds_i2i_lin_pipe = VK_NULL_HANDLE;
+   if (device->volcanic.packed_ds_i2i_pl != VK_NULL_HANDLE) {
+      vk_common_DestroyPipelineLayout(dev_h, device->volcanic.packed_ds_i2i_pl, NULL);
+      device->volcanic.packed_ds_i2i_pl = VK_NULL_HANDLE;
+   }
 
    device->volcanic.gpu_xfer_comp_ready = false;
 
@@ -5803,6 +5813,640 @@ bool pvr_volcanic_try_gpu_d32s8_b2i(
       gx,
       gy,
       layers);
+   return true;
+}
+
+#define PVR_PACKED_DS_I2I_FLAG_SRC_TWIDDLED (1U << 0)
+#define PVR_PACKED_DS_I2I_FLAG_DST_TWIDDLED (1U << 1)
+#define PVR_PACKED_DS_I2I_FLAG_ELEM_8B      (1U << 2)
+
+#define PVR_PACKED_DS_I2I_MODE_D32S8_D  0U
+#define PVR_PACKED_DS_I2I_MODE_D32S8_S  1U
+#define PVR_PACKED_DS_I2I_MODE_D32S8_DS 2U
+#define PVR_PACKED_DS_I2I_MODE_D24S8_D  3U
+#define PVR_PACKED_DS_I2I_MODE_D24S8_S  4U
+#define PVR_PACKED_DS_I2I_MODE_D24S8_DS 5U
+
+struct packed_ds_i2i_constants {
+   uint32_t src_va[2];
+   uint32_t dst_va[2];
+   uint32_t src_row_pitch;
+   uint32_t dst_row_pitch;
+   uint32_t src_layer_pitch;
+   uint32_t dst_layer_pitch;
+   uint32_t width;
+   uint32_t height;
+   uint32_t layers;
+   uint32_t src_x0;
+   uint32_t src_y0;
+   uint32_t dst_x0;
+   uint32_t dst_y0;
+   uint32_t src_tw_w;
+   uint32_t src_tw_h;
+   uint32_t dst_tw_w;
+   uint32_t dst_tw_h;
+   uint32_t mode;
+   uint32_t flags;
+};
+
+static nir_def *packed_ds_pc(nir_builder *b, unsigned offset, unsigned components)
+{
+   return nir_load_push_constant(b, components, 32, nir_imm_int(b, offset),
+                                 .range = sizeof(struct packed_ds_i2i_constants));
+}
+
+static nir_def *packed_ds_pixel_addr(nir_builder *b,
+                                     nir_def *layer_va,
+                                     nir_def *row_pitch,
+                                     nir_def *tw_w,
+                                     nir_def *tw_h,
+                                     nir_def *twiddled,
+                                     nir_def *elem_8b,
+                                     nir_def *x,
+                                     nir_def *y)
+{
+   nir_def *elem_shift = nir_bcsel(b, elem_8b, nir_imm_int(b, 3), nir_imm_int(b, 2));
+   nir_def *lin_off = nir_iadd(b, nir_imul(b, y, row_pitch), nir_ishl(b, x, elem_shift));
+   nir_def *min_dim = nir_umin(b, tw_w, tw_h);
+   nir_def *min_bits = nir_find_lsb(b, min_dim);
+   nir_def *sq_mask = nir_iadd_imm(b, min_dim, -1);
+   nir_def *low = nir_ior(b,
+                          twiddle_morton_spread_16(b, nir_iand(b, x, sq_mask)),
+                          nir_ishl_imm(b, twiddle_morton_spread_16(b, nir_iand(b, y, sq_mask)), 1));
+   nir_def *hi = nir_ior(b, nir_ushr(b, x, min_bits), nir_ushr(b, y, min_bits));
+   nir_def *tw_idx = nir_ior(b, low, nir_ishl(b, hi, nir_ishl_imm(b, min_bits, 1)));
+   nir_def *tw_off = nir_ishl(b, tw_idx, elem_shift);
+   nir_def *off = nir_bcsel(b, twiddled, tw_off, lin_off);
+   return nir_build_addr_iadd(b, layer_va, nir_address_format_2x32bit_global,
+                              nir_var_mem_global, off);
+}
+
+static nir_shader *build_packed_ds_i2i_copy_cs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "pvr_packed_ds_i2i_copy");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *src_va = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, src_va), 2);
+   nir_def *dst_va = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, dst_va), 2);
+   nir_def *src_row_pitch = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, src_row_pitch), 1);
+   nir_def *dst_row_pitch = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, dst_row_pitch), 1);
+   nir_def *src_layer_pitch = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, src_layer_pitch), 1);
+   nir_def *dst_layer_pitch = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, dst_layer_pitch), 1);
+   nir_def *width = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, width), 1);
+   nir_def *height = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, height), 1);
+   nir_def *layers = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, layers), 1);
+   nir_def *src_x0 = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, src_x0), 1);
+   nir_def *src_y0 = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, src_y0), 1);
+   nir_def *dst_x0 = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, dst_x0), 1);
+   nir_def *dst_y0 = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, dst_y0), 1);
+   nir_def *src_tw_w = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, src_tw_w), 1);
+   nir_def *src_tw_h = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, src_tw_h), 1);
+   nir_def *dst_tw_w = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, dst_tw_w), 1);
+   nir_def *dst_tw_h = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, dst_tw_h), 1);
+   nir_def *mode = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, mode), 1);
+   nir_def *flags = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, flags), 1);
+
+   nir_def *src_tw = nir_i2b(&b, nir_iand_imm(&b, flags, PVR_PACKED_DS_I2I_FLAG_SRC_TWIDDLED));
+   nir_def *dst_tw = nir_i2b(&b, nir_iand_imm(&b, flags, PVR_PACKED_DS_I2I_FLAG_DST_TWIDDLED));
+   nir_def *elem_8b = nir_i2b(&b, nir_iand_imm(&b, flags, PVR_PACKED_DS_I2I_FLAG_ELEM_8B));
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *lx = nir_channel(&b, gid, 0);
+   nir_def *ly = nir_channel(&b, gid, 1);
+   nir_def *lz = nir_channel(&b, gid, 2);
+
+   nir_def *in_bounds = nir_iand(&b,
+                                 nir_iand(&b, nir_ult(&b, lx, width), nir_ult(&b, ly, height)),
+                                 nir_ult(&b, lz, layers));
+   nir_push_if(&b, in_bounds);
+   {
+      nir_def *src_layer_va = nir_build_addr_iadd(&b, src_va,
+                                                  nir_address_format_2x32bit_global,
+                                                  nir_var_mem_global,
+                                                  nir_imul(&b, lz, src_layer_pitch));
+      nir_def *dst_layer_va = nir_build_addr_iadd(&b, dst_va,
+                                                  nir_address_format_2x32bit_global,
+                                                  nir_var_mem_global,
+                                                  nir_imul(&b, lz, dst_layer_pitch));
+      nir_def *sa = packed_ds_pixel_addr(&b, src_layer_va, src_row_pitch,
+                                         src_tw_w, src_tw_h, src_tw, elem_8b,
+                                         nir_iadd(&b, src_x0, lx),
+                                         nir_iadd(&b, src_y0, ly));
+      nir_def *da = packed_ds_pixel_addr(&b, dst_layer_va, dst_row_pitch,
+                                         dst_tw_w, dst_tw_h, dst_tw, elem_8b,
+                                         nir_iadd(&b, dst_x0, lx),
+                                         nir_iadd(&b, dst_y0, ly));
+
+      nir_def *is_stencil = nir_ior(&b,
+                                    nir_ieq_imm(&b, mode, PVR_PACKED_DS_I2I_MODE_D32S8_S),
+                                    nir_ieq_imm(&b, mode, PVR_PACKED_DS_I2I_MODE_D24S8_S));
+      nir_push_if(&b, is_stencil);
+      {
+         nir_def *byte_off = nir_bcsel(&b, elem_8b, nir_imm_int(&b, 4), nir_imm_int(&b, 3));
+         nir_def *sa_s = nir_build_addr_iadd(&b, sa, nir_address_format_2x32bit_global,
+                                             nir_var_mem_global, byte_off);
+         nir_def *da_s = nir_build_addr_iadd(&b, da, nir_address_format_2x32bit_global,
+                                             nir_var_mem_global, byte_off);
+         nir_def *s = nir_load_global_2x32(&b, 1, 8, sa_s, .align_mul = 1);
+         nir_store_global_2x32(&b, s, da_s, .write_mask = 1, .align_mul = 1);
+      }
+      nir_push_else(&b, NULL);
+      {
+         nir_push_if(&b, nir_ieq_imm(&b, mode, PVR_PACKED_DS_I2I_MODE_D32S8_DS));
+         {
+            nir_def *v = nir_load_global_2x32(&b, 2, 32, sa, .align_mul = 8);
+            nir_store_global_2x32(&b, v, da, .write_mask = 3, .align_mul = 8);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_push_if(&b, nir_ieq_imm(&b, mode, PVR_PACKED_DS_I2I_MODE_D24S8_D));
+            {
+               nir_def *s = nir_load_global_2x32(&b, 1, 32, sa, .align_mul = 4);
+               nir_def *d = nir_load_global_2x32(&b, 1, 32, da, .align_mul = 4);
+               nir_def *m = nir_ior(&b,
+                                    nir_iand_imm(&b, d, 0xff000000U),
+                                    nir_iand_imm(&b, s, 0x00ffffffU));
+               nir_store_global_2x32(&b, m, da, .write_mask = 1, .align_mul = 4);
+            }
+            nir_push_else(&b, NULL);
+            {
+               /* D32S8_D (bytes [0..3] of 8B pixel) and D24S8_DS (full 4B pixel). */
+               nir_def *v = nir_load_global_2x32(&b, 1, 32, sa, .align_mul = 4);
+               nir_store_global_2x32(&b, v, da, .write_mask = 1, .align_mul = 4);
+            }
+            nir_pop_if(&b, NULL);
+         }
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static bool pvr_volcanic_ensure_packed_ds_i2i_copy(struct pvr_device *device)
+{
+   simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
+   if (device->volcanic.packed_ds_i2i_pipe != VK_NULL_HANDLE) {
+      simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+      return true;
+   }
+
+   VkDevice dev_h = pvr_device_to_handle(device);
+   const VkPushConstantRange pc_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .offset = 0U,
+      .size = sizeof(struct packed_ds_i2i_constants),
+   };
+   const VkPipelineLayoutCreateInfo pl_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1U,
+      .pPushConstantRanges = &pc_range,
+   };
+   if (device->volcanic.packed_ds_i2i_pl == VK_NULL_HANDLE &&
+       vk_common_CreatePipelineLayout(
+          dev_h, &pl_ci, NULL, &device->volcanic.packed_ds_i2i_pl) != VK_SUCCESS) {
+      simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+      return false;
+   }
+
+   const VkPipelineShaderStageNirCreateInfoMESA stage = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = build_packed_ds_i2i_copy_cs(),
+   };
+   const VkComputePipelineCreateInfo cpci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &stage,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = device->volcanic.packed_ds_i2i_pl,
+   };
+   VkResult res = PVR_PER_ARCH(CreateComputePipelines)(
+      dev_h, VK_NULL_HANDLE, 1U, &cpci, NULL, &device->volcanic.packed_ds_i2i_pipe);
+   ralloc_free(stage.nir);
+   if (res == VK_SUCCESS) {
+      struct pvr_volcanic_pipeline *pipe =
+         pvr_volcanic_pipeline_from_handle(device->volcanic.packed_ds_i2i_pipe);
+      if (pipe)
+         pipe->compute.prof_hash = PVR_KICK_HASH_PACKED_DS_I2I;
+   }
+   simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+   return res == VK_SUCCESS;
+}
+
+static nir_shader *build_packed_ds_i2i_lin_copy_cs(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "pvr_packed_ds_i2i_lin_copy");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   /* Reuses packed_ds_i2i_constants:
+    *   width  = row width in 16B chunks
+    *   src_x0 = even dword write mask
+    *   src_y0 = odd dword write mask
+    */
+   nir_def *src_va = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, src_va), 2);
+   nir_def *dst_va = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, dst_va), 2);
+   nir_def *src_row_pitch = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, src_row_pitch), 1);
+   nir_def *dst_row_pitch = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, dst_row_pitch), 1);
+   nir_def *src_layer_pitch = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, src_layer_pitch), 1);
+   nir_def *dst_layer_pitch = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, dst_layer_pitch), 1);
+   nir_def *width_q = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, width), 1);
+   nir_def *height = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, height), 1);
+   nir_def *layers = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, layers), 1);
+   nir_def *mask_even = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, src_x0), 1);
+   nir_def *mask_odd = packed_ds_pc(&b, offsetof(struct packed_ds_i2i_constants, src_y0), 1);
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *lx = nir_channel(&b, gid, 0);
+   nir_def *ly = nir_channel(&b, gid, 1);
+   nir_def *lz = nir_channel(&b, gid, 2);
+
+   nir_def *in_bounds = nir_iand(&b,
+                                 nir_iand(&b, nir_ult(&b, lx, width_q), nir_ult(&b, ly, height)),
+                                 nir_ult(&b, lz, layers));
+   nir_push_if(&b, in_bounds);
+   {
+      nir_def *x_off = nir_ishl_imm(&b, lx, 4);
+      nir_def *s_off = nir_iadd(&b, nir_iadd(&b, nir_imul(&b, lz, src_layer_pitch),
+                                             nir_imul(&b, ly, src_row_pitch)), x_off);
+      nir_def *d_off = nir_iadd(&b, nir_iadd(&b, nir_imul(&b, lz, dst_layer_pitch),
+                                             nir_imul(&b, ly, dst_row_pitch)), x_off);
+      nir_def *sa = nir_build_addr_iadd(&b, src_va, nir_address_format_2x32bit_global,
+                                        nir_var_mem_global, s_off);
+      nir_def *da = nir_build_addr_iadd(&b, dst_va, nir_address_format_2x32bit_global,
+                                        nir_var_mem_global, d_off);
+      nir_def *s = nir_load_global_2x32(&b, 4, 32, sa, .align_mul = 16);
+      nir_def *d = nir_load_global_2x32(&b, 4, 32, da, .align_mul = 16);
+      nir_def *mask = nir_vec4(&b, mask_even, mask_odd, mask_even, mask_odd);
+      nir_def *m = nir_ior(&b, nir_iand(&b, d, nir_inot(&b, mask)),
+                           nir_iand(&b, s, mask));
+      nir_store_global_2x32(&b, m, da, .write_mask = 0xf, .align_mul = 16);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static bool pvr_volcanic_ensure_packed_ds_i2i_lin_copy(struct pvr_device *device)
+{
+   simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
+   if (device->volcanic.packed_ds_i2i_lin_pipe != VK_NULL_HANDLE) {
+      simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+      return true;
+   }
+
+   VkDevice dev_h = pvr_device_to_handle(device);
+   const VkPushConstantRange pc_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .offset = 0U,
+      .size = sizeof(struct packed_ds_i2i_constants),
+   };
+   const VkPipelineLayoutCreateInfo pl_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1U,
+      .pPushConstantRanges = &pc_range,
+   };
+   if (device->volcanic.packed_ds_i2i_pl == VK_NULL_HANDLE &&
+       vk_common_CreatePipelineLayout(
+          dev_h, &pl_ci, NULL, &device->volcanic.packed_ds_i2i_pl) != VK_SUCCESS) {
+      simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+      return false;
+   }
+
+   const VkPipelineShaderStageNirCreateInfoMESA stage = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = build_packed_ds_i2i_lin_copy_cs(),
+   };
+   const VkComputePipelineCreateInfo cpci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &stage,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = device->volcanic.packed_ds_i2i_pl,
+   };
+   VkResult res = PVR_PER_ARCH(CreateComputePipelines)(
+      dev_h, VK_NULL_HANDLE, 1U, &cpci, NULL,
+      &device->volcanic.packed_ds_i2i_lin_pipe);
+   ralloc_free(stage.nir);
+   if (res == VK_SUCCESS) {
+      struct pvr_volcanic_pipeline *pipe =
+         pvr_volcanic_pipeline_from_handle(device->volcanic.packed_ds_i2i_lin_pipe);
+      if (pipe)
+         pipe->compute.prof_hash = PVR_KICK_HASH_PACKED_DS_I2I;
+   }
+   simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+   return res == VK_SUCCESS;
+}
+
+static bool pvr_volcanic_packed_ds_surface_info_init(
+   const struct pvr_image *img,
+   const VkImageSubresourceLayers *sub,
+   uint32_t elem_bytes,
+   struct pvr_volcanic_twiddle_surface_info *out)
+{
+   if (!img || !sub || !img->vma || !img->vma->bo ||
+       img->dev_addr.addr == PVR_DEV_ADDR_INVALID.addr ||
+       img->vma->bo_offset > img->vma->bo->size ||
+       img->vk.image_type != VK_IMAGE_TYPE_2D ||
+       img->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
+       img->plane_count != 1U ||
+       img->fbcdc.bound ||
+       (img->memlayout != PVR_MEMLAYOUT_LINEAR &&
+        img->memlayout != PVR_MEMLAYOUT_TWIDDLED))
+      return false;
+
+   const struct pvr_image_plane *plane = &img->planes[0];
+   if (sub->mipLevel >= img->vk.mip_levels ||
+       sub->mipLevel >= ARRAY_SIZE(plane->mip_levels))
+      return false;
+
+   const uint32_t layers =
+      bounded_count(sub->baseArrayLayer, sub->layerCount, img->vk.array_layers);
+   if (!layers || layers > 65535U)
+      return false;
+
+   const VkExtent3D mip_ext = vk_image_mip_level_extent(&img->vk, sub->mipLevel);
+   VkSubresourceLayout layout = { 0 };
+   pvr_get_plane_subresource_layout(plane, sub->mipLevel, sub->baseArrayLayer, &layout);
+   const uint64_t img_size =
+      MIN2(img->vma->bo->size - img->vma->bo_offset, img->total_size);
+   if (layout.offset > img_size || layout.size > img_size - layout.offset ||
+       !layout.arrayPitch || layout.size > layout.arrayPitch ||
+       layers - 1U > (img_size - layout.offset - layout.size) / layout.arrayPitch ||
+       layout.rowPitch > UINT32_MAX || layout.arrayPitch > UINT32_MAX ||
+       (uint64_t)(layers - 1U) * layout.arrayPitch > UINT32_MAX)
+      return false;
+
+   const bool tw = img->memlayout == PVR_MEMLAYOUT_TWIDDLED;
+   uint32_t tw_w = 1U;
+   uint32_t tw_h = 1U;
+   if (tw) {
+      if (mip_ext.width > 32768U || mip_ext.height > 32768U)
+         return false;
+      tw_w = MAX2(util_next_power_of_two(mip_ext.width), 1U);
+      tw_h = MAX2(util_next_power_of_two(mip_ext.height), 1U);
+      if (tw_w > 32768U || tw_h > 32768U ||
+          (uint64_t)tw_w * tw_h > layout.size / elem_bytes ||
+          (uint64_t)tw_w * tw_h > UINT32_MAX / elem_bytes)
+         return false;
+   } else {
+      if (!layout.rowPitch || (uint64_t)mip_ext.width * elem_bytes > layout.rowPitch ||
+          (uint64_t)mip_ext.height > layout.size / layout.rowPitch)
+         return false;
+   }
+
+   const uint64_t base_va = img->dev_addr.addr + layout.offset;
+   const uint64_t align_mask = elem_bytes - 1ULL;
+   if (((base_va | layout.rowPitch | layout.arrayPitch) & align_mask) != 0ULL)
+      return false;
+
+   out->base_va = base_va;
+   out->base_bo_offset = img->vma->bo_offset + layout.offset;
+   out->mip_blk_w = mip_ext.width;
+   out->mip_blk_h = mip_ext.height;
+   out->tw_w = tw_w;
+   out->tw_h = tw_h;
+   out->layers = layers;
+   out->bw = 1U;
+   out->bh = 1U;
+   out->bytes = elem_bytes;
+   out->row_pitch = layout.rowPitch;
+   out->layer_pitch = layout.arrayPitch;
+   out->sub_offset = layout.offset;
+   out->span_bytes = (uint64_t)(layers - 1U) * layout.arrayPitch + layout.size;
+   out->twiddled = tw;
+   return true;
+}
+
+static void pvr_volcanic_packed_ds_chk_range(
+   const struct pvr_volcanic_twiddle_surface_info *s,
+   uint32_t x0,
+   uint32_t y0,
+   uint32_t w,
+   uint32_t h,
+   uint32_t layers,
+   uint64_t *start_out,
+   uint64_t *len_out)
+{
+   if (!s->twiddled && layers == 1U) {
+      const uint64_t raw_start =
+         s->base_bo_offset + (uint64_t)y0 * s->row_pitch;
+      const uint64_t raw_end =
+         s->base_bo_offset + (uint64_t)(y0 + h - 1U) * s->row_pitch +
+         (uint64_t)(x0 + w) * s->bytes;
+      /* Align to 64B cachelines so distinct rects sharing a cacheline fall back. */
+      const uint64_t start = raw_start & ~63ULL;
+      const uint64_t end =
+         raw_end > UINT64_MAX - 63ULL ? UINT64_MAX : align64(raw_end, 64ULL);
+      *start_out = start;
+      *len_out = end - start;
+      return;
+   }
+   *start_out = s->base_bo_offset;
+   *len_out = s->span_bytes;
+}
+
+bool pvr_volcanic_try_gpu_packed_ds_i2i(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_image *src_img,
+   struct pvr_image *dst_img,
+   const VkImageCopy2 *r)
+{
+   if (!src_img || !dst_img || !r ||
+       src_img->vk.format != dst_img->vk.format ||
+       r->extent.depth != 1U ||
+       r->srcOffset.z != 0 || r->dstOffset.z != 0 ||
+       r->srcOffset.x < 0 || r->srcOffset.y < 0 ||
+       r->dstOffset.x < 0 || r->dstOffset.y < 0)
+      return false;
+
+   const VkFormat fmt = src_img->vk.format;
+   if (fmt != VK_FORMAT_D32_SFLOAT_S8_UINT &&
+       fmt != VK_FORMAT_D24_UNORM_S8_UINT)
+      return false;
+
+   const VkImageAspectFlags aspect = r->srcSubresource.aspectMask;
+   if (aspect != r->dstSubresource.aspectMask)
+      return false;
+
+   const bool is_d32s8 = fmt == VK_FORMAT_D32_SFLOAT_S8_UINT;
+   const uint32_t elem_bytes = is_d32s8 ? 8U : 4U;
+   uint32_t mode = 0U;
+   uint32_t copy_bytes = 0U;
+   if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+      mode = is_d32s8 ? PVR_PACKED_DS_I2I_MODE_D32S8_D
+                      : PVR_PACKED_DS_I2I_MODE_D24S8_D;
+      copy_bytes = is_d32s8 ? 4U : 3U;
+   } else if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
+      mode = is_d32s8 ? PVR_PACKED_DS_I2I_MODE_D32S8_S
+                      : PVR_PACKED_DS_I2I_MODE_D24S8_S;
+      copy_bytes = 1U;
+   } else if (aspect == (VK_IMAGE_ASPECT_DEPTH_BIT |
+                         VK_IMAGE_ASPECT_STENCIL_BIT)) {
+      mode = is_d32s8 ? PVR_PACKED_DS_I2I_MODE_D32S8_DS
+                      : PVR_PACKED_DS_I2I_MODE_D24S8_DS;
+      copy_bytes = elem_bytes;
+   } else {
+      return false;
+   }
+
+   struct pvr_volcanic_twiddle_surface_info s, d;
+   if (!pvr_volcanic_packed_ds_surface_info_init(
+          src_img, &r->srcSubresource, elem_bytes, &s) ||
+       !pvr_volcanic_packed_ds_surface_info_init(
+          dst_img, &r->dstSubresource, elem_bytes, &d))
+      return false;
+
+   const uint32_t sx = (uint32_t)r->srcOffset.x;
+   const uint32_t sy = (uint32_t)r->srcOffset.y;
+   const uint32_t dx = (uint32_t)r->dstOffset.x;
+   const uint32_t dy = (uint32_t)r->dstOffset.y;
+   const uint32_t w = r->extent.width;
+   const uint32_t h = r->extent.height;
+   const uint32_t layers = MIN2(s.layers, d.layers);
+   if (w == 0U || h == 0U || layers == 0U ||
+       sx > s.mip_blk_w || w > s.mip_blk_w - sx ||
+       sy > s.mip_blk_h || h > s.mip_blk_h - sy ||
+       dx > d.mip_blk_w || w > d.mip_blk_w - dx ||
+       dy > d.mip_blk_h || h > d.mip_blk_h - dy)
+      return false;
+
+   if (src_img->vma->bo == dst_img->vma->bo) {
+      uint64_t s_start = 0U, s_len = 0U, d_start = 0U, d_len = 0U;
+      pvr_volcanic_packed_ds_chk_range(&s, sx, sy, w, h, layers, &s_start, &s_len);
+      pvr_volcanic_packed_ds_chk_range(&d, dx, dy, w, h, layers, &d_start, &d_len);
+      if (pvr_volcanic_xfer_ranges_overlap(s_start, s_len, d_start, d_len))
+         return false;
+   }
+
+   struct pvr_device *device = cmd_buffer->device;
+   const uint64_t row_bytes = (uint64_t)w * elem_bytes;
+   const uint64_t lin_src_va =
+      s.base_va + (uint64_t)sy * s.row_pitch + (uint64_t)sx * elem_bytes;
+   const uint64_t lin_dst_va =
+      d.base_va + (uint64_t)dy * d.row_pitch + (uint64_t)dx * elem_bytes;
+   const bool use_lin_vec =
+      !s.twiddled && !d.twiddled &&
+      mode != PVR_PACKED_DS_I2I_MODE_D32S8_DS &&
+      mode != PVR_PACKED_DS_I2I_MODE_D24S8_DS &&
+      (row_bytes & 15ULL) == 0ULL &&
+      ((lin_src_va | lin_dst_va | s.row_pitch | d.row_pitch |
+        s.layer_pitch | d.layer_pitch) & 15ULL) == 0ULL;
+
+   if (use_lin_vec) {
+      const uint32_t width_q = (uint32_t)(row_bytes >> 4);
+      const uint32_t lgx = DIV_ROUND_UP(width_q, 8U);
+      const uint32_t lgy = DIV_ROUND_UP(h, 8U);
+      if (lgx > 0U && lgy > 0U && lgx <= 65535U && lgy <= 65535U &&
+          pvr_volcanic_ensure_packed_ds_i2i_lin_copy(device)) {
+         uint32_t mask_even = 0U, mask_odd = 0U;
+         switch (mode) {
+         case PVR_PACKED_DS_I2I_MODE_D32S8_D:
+            mask_even = 0xffffffffU;
+            mask_odd = 0U;
+            break;
+         case PVR_PACKED_DS_I2I_MODE_D32S8_S:
+            mask_even = 0U;
+            mask_odd = 0x000000ffU;
+            break;
+         case PVR_PACKED_DS_I2I_MODE_D24S8_D:
+            mask_even = mask_odd = 0x00ffffffU;
+            break;
+         case PVR_PACKED_DS_I2I_MODE_D24S8_S:
+         default:
+            mask_even = mask_odd = 0xff000000U;
+            break;
+         }
+         const struct packed_ds_i2i_constants lpc = {
+            .src_va = { (uint32_t)lin_src_va, (uint32_t)(lin_src_va >> 32) },
+            .dst_va = { (uint32_t)lin_dst_va, (uint32_t)(lin_dst_va >> 32) },
+            .src_row_pitch = (uint32_t)s.row_pitch,
+            .dst_row_pitch = (uint32_t)d.row_pitch,
+            .src_layer_pitch = (uint32_t)s.layer_pitch,
+            .dst_layer_pitch = (uint32_t)d.layer_pitch,
+            .width = width_q,
+            .height = h,
+            .layers = layers,
+            .src_x0 = mask_even,
+            .src_y0 = mask_odd,
+         };
+         pvr_volcanic_dispatch_internal_compute(
+            cmd_buffer,
+            device->volcanic.packed_ds_i2i_lin_pipe,
+            device->volcanic.packed_ds_i2i_pl,
+            &lpc,
+            sizeof(lpc),
+            lgx,
+            lgy,
+            layers);
+         pvr_volcanic_prof_xfer(cmd_buffer,
+                                w,
+                                h,
+                                (uint64_t)w * h * layers * copy_bytes);
+         return true;
+      }
+   }
+
+   const uint32_t gx = DIV_ROUND_UP(w, 8U);
+   const uint32_t gy = DIV_ROUND_UP(h, 8U);
+   if (gx == 0U || gy == 0U || gx > 65535U || gy > 65535U)
+      return false;
+
+   if (!pvr_volcanic_ensure_packed_ds_i2i_copy(device))
+      return false;
+
+   const struct packed_ds_i2i_constants pc = {
+      .src_va = { (uint32_t)s.base_va, (uint32_t)(s.base_va >> 32) },
+      .dst_va = { (uint32_t)d.base_va, (uint32_t)(d.base_va >> 32) },
+      .src_row_pitch = (uint32_t)s.row_pitch,
+      .dst_row_pitch = (uint32_t)d.row_pitch,
+      .src_layer_pitch = (uint32_t)s.layer_pitch,
+      .dst_layer_pitch = (uint32_t)d.layer_pitch,
+      .width = w,
+      .height = h,
+      .layers = layers,
+      .src_x0 = sx,
+      .src_y0 = sy,
+      .dst_x0 = dx,
+      .dst_y0 = dy,
+      .src_tw_w = s.tw_w,
+      .src_tw_h = s.tw_h,
+      .dst_tw_w = d.tw_w,
+      .dst_tw_h = d.tw_h,
+      .mode = mode,
+      .flags = (s.twiddled ? PVR_PACKED_DS_I2I_FLAG_SRC_TWIDDLED : 0U) |
+               (d.twiddled ? PVR_PACKED_DS_I2I_FLAG_DST_TWIDDLED : 0U) |
+               (is_d32s8 ? PVR_PACKED_DS_I2I_FLAG_ELEM_8B : 0U),
+   };
+
+   pvr_volcanic_dispatch_internal_compute(
+      cmd_buffer,
+      device->volcanic.packed_ds_i2i_pipe,
+      device->volcanic.packed_ds_i2i_pl,
+      &pc,
+      sizeof(pc),
+      gx,
+      gy,
+      layers);
+   pvr_volcanic_prof_xfer(cmd_buffer,
+                          w,
+                          h,
+                          (uint64_t)w * h * layers * copy_bytes);
    return true;
 }
 

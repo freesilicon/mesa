@@ -2659,6 +2659,11 @@ bool pvr_volcanic_try_gpu_twiddle_i2i(
    struct pvr_image *src_img,
    struct pvr_image *dst_img,
    const VkImageCopy2 *region);
+bool pvr_volcanic_try_gpu_packed_ds_i2i(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_image *src_img,
+   struct pvr_image *dst_img,
+   const VkImageCopy2 *region);
 bool pvr_volcanic_try_gpu_fbcdc_i2b(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_buffer *buf,

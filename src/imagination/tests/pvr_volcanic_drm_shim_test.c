@@ -59156,6 +59156,7 @@ run_twiddle_vec_and_copy3d_128b_child(void)
       PVR_KICK_HASH_COPY_OCC_32_AVAIL, PVR_KICK_HASH_COPY_OCC_64_AVAIL,
       PVR_KICK_HASH_PACK_IDX_IND,
       PVR_KICK_HASH_TWIDDLE_COPY, PVR_KICK_HASH_SUBDWORD_TWIDDLE,
+      PVR_KICK_HASH_PACKED_DS_I2I,
       PVR_KICK_HASH_FBCDC_RAW_I2I,
       PVR_KICK_HASH_FBCDC_RAW_I2I_NIR,
       PVR_KICK_HASH_FBCDC_RAW_I2I_NIR16,
@@ -59635,6 +59636,162 @@ run_twiddle_vec_and_copy3d_128b_child(void)
       assert(pvr_volcanic_pipeline_from_handle(
                 pvr_dev->volcanic.fbcdc_table->raw_copy_pipe)
                 ->compute.prof_hash == PVR_KICK_HASH_FBCDC_RAW_I2I_NIR);
+   }
+
+   /* 8. Non-FBCDC packed D32S8 / D24S8 GPU i2i (linear + twiddled + aspects +
+    *    self-copy overlap safety). Runs in FBCDC=0 child.
+    */
+   if (!test_fbcdc_raw) {
+      const VkFormat ds_fmts[2] = {
+         VK_FORMAT_D32_SFLOAT_S8_UINT,
+         VK_FORMAT_D24_UNORM_S8_UINT,
+      };
+      const VkImageAspectFlags ds_aspects[3] = {
+         VK_IMAGE_ASPECT_DEPTH_BIT,
+         VK_IMAGE_ASPECT_STENCIL_BIT,
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+      };
+      for (unsigned fi = 0U; fi < 2U; fi++) {
+         const VkFormat fmt = ds_fmts[fi];
+         const bool is_d32s8 = fmt == VK_FORMAT_D32_SFLOAT_S8_UINT;
+         for (unsigned tw = 0U; tw < 2U; tw++) {
+            /* tw=0: LINEAR (mip=1, layers=1); tw=1: TWIDDLED (mip=4 -> tail<8px). */
+            const uint32_t w = 32U, h = 64U;
+            const uint32_t mips = tw ? 4U : 1U;
+            const uint32_t layers = tw ? 2U : 1U;
+            const VkImageCreateInfo ds_ci = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+               .imageType = VK_IMAGE_TYPE_2D,
+               .format = fmt,
+               .extent = { w, h, 1U },
+               .mipLevels = mips,
+               .arrayLayers = layers,
+               .samples = VK_SAMPLE_COUNT_1_BIT,
+               .tiling = VK_IMAGE_TILING_OPTIMAL,
+               .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_SAMPLED_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            };
+            VkImage ds_src = VK_NULL_HANDLE, ds_dst = VK_NULL_HANDLE;
+            VkDeviceMemory ds_smem = VK_NULL_HANDLE, ds_dmem = VK_NULL_HANDLE;
+            assert(p_vkCreateImage(device, &ds_ci, NULL, &ds_src) == VK_SUCCESS);
+            assert(p_vkCreateImage(device, &ds_ci, NULL, &ds_dst) == VK_SUCCESS);
+            p_vkGetImageMemoryRequirements(device, ds_src, &mr);
+            mt = tw_find_mem_type(&mem_props, mr.memoryTypeBits,
+                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+               .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+               .allocationSize = mr.size, .memoryTypeIndex = mt,
+            }, NULL, &ds_smem) == VK_SUCCESS);
+            assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+               .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+               .allocationSize = mr.size, .memoryTypeIndex = mt,
+            }, NULL, &ds_dmem) == VK_SUCCESS);
+            assert(p_vkBindImageMemory(device, ds_src, ds_smem, 0U) == VK_SUCCESS);
+            assert(p_vkBindImageMemory(device, ds_dst, ds_dmem, 0U) == VK_SUCCESS);
+
+            const struct pvr_image *p_src = pvr_image_from_handle(ds_src);
+            const struct pvr_image *p_dst = pvr_image_from_handle(ds_dst);
+            assert(!p_src->fbcdc.bound && !p_dst->fbcdc.bound);
+            assert(p_src->memlayout == (tw ? PVR_MEMLAYOUT_TWIDDLED
+                                           : PVR_MEMLAYOUT_LINEAR));
+
+            for (unsigned ai = 0U; ai < 3U; ai++) {
+               const VkImageAspectFlags asp = ds_aspects[ai];
+               const VkImageCopy cp_reg = {
+                  .srcSubresource = { asp, tw ? 1U : 0U, tw ? 1U : 0U, 1U },
+                  .srcOffset = { 3, 5, 0 },
+                  .dstSubresource = { asp, tw ? 1U : 0U, 0U, 1U },
+                  .dstOffset = { 7, 9, 0 },
+                  .extent = { tw ? 8U : 17U, tw ? 11U : 19U, 1U },
+               };
+               assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+               assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+               p_vkCmdCopyImage(cb, ds_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                ds_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                1U, &cp_reg);
+               assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+               sc = list_first_entry(&drv_cb->sub_cmds,
+                                     struct pvr_volcanic_sub_cmd, link);
+               assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
+               assert(sc->has_transfer_dispatch);
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+               const bool expect_dma = !tw && ai == 2U;
+               if (expect_dma) {
+                  assert(sc->prof_geom_hash[0] != PVR_KICK_HASH_PACKED_DS_I2I);
+                  assert(sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_1D_1B ||
+                         sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_1D_4B ||
+                         sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_1D_16B ||
+                         sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_1D_128B ||
+                         sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_3D_1B ||
+                         sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_3D_4B ||
+                         sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_3D_16B ||
+                         sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_3D_128B);
+               } else {
+                  assert(sc->prof_geom_hash[0] == PVR_KICK_HASH_PACKED_DS_I2I);
+                  const uint32_t bpp =
+                     ai == 1U ? 1U : (ai == 0U ? (is_d32s8 ? 4U : 3U)
+                                               : (is_d32s8 ? 8U : 4U));
+                  assert(sc->prof_xfer_w == cp_reg.extent.width);
+                  assert(sc->prof_xfer_h == cp_reg.extent.height);
+                  assert(sc->prof_xfer_bytes ==
+                         (uint64_t)cp_reg.extent.width * cp_reg.extent.height * bpp);
+               }
+#endif
+            }
+
+            if (!tw) {
+               /* Disjoint linear row-band self-copy stays on GPU. */
+               const VkImageCopy self_ok = {
+                  .srcSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 0U, 1U },
+                  .srcOffset = { 0, 0, 0 },
+                  .dstSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 0U, 1U },
+                  .dstOffset = { 0, 32, 0 },
+                  .extent = { 16U, 16U, 1U },
+               };
+               assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+               assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+               p_vkCmdCopyImage(cb, ds_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                ds_src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                1U, &self_ok);
+               assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+               sc = list_first_entry(&drv_cb->sub_cmds,
+                                     struct pvr_volcanic_sub_cmd, link);
+               assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+               assert(sc->prof_geom_hash[0] == PVR_KICK_HASH_PACKED_DS_I2I);
+#endif
+
+               /* Overlapping same-row self-copy falls back safely to CPU transfer. */
+               const VkImageCopy self_ovl = {
+                  .srcSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 0U, 1U },
+                  .srcOffset = { 0, 0, 0 },
+                  .dstSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 0U, 1U },
+                  .dstOffset = { 8, 0, 0 },
+                  .extent = { 16U, 16U, 1U },
+               };
+               assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+               assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+               p_vkCmdCopyImage(cb, ds_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                ds_src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                1U, &self_ovl);
+               assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+               sc = list_first_entry(&drv_cb->sub_cmds,
+                                     struct pvr_volcanic_sub_cmd, link);
+               assert(sc->type == PVR_SUB_CMD_TYPE_TRANSFER);
+            }
+
+            p_vkDestroyImage(device, ds_src, NULL);
+            p_vkDestroyImage(device, ds_dst, NULL);
+            p_vkFreeMemory(device, ds_smem, NULL);
+            p_vkFreeMemory(device, ds_dmem, NULL);
+         }
+      }
+      assert(pvr_dev->volcanic.packed_ds_i2i_pipe != VK_NULL_HANDLE);
+      assert(pvr_volcanic_pipeline_from_handle(
+                pvr_dev->volcanic.packed_ds_i2i_pipe)
+                ->compute.prof_hash == PVR_KICK_HASH_PACKED_DS_I2I);
    }
 
    p_vkDestroyCommandPool(device, cp, NULL);

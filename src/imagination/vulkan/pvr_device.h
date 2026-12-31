@@ -264,6 +264,9 @@ struct pvr_device {
       VkPipeline bptc_bc6h_pipe;
       VkPipelineLayout d32s8_copy_pl;
       VkPipeline d32s8_copy_pipe;
+      VkPipelineLayout packed_ds_i2i_pl;
+      VkPipeline packed_ds_i2i_pipe;
+      VkPipeline packed_ds_i2i_lin_pipe;
       VkDescriptorSetLayout fbcdc_i2b_dsl;
       VkPipelineLayout fbcdc_i2b_pl;
       VkSampler fbcdc_i2b_sampler;
