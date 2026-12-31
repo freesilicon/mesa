@@ -2780,7 +2780,8 @@ static bool volcanic_bounded_ubo(const nir_intrinsic_instr *intr,
     */
 
    nir_function_impl *impl = nir_cf_node_get_function(&intr->instr.block->cf_node);
-   return impl->function->shader->info.stage == MESA_SHADER_FRAGMENT &&
+   return (impl->function->shader->info.stage == MESA_SHADER_FRAGMENT ||
+           impl->function->shader->info.stage == MESA_SHADER_VERTEX) &&
           binding->is_ubo && !binding->is_inline_ubo &&
           binding->buffer_offset_is_zero;
 }
@@ -2989,6 +2990,49 @@ static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *c
    return progress;
 }
 
+static unsigned volcanic_offset_lsb_zero(nir_scalar s, nir_def *desc,
+                                         unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s)) {
+      uint32_t v = nir_scalar_as_uint(s);
+      return v ? (unsigned)ffs((int)v) - 1U : 32U;
+   }
+   /* The offset of a descriptor. Volcanic sets it to 0. */
+   if (desc && s.def == desc && s.comp == 2)
+      return 32U;
+   if (depth == 0U || !nir_scalar_is_alu(s))
+      return 0U;
+
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_iadd || op == nir_op_ior || op == nir_op_ixor) {
+      unsigned a = volcanic_offset_lsb_zero(nir_scalar_chase_alu_src(s, 0), desc, depth - 1U);
+      if (a == 0U)
+         return 0U;
+      unsigned b = volcanic_offset_lsb_zero(nir_scalar_chase_alu_src(s, 1), desc, depth - 1U);
+      return MIN2(a, b);
+   }
+   if (op == nir_op_iand) {
+      unsigned a = volcanic_offset_lsb_zero(nir_scalar_chase_alu_src(s, 0), desc, depth - 1U);
+      unsigned b = volcanic_offset_lsb_zero(nir_scalar_chase_alu_src(s, 1), desc, depth - 1U);
+      return MAX2(a, b);
+   }
+   if (op == nir_op_ishl) {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(sh)) {
+         unsigned amt = nir_scalar_as_uint(sh) & 31U;
+         unsigned a = volcanic_offset_lsb_zero(nir_scalar_chase_alu_src(s, 0), desc, depth - 1U);
+         return MIN2(32U, a + amt);
+      }
+   }
+   if (op == nir_op_imul) {
+      unsigned a = volcanic_offset_lsb_zero(nir_scalar_chase_alu_src(s, 0), desc, depth - 1U);
+      unsigned b = volcanic_offset_lsb_zero(nir_scalar_chase_alu_src(s, 1), desc, depth - 1U);
+      return MIN2(32U, a + b);
+   }
+   return 0U;
+}
+
 /* Keep a potential DOUTD read as a single bounded buffer operation until
  * SH allocation. A promoted read gets per-dword zero fill without control
  * flow; if it doesn't fit, LD.BOUNDED still tests the original access.
@@ -2998,6 +3042,40 @@ static bool lower_volcanic_bounded_ubo_load(nir_builder *b,
                                             nir_intrinsic_instr *intr,
                                             void *data)
 {
+   /* Dynamic 16-byte-aligned vec2..vec4 vertex UBO loads (such as skinning
+    * matrix rows) skip static_gfx_ubo() scalarization; lower them directly to
+    * load_ssbo_block_pco so Volcanic emits predicated DMA instead of per-load
+    * robust bounds-check if/else diamonds.
+    */
+   if (intr->intrinsic == nir_intrinsic_load_ubo && intr->def.bit_size == 32 &&
+       intr->def.num_components >= 2 && intr->def.num_components <= 4 &&
+       nir_src_bit_size(intr->src[1]) == 32 &&
+       nir_cf_node_get_function(&intr->instr.block->cf_node)
+             ->function->shader->info.stage == MESA_SHADER_VERTEX) {
+      const pco_binding_data *binding = volcanic_load_binding(intr, data);
+      if (binding && binding->buffer_offset_is_zero &&
+          (binding->ubo_sh_eligible ||
+           (binding->is_ubo && !binding->is_inline_ubo))) {
+         nir_def *desc = nir_scalar_resolved(intr->src[0].ssa, 0).def;
+         const bool aligned16 =
+            (nir_intrinsic_align_mul(intr) >= 16 &&
+             nir_intrinsic_align_offset(intr) == 0) ||
+            volcanic_offset_lsb_zero(nir_get_scalar(intr->src[1].ssa, 0),
+                                     desc, 8U) >= 4U;
+         if (aligned16) {
+            b->cursor = nir_before_instr(&intr->instr);
+            nir_def *size = nir_get_ubo_size(b, 32, intr->src[0].ssa);
+            nir_def *offset = intr->src[1].ssa;
+            nir_def *load = nir_load_ssbo_block_pco(
+               b, intr->def.num_components, intr->src[0].ssa, offset,
+               nir_iand_imm(b, size, -4), nir_iand_imm(b, size, -16),
+               .access = nir_intrinsic_access(intr) & ~ACCESS_CAN_SPECULATE);
+            nir_def_replace(&intr->def, load);
+            return true;
+         }
+      }
+   }
+
    if (!volcanic_bounded_ubo(intr, data))
       return false;
 

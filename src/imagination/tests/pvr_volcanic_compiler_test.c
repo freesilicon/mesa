@@ -22292,6 +22292,7 @@ static void test_volcanic_sc_not_lsl_lsr_and_iadd(pco_ctx *ctx);
 static void test_volcanic_sc_synth_movi32(pco_ctx *ctx);
 static void test_volcanic_sc_synth_int_fop_and_ra_early_exit(pco_ctx *ctx);
 static void test_volcanic_preamble_compile(pco_ctx *ctx);
+static void test_volcanic_vs_ld_block_ubo(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22523,6 +22524,7 @@ int main(void)
    test_volcanic_sc_synth_movi32(volcanic_ctx);
    test_volcanic_sc_synth_int_fop_and_ra_early_exit(volcanic_ctx);
    test_volcanic_preamble_compile(volcanic_ctx);
+   test_volcanic_vs_ld_block_ubo(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -38565,4 +38567,87 @@ test_volcanic_preamble_compile(pco_ctx *ctx)
    }
 
    printf("PASS: volcanic_preamble_compile\n");
+}
+
+static unsigned
+compile_vs_ubo_ld_block_count(pco_ctx *ctx,
+                              mesa_shader_stage stage,
+                              unsigned stride,
+                              unsigned align_mul,
+                              bool ubo_sh_eligible)
+{
+   nir_builder b = nir_builder_init_simple_shader(stage,
+                                                  pco_ctx_nir_options(ctx),
+                                                  "volcanic_vs_ld_block_ubo");
+   nir_def *idx_res = nir_vulkan_resource_index(
+      &b, 3, 32, nir_imm_int(&b, 0),
+      .desc_set = 0, .binding = 0,
+      .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+   nir_def *desc = nir_load_vulkan_descriptor(
+      &b, 3, 32, idx_res,
+      .desc_type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+   nir_def *idx = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                 .base = 0, .dest_type = nir_type_uint32,
+                                 .io_semantics = { .location = VERT_ATTRIB_GENERIC0, .num_slots = 1 });
+   nir_def *off = nir_iadd(&b, nir_channel(&b, desc, 2),
+                           nir_imul_imm(&b, idx, stride));
+   nir_def *v = nir_load_ubo(&b, 4, 32, desc, off,
+                             .align_mul = align_mul, .align_offset = 0,
+                             .range_base = 0, .range = 12288);
+   nir_store_output(&b, v, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {
+                       .location = stage == MESA_SHADER_VERTEX ? VARYING_SLOT_POS
+                                                               : FRAG_RESULT_DATA0,
+                       .num_slots = 1,
+                    });
+
+   pco_binding_data bind0 = {
+      .range = { .start = 0, .count = 4, .stride = 4 },
+      .is_ubo = true,
+      .buffer_offset_is_zero = true,
+      .ubo_sh_eligible = ubo_sh_eligible,
+      .used = true,
+   };
+   pco_data data = {
+      .common = {
+         .robust_buffer_access = true,
+         .desc_sets = {
+            [0] = { .bindings = &bind0, .binding_count = 1 },
+         },
+      },
+   };
+
+   pco_preprocess_nir(ctx, b.shader, &data);
+   pco_lower_nir(ctx, b.shader, &data);
+   unsigned count = 0;
+   nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ssbo_block_pco)
+            count++;
+      }
+   }
+   ralloc_free(b.shader);
+   return count;
+}
+
+static void
+test_volcanic_vs_ld_block_ubo(pco_ctx *ctx)
+{
+   /* 1. 16B-aligned dynamic vec4 (stride=48, align_mul=4) lowers to ld_block on VS. */
+   test_check(compile_vs_ubo_ld_block_count(ctx, MESA_SHADER_VERTEX, 48U, 4U, false) == 1U,
+              "VS 16B-aligned dynamic in-memory vec4 UBO lowers to load_ssbo_block_pco");
+   test_check(compile_vs_ubo_ld_block_count(ctx, MESA_SHADER_VERTEX, 48U, 4U, true) == 1U,
+              "VS 16B-aligned dynamic SH-eligible vec4 UBO lowers to load_ssbo_block_pco");
+
+   /* 2. Unaligned dynamic vec4 (stride=12, align_mul=4) stays on bounded branch path. */
+   test_check(compile_vs_ubo_ld_block_count(ctx, MESA_SHADER_VERTEX, 12U, 4U, false) == 0U,
+              "VS non-16B-aligned dynamic vec4 UBO must not lower to load_ssbo_block_pco");
+
+   /* 3. Fragment dynamic vec4 does not take the VS-only vec2..4 block path. */
+   test_check(compile_vs_ubo_ld_block_count(ctx, MESA_SHADER_FRAGMENT, 48U, 4U, false) == 0U,
+              "FS dynamic vec4 UBO does not take VS-only vec2..4 block path");
+
+   printf("PASS: volcanic_vs_ld_block_ubo\n");
 }
