@@ -60,7 +60,7 @@
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC    0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC    0x50564745U /* "PVGE" */
 #define PVR_VOLCANIC_GPL_DEPTH_LTO_CACHE_MAGIC 0x50564744U /* "PVGD" */
-#define PVR_VOLCANIC_CACHE_VERSION             53U
+#define PVR_VOLCANIC_CACHE_VERSION             54U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -166,6 +166,9 @@ struct pvr_volcanic_gfx_cache_header {
    uint32_t vs_usc_vtxouts;
    uint32_t vs_usc_shareds;
    uint32_t vs_entry_offset;
+   uint32_t vs_preamble_offset;
+   uint32_t vs_preamble_temps;
+   bool vs_has_preamble;
    struct pvr_volcanic_vertex_pds_info vertex_pds_info;
    bool vs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
    bool vs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
@@ -202,6 +205,9 @@ struct pvr_volcanic_gfx_cache_header {
    uint32_t fs_usc_coeffs;
    uint32_t fs_usc_shareds;
    uint32_t fs_entry_offset;
+   uint32_t fs_preamble_offset;
+   uint32_t fs_preamble_temps;
+   bool fs_has_preamble;
    bool fs_uses_w;
    bool fs_uses_z;
    bool fs_uses_depth_feedback;
@@ -248,6 +254,9 @@ struct pvr_volcanic_cs_cache_header {
    uint32_t usc_coeffs;
    uint32_t usc_shareds;
    uint32_t entry_offset;
+   uint32_t preamble_offset;
+   uint32_t preamble_temps;
+   bool has_preamble;
    bool has_workgroup_id;
    bool global_shmem;
    bool local_shmem;
@@ -573,7 +582,8 @@ pvr_cache_write_bytes(uint8_t *dst, size_t *off, const void *src, size_t len)
 #define PVR_VOLCANIC_CS_CACHE_FLAG_SG_32          (1U << PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT)
 #define PVR_VOLCANIC_CS_CACHE_FLAG_SG_64          (2U << PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT)
 #define PVR_VOLCANIC_CS_CACHE_FLAG_SG_128         (3U << PVR_VOLCANIC_CS_CACHE_FLAG_SG_SHIFT)
-#define PVR_VOLCANIC_CS_CACHE_FLAG_MASK           0x7fU
+#define PVR_VOLCANIC_CS_CACHE_FLAG_HAS_PREAMBLE   (1U << 7)
+#define PVR_VOLCANIC_CS_CACHE_FLAG_MASK           0xffU
 
 #define PVR_VOLCANIC_CS_CACHE_RANGE_SCRATCH       (1U << 0)
 #define PVR_VOLCANIC_CS_CACHE_RANGE_SPILL         (1U << 1)
@@ -640,7 +650,8 @@ struct pvr_volcanic_cs_cache_wire_header {
 #define PVR_VOLCANIC_GFX_VS_FLAG_READS_GLOBAL_MEM      (1U << 14)
 #define PVR_VOLCANIC_GFX_VS_FLAG_NON_UBO_DESC          (1U << 15)
 #define PVR_VOLCANIC_GFX_VS_FLAG_HAS_CONST_POOL        (1U << 16)
-#define PVR_VOLCANIC_GFX_VS_FLAG_MASK                  0x1ffffU
+#define PVR_VOLCANIC_GFX_VS_FLAG_HAS_PREAMBLE          (1U << 17)
+#define PVR_VOLCANIC_GFX_VS_FLAG_MASK                  0x3ffffU
 
 #define PVR_VOLCANIC_GFX_VS_RANGE_VIEW_INDEX           (1U << 0)
 #define PVR_VOLCANIC_GFX_VS_RANGE_XFB                  (1U << 1)
@@ -666,7 +677,8 @@ struct pvr_volcanic_cs_cache_wire_header {
 #define PVR_VOLCANIC_GFX_FS_FLAG_HAS_CONST_POOL        (1U << 16)
 #define PVR_VOLCANIC_GFX_FS_FLAG_HAS_DISCARD_OR_MASK   (1U << 17)
 #define PVR_VOLCANIC_GFX_FS_FLAG_CB_DYN_UNSAFE         (1U << 18)
-#define PVR_VOLCANIC_GFX_FS_FLAG_MASK                  0x7ffffU
+#define PVR_VOLCANIC_GFX_FS_FLAG_HAS_PREAMBLE          (1U << 19)
+#define PVR_VOLCANIC_GFX_FS_FLAG_MASK                  0xfffffU
 
 #define PVR_VOLCANIC_GFX_FS_RANGE_VIEW_INDEX           (1U << 0)
 #define PVR_VOLCANIC_GFX_FS_RANGE_POINT_SAMPLER        (1U << 1)
@@ -829,6 +841,8 @@ pvr_volcanic_cs_cache_header_size(const struct pvr_volcanic_cs_cache_header *hdr
                                   sizeof(hdr->storage_image_used) +
                                   sizeof(hdr->storage_image_writable)))
       return false;
+   if (hdr->has_preamble && !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+      return false;
 
    *out_size = sz;
    return true;
@@ -881,6 +895,8 @@ pvr_volcanic_serialize_cs_cache_header(uint8_t *dst,
       wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_USES_BARRIERS;
    if (hdr->has_local_id)
       wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_HAS_LOCAL_ID;
+   if (hdr->has_preamble)
+      wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_HAS_PREAMBLE;
    switch (hdr->subgroup_size) {
    case 32U:
       wire.flags |= PVR_VOLCANIC_CS_CACHE_FLAG_SG_32;
@@ -953,6 +969,10 @@ pvr_volcanic_serialize_cs_cache_header(uint8_t *dst,
                          sizeof(hdr->storage_image_used));
    pvr_cache_write_bytes(dst, &off, hdr->storage_image_writable,
                          sizeof(hdr->storage_image_writable));
+   if (hdr->has_preamble) {
+      uint32_t pair[2] = { hdr->preamble_offset, hdr->preamble_temps };
+      pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+   }
    return off;
 }
 
@@ -1003,6 +1023,7 @@ pvr_volcanic_deserialize_cs_cache_entry(const uint8_t *data,
    hdr->local_shmem = (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_LOCAL_SHMEM) != 0U;
    hdr->uses_barriers = (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_USES_BARRIERS) != 0U;
    hdr->has_local_id = (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_HAS_LOCAL_ID) != 0U;
+   hdr->has_preamble = (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_HAS_PREAMBLE) != 0U;
    switch (wire.flags & PVR_VOLCANIC_CS_CACHE_FLAG_SG_MASK) {
    case PVR_VOLCANIC_CS_CACHE_FLAG_SG_32:
       hdr->subgroup_size = 32U;
@@ -1075,6 +1096,13 @@ pvr_volcanic_deserialize_cs_cache_entry(const uint8_t *data,
                              sizeof(hdr->storage_image_writable)))
       return false;
    hdr->storage_image_unknown = storage_unknown != 0U;
+   if (hdr->has_preamble) {
+      uint32_t pair[2];
+      if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+         return false;
+      hdr->preamble_offset = pair[0];
+      hdr->preamble_temps = pair[1];
+   }
 
    if (r.size - r.off != wire.binary_size)
       return false;
@@ -1199,6 +1227,8 @@ pvr_volcanic_gfx_cache_header_size(const struct pvr_volcanic_gfx_cache_header *h
                                        sizeof(uint32_t)))
             return false;
       }
+      if (hdr->vs_has_preamble && !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+         return false;
    }
 
    if (hdr->stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) {
@@ -1269,6 +1299,8 @@ pvr_volcanic_gfx_cache_header_size(const struct pvr_volcanic_gfx_cache_header *h
                                        sizeof(uint32_t)))
             return false;
       }
+      if (hdr->fs_has_preamble && !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
+         return false;
    }
 
    if (!pvr_cache_add_size(&sz, sizeof(uint32_t) +
@@ -1348,6 +1380,8 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
          vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_F32_MASKS;
       if (hdr->vs_const_pool_count > 0U)
          vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_CONST_POOL;
+      if (hdr->vs_has_preamble)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_PREAMBLE;
 
       for (uint32_t loc = 0U; loc < PVR_VOLCANIC_MAX_VERTEX_ATTRIBS; loc++) {
          if (hdr->vs_attrib_vi_start[loc] || hdr->vs_attrib_vi_dwords[loc])
@@ -1453,6 +1487,10 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
          pvr_cache_write_bytes(dst, &off, hdr->vs_const_pool,
                                hdr->vs_const_pool_count * sizeof(uint32_t));
       }
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_PREAMBLE) {
+         uint32_t pair[2] = { hdr->vs_preamble_offset, hdr->vs_preamble_temps };
+         pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
+      }
    }
 
    if (hdr->stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) {
@@ -1506,6 +1544,8 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
          fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_SPILL;
       if (hdr->fs_const_pool_count > 0U)
          fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_CONST_POOL;
+      if (hdr->fs_has_preamble)
+         fw.flags |= PVR_VOLCANIC_GFX_FS_FLAG_HAS_PREAMBLE;
 
       for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
          if (!hdr->fs_desc_set_used[s])
@@ -1597,6 +1637,10 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
          pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
          pvr_cache_write_bytes(dst, &off, hdr->fs_const_pool,
                                hdr->fs_const_pool_count * sizeof(uint32_t));
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_PREAMBLE) {
+         uint32_t pair[2] = { hdr->fs_preamble_offset, hdr->fs_preamble_temps };
+         pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
       }
    }
 
@@ -1795,6 +1839,14 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
          hdr->vs_const_pool_sh_start = pair[0];
          hdr->vs_const_pool_count = pair[1];
       }
+      if (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_PREAMBLE) {
+         uint32_t pair[2];
+         if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+            return false;
+         hdr->vs_has_preamble = true;
+         hdr->vs_preamble_offset = pair[0];
+         hdr->vs_preamble_temps = pair[1];
+      }
    } else if (hdr->vs_binary_size != 0U) {
       return false;
    }
@@ -1939,6 +1991,14 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
             return false;
          hdr->fs_const_pool_sh_start = pair[0];
          hdr->fs_const_pool_count = pair[1];
+      }
+      if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_PREAMBLE) {
+         uint32_t pair[2];
+         if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
+            return false;
+         hdr->fs_has_preamble = true;
+         hdr->fs_preamble_offset = pair[0];
+         hdr->fs_preamble_temps = pair[1];
       }
    } else if (hdr->fs_binary_size != 0U) {
       return false;
@@ -2227,6 +2287,9 @@ pvr_volcanic_fill_cs_cache_header(struct pvr_volcanic_cs_cache_header *hdr,
    hdr->usc_coeffs = pipeline->compute.usc_coeffs;
    hdr->usc_shareds = pipeline->compute.usc_shareds;
    hdr->entry_offset = pipeline->compute.entry_offset;
+   hdr->has_preamble = pipeline->compute.has_preamble;
+   hdr->preamble_offset = pipeline->compute.preamble_offset;
+   hdr->preamble_temps = pipeline->compute.preamble_temps;
    hdr->has_workgroup_id = pipeline->compute.has_workgroup_id;
    hdr->global_shmem = pipeline->compute.global_shmem;
    hdr->local_shmem = pipeline->compute.local_shmem;
@@ -2308,6 +2371,9 @@ pvr_volcanic_restore_cs_pipeline(struct pvr_device *device,
    pipeline->compute.usc_coeffs = hdr->usc_coeffs;
    pipeline->compute.usc_shareds = hdr->usc_shareds;
    pipeline->compute.entry_offset = hdr->entry_offset;
+   pipeline->compute.has_preamble = hdr->has_preamble;
+   pipeline->compute.preamble_offset = hdr->preamble_offset;
+   pipeline->compute.preamble_temps = hdr->preamble_temps;
    pipeline->compute.has_workgroup_id = hdr->has_workgroup_id;
    pipeline->compute.global_shmem = hdr->global_shmem;
    pipeline->compute.local_shmem = hdr->local_shmem;
@@ -8155,6 +8221,9 @@ pvr_volcanic_compile_compute_nir_ex(struct pvr_device *device,
              pipe->compute.ubo_sh_span_count * sizeof(pco_ubo_sh_span));
    }
    pipe->compute.entry_offset = sdata->common.entry_offset;
+   pipe->compute.has_preamble = sdata->common.uses.preamble;
+   pipe->compute.preamble_offset = sdata->common.preamble_offset;
+   pipe->compute.preamble_temps = sdata->common.preamble_temps;
    for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       if (sdata->common.desc_sets[s].used &&
           (sdata->common.desc_sets[s].range.count ||
@@ -8614,6 +8683,12 @@ VkResult PVR_PER_ARCH(CreateComputePipelines)(
             (use_nop_usc || use_min_dma_st || use_dump_probe)
                ? 0U
                : cs_data->common.entry_offset;
+         if (!use_nop_usc && !use_min_dma_st && !use_dump_probe &&
+             cs_data->common.uses.preamble) {
+            pipeline->compute.has_preamble = true;
+            pipeline->compute.preamble_offset = cs_data->common.preamble_offset;
+            pipeline->compute.preamble_temps = cs_data->common.preamble_temps;
+         }
 
          for (unsigned s = 0; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
             if (cs_data->common.desc_sets[s].used &&
@@ -10450,6 +10525,9 @@ pvr_volcanic_get_clamp_pipeline(struct pvr_device *device,
                                 sdata->common.const_pool_sh_start);
    cp->graphics.fs_point_sampler = sdata->common.point_sampler;
    cp->graphics.fs_entry_offset = sdata->common.entry_offset;
+   cp->graphics.fs_has_preamble = sdata->common.uses.preamble;
+   cp->graphics.fs_preamble_offset = sdata->common.preamble_offset;
+   cp->graphics.fs_preamble_temps = sdata->common.preamble_temps;
    cp->graphics.fs_uses_w = sdata->fs.uses.w;
    cp->graphics.fs_uses_z = sdata->fs.uses.z;
    cp->graphics.fs_uses_depth_feedback =
@@ -11097,6 +11175,9 @@ static VkResult pvr_volcanic_gpl_merge_library(
                                       src->graphics.vs_const_pool_sh_start);
          dst->graphics.vs_view_index = src->graphics.vs_view_index;
          dst->graphics.vs_entry_offset = src->graphics.vs_entry_offset;
+         dst->graphics.vs_has_preamble = src->graphics.vs_has_preamble;
+         dst->graphics.vs_preamble_offset = src->graphics.vs_preamble_offset;
+         dst->graphics.vs_preamble_temps = src->graphics.vs_preamble_temps;
          dst->graphics.vertex_pds_info = src->graphics.vertex_pds_info;
          memcpy(dst->graphics.vs_desc_set_used, src->graphics.vs_desc_set_used,
                 sizeof(dst->graphics.vs_desc_set_used));
@@ -11232,6 +11313,9 @@ static VkResult pvr_volcanic_gpl_merge_library(
                                       src->graphics.fs_const_pool_sh_start);
          dst->graphics.fs_view_index = src->graphics.fs_view_index;
          dst->graphics.fs_entry_offset = src->graphics.fs_entry_offset;
+         dst->graphics.fs_has_preamble = src->graphics.fs_has_preamble;
+         dst->graphics.fs_preamble_offset = src->graphics.fs_preamble_offset;
+         dst->graphics.fs_preamble_temps = src->graphics.fs_preamble_temps;
          dst->graphics.fs_uses_w = src->graphics.fs_uses_w;
          dst->graphics.fs_uses_z = src->graphics.fs_uses_z;
          dst->graphics.generate_prim_id = src->graphics.generate_prim_id;
@@ -11373,6 +11457,9 @@ struct pvr_volcanic_gpl_vs_cache_hdr {
    uint32_t vs_usc_vtxouts;
    uint32_t vs_usc_shareds;
    uint32_t vs_entry_offset;
+   uint32_t vs_preamble_offset;
+   uint32_t vs_preamble_temps;
+   bool vs_has_preamble;
    struct pvr_volcanic_vertex_pds_info vertex_pds_info;
    bool vs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
    bool vs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
@@ -11423,6 +11510,9 @@ struct pvr_volcanic_gpl_fs_cache_hdr {
    uint32_t fs_usc_coeffs;
    uint32_t fs_usc_shareds;
    uint32_t fs_entry_offset;
+   uint32_t fs_preamble_offset;
+   uint32_t fs_preamble_temps;
+   bool fs_has_preamble;
    bool fs_uses_w;
    bool fs_uses_z;
    bool fs_uses_depth_feedback;
@@ -11544,6 +11634,9 @@ pvr_volcanic_gpl_fill_vs_cache_hdr(
                                 pipeline->graphics.vs_const_pool_sh_start);
    hdr->vs_view_index = pipeline->graphics.vs_view_index;
    hdr->vs_entry_offset = pipeline->graphics.vs_entry_offset;
+   hdr->vs_has_preamble = pipeline->graphics.vs_has_preamble;
+   hdr->vs_preamble_offset = pipeline->graphics.vs_preamble_offset;
+   hdr->vs_preamble_temps = pipeline->graphics.vs_preamble_temps;
    hdr->vertex_pds_info = pipeline->graphics.vertex_pds_info;
    memcpy(hdr->vs_desc_set_used, pipeline->graphics.vs_desc_set_used,
           sizeof(hdr->vs_desc_set_used));
@@ -11618,6 +11711,9 @@ pvr_volcanic_gpl_apply_vs_cache_hdr(
                                 hdr->vs_const_pool_sh_start);
    pipeline->graphics.vs_view_index = hdr->vs_view_index;
    pipeline->graphics.vs_entry_offset = hdr->vs_entry_offset;
+   pipeline->graphics.vs_has_preamble = hdr->vs_has_preamble;
+   pipeline->graphics.vs_preamble_offset = hdr->vs_preamble_offset;
+   pipeline->graphics.vs_preamble_temps = hdr->vs_preamble_temps;
    pipeline->graphics.vertex_pds_info = hdr->vertex_pds_info;
    memcpy(pipeline->graphics.vs_desc_set_used, hdr->vs_desc_set_used,
           sizeof(hdr->vs_desc_set_used));
@@ -12003,6 +12099,9 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
                                 sdata->common.const_pool_sh_start);
    pipeline->graphics.vs_point_sampler = sdata->common.point_sampler;
    pipeline->graphics.vs_entry_offset = sdata->common.entry_offset;
+   pipeline->graphics.vs_has_preamble = sdata->common.uses.preamble;
+   pipeline->graphics.vs_preamble_offset = sdata->common.preamble_offset;
+   pipeline->graphics.vs_preamble_temps = sdata->common.preamble_temps;
    for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       pipeline->graphics.vs_desc_set_used[s] = sdata->common.desc_sets[s].used;
       pipeline->graphics.vs_desc_set_in_memory[s] =
@@ -12215,6 +12314,9 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                                                hdr->fs_const_pool_sh_start);
                   pipeline->graphics.fs_view_index = hdr->fs_view_index;
                   pipeline->graphics.fs_entry_offset = hdr->fs_entry_offset;
+                  pipeline->graphics.fs_has_preamble = hdr->fs_has_preamble;
+                  pipeline->graphics.fs_preamble_offset = hdr->fs_preamble_offset;
+                  pipeline->graphics.fs_preamble_temps = hdr->fs_preamble_temps;
                   pipeline->graphics.fs_uses_w = hdr->fs_uses_w;
                   pipeline->graphics.fs_uses_z = hdr->fs_uses_z;
                   pipeline->graphics.fs_uses_depth_feedback = hdr->fs_uses_depth_feedback;
@@ -12628,6 +12730,9 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                                 sdata->common.const_pool_sh_start);
    pipeline->graphics.fs_point_sampler = sdata->common.point_sampler;
    pipeline->graphics.fs_entry_offset = sdata->common.entry_offset;
+   pipeline->graphics.fs_has_preamble = sdata->common.uses.preamble;
+   pipeline->graphics.fs_preamble_offset = sdata->common.preamble_offset;
+   pipeline->graphics.fs_preamble_temps = sdata->common.preamble_temps;
    pipeline->graphics.fs_uses_w = sdata->fs.uses.w;
    pipeline->graphics.fs_uses_z = sdata->fs.uses.z;
    pipeline->graphics.fs_uses_depth_feedback =
@@ -12721,6 +12826,9 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                                       pipeline->graphics.fs_const_pool_sh_start);
          hdr->fs_view_index = pipeline->graphics.fs_view_index;
          hdr->fs_entry_offset = pipeline->graphics.fs_entry_offset;
+         hdr->fs_has_preamble = pipeline->graphics.fs_has_preamble;
+         hdr->fs_preamble_offset = pipeline->graphics.fs_preamble_offset;
+         hdr->fs_preamble_temps = pipeline->graphics.fs_preamble_temps;
          hdr->fs_uses_w = pipeline->graphics.fs_uses_w;
          hdr->fs_uses_z = pipeline->graphics.fs_uses_z;
          hdr->fs_uses_depth_feedback = pipeline->graphics.fs_uses_depth_feedback;
@@ -14218,6 +14326,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
                                    sdata->common.const_pool_sh_start);
       pipeline->graphics.vs_point_sampler = sdata->common.point_sampler;
       pipeline->graphics.vs_entry_offset = sdata->common.entry_offset;
+   pipeline->graphics.vs_has_preamble = sdata->common.uses.preamble;
+   pipeline->graphics.vs_preamble_offset = sdata->common.preamble_offset;
+   pipeline->graphics.vs_preamble_temps = sdata->common.preamble_temps;
       for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
          pipeline->graphics.vs_desc_set_used[s] = sdata->common.desc_sets[s].used;
          pipeline->graphics.vs_desc_set_in_memory[s] =
@@ -14338,6 +14449,9 @@ static VkResult pvr_volcanic_gpl_link_lto(
                                    sdata->common.const_pool_sh_start);
       pipeline->graphics.fs_point_sampler = sdata->common.point_sampler;
       pipeline->graphics.fs_entry_offset = sdata->common.entry_offset;
+   pipeline->graphics.fs_has_preamble = sdata->common.uses.preamble;
+   pipeline->graphics.fs_preamble_offset = sdata->common.preamble_offset;
+   pipeline->graphics.fs_preamble_temps = sdata->common.preamble_temps;
       pipeline->graphics.fs_uses_w = sdata->fs.uses.w;
       pipeline->graphics.fs_uses_z = sdata->fs.uses.z;
       pipeline->graphics.fs_uses_depth_feedback =
@@ -15112,6 +15226,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                                                   hdr->vs_const_pool_sh_start);
                      pipeline->graphics.vs_view_index = hdr->vs_view_index;
                      pipeline->graphics.vs_entry_offset = hdr->vs_entry_offset;
+   pipeline->graphics.vs_has_preamble = hdr->vs_has_preamble;
+   pipeline->graphics.vs_preamble_offset = hdr->vs_preamble_offset;
+   pipeline->graphics.vs_preamble_temps = hdr->vs_preamble_temps;
                      memcpy(pipeline->graphics.vs_desc_set_used, hdr->vs_desc_set_used,
                             sizeof(hdr->vs_desc_set_used));
                      memcpy(pipeline->graphics.vs_desc_set_in_memory,
@@ -15186,6 +15303,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                                                   hdr->fs_const_pool_sh_start);
                      pipeline->graphics.fs_view_index = hdr->fs_view_index;
                      pipeline->graphics.fs_entry_offset = hdr->fs_entry_offset;
+                     pipeline->graphics.fs_has_preamble = hdr->fs_has_preamble;
+                     pipeline->graphics.fs_preamble_offset = hdr->fs_preamble_offset;
+                     pipeline->graphics.fs_preamble_temps = hdr->fs_preamble_temps;
                      pipeline->graphics.fs_uses_w = hdr->fs_uses_w;
                      pipeline->graphics.fs_uses_z = hdr->fs_uses_z;
                      pipeline->graphics.generate_prim_id = hdr->generate_prim_id;
@@ -15776,6 +15896,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                                       sdata->common.const_pool_sh_start);
          pipeline->graphics.vs_point_sampler = sdata->common.point_sampler;
          pipeline->graphics.vs_entry_offset = sdata->common.entry_offset;
+   pipeline->graphics.vs_has_preamble = sdata->common.uses.preamble;
+   pipeline->graphics.vs_preamble_offset = sdata->common.preamble_offset;
+   pipeline->graphics.vs_preamble_temps = sdata->common.preamble_temps;
          for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
             pipeline->graphics.vs_desc_set_used[s] =
                sdata->common.desc_sets[s].used;
@@ -15935,6 +16058,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                                       sdata->common.const_pool_sh_start);
          pipeline->graphics.fs_point_sampler = sdata->common.point_sampler;
          pipeline->graphics.fs_entry_offset = sdata->common.entry_offset;
+   pipeline->graphics.fs_has_preamble = sdata->common.uses.preamble;
+   pipeline->graphics.fs_preamble_offset = sdata->common.preamble_offset;
+   pipeline->graphics.fs_preamble_temps = sdata->common.preamble_temps;
          pipeline->graphics.fs_uses_w = sdata->fs.uses.w;
          pipeline->graphics.fs_uses_z = sdata->fs.uses.z;
          pipeline->graphics.fs_uses_depth_feedback =
@@ -16166,6 +16292,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                                          pipeline->graphics.vs_const_pool_sh_start);
             gfx_hdr.vs_view_index = pipeline->graphics.vs_view_index;
             gfx_hdr.vs_entry_offset = pipeline->graphics.vs_entry_offset;
+            gfx_hdr.vs_has_preamble = pipeline->graphics.vs_has_preamble;
+            gfx_hdr.vs_preamble_offset = pipeline->graphics.vs_preamble_offset;
+            gfx_hdr.vs_preamble_temps = pipeline->graphics.vs_preamble_temps;
             gfx_hdr.vertex_pds_info = pipeline->graphics.vertex_pds_info;
             gfx_hdr.vertex_pds_info.usc_exec_offset = PVR_DEV_ADDR(0U);
             memcpy(gfx_hdr.vs_desc_set_used, pipeline->graphics.vs_desc_set_used,
@@ -16217,6 +16346,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                                          pipeline->graphics.fs_const_pool_sh_start);
             gfx_hdr.fs_view_index = pipeline->graphics.fs_view_index;
             gfx_hdr.fs_entry_offset = pipeline->graphics.fs_entry_offset;
+            gfx_hdr.fs_has_preamble = pipeline->graphics.fs_has_preamble;
+            gfx_hdr.fs_preamble_offset = pipeline->graphics.fs_preamble_offset;
+            gfx_hdr.fs_preamble_temps = pipeline->graphics.fs_preamble_temps;
             gfx_hdr.fs_uses_w = pipeline->graphics.fs_uses_w;
             gfx_hdr.fs_uses_z = pipeline->graphics.fs_uses_z;
             gfx_hdr.generate_prim_id = pipeline->graphics.generate_prim_id;

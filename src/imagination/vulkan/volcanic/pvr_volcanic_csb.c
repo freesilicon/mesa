@@ -1175,6 +1175,55 @@ void pvr_volcanic_emit_sh_dma_pds(pvr_dev_addr_t sh_buf_va,
    prog_out->temps_used = 1U;
 }
 
+void pvr_volcanic_emit_sh_dma_preamble_pds(
+   const struct pvr_device_info *dev_info,
+   pvr_dev_addr_t sh_buf_va,
+   uint32_t total_dwords,
+   pvr_dev_addr_t preamble_usc_exec_offset,
+   uint32_t preamble_usc_temps,
+   bool emit_halt,
+   struct pvr_volcanic_compute_pds_prog *prog_out)
+{
+   memset(prog_out, 0, sizeof(*prog_out));
+
+   const uint32_t count = CLAMP(total_dwords, 1U, 4095U);
+   uint64_t doutd_src0 = 0U;
+   uint32_t doutd_src1 = 0U;
+   pvr_volcanic_pack_pds_doutd_dma(0U,
+                                   count,
+                                   sh_buf_va,
+                                   VOLCANIC_PDSINST_DOUTD_DEST_COMMON_STORE,
+                                   true,
+                                   &doutd_src0,
+                                   &doutd_src1);
+
+   const uint64_t doutu_src0 = pvr_volcanic_pack_pds_doutu_src0_for_dev(
+      dev_info, preamble_usc_exec_offset, preamble_usc_temps, false, false);
+
+   prog_out->data[0] = (uint32_t)(doutd_src0 & 0xffffffffU);
+   prog_out->data[1] = (uint32_t)(doutd_src0 >> 32);
+   prog_out->data[2] = doutd_src1;
+   prog_out->data[3] = 0U;
+   prog_out->data[4] = (uint32_t)(doutu_src0 & 0xffffffffU);
+   prog_out->data[5] = (uint32_t)(doutu_src0 >> 32);
+   prog_out->data[6] = 0U;
+   prog_out->data[7] = 0U;
+
+   /* Keep DOUTD_SRC1.last=true for the final DMA burst while clearing the PDS
+    * instruction end bit so execution continues into the preamble DOUTU.
+    */
+   prog_out->code[0] = pvr_volcanic_pack_pds_inst_doutd(false, false, 0U, 2U);
+   prog_out->code[1] = pvr_volcanic_pack_pds_inst_doutu(false, true, 2U, 6U);
+   if (emit_halt) {
+      prog_out->code[2] = pvr_volcanic_pack_pds_inst_halt(false);
+      prog_out->code_size_dw = 3U;
+   } else {
+      prog_out->code_size_dw = 2U;
+   }
+   prog_out->data_size_dw = 8U;
+   prog_out->temps_used = 1U;
+}
+
 void pvr_volcanic_emit_texture_pds(
    pvr_dev_addr_t descriptor_va,
    struct pvr_volcanic_compute_pds_prog *prog_out)

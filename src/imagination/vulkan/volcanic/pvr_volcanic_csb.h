@@ -622,6 +622,15 @@ void pvr_volcanic_emit_sh_dma_pds(
    uint32_t total_dwords,
    struct pvr_volcanic_compute_pds_prog *prog_out);
 
+void pvr_volcanic_emit_sh_dma_preamble_pds(
+   const struct pvr_device_info *dev_info,
+   pvr_dev_addr_t sh_buf_va,
+   uint32_t total_dwords,
+   pvr_dev_addr_t preamble_usc_exec_offset,
+   uint32_t preamble_usc_temps,
+   bool emit_halt,
+   struct pvr_volcanic_compute_pds_prog *prog_out);
+
 void pvr_volcanic_emit_texture_pds(
    pvr_dev_addr_t descriptor_va,
    struct pvr_volcanic_compute_pds_prog *prog_out);
