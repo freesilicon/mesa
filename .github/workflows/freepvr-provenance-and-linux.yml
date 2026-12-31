@@ -51,6 +51,11 @@ jobs:
             python3 bin/freepvr-provenance-firewall.py --repo-root .
           fi
 
+      - name: Run FreePVR wave gate unit tests
+        run: |
+          set -euo pipefail
+          python3 bin/test_freepvr_wave_gate.py
+
   changes:
     name: Path Filter (Fail-Closed)
     runs-on: ubuntu-latest

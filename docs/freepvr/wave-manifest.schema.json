@@ -1,0 +1,302 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://freesilicon.org/schemas/freepvr/wave-manifest.schema.json",
+  "title": "FreePVR Wave Manifest (v1)",
+  "description": "Clean-room wave batching and prerelease admission manifest for FreeSilicon Mesa (FreePVR). Generated-by: LLM.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "wave_id",
+    "target_sha",
+    "wave_kind",
+    "hypotheses",
+    "rollback_path"
+  ],
+  "properties": {
+    "schema": {
+      "const": "freesilicon.freepvr.wave-manifest.v1"
+    },
+    "wave_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+    },
+    "target_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "wave_kind": {
+      "type": "string",
+      "enum": [
+        "performance",
+        "correctness",
+        "emergency_lockup_fix"
+      ]
+    },
+    "hypotheses": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "change_ref",
+          "attribution",
+          "independent"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "change_ref": {
+            "type": "string",
+            "minLength": 1
+          },
+          "attribution": {
+            "type": "string",
+            "minLength": 1
+          },
+          "independent": {
+            "const": true
+          }
+        }
+      }
+    },
+    "rollback_path": {
+      "type": "object",
+      "required": [
+        "steps"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "previous_tag"
+          ],
+          "properties": {
+            "previous_tag": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        {
+          "required": [
+            "revert_commit"
+          ],
+          "properties": {
+            "revert_commit": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ],
+      "properties": {
+        "previous_tag": {
+          "type": "string"
+        },
+        "revert_commit": {
+          "type": "string"
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "frame_budget_evidence": {
+      "type": "object",
+      "required": [
+        "limiting_frame_component",
+        "silicon_profile",
+        "matched_frame_time_ms",
+        "thermal_state",
+        "correctness",
+        "lockups"
+      ],
+      "properties": {
+        "limiting_frame_component": {
+          "type": "string",
+          "minLength": 1
+        },
+        "silicon_profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "matched_frame_time_ms": {
+          "type": "object",
+          "required": [
+            "baseline_median",
+            "candidate_median",
+            "baseline_tail",
+            "candidate_tail"
+          ],
+          "properties": {
+            "baseline_median": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "candidate_median": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "baseline_tail": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "candidate_tail": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "tail_metric": {
+              "type": "string",
+              "enum": [
+                "p95",
+                "p99"
+              ]
+            }
+          }
+        },
+        "thermal_state": {
+          "type": "object",
+          "required": [
+            "baseline",
+            "candidate",
+            "matched"
+          ],
+          "properties": {
+            "baseline": {
+              "type": "string",
+              "minLength": 1
+            },
+            "candidate": {
+              "type": "string",
+              "minLength": 1
+            },
+            "matched": {
+              "const": true
+            }
+          }
+        },
+        "correctness": {
+          "type": "object",
+          "required": [
+            "status",
+            "regressions"
+          ],
+          "properties": {
+            "status": {
+              "const": "pass"
+            },
+            "regressions": {
+              "type": "integer",
+              "const": 0
+            }
+          }
+        },
+        "lockups": {
+          "type": "object",
+          "required": [
+            "baseline_count",
+            "candidate_count"
+          ],
+          "properties": {
+            "baseline_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "candidate_count": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "validated_lockup_fix": {
+      "type": "object",
+      "required": [
+        "repro_confirmed",
+        "candidate_lockups",
+        "summary"
+      ],
+      "properties": {
+        "repro_confirmed": {
+          "const": true
+        },
+        "candidate_lockups": {
+          "type": "integer",
+          "const": 0
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "human_approval": {
+      "type": "object",
+      "required": [
+        "approver",
+        "approved_at_utc",
+        "reference"
+      ],
+      "properties": {
+        "approver": {
+          "type": "string",
+          "minLength": 1
+        },
+        "approved_at_utc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "reference": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "wave_kind": {
+            "const": "performance"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "frame_budget_evidence"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "wave_kind": {
+            "const": "emergency_lockup_fix"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "validated_lockup_fix",
+          "human_approval"
+        ]
+      }
+    }
+  ]
+}
