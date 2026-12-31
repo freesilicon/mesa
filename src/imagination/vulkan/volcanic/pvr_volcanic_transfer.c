@@ -2413,6 +2413,13 @@ void pvr_volcanic_finish_gpu_xfer(struct pvr_device *device, bool unquiesced)
    pvr_volcanic_destroy_internal_pipeline(
       device, device->volcanic.twiddle_copy_pipe, unquiesced);
    device->volcanic.twiddle_copy_pipe = VK_NULL_HANDLE;
+   for (unsigned e = 0U; e < 2U; e++) {
+      for (unsigned d = 0U; d < 3U; d++) {
+         pvr_volcanic_destroy_internal_pipeline(
+            device, device->volcanic.twiddle_fast_pipes[e][d], unquiesced);
+         device->volcanic.twiddle_fast_pipes[e][d] = VK_NULL_HANDLE;
+      }
+   }
    if (device->volcanic.twiddle_copy_cs != VK_NULL_HANDLE) {
       vk_common_DestroyShaderModule(dev_h, device->volcanic.twiddle_copy_cs, NULL);
       device->volcanic.twiddle_copy_cs = VK_NULL_HANDLE;
@@ -4886,6 +4893,358 @@ bool pvr_volcanic_try_gpu_twiddle3d_b2i(
  */
 #define PVR_TWIDDLE_COPY_FLAG_VEC2X2 (1U << 2)
 
+struct twiddle_copy_constants {
+   uint32_t src_va[2];
+   uint32_t dst_va[2];
+   uint32_t src_row_pitch;
+   uint32_t dst_row_pitch;
+   uint32_t src_layer_pitch;
+   uint32_t dst_layer_pitch;
+   uint32_t width;
+   uint32_t height;
+   uint32_t layers;
+   uint32_t src_x0;
+   uint32_t src_y0;
+   uint32_t dst_x0;
+   uint32_t dst_y0;
+   uint32_t src_tw_w;
+   uint32_t src_tw_h;
+   uint32_t dst_tw_w;
+   uint32_t dst_tw_h;
+   uint32_t elem_bytes;
+   uint32_t flags;
+};
+
+static nir_def *twiddle_fast_pc(nir_builder *b, unsigned offset,
+                                unsigned components)
+{
+   return nir_load_push_constant(b, components, 32, nir_imm_int(b, offset),
+                                 .range = sizeof(struct twiddle_copy_constants));
+}
+
+static nir_def *twiddle_fast_addr(nir_builder *b,
+                                  nir_def *layer_va,
+                                  nir_def *row_pitch,
+                                  nir_def *tw_w,
+                                  nir_def *tw_h,
+                                  nir_def *x,
+                                  nir_def *y,
+                                  unsigned elem_shift,
+                                  bool twiddled)
+{
+   nir_def *off;
+   if (twiddled) {
+      nir_def *min_dim = nir_umin(b, tw_w, tw_h);
+      nir_def *min_bits = nir_find_lsb(b, min_dim);
+      nir_def *sq_mask = nir_iadd_imm(b, min_dim, -1);
+      nir_def *lo = nir_ior(
+         b,
+         twiddle_morton_spread_16(b, nir_iand(b, x, sq_mask)),
+         nir_ishl_imm(b, twiddle_morton_spread_16(b, nir_iand(b, y, sq_mask)), 1));
+      nir_def *hi_raw = nir_ishl(
+         b, nir_ior(b, nir_ushr(b, x, min_bits), nir_ushr(b, y, min_bits)),
+         nir_ishl_imm(b, min_bits, 1));
+      nir_def *hi = nir_bcsel(b, nir_ult_imm(b, min_bits, 16), hi_raw,
+                              nir_imm_int(b, 0));
+      off = nir_ishl_imm(b, nir_ior(b, lo, hi), elem_shift);
+   } else {
+      off = nir_iadd(b, nir_imul(b, y, row_pitch),
+                     nir_ishl_imm(b, x, elem_shift));
+   }
+   return nir_build_addr_iadd(b, layer_va, nir_address_format_2x32bit_global,
+                              nir_var_mem_global, off);
+}
+
+static nir_def *twiddle_fast_ld128(nir_builder *b, nir_def *base, unsigned off)
+{
+   nir_def *addr = off ? nir_build_addr_iadd(b, base,
+                                             nir_address_format_2x32bit_global,
+                                             nir_var_mem_global,
+                                             nir_imm_int(b, off))
+                       : base;
+   return nir_load_global_2x32(b, 4, 32, addr, .align_mul = 16);
+}
+
+static void twiddle_fast_st128(nir_builder *b, nir_def *val,
+                               nir_def *base, unsigned off)
+{
+   nir_def *addr = off ? nir_build_addr_iadd(b, base,
+                                             nir_address_format_2x32bit_global,
+                                             nir_var_mem_global,
+                                             nir_imm_int(b, off))
+                       : base;
+   nir_store_global_2x32(b, val, addr, .write_mask = 0xf, .align_mul = 16);
+}
+
+/* Specialized branchless 2D twiddle fast paths (non-coherent 128-bit bursts):
+ *   elem_idx=0 (4B):  4x4 tile (4x ld128 <-> 4x st128, row-pair streaming)
+ *   elem_idx=1 (16B): 2x1 tile (2x ld128 <-> 2x st128, contiguous 32B pair)
+ *   dir: 0 = linear->twiddled, 1 = twiddled->linear, 2 = twiddled->twiddled
+ */
+static nir_shader *build_twiddle_fast_copy_cs(unsigned elem_idx, unsigned dir)
+{
+   static const char *const names[2][3] = {
+      { "pvr_tw4b_l2t", "pvr_tw4b_t2l", "pvr_tw4b_t2t" },
+      { "pvr_tw16b_l2t", "pvr_tw16b_t2l", "pvr_tw16b_t2t" },
+   };
+   const unsigned elem_shift = (elem_idx == 0U) ? 2U : 4U;
+   const unsigned tile_w_sh = (elem_idx == 0U) ? 2U : 1U;
+   const unsigned tile_h_sh = (elem_idx == 0U) ? 2U : 0U;
+   const bool src_tw = (dir == 1U || dir == 2U);
+   const bool dst_tw = (dir == 0U || dir == 2U);
+
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "%s", names[elem_idx][dir]);
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_ishl_imm(&b, nir_channel(&b, gid, 0), tile_w_sh);
+   nir_def *y = nir_ishl_imm(&b, nir_channel(&b, gid, 1), tile_h_sh);
+   nir_def *l = nir_channel(&b, gid, 2);
+
+   nir_def *width = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, width), 1);
+   nir_def *height = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, height), 1);
+   nir_def *layers = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, layers), 1);
+   nir_def *in_bounds = nir_iand(&b, nir_iand(&b, nir_ult(&b, x, width),
+                                                  nir_ult(&b, y, height)),
+                                     nir_ult(&b, l, layers));
+   nir_push_if(&b, in_bounds);
+   {
+      nir_def *src_va = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, src_va), 2);
+      nir_def *dst_va = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, dst_va), 2);
+      nir_def *src_rp = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, src_row_pitch), 1);
+      nir_def *dst_rp = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, dst_row_pitch), 1);
+      nir_def *src_lp = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, src_layer_pitch), 1);
+      nir_def *dst_lp = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, dst_layer_pitch), 1);
+      nir_def *sx0 = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, src_x0), 1);
+      nir_def *sy0 = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, src_y0), 1);
+      nir_def *dx0 = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, dst_x0), 1);
+      nir_def *dy0 = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, dst_y0), 1);
+      nir_def *src_tw_w = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, src_tw_w), 1);
+      nir_def *src_tw_h = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, src_tw_h), 1);
+      nir_def *dst_tw_w = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, dst_tw_w), 1);
+      nir_def *dst_tw_h = twiddle_fast_pc(&b, offsetof(struct twiddle_copy_constants, dst_tw_h), 1);
+
+      nir_def *src_layer = nir_build_addr_iadd(&b, src_va,
+                                               nir_address_format_2x32bit_global,
+                                               nir_var_mem_global,
+                                               nir_imul(&b, l, src_lp));
+      nir_def *dst_layer = nir_build_addr_iadd(&b, dst_va,
+                                               nir_address_format_2x32bit_global,
+                                               nir_var_mem_global,
+                                               nir_imul(&b, l, dst_lp));
+      nir_def *sa = twiddle_fast_addr(&b, src_layer, src_rp, src_tw_w, src_tw_h,
+                                      nir_iadd(&b, sx0, x), nir_iadd(&b, sy0, y),
+                                      elem_shift, src_tw);
+      nir_def *da = twiddle_fast_addr(&b, dst_layer, dst_rp, dst_tw_w, dst_tw_h,
+                                      nir_iadd(&b, dx0, x), nir_iadd(&b, dy0, y),
+                                      elem_shift, dst_tw);
+
+      if (elem_idx == 0U) {
+         if (dir == 0U) {
+            nir_def *s1 = nir_build_addr_iadd(&b, sa, nir_address_format_2x32bit_global, nir_var_mem_global, src_rp);
+            nir_def *s2 = nir_build_addr_iadd(&b, s1, nir_address_format_2x32bit_global, nir_var_mem_global, src_rp);
+            nir_def *s3 = nir_build_addr_iadd(&b, s2, nir_address_format_2x32bit_global, nir_var_mem_global, src_rp);
+            nir_def *r0 = twiddle_fast_ld128(&b, sa, 0U);
+            nir_def *r1 = twiddle_fast_ld128(&b, s1, 0U);
+            nir_def *q0 = nir_vec4(&b, nir_channel(&b, r0, 0), nir_channel(&b, r0, 1),
+                                       nir_channel(&b, r1, 0), nir_channel(&b, r1, 1));
+            nir_def *q1 = nir_vec4(&b, nir_channel(&b, r0, 2), nir_channel(&b, r0, 3),
+                                       nir_channel(&b, r1, 2), nir_channel(&b, r1, 3));
+            twiddle_fast_st128(&b, q0, da, 0U);
+            twiddle_fast_st128(&b, q1, da, 16U);
+            nir_def *r2 = twiddle_fast_ld128(&b, s2, 0U);
+            nir_def *r3 = twiddle_fast_ld128(&b, s3, 0U);
+            nir_def *q2 = nir_vec4(&b, nir_channel(&b, r2, 0), nir_channel(&b, r2, 1),
+                                       nir_channel(&b, r3, 0), nir_channel(&b, r3, 1));
+            nir_def *q3 = nir_vec4(&b, nir_channel(&b, r2, 2), nir_channel(&b, r2, 3),
+                                       nir_channel(&b, r3, 2), nir_channel(&b, r3, 3));
+            twiddle_fast_st128(&b, q2, da, 32U);
+            twiddle_fast_st128(&b, q3, da, 48U);
+         } else if (dir == 1U) {
+            nir_def *d1 = nir_build_addr_iadd(&b, da, nir_address_format_2x32bit_global, nir_var_mem_global, dst_rp);
+            nir_def *d2 = nir_build_addr_iadd(&b, d1, nir_address_format_2x32bit_global, nir_var_mem_global, dst_rp);
+            nir_def *d3 = nir_build_addr_iadd(&b, d2, nir_address_format_2x32bit_global, nir_var_mem_global, dst_rp);
+            nir_def *t0 = twiddle_fast_ld128(&b, sa, 0U);
+            nir_def *t1 = twiddle_fast_ld128(&b, sa, 16U);
+            nir_def *r0 = nir_vec4(&b, nir_channel(&b, t0, 0), nir_channel(&b, t0, 1),
+                                       nir_channel(&b, t1, 0), nir_channel(&b, t1, 1));
+            nir_def *r1 = nir_vec4(&b, nir_channel(&b, t0, 2), nir_channel(&b, t0, 3),
+                                       nir_channel(&b, t1, 2), nir_channel(&b, t1, 3));
+            twiddle_fast_st128(&b, r0, da, 0U);
+            twiddle_fast_st128(&b, r1, d1, 0U);
+            nir_def *t2 = twiddle_fast_ld128(&b, sa, 32U);
+            nir_def *t3 = twiddle_fast_ld128(&b, sa, 48U);
+            nir_def *r2 = nir_vec4(&b, nir_channel(&b, t2, 0), nir_channel(&b, t2, 1),
+                                       nir_channel(&b, t3, 0), nir_channel(&b, t3, 1));
+            nir_def *r3 = nir_vec4(&b, nir_channel(&b, t2, 2), nir_channel(&b, t2, 3),
+                                       nir_channel(&b, t3, 2), nir_channel(&b, t3, 3));
+            twiddle_fast_st128(&b, r2, d2, 0U);
+            twiddle_fast_st128(&b, r3, d3, 0U);
+         } else {
+            nir_def *t0 = twiddle_fast_ld128(&b, sa, 0U);
+            nir_def *t1 = twiddle_fast_ld128(&b, sa, 16U);
+            twiddle_fast_st128(&b, t0, da, 0U);
+            twiddle_fast_st128(&b, t1, da, 16U);
+            nir_def *t2 = twiddle_fast_ld128(&b, sa, 32U);
+            nir_def *t3 = twiddle_fast_ld128(&b, sa, 48U);
+            twiddle_fast_st128(&b, t2, da, 32U);
+            twiddle_fast_st128(&b, t3, da, 48U);
+         }
+      } else {
+         nir_def *v0 = twiddle_fast_ld128(&b, sa, 0U);
+         nir_def *v1 = twiddle_fast_ld128(&b, sa, 16U);
+         twiddle_fast_st128(&b, v0, da, 0U);
+         twiddle_fast_st128(&b, v1, da, 16U);
+      }
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static bool pvr_volcanic_twiddle_side_fast_ok(uint64_t va,
+                                              uint32_t row_pitch,
+                                              uint32_t layer_pitch,
+                                              uint32_t x0,
+                                              uint32_t y0,
+                                              uint32_t tw_w,
+                                              uint32_t tw_h,
+                                              uint32_t tile_w,
+                                              uint32_t tile_h,
+                                              uint32_t elem_bytes,
+                                              bool twiddled)
+{
+   if (twiddled) {
+      return tw_w >= tile_w && tw_h >= tile_h &&
+             (x0 & (tile_w - 1U)) == 0U && (y0 & (tile_h - 1U)) == 0U &&
+             ((va | layer_pitch) & 15ULL) == 0ULL;
+   }
+   return (((va + (uint64_t)x0 * elem_bytes) | row_pitch | layer_pitch) &
+           15ULL) == 0ULL;
+}
+
+static bool pvr_volcanic_ensure_twiddle_fast_copy(struct pvr_device *device,
+                                                  unsigned elem_idx,
+                                                  unsigned dir)
+{
+   if (!pvr_volcanic_ensure_gpu_comp_xfer(device))
+      return false;
+
+   simple_mtx_lock(&device->volcanic.gpu_xfer_mtx);
+   VkPipeline *slot = &device->volcanic.twiddle_fast_pipes[elem_idx][dir];
+   if (*slot != VK_NULL_HANDLE) {
+      simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+      return true;
+   }
+
+   VkDevice dev_h = pvr_device_to_handle(device);
+   const VkPipelineShaderStageNirCreateInfoMESA stage = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+      .nir = build_twiddle_fast_copy_cs(elem_idx, dir),
+   };
+   const VkComputePipelineCreateInfo cpci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &stage,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = device->volcanic.twiddle_copy_pl,
+   };
+   VkResult res = PVR_PER_ARCH(CreateComputePipelines)(
+      dev_h, VK_NULL_HANDLE, 1U, &cpci, NULL, slot);
+   ralloc_free(stage.nir);
+   if (res == VK_SUCCESS) {
+      struct pvr_volcanic_pipeline *pipe =
+         pvr_volcanic_pipeline_from_handle(*slot);
+      if (pipe)
+         pipe->compute.prof_hash = PVR_KICK_HASH_TWIDDLE_COPY;
+   }
+   simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
+   return res == VK_SUCCESS;
+}
+
+static bool pvr_volcanic_try_dispatch_twiddle_fast(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   uint64_t src_va, uint64_t dst_va,
+   uint32_t src_row_pitch, uint32_t dst_row_pitch,
+   uint32_t src_layer_pitch, uint32_t dst_layer_pitch,
+   uint32_t w, uint32_t h, uint32_t layers,
+   uint32_t src_x0, uint32_t src_y0,
+   uint32_t dst_x0, uint32_t dst_y0,
+   uint32_t src_tw_w, uint32_t src_tw_h,
+   uint32_t dst_tw_w, uint32_t dst_tw_h,
+   uint32_t elem_bytes, bool src_tw, bool dst_tw)
+{
+   if (!src_tw && !dst_tw)
+      return false;
+
+   unsigned elem_idx;
+   uint32_t tile_w, tile_h;
+   if (elem_bytes == 4U) {
+      elem_idx = 0U;
+      tile_w = 4U;
+      tile_h = 4U;
+   } else if (elem_bytes == 16U) {
+      elem_idx = 1U;
+      tile_w = 2U;
+      tile_h = 1U;
+   } else {
+      return false;
+   }
+
+   if ((w & (tile_w - 1U)) != 0U || (h & (tile_h - 1U)) != 0U)
+      return false;
+   if (!pvr_volcanic_twiddle_side_fast_ok(src_va, src_row_pitch, src_layer_pitch,
+                                          src_x0, src_y0, src_tw_w, src_tw_h,
+                                          tile_w, tile_h, elem_bytes, src_tw) ||
+       !pvr_volcanic_twiddle_side_fast_ok(dst_va, dst_row_pitch, dst_layer_pitch,
+                                          dst_x0, dst_y0, dst_tw_w, dst_tw_h,
+                                          tile_w, tile_h, elem_bytes, dst_tw))
+      return false;
+
+   const unsigned dir = (src_tw && dst_tw) ? 2U : (src_tw ? 1U : 0U);
+   struct pvr_device *device = cmd_buffer->device;
+   if (!pvr_volcanic_ensure_twiddle_fast_copy(device, elem_idx, dir))
+      return false;
+
+   const struct twiddle_copy_constants pc = {
+      .src_va = { (uint32_t)src_va, (uint32_t)(src_va >> 32) },
+      .dst_va = { (uint32_t)dst_va, (uint32_t)(dst_va >> 32) },
+      .src_row_pitch = src_row_pitch,
+      .dst_row_pitch = dst_row_pitch,
+      .src_layer_pitch = src_layer_pitch,
+      .dst_layer_pitch = dst_layer_pitch,
+      .width = w,
+      .height = h,
+      .layers = layers,
+      .src_x0 = src_x0,
+      .src_y0 = src_y0,
+      .dst_x0 = dst_x0,
+      .dst_y0 = dst_y0,
+      .src_tw_w = src_tw_w,
+      .src_tw_h = src_tw_h,
+      .dst_tw_w = dst_tw_w,
+      .dst_tw_h = dst_tw_h,
+      .elem_bytes = elem_bytes,
+      .flags = (src_tw ? 1U : 0U) | (dst_tw ? 2U : 0U),
+   };
+   pvr_volcanic_dispatch_internal_compute(
+      cmd_buffer,
+      device->volcanic.twiddle_fast_pipes[elem_idx][dir],
+      device->volcanic.twiddle_copy_pl,
+      &pc, sizeof(pc),
+      DIV_ROUND_UP(w / tile_w, 8U),
+      DIV_ROUND_UP(h / tile_h, 8U),
+      layers);
+   return true;
+}
+
 static bool pvr_volcanic_twiddle_side_vec2x2_ok(uint64_t va,
                                                 uint32_t row_pitch,
                                                 uint32_t layer_pitch,
@@ -5076,6 +5435,19 @@ bool pvr_volcanic_try_gpu_twiddle_b2i(
    const uint32_t src_tw_h = to_image ? 1U : isurf.tw_h;
    const uint32_t dst_tw_w = to_image ? isurf.tw_w : 1U;
    const uint32_t dst_tw_h = to_image ? isurf.tw_h : 1U;
+   if (pvr_volcanic_try_dispatch_twiddle_fast(
+          cmd_buffer, src_va, dst_va,
+          src_row_pitch, dst_row_pitch, src_layer_pitch, dst_layer_pitch,
+          w, h, isurf.layers, src_x0, src_y0, dst_x0, dst_y0,
+          src_tw_w, src_tw_h, dst_tw_w, dst_tw_h,
+          isurf.bytes, src_tw, dst_tw)) {
+      pvr_volcanic_prof_xfer(cmd_buffer,
+                             r->imageExtent.width,
+                             r->imageExtent.height,
+                             (uint64_t)w * h * isurf.layers * isurf.bytes);
+      return true;
+   }
+
    const bool vec2x2 = pvr_volcanic_twiddle_can_vec2x2(
       src_va, dst_va, src_row_pitch, dst_row_pitch,
       src_layer_pitch, dst_layer_pitch, w, h,
@@ -5207,6 +5579,20 @@ bool pvr_volcanic_try_gpu_twiddle_i2i(
 
    if (!pvr_volcanic_ensure_gpu_comp_xfer(device))
       return false;
+
+   if (pvr_volcanic_try_dispatch_twiddle_fast(
+          cmd_buffer, s.base_va, d.base_va,
+          (uint32_t)s.row_pitch, (uint32_t)d.row_pitch,
+          (uint32_t)s.layer_pitch, (uint32_t)d.layer_pitch,
+          w, h, layers, sx, sy, dx, dy,
+          s.tw_w, s.tw_h, d.tw_w, d.tw_h,
+          s.bytes, s.twiddled, d.twiddled)) {
+      pvr_volcanic_prof_xfer(cmd_buffer,
+                             r->extent.width,
+                             r->extent.height,
+                             (uint64_t)w * h * layers * s.bytes);
+      return true;
+   }
 
    const bool vec2x2 = pvr_volcanic_twiddle_can_vec2x2(
       s.base_va, d.base_va,
