@@ -9133,6 +9133,7 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
    const unsigned br_dword = vemit_cur_dword(vc);
    if (!vemit_ctrl(vc, br))
       return false;
+   memcpy(vc->slot_const, saved_slot_const, sizeof(vc->slot_const));
 
    /* Compute avail = (offset < limit) ? min((limit - offset) & ~3, dwords * 4) : 0
     * while offset, limit, and dst are still intact. Hardware rounds sub-dword
@@ -19504,6 +19505,14 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
       }
    }
 
+   /* Preserve non-clobbered slot_const entries across the closed
+    * CNDST -> BR -> fast_path -> CNDEF -> BR -> slow_path -> CNDEND diamond.
+    */
+   struct vslot_const_entry saved_slot_const[ARRAY_SIZE(vc->slot_const)];
+   memcpy(saved_slot_const, vc->slot_const, sizeof(saved_slot_const));
+   const uint8_t saved_slot_clobber_mask = vc->slot_clobber_mask;
+   vc->slot_clobber_mask = 0U;
+
    /* CNDST(P0_TRUE): keep lanes where all span accesses are strictly in-bounds. */
    if (!vemit_cond(vc, (struct pco_volcanic_cond){
           .op = PCO_VOLCANIC_COND_CNDST,
@@ -19530,6 +19539,7 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
       *fatal = true;
       return false;
    }
+   memcpy(vc->slot_const, saved_slot_const, sizeof(vc->slot_const));
 
    const uint8_t saved_drc_mask = vc->drc_wait_fence_mask;
    if (!vemit_flush_ld_batch_d0(vc)) {
@@ -19607,6 +19617,11 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
       *fatal = true;
       return false;
    }
+   const uint8_t fast_clobber = vc->slot_clobber_mask;
+   for (unsigned s = 0U; s < ARRAY_SIZE(vc->slot_const); ++s) {
+      if (saved_slot_const[s].valid && !(fast_clobber & (1U << s)))
+         vc->slot_const[s] = saved_slot_const[s];
+   }
 
    /* Slow path: exact per-access bounds checks and partial-block zero fill. */
    vc->drc_wait_fence_mask = saved_drc_mask;
@@ -19657,6 +19672,12 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
       *fatal = true;
       return false;
    }
+   const uint8_t diamond_clobber = vc->slot_clobber_mask;
+   for (unsigned s = 0U; s < ARRAY_SIZE(vc->slot_const); ++s) {
+      if (saved_slot_const[s].valid && !(diamond_clobber & (1U << s)))
+         vc->slot_const[s] = saved_slot_const[s];
+   }
+   vc->slot_clobber_mask = saved_slot_clobber_mask | diamond_clobber;
    *skip_to = last_ld;
    return true;
 }
