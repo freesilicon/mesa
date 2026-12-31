@@ -301,7 +301,123 @@ lower_if_cond_exec(pco_if *pif, pco_func *func, bool has_else, bool invert_cond)
               .exec_cnd = PCO_EXEC_CND_EX_ZX);
 }
 
-static inline void lower_if(pco_if *pif, pco_func *func)
+static bool is_bool_const_ref(pco_ref ref, uint32_t *val)
+{
+   if (pco_ref_is_imm(ref)) {
+      *val = pco_ref_get_imm(ref);
+      return true;
+   }
+   if (pco_ref_is_hwreg(ref)) {
+      enum pco_reg_class cls = pco_ref_get_reg_class(ref);
+      if (cls == PCO_REG_CLASS_CONST || cls == PCO_REG_CLASS_VOLCANIC_CONST) {
+         if (ref.val == 0U) {
+            *val = 0U;
+            return true;
+         }
+         if (cls == PCO_REG_CLASS_VOLCANIC_CONST && ref.val == 36U) {
+            *val = UINT32_MAX;
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool is_logical_not_instr(const pco_instr *instr, pco_ref *src_out)
+{
+   if (!instr || instr->op != PCO_OP_LOGICAL ||
+       !pco_ref_is_null(instr->src[0]) || !pco_ref_is_null(instr->src[2]) ||
+       pco_ref_has_mods_set(instr->src[1]) ||
+       pco_ref_has_mods_set(instr->src[3]))
+      return false;
+
+   enum pco_logiop op = pco_instr_get_logiop(instr);
+   uint32_t target;
+   if (op == PCO_LOGIOP_XNOR)
+      target = 0U;
+   else if (op == PCO_LOGIOP_XOR)
+      target = UINT32_MAX;
+   else
+      return false;
+
+   uint32_t c;
+   if (is_bool_const_ref(instr->src[3], &c) && c == target) {
+      *src_out = instr->src[1];
+      return true;
+   }
+   if (is_bool_const_ref(instr->src[1], &c) && c == target) {
+      *src_out = instr->src[3];
+      return true;
+   }
+   return false;
+}
+
+static bool is_canonical_bool(pco_instr **defs, unsigned num_ssa,
+                              pco_ref ref, unsigned depth)
+{
+   if (!pco_ref_is_ssa(ref) || ref.val >= num_ssa || depth > 8U)
+      return false;
+
+   pco_instr *def = defs[ref.val];
+   if (!def)
+      return false;
+
+   switch (def->op) {
+   case PCO_OP_BCMP:
+   case PCO_OP_TSTZ:
+      return true;
+   case PCO_OP_MOVI32: {
+      uint32_t imm = pco_ref_get_imm(def->src[0]);
+      return imm == 0U || imm == UINT32_MAX;
+   }
+   case PCO_OP_MBYP:
+   case PCO_OP_MOV:
+      return !pco_ref_has_mods_set(def->src[0]) &&
+             is_canonical_bool(defs, num_ssa, def->src[0], depth + 1U);
+   case PCO_OP_LOGICAL: {
+      if (!pco_ref_is_null(def->src[0]) || !pco_ref_is_null(def->src[2]) ||
+          pco_ref_has_mods_set(def->src[1]) ||
+          pco_ref_has_mods_set(def->src[3]))
+         return false;
+
+      pco_ref inner;
+      if (is_logical_not_instr(def, &inner))
+         return is_canonical_bool(defs, num_ssa, inner, depth + 1U);
+
+      enum pco_logiop op = pco_instr_get_logiop(def);
+      if (op == PCO_LOGIOP_AND || op == PCO_LOGIOP_OR ||
+          op == PCO_LOGIOP_XOR || op == PCO_LOGIOP_XNOR ||
+          op == PCO_LOGIOP_NAND || op == PCO_LOGIOP_NOR)
+         return is_canonical_bool(defs, num_ssa, def->src[1], depth + 1U) &&
+                is_canonical_bool(defs, num_ssa, def->src[3], depth + 1U);
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+bool pco_peel_volcanic_bool_not(pco_instr **ssa_defs,
+                                unsigned num_ssa,
+                                pco_ref cond,
+                                pco_ref *out_ref,
+                                bool *out_inverted)
+{
+   bool inverted = false;
+   pco_ref inner;
+   while (pco_ref_is_ssa(cond) && cond.val < num_ssa &&
+          is_logical_not_instr(ssa_defs[cond.val], &inner) &&
+          is_canonical_bool(ssa_defs, num_ssa, inner, 0U)) {
+      cond = inner;
+      inverted = !inverted;
+   }
+   *out_ref = cond;
+   *out_inverted = inverted;
+   return inverted;
+}
+
+static inline void lower_if(pco_if *pif, pco_func *func,
+                            pco_instr **ssa_defs, unsigned num_ssa)
 {
    assert(!pco_ref_is_null(pif->cond));
    assert(list_is_empty(&pif->prologue));
@@ -326,6 +442,20 @@ static inline void lower_if(pco_if *pif, pco_func *func)
    }
 
    assert(has_then);
+
+   /* On Volcanic, a negated canonical bool (0 or ~0u) before TSTZ + CNDST
+    * only flips the predicate polarity. Peel redundant logical.xnor(_, 0) /
+    * logical.xor(_, ~0u) and invert the branch condition instead.
+    */
+   if (!pif->predicate_compare && ssa_defs) {
+      pco_ref peeled;
+      bool flipped = false;
+      if (pco_peel_volcanic_bool_not(ssa_defs, num_ssa, pif->cond,
+                                     &peeled, &flipped)) {
+         pif->cond = peeled;
+         invert_cond ^= flipped;
+      }
+   }
 
    if (pif->pred_exec)
       lower_if_pred_exec(pif, func, has_else, invert_cond);
@@ -517,6 +647,19 @@ static inline bool pco_lower_cf(pco_func *func)
    bool progress = false;
 
    void *mem_ctx = ralloc_context(NULL);
+   const bool volcanic =
+      func->parent_shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   unsigned num_ssa = (volcanic && func->next_ssa) ? func->next_ssa : 0U;
+   pco_instr **ssa_defs = NULL;
+   if (num_ssa) {
+      ssa_defs = rzalloc_array_size(mem_ctx, sizeof(*ssa_defs), num_ssa);
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_dest_ssa (pdest, instr) {
+            if (pdest->val < num_ssa)
+               ssa_defs[pdest->val] = instr;
+         }
+      }
+   }
    unsigned loop_nestings = 0;
    struct util_dynarray loop_nestings_stack;
    struct util_dynarray pif_stack;
@@ -571,7 +714,7 @@ static inline bool pco_lower_cf(pco_func *func)
          if (!pif->pred_exec)
             ++loop_nestings;
 
-         lower_if(pif, func);
+         lower_if(pif, func, ssa_defs, num_ssa);
          progress = true;
 
          break;

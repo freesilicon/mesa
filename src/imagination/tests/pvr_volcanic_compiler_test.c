@@ -22295,6 +22295,7 @@ static void test_volcanic_preamble_compile(pco_ctx *ctx);
 static void test_volcanic_vs_ld_block_ubo(pco_ctx *ctx);
 static void test_volcanic_vs_ld_block_coalesce_and_batch(pco_ctx *ctx);
 static void test_volcanic_vs_ld_block_12b_head(pco_ctx *ctx);
+static void test_volcanic_bool_not_folds(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22529,6 +22530,7 @@ int main(void)
    test_volcanic_vs_ld_block_ubo(volcanic_ctx);
    test_volcanic_vs_ld_block_coalesce_and_batch(volcanic_ctx);
    test_volcanic_vs_ld_block_12b_head(volcanic_ctx);
+   test_volcanic_bool_not_folds(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -38883,4 +38885,192 @@ test_volcanic_vs_ld_block_12b_head(pco_ctx *volcanic_ctx)
    ralloc_free(nir.shader);
 
    printf("PASS: volcanic_vs_ld_block_12b_head\n");
+}
+
+static void
+test_volcanic_bool_not_folds(pco_ctx *volcanic_ctx)
+{
+   /* 1) pco_peel_volcanic_bool_not + pco_cf: canonical bool xnor/xor peeled. */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+         "bool_not_cf_peel");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref a = pco_ref_hwreg(0U, PCO_REG_CLASS_VTXIN);
+      pco_ref c = pco_ref_hwreg(1U, PCO_REG_CLASS_VTXIN);
+      pco_ref cmp0 = pco_ref_new_ssa32(func);
+      pco_ref cmp1 = pco_ref_new_ssa32(func);
+      pco_ref comb = pco_ref_new_ssa32(func);
+      pco_ref neg = pco_ref_new_ssa32(func);
+      pco_bcmp(&b, cmp0, a, c,
+               .tst_op_main = PCO_TST_OP_MAIN_LESS,
+               .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+      pco_bcmp(&b, cmp1, c, a,
+               .tst_op_main = PCO_TST_OP_MAIN_LESS,
+               .tst_type_main = PCO_TST_TYPE_MAIN_F32);
+      pco_logical(&b, comb, pco_ref_null(), cmp0, pco_ref_null(), cmp1,
+                  .logiop = PCO_LOGIOP_AND);
+      pco_logical(&b, neg, pco_ref_null(), comb, pco_ref_null(),
+                  pco_ref_imm32(0U), .logiop = PCO_LOGIOP_XNOR);
+
+      pco_if *pif = pco_if_create(func);
+      pif->cf_node.parent = &func->cf_node;
+      pif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      pif->cond = neg;
+      list_addtail(&pif->cf_node.link, &func->body);
+      pco_block *tblk = pco_block_create(func);
+      tblk->cf_node.parent = &pif->cf_node;
+      tblk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&tblk->cf_node.link, &pif->then_body);
+      pco_builder bt = pco_builder_create(func, pco_cursor_after_block(tblk));
+      pco_uvsw_write_emit_endtask(&bt, a, pco_ref_imm8(0U));
+      pco_block *after = pco_block_create(func);
+      after->cf_node.parent = &func->cf_node;
+      after->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&after->cf_node.link, &func->body);
+
+      test_check(pco_cf(s), "bool_not_cf_peel ran pco_cf");
+      pco_dce(s);
+      unsigned xnor_cnt = 0U, cndst_true = 0U;
+      pco_foreach_instr_in_func (in, func) {
+         if (in->op == PCO_OP_LOGICAL &&
+             pco_instr_get_logiop(in) == PCO_LOGIOP_XNOR)
+            xnor_cnt++;
+         if (in->op == PCO_OP_CNDST && pco_instr_has_cnd(in) &&
+             pco_instr_get_cnd(in) == PCO_CND_P0_TRUE)
+            cndst_true++;
+      }
+      test_check(xnor_cnt == 0U && cndst_true == 1U,
+                 "bool_not_cf_peel eliminated xnor and flipped CNDST to P0_TRUE");
+      ralloc_free(nir.shader);
+   }
+
+   /* 2) pco_opt: bcsel(xnor(canonical_bool, 0), t, f) -> bcsel(bool, f, t). */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "bool_not_bcsel_peel");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref x = pco_ref_hwreg(0U, PCO_REG_CLASS_COEFF);
+      pco_ref t = pco_ref_hwreg(1U, PCO_REG_CLASS_COEFF);
+      pco_ref f = pco_ref_hwreg(2U, PCO_REG_CLASS_COEFF);
+      pco_ref cmp = pco_ref_new_ssa32(func);
+      pco_ref neg = pco_ref_new_ssa32(func);
+      pco_ref sel = pco_ref_new_ssa32(func);
+      pco_bcmp(&b, cmp, x, pco_ref_imm32(0U),
+               .tst_op_main = PCO_TST_OP_MAIN_EQUAL,
+               .tst_type_main = PCO_TST_TYPE_MAIN_U32);
+      pco_logical(&b, neg, pco_ref_null(), cmp, pco_ref_null(),
+                  pco_ref_imm32(0U), .logiop = PCO_LOGIOP_XNOR);
+      pco_bcsel(&b, sel, neg, t, f);
+      pco_mbyp(&b, pco_ref_hwreg(0U, PCO_REG_CLASS_PIXOUT), sel);
+
+      test_check(pco_opt(s), "bool_not_bcsel_peel ran pco_opt");
+      pco_dce(s);
+      bool saw_swapped = false;
+      unsigned xnor_cnt = 0U;
+      pco_foreach_instr_in_func (in, func) {
+         if (in->op == PCO_OP_LOGICAL &&
+             pco_instr_get_logiop(in) == PCO_LOGIOP_XNOR)
+            xnor_cnt++;
+         if (in->op == PCO_OP_BCSEL &&
+             pco_ref_is_ssa(in->src[0]) && in->src[0].val == cmp.val &&
+             pco_refs_are_equal(in->src[1], f, true) &&
+             pco_refs_are_equal(in->src[2], t, true))
+            saw_swapped = true;
+      }
+      test_check(xnor_cnt == 0U && saw_swapped,
+                 "bool_not_bcsel_peel dropped xnor and swapped bcsel arms");
+      ralloc_free(nir.shader);
+   }
+
+   /* 3) Non-canonical u32 must NOT be peeled by pco_peel_volcanic_bool_not. */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "bool_not_noncanonical_guard");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref raw = pco_ref_new_ssa32(func);
+      pco_ref neg = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, raw, pco_ref_hwreg(0U, PCO_REG_CLASS_COEFF),
+                 pco_ref_imm32(1U), pco_ref_null());
+      pco_logical(&b, neg, pco_ref_null(), raw, pco_ref_null(),
+                  pco_ref_imm32(0U), .logiop = PCO_LOGIOP_XNOR);
+      pco_instr **defs = rzalloc_array_size(s, sizeof(*defs), func->next_ssa);
+      pco_foreach_instr_in_func (in, func) {
+         pco_foreach_instr_dest_ssa (pd, in)
+            defs[pd->val] = in;
+      }
+      pco_ref peeled;
+      bool flipped = false;
+      test_check(!pco_peel_volcanic_bool_not(defs, func->next_ssa, neg,
+                                             &peeled, &flipped) && !flipped,
+                 "bool_not_noncanonical_guard preserves non-canonical xnor");
+      ralloc_free(nir.shader);
+   }
+
+   /* 4) vtry_emit_xnor_logical: xnor + and/or -> single BIT_LUT16 packet. */
+   for (unsigned k = 0; k < 2; ++k) {
+      enum pco_logiop op2 = (k == 0) ? PCO_LOGIOP_AND : PCO_LOGIOP_OR;
+      uint16_t want_lut = (k == 0) ? 0x2222U : 0xbbbbU;
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "xnor_logical_lut16");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 8U;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref r0 = pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP);
+      pco_logical(&b, r0, pco_ref_null(), r0, pco_ref_null(),
+                  pco_ref_imm32(0U), .logiop = PCO_LOGIOP_XNOR);
+      pco_logical(&b, r0, pco_ref_null(), r1, pco_ref_null(), r0,
+                  .logiop = op2);
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "xnor_logical_lut16 encode OK");
+      const uint32_t *words = pco_shader_binary_data(s);
+      const unsigned count = pco_shader_binary_size(s) / sizeof(*words);
+      unsigned bit_cnt = 0U;
+      uint16_t got_lut = 0U;
+      for (unsigned pos = 0U, len; pos < count; pos += len) {
+         struct pco_volcanic_bit bit;
+         len = pco_volcanic_packet_len(words + pos, count - pos);
+         assert(len);
+         if (pco_volcanic_decode_bit(words + pos, len, &bit, NULL)) {
+            bit_cnt++;
+            got_lut = bit.lut;
+         }
+      }
+      test_check(bit_cnt == 1U && got_lut == want_lut,
+                 "xnor_logical_lut16 fused to single BIT_LUT16");
+      ralloc_free(nir.shader);
+   }
+
+   printf("PASS: volcanic_bool_not_folds\n");
 }

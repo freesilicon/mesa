@@ -969,6 +969,9 @@ static inline bool pco_opt_fwd_prop(pco_shader *shader)
    pco_const_pool_tracker_init(&pool, shader);
    pco_instr **writes;
 
+   const bool volcanic =
+      shader->ctx && shader->ctx->dev_info &&
+      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
    pco_foreach_func_in_shader (func, shader) {
       writes = rzalloc_array_size(NULL, sizeof(*writes), func->next_ssa);
 
@@ -978,6 +981,20 @@ static inline bool pco_opt_fwd_prop(pco_shader *shader)
          }
 
          progress |= try_fwd_prop_instr(writes, instr, &pool);
+
+         if (volcanic && instr->op == PCO_OP_BCSEL &&
+             !pco_ref_has_mods_set(instr->src[0])) {
+            pco_ref peeled;
+            bool flipped = false;
+            if (pco_peel_volcanic_bool_not(writes, func->next_ssa,
+                                           instr->src[0], &peeled, &flipped)) {
+               instr->src[0] = peeled;
+               pco_ref tmp = instr->src[1];
+               instr->src[1] = instr->src[2];
+               instr->src[2] = tmp;
+               progress = true;
+            }
+         }
       }
 
       ralloc_free(writes);
