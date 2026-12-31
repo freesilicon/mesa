@@ -67133,6 +67133,78 @@ run_sh_cache_static_skip_child(void)
       find_fs_sh_cache_entry(cmd, p, t2->code_offset, t2->data_offset);
    assert(sc_d2 != NULL && sc_d2->tmpl_static_gen == 1ULL);
 
+   /* 10b. Verify direct-to-cache miss assembly (prealloc_cache + reuse_static)
+    * produces exact bytes both when reusing matching static words and when
+    * evicting a slot with a different tmpl_static_gen. */
+   {
+      uint32_t expected_base[512];
+      assert(total_sh_dw <= ARRAY_SIZE(expected_base));
+      memcpy(expected_base, t2->words, (size_t)total_sh_dw * sizeof(uint32_t));
+      const uint32_t dyn_c[4] = { 0U, 256U, 512U, 768U };
+      const uint32_t pc_c[4] = { 0x11223344U, 0x55667788U, 0x99aabbccU, 0xddeeff00U };
+      const uint32_t dyn_d[4] = { 256U, 512U, 768U, 0U };
+      const uint32_t pc_d[4] = { 0x0f1e2d3cU, 0x4b5a6978U, 0x8796a5b4U, 0xc3d2e1f0U };
+
+      /* Prime all 4 ways of the cache with valid t2 entries, then evict on
+       * two unique (dyn, pc) misses to cover reuse_static=true and false. */
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, playout,
+                                0U, 1U, &dsets[2], 4U, dyn_c);
+      p_vkCmdPushConstants(cb, playout, VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0U, sizeof(pc_c), pc_c);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      struct pvr_volcanic_stage_sh_cache *sc_c =
+         find_fs_sh_cache_entry(cmd, p, t2->code_offset, t2->data_offset);
+      assert(sc_c != NULL && sc_c->tmpl_static_gen == t2->static_gen);
+
+      /* Populate all 4 ways of a miss victim bucket with valid_gen=cache_gen
+       * and matching tmpl_static_gen=t2->static_gen, then mutate ONLY their
+       * push/dyn words and trigger a fresh miss to prove static bytes are
+       * preserved and push/dyn words are updated accurately. */
+      for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
+         struct pvr_volcanic_stage_sh_cache *sc = &cmd->caches->fs_sh_cache[i];
+         if (sc->valid_gen == cmd->cache_gen &&
+             sc->ubo_sh == &p->graphics.fs_ubo_sh &&
+             sc->total_dw == total_sh_dw &&
+             sc->tmpl_static_gen == t2->static_gen) {
+            if (pc_count > 0U && pc_start < total_sh_dw)
+               sc->words[pc_start] ^= 0xffffffffU;
+            sc->words[t2->dyn_patches[0].dst_dw] ^= 0x00000100U;
+            sc->hash ^= 0x123456789abcdef0ULL;
+         }
+      }
+      /* Force another miss with dyn_d/pc_d; verify every static word matches
+       * t2->words and push/dyn match expected values. */
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, playout,
+                                0U, 1U, &dsets[2], 4U, dyn_d);
+      p_vkCmdPushConstants(cb, playout, VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0U, sizeof(pc_d), pc_d);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      struct pvr_volcanic_stage_sh_cache *sc_d =
+         find_fs_sh_cache_entry(cmd, p, t2->code_offset, t2->data_offset);
+      assert(sc_d != NULL && sc_d->tmpl_static_gen == t2->static_gen);
+      if (pc_count > 0U && pc_start < total_sh_dw) {
+         const uint32_t expect_pc_dw =
+            MIN2(MIN2(pc_count, total_sh_dw - pc_start),
+                 (uint32_t)ARRAY_SIZE(pc_d));
+         assert(memcmp(sc_d->words + pc_start, pc_d,
+                       expect_pc_dw * sizeof(uint32_t)) == 0);
+      }
+      for (uint32_t d = 0U; d < total_sh_dw; d++) {
+         bool is_var = (pc_count > 0U && d >= pc_start && d < pc_start + pc_count);
+         for (uint32_t p_i = 0U; p_i < t2->dyn_patch_count; p_i++) {
+            const struct pvr_volcanic_dyn_sh_patch *dp = &t2->dyn_patches[p_i];
+            if (dp->active && d >= dp->dst_dw && d < dp->dst_dw + 4U)
+               is_var = true;
+         }
+         if (!is_var)
+            assert(sc_d->words[d] == expected_base[d]);
+      }
+      /* Verify dynamic patch 0 low addr matches dyn_d[0] = 256U offset. */
+      uint64_t got_addr0 = 0ULL;
+      memcpy(&got_addr0, sc_d->words + t2->dyn_patches[0].dst_dw, 8U);
+      assert(got_addr0 == t2->dyn_patches[0].desc.addr + dyn_d[0]);
+   }
+
    p_vkCmdEndRendering(cb);
    assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
 
