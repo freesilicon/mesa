@@ -1751,6 +1751,11 @@ static void pvr_volcanic_queue_release_sync(struct pvr_device *device,
 {
    if (!sync)
       return;
+   if (queue && queue->volcanic_geom_dep_sync == sync) {
+      assert(!queue->volcanic_geom_dep_owned);
+      queue->volcanic_geom_dep_owned = true;
+      return;
+   }
    if (queue && device->pdevice->ws->syncobj_type.reset != NULL &&
        queue->volcanic_sync_pool_count < PVR_VOLCANIC_QUEUE_SYNC_POOL_MAX) {
       queue->volcanic_sync_pool[queue->volcanic_sync_pool_count++] = sync;
@@ -2212,6 +2217,41 @@ err_rt:
    pvr_volcanic_render_target_dataset_destroy(ctx->frag_flush_rt);
    ctx->frag_flush_rt = NULL;
    return result;
+}
+
+static void
+pvr_volcanic_queue_clear_geom_dep(struct pvr_device *device,
+                                  struct pvr_queue *queue)
+{
+   struct vk_sync *const sync =
+      queue->volcanic_geom_dep_owned ? queue->volcanic_geom_dep_sync : NULL;
+   queue->volcanic_geom_dep_sync = NULL;
+   queue->volcanic_geom_dep_valid = false;
+   queue->volcanic_geom_dep_owned = false;
+   pvr_volcanic_queue_release_sync(device, queue, sync);
+}
+
+/* Call this before releasing the sync that the geometry job waited for. */
+static void
+pvr_volcanic_queue_update_geom_dep(struct pvr_device *device,
+                                   struct pvr_queue *queue,
+                                   const struct pvr_volcanic_sub_cmd *sub_cmd,
+                                   bool waited,
+                                   struct vk_sync *wait_sync,
+                                   bool kick_ok)
+{
+   if (!kick_ok || sub_cmd->has_mem_write || sub_cmd->has_storage_image_write ||
+       sub_cmd->has_xfb_writes || sub_cmd->writes_external_bo ||
+       sub_cmd->writes_imported_bo) {
+      /* Only the job's own completion covers what it did. */
+      pvr_volcanic_queue_clear_geom_dep(device, queue);
+   } else if (waited) {
+      if (queue->volcanic_geom_dep_sync != wait_sync) {
+         pvr_volcanic_queue_clear_geom_dep(device, queue);
+         queue->volcanic_geom_dep_sync = wait_sync;
+      }
+      queue->volcanic_geom_dep_valid = true;
+   }
 }
 
 static void
@@ -3064,7 +3104,8 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
    struct pvr_device *device,
    struct pvr_queue *queue,
    struct pvr_volcanic_sub_cmd *sub_cmd,
-   bool geom_wait_satisfied)
+   bool geom_wait_satisfied,
+   bool skip_indep_geom)
 {
    VkResult flush_res = pvr_volcanic_queue_ensure_wait_sync(device, queue);
    if (flush_res != VK_SUCCESS)
@@ -3075,7 +3116,9 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
     * pack), wait on the prior GFX geometry sync (or nothing when the caller
     * already waited on it) so CDM overlaps the prior fragment job. Merge
     * (prior_frag, cdm) into volcanic_wait_sync so later fragment jobs,
-    * transfers, and external waits keep both dependencies.
+    * transfers, and external waits keep both dependencies. With
+    * skip_indep_geom, don't wait for geometry that merely comes first, only
+    * for what that geometry had to wait for itself.
     */
    const bool effective_geom_wait_frag =
       pvr_volcanic_effective_geom_wait_frag(queue, sub_cmd);
@@ -3095,8 +3138,12 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
       queue->volcanic_wait_sync != NULL &&
       device->ws->ops->null_job_submit != NULL;
 
-   struct vk_sync *wait_sync = overlap_frag ? queue->volcanic_geom_wait_sync
-                                            : queue->volcanic_wait_sync;
+   struct vk_sync *wait_sync = queue->volcanic_wait_sync;
+   if (overlap_frag) {
+      wait_sync = skip_indep_geom && queue->volcanic_geom_dep_valid
+                     ? queue->volcanic_geom_dep_sync
+                     : queue->volcanic_geom_wait_sync;
+   }
    struct vk_sync *lanes_wait = NULL;
    if (overlap_frag && lanes_open) {
       /* The geometry sync doesn't cover the dispatches in flight. Later
@@ -3202,7 +3249,39 @@ VkResult pvr_volcanic_submit_compute_sub_cmd(
    struct pvr_queue *queue,
    struct pvr_volcanic_sub_cmd *sub_cmd)
 {
-   return pvr_volcanic_submit_compute_sub_cmd_opts(device, queue, sub_cmd, false);
+   return pvr_volcanic_submit_compute_sub_cmd_opts(device, queue, sub_cmd,
+                                                   false, false);
+}
+
+/* Whether a pre-pass has no conflict with earlier geometry jobs that write
+ * nothing but their parameter buffers. It reads memory of the application, and
+ * writes memory that only its own render uses, unless
+ * - its shaders have side effects, which are recorded for the render,
+ * - the command buffer may be pending more than once, or
+ * - it reuses the vertex buffer of an earlier render.
+ */
+static bool
+pvr_volcanic_pre_compute_is_indep_of_geom(
+   const struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   if (!sub_cmd->is_gs_pre_compute || sub_cmd->tess_grid_vbos != 0U ||
+       sub_cmd->link.next == &cmd_buffer->sub_cmds)
+      return false;
+
+   const struct pvr_volcanic_sub_cmd *render =
+      list_entry(sub_cmd->link.next, struct pvr_volcanic_sub_cmd, link);
+   if (render->gs_pre_compute_sub_cmd != sub_cmd)
+      return false;
+
+   const struct pvr_volcanic_sub_cmd *const jobs[] = { sub_cmd, render };
+   for (unsigned i = 0U; i < ARRAY_SIZE(jobs); i++) {
+      if (jobs[i]->simultaneous_use || jobs[i]->has_mem_write ||
+          jobs[i]->has_storage_image_write || jobs[i]->has_xfb_writes ||
+          jobs[i]->writes_external_bo || jobs[i]->writes_imported_bo)
+         return false;
+   }
+   return true;
 }
 
 /* Submits application dispatches. They wait for earlier ones, and for graphics
@@ -5844,6 +5923,9 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                                          wait_frag_in_geom,
                                          kick_ok,
                                          slot_done);
+   pvr_volcanic_queue_update_geom_dep(device, queue, sub_cmd,
+                                      wait_frag_in_geom, gfx_wait_sync,
+                                      kick_ok);
    pvr_volcanic_clear_geom_wait_sync(device, queue);
    if (signal_sync_geom) {
       if (need_geom_sync && kick_ok && !sub_cmd->has_xfb_writes &&
@@ -7375,7 +7457,8 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
          if (result == VK_SUCCESS && sub->gs_pre_compute_sub_cmd) {
             assert(sub->gs_pre_compute_sub_cmd->cdm_terminated);
             result = pvr_volcanic_submit_compute_sub_cmd_opts(
-               device, queue, sub->gs_pre_compute_sub_cmd, cdm_only_wait);
+               device, queue, sub->gs_pre_compute_sub_cmd, cdm_only_wait,
+               false);
             if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) {
                *accepted_out = true;
                submitted = true;
@@ -8812,7 +8895,10 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
             result =
                pvr_volcanic_sub_cmd_can_overlap_gfx(sub_cmd)
                   ? pvr_volcanic_submit_app_compute_sub_cmd(device, queue, sub_cmd)
-                  : pvr_volcanic_submit_compute_sub_cmd(device, queue, sub_cmd);
+                  : pvr_volcanic_submit_compute_sub_cmd_opts(
+                       device, queue, sub_cmd, false,
+                       pvr_volcanic_pre_compute_is_indep_of_geom(cmd_buffer,
+                                                                 sub_cmd));
             if (result == VK_SUCCESS) {
                if (non_empty) {
                   any_work_accepted = true;
@@ -9434,6 +9520,11 @@ static void pvr_volcanic_queue_finish(struct pvr_queue *queue)
          : (uint64_t)PVR_VOLCANIC_JOB_WAIT_DEADLINE();
 
    /* volcanic_wait_sync also covers these. */
+   if (queue->volcanic_geom_dep_owned)
+      vk_sync_destroy(&device->vk, queue->volcanic_geom_dep_sync);
+   queue->volcanic_geom_dep_sync = NULL;
+   queue->volcanic_geom_dep_valid = false;
+   queue->volcanic_geom_dep_owned = false;
    if (queue->volcanic_compute_sync)
       vk_sync_destroy(&device->vk, queue->volcanic_compute_sync);
    if (queue->volcanic_gfx_sync)

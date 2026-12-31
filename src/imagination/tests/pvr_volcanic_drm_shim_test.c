@@ -3627,6 +3627,20 @@ spy_gs_pre_render_submit(const struct pvr_winsys_render_ctx *ctx,
       ctx, submit_info, dev_info, signal_sync_geom, signal_sync_frag);
 }
 
+/* A pre-pass without side effects waits for what the geometry jobs before it
+ * had to wait for, not for these jobs.
+ */
+static void
+check_pre_pass_skips_geom(const struct pvr_queue *queue,
+                          const struct vk_sync *wait,
+                          const struct vk_sync *prior_geom)
+{
+   assert(prior_geom != NULL);
+   assert(queue->volcanic_geom_dep_valid);
+   assert(wait == queue->volcanic_geom_dep_sync);
+   assert(wait != prior_geom);
+}
+
 static VkResult
 spy_gs_pre_compute_submit(const struct pvr_winsys_compute_ctx *ctx,
                           const struct pvr_winsys_compute_submit_info *submit_info,
@@ -22942,7 +22956,7 @@ static int run_hw_indexed_indirect_child(void)
       g_gs_pre_wait_spy.spy_ops.render_submit = spy_gs_pre_render_submit;
       pvr_q->device->ws->ops = &g_gs_pre_wait_spy.spy_ops;
 
-      /* Independent PACK_IDX_IND: CDM waits on G0 geom, TA waits on CDM, FRAG waits on merge(G0_frag, CDM). */
+      /* Independent PACK_IDX_IND: CDM waits on what G0 geom waited for, TA waits on CDM, FRAG waits on merge(G0_frag, CDM). */
       assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
       struct vk_sync *old_geom = pvr_q->volcanic_geom_wait_sync;
       struct vk_sync *old_frag = pvr_q->volcanic_wait_sync;
@@ -22952,7 +22966,7 @@ static int run_hw_indexed_indirect_child(void)
       g_gs_pre_wait_spy.render_calls = 0U;
       assert(p_vkQueueSubmit(queue, 1U, &g1_si, VK_NULL_HANDLE) == VK_SUCCESS);
       assert(g_gs_pre_wait_spy.compute_calls == 1U);
-      assert(g_gs_pre_wait_spy.last_compute_wait == old_geom);
+      check_pre_pass_skips_geom(pvr_q, g_gs_pre_wait_spy.last_compute_wait, old_geom);
       assert(g_gs_pre_wait_spy.null_calls == 1U);
       assert(g_gs_pre_wait_spy.last_null_wait_count == 2U);
       assert(g_gs_pre_wait_spy.last_null_waits[0] == old_frag);
@@ -23067,7 +23081,8 @@ static int run_hw_indexed_indirect_child(void)
          assert(g_gs_pre_wait_spy.first_render_geom_signal != NULL);
          assert(g_gs_pre_wait_spy.last_render_geom_signal == NULL);
          assert(g_gs_pre_wait_spy.compute_calls == 1U);
-         assert(g_gs_pre_wait_spy.last_compute_wait == g_gs_pre_wait_spy.first_render_geom_signal);
+         check_pre_pass_skips_geom(pvr_q, g_gs_pre_wait_spy.last_compute_wait,
+                                   g_gs_pre_wait_spy.first_render_geom_signal);
          assert(g_gs_pre_wait_spy.null_calls == 1U);
          assert(g_gs_pre_wait_spy.last_render_geom_wait == g_gs_pre_wait_spy.last_compute_signal);
          assert(g_gs_pre_wait_spy.last_render_frag_wait == g_gs_pre_wait_spy.last_null_signal);
@@ -36364,7 +36379,7 @@ run_tess_prefix_order_child(const char *bvnc)
       g_gs_pre_wait_spy.spy_ops.render_submit = spy_gs_pre_render_submit;
       pvr_dev->ws->ops = &g_gs_pre_wait_spy.spy_ops;
 
-      /* Independent hw_indirect tess: CDM waits on G0 geom, TA waits on CDM, FRAG waits on merge(G0_frag, CDM). */
+      /* Independent hw_indirect tess, which may be pending twice: CDM waits on G0 geom, TA waits on CDM, FRAG waits on merge(G0_frag, CDM). */
       assert(p_vkQueueSubmit(queue, 1U, &tess_si, VK_NULL_HANDLE) == VK_SUCCESS);
       struct vk_sync *old_geom = pvr_q->volcanic_geom_wait_sync;
       struct vk_sync *old_frag = pvr_q->volcanic_wait_sync;
@@ -36591,7 +36606,7 @@ run_tess_prefix_order_child(const char *bvnc)
       tess_ovf_cdm_spy_untrack_all();
       assert(g_tess_ovf_cdm_spy.wait_calls == 0U);
       assert(g_tess_ovf_cdm_spy.compute_calls == 1U);
-      assert(g_tess_ovf_cdm_spy.compute_waits[0] == g0_geom);
+      check_pre_pass_skips_geom(pvr_q, g_tess_ovf_cdm_spy.compute_waits[0], g0_geom);
       assert(g_tess_ovf_cdm_spy.render_calls == 2U);
       assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
       assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
@@ -37109,13 +37124,88 @@ run_tess_prefix_order_child(const char *bvnc)
          assert(p_vkQueueSubmit(queue, 1U, &ovf_si, VK_NULL_HANDLE) == VK_SUCCESS);
          assert(g_tess_ovf_cdm_spy.wait_calls == 0U);
          assert(g_tess_ovf_cdm_spy.compute_calls == 1U);
-         assert(g_tess_ovf_cdm_spy.compute_waits[0] == tail_geom);
+         check_pre_pass_skips_geom(pvr_q, g_tess_ovf_cdm_spy.compute_waits[0],
+                                   tail_geom);
          assert(g_tess_ovf_cdm_spy.render_calls == 1U);
          assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
          assert(p_vkWaitForFences(device, 1U, &tail_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
          assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
          assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
          p_vkDestroyFence(device, tail_fence, NULL);
+      }
+
+      /* Case I: a pre-pass follows the last real dependency of the geometry
+       * jobs before it, across submits, and falls back to waiting for these
+       * jobs if either side has effects that need their order.
+       */
+      {
+         struct pvr_volcanic_sub_cmd *g0_gfx =
+            list_last_entry(&pvr_volcanic_cmd_buffer_from_handle(cb_g0)->sub_cmds,
+                            struct pvr_volcanic_sub_cmd, link);
+         assert(g0_gfx->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+         struct pvr_volcanic_sub_cmd *ovf_pre = ovf_gfx->gs_pre_compute_sub_cmd;
+         assert(!g0_gfx->geom_wait_frag && !g0_gfx->has_mem_write);
+         enum {
+            INDEP, /* Geometry without side effects */
+            GEOM_WRITE, /* The prior geometry may write memory */
+            PRE_WRITE, /* The pre-pass may write memory */
+            PRE_PENDING_TWICE,
+            PRE_SHARED_VBO,
+            GEOM_WRITE_THEN_DEP, /* A later dependency covers the write */
+         };
+         ovf_dc->overflow = 0U;
+         for (unsigned c = INDEP; c <= GEOM_WRITE_THEN_DEP * 4U; c++) {
+            const unsigned kind = c % (GEOM_WRITE_THEN_DEP + 1U);
+
+            /* Plain job, fragments -> geometry dependency, plain job */
+            if (kind == GEOM_WRITE_THEN_DEP) {
+               g0_gfx->has_mem_write = true;
+               assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
+               assert(!pvr_q->volcanic_geom_dep_valid);
+               g0_gfx->has_mem_write = false;
+            } else {
+               assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
+            }
+            struct vk_sync *const dep = pvr_q->volcanic_wait_sync;
+            g_tess_ovf_cdm_spy.render_calls = 0U;
+            g0_gfx->geom_wait_frag = true;
+            assert(p_vkQueueSubmit(queue, 1U, &g0_si, VK_NULL_HANDLE) == VK_SUCCESS);
+            g0_gfx->geom_wait_frag = false;
+            assert(g_tess_ovf_cdm_spy.render_geom_waits[0] == dep);
+            assert(pvr_q->volcanic_geom_dep_valid && pvr_q->volcanic_geom_dep_sync == dep);
+            g0_gfx->has_mem_write = kind == GEOM_WRITE;
+            VkFence dep_fence = VK_NULL_HANDLE;
+            LOAD_DEV(vkCreateFence);
+            LOAD_DEV(vkDestroyFence);
+            assert(p_vkCreateFence(device, &(VkFenceCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            }, NULL, &dep_fence) == VK_SUCCESS);
+            assert(p_vkQueueSubmit(queue, 1U, &g0_si, dep_fence) == VK_SUCCESS);
+            g0_gfx->has_mem_write = false;
+            struct vk_sync *const geom = pvr_q->volcanic_geom_wait_sync;
+            assert(geom != NULL && geom != dep);
+
+            /* Nobody else may own the sync by now, or reuse it. */
+            if (kind != GEOM_WRITE) {
+               assert(pvr_q->volcanic_geom_dep_sync == dep);
+               for (uint32_t i = 0U; i < pvr_q->volcanic_sync_pool_count; i++)
+                  assert(pvr_q->volcanic_sync_pool[i] != dep);
+            }
+
+            ovf_gfx->has_mem_write = kind == PRE_WRITE;
+            ovf_pre->simultaneous_use = kind == PRE_PENDING_TWICE;
+            ovf_pre->tess_grid_vbos = kind == PRE_SHARED_VBO;
+            g_tess_ovf_cdm_spy.compute_calls = 0U;
+            assert(p_vkQueueSubmit(queue, 1U, &ovf_si, VK_NULL_HANDLE) == VK_SUCCESS);
+            ovf_gfx->has_mem_write = false;
+            ovf_pre->simultaneous_use = false;
+            ovf_pre->tess_grid_vbos = 0U;
+            assert(g_tess_ovf_cdm_spy.compute_calls >= 1U);
+            assert(g_tess_ovf_cdm_spy.compute_waits[0] ==
+                   (kind == INDEP || kind == GEOM_WRITE_THEN_DEP ? dep : geom));
+            assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+            p_vkDestroyFence(device, dep_fence, NULL);
+         }
       }
 
       /* Case G: Disjoint graphics pass defers guard resolution without
@@ -57166,7 +57256,14 @@ run_tess_gs_geom_hazard_child(void)
          .commandBufferCount = 1U, .pCommandBuffers = &cb,
       }, VK_NULL_HANDLE) == VK_SUCCESS);
       assert(g_gs_pre_wait_spy.compute_calls == 1U);
-      assert(g_gs_pre_wait_spy.last_compute_wait == g_gs_pre_wait_spy.first_render_geom_signal);
+      /* Shaders that may store to an image keep their order. */
+      if (gfx_sub->gs_pre_compute_sub_cmd->has_storage_image_write) {
+         assert(g_gs_pre_wait_spy.last_compute_wait ==
+                g_gs_pre_wait_spy.first_render_geom_signal);
+      } else {
+         check_pre_pass_skips_geom(pvr_q, g_gs_pre_wait_spy.last_compute_wait,
+                                   g_gs_pre_wait_spy.first_render_geom_signal);
+      }
       assert(g_gs_pre_wait_spy.null_calls == 1U);
       assert(g_gs_pre_wait_spy.last_null_wait_count == 2U);
       assert(g_gs_pre_wait_spy.last_null_waits[1] == g_gs_pre_wait_spy.last_compute_signal);
@@ -57264,6 +57361,8 @@ run_tess_gs_geom_hazard_child(void)
          .commandBufferCount = 1U, .pCommandBuffers = &cb_cross,
       }, VK_NULL_HANDLE) == VK_SUCCESS);
       assert(g_gs_pre_wait_spy.compute_calls == 1U);
+      /* The descriptor set has a storage image, so the pre-pass keeps its order. */
+      assert(gfx_sub->gs_pre_compute_sub_cmd->has_storage_image_write);
       assert(g_gs_pre_wait_spy.last_compute_wait == old_geom);
       assert(g_gs_pre_wait_spy.null_calls == 1U);
       assert(g_gs_pre_wait_spy.last_null_waits[0] == old_frag);
@@ -57577,8 +57676,15 @@ run_tess_gs_geom_hazard_child(void)
             .commandBufferCount = 1U, .pCommandBuffers = &cb,
          }, VK_NULL_HANDLE) == VK_SUCCESS);
          assert(g_gs_pre_wait_spy.compute_calls == 1U);
-         assert(g_gs_pre_wait_spy.last_compute_wait ==
-                g_gs_pre_wait_spy.first_render_geom_signal);
+         /* A replay drains the queue, so Pass 3 starts another chain. */
+         if (iter == 0U) {
+            check_pre_pass_skips_geom(pvr_queue_from_handle(queue),
+                                      g_gs_pre_wait_spy.last_compute_wait,
+                                      g_gs_pre_wait_spy.first_render_geom_signal);
+         }
+         assert(g_gs_pre_wait_spy.first_render_geom_signal != NULL &&
+                g_gs_pre_wait_spy.last_compute_wait !=
+                   g_gs_pre_wait_spy.first_render_geom_signal);
          assert(g_gs_pre_wait_spy.render_calls == (iter ? 4U : 3U));
          assert(p_atomic_read(&pvr_queue_from_handle(queue)->volcanic_tess_ovf_guard_count) == 0);
          assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);

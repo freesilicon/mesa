@@ -48,6 +48,14 @@ struct pvr_queue {
    bool volcanic_wait_sync_is_frag_only;
    bool volcanic_geom_overlap_allowed;
    bool volcanic_saw_gs_pre_compute;
+   /* What the newest geometry job with a real dependency waited for. Every
+    * geometry job since only follows it in order, without side effects, so a
+    * pre-pass that has none either can wait for this instead of for them. The
+    * sync belongs to whoever published it, until they release it.
+    */
+   struct vk_sync *volcanic_geom_dep_sync;
+   bool volcanic_geom_dep_valid;
+   bool volcanic_geom_dep_owned;
    /* Only set while application dispatches and graphics may overlap: covers all
     * graphics jobs or all application dispatches, and what these had to wait
     * for. volcanic_wait_sync still covers everything. If NULL, the next job of
