@@ -576,9 +576,24 @@ pvr_volcanic_image_view_byte_range(const struct pvr_image *image,
                                    uint64_t *addr_out,
                                    uint64_t *size_out)
 {
-   if (!image || !iview || !image->dev_addr.addr || !image->total_size ||
-       image->fbcdc.bound || image->has_bptc_shadow)
+   if (!image || !iview || image->has_bptc_shadow)
       return false;
+
+   /* Single-plane internal FBCDC images (non-storage color arrays/cubes,
+    * non-storage 2D color mip chains with every mip >= 1 tile, and D16/D32
+    * depth arrays) share one indirect slot whose payload addresses match
+    * plane 0 offsets. External, storage-shadowed, and split D32S8 images
+    * stay fail-closed on full image ranges.
+    */
+   const bool use_fbcdc = image->fbcdc.bound;
+   if (use_fbcdc) {
+      if (image->fbcdc.is_external || image->fbcdc.split_ds ||
+          image->fbcdc.storage || !image->fbcdc.encoded_addr.addr ||
+          !image->fbcdc.data_bytes)
+         return false;
+   } else if (!image->dev_addr.addr || !image->total_size) {
+      return false;
+   }
 
    if (image->plane_count != 1U ||
        vk_format_get_plane_count(image->vk.format) != 1U ||
@@ -593,6 +608,16 @@ pvr_volcanic_image_view_byte_range(const struct pvr_image *image,
        image->vk.mip_levels > ARRAY_SIZE(plane->mip_levels) ||
        image->vk.mip_levels > 15U)
       return false;
+
+   if (use_fbcdc &&
+       (plane->offset != 0U || plane->size > image->fbcdc.data_bytes))
+      return false;
+
+   const uint64_t base_addr =
+      use_fbcdc ? image->fbcdc.encoded_addr.addr : image->dev_addr.addr;
+   const uint64_t base_off = use_fbcdc ? 0U : plane->offset;
+   const uint64_t total_size =
+      use_fbcdc ? image->fbcdc.data_bytes : image->total_size;
 
    const uint32_t base_mip = iview->vk.base_mip_level;
    const uint32_t level_count =
@@ -626,29 +651,41 @@ pvr_volcanic_image_view_byte_range(const struct pvr_image *image,
       if (max_end <= min_off)
          return false;
       const uint64_t layer_off = (uint64_t)base_layer * plane->layer_size;
-      if (plane->offset > UINT64_MAX - layer_off ||
-          plane->offset + layer_off > UINT64_MAX - min_off)
+      if (base_off > UINT64_MAX - layer_off ||
+          base_off + layer_off > UINT64_MAX - min_off)
          return false;
-      sub_off = plane->offset + layer_off + min_off;
+      sub_off = base_off + layer_off + min_off;
       sub_sz = max_end - min_off;
    } else if (level_count == image->vk.mip_levels) {
       if ((uint64_t)layer_count > UINT64_MAX / plane->layer_size)
          return false;
       const uint64_t layer_off = (uint64_t)base_layer * plane->layer_size;
-      if (plane->offset > UINT64_MAX - layer_off)
+      if (base_off > UINT64_MAX - layer_off)
          return false;
-      sub_off = plane->offset + layer_off;
+      sub_off = base_off + layer_off;
       sub_sz = (uint64_t)layer_count * plane->layer_size;
    } else {
       return false;
    }
 
-   if (sub_sz == 0U || sub_off > image->total_size ||
-       sub_sz > image->total_size - sub_off ||
-       image->dev_addr.addr > UINT64_MAX - sub_off)
+   if (use_fbcdc) {
+      /* Each 256B tile (or 1 KiB 4-tile packed_8x8 block) owns independent
+       * header bytes and compressed payload inside the single indirect slot.
+       */
+      const uint64_t align_unit =
+         image->fbcdc.packed_8x8 ? (4ULL * VOLCANIC_FBCDC_TILE_BYTES)
+                                 : (uint64_t)VOLCANIC_FBCDC_TILE_BYTES;
+      if ((sub_off & (align_unit - 1U)) != 0U ||
+          (sub_sz & (align_unit - 1U)) != 0U)
+         return false;
+   }
+
+   if (sub_sz == 0U || sub_off > total_size ||
+       sub_sz > total_size - sub_off ||
+       base_addr > UINT64_MAX - sub_off)
       return false;
 
-   *addr_out = image->dev_addr.addr + sub_off;
+   *addr_out = base_addr + sub_off;
    *size_out = sub_sz;
    return true;
 }
