@@ -28,6 +28,17 @@
 /* TODO: tweak this value. */
 #define MAX_PREAMBLE_REGS 128u
 
+/* Mirror Volcanic graphics shared-register ceilings to avoid crossing draw
+ * shared tiers or demoting descriptors to memory for preamble values.
+ */
+#define PCO_VOLCANIC_FAST_DRAW_SHAREDS 416u
+#define PCO_VOLCANIC_MAX_DRAW_SHAREDS  448u
+
+/* Per-dword cost charged for materialising a preamble result into a shared
+ * register and launching/wiring the preamble consumer.
+ */
+#define PREAMBLE_REWRITE_COST_PER_DW 3.0f
+
 static void def_size(nir_def *def,
                      unsigned *size,
                      unsigned *align,
@@ -55,24 +66,110 @@ static float instr_cost(nir_instr *instr, UNUSED const void *data)
       return 0.0f;
 
    case nir_instr_type_intrinsic:
-      /* Push constants already reside in shared registers. */
-      if (nir_instr_as_intrinsic(instr)->intrinsic ==
-          nir_intrinsic_load_push_constant)
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      /* Already reside in shared registers or immediates. */
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_workgroup_size:
+      case nir_intrinsic_get_ubo_size:
+      case nir_intrinsic_get_ssbo_size:
+      case nir_intrinsic_vulkan_resource_index:
+      case nir_intrinsic_vulkan_resource_reindex:
+      case nir_intrinsic_load_vulkan_descriptor:
          return 0.0f;
-      break;
+
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_ubo_vec4:
+         return 1.5f;
+
+      case nir_intrinsic_load_ssbo:
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_load_global_bounded:
+      case nir_intrinsic_image_load:
+      case nir_intrinsic_bindless_image_load:
+         return 6.0f;
+
+      default:
+         return 1.0f;
+      }
+
+   case nir_instr_type_tex:
+      return 8.0f;
+
+   case nir_instr_type_alu:
+      switch (nir_instr_as_alu(instr)->op) {
+      /* Free copies, modifiers, and vector packing on Volcanic. */
+      case nir_op_mov:
+      case nir_op_fneg:
+      case nir_op_fabs:
+      case nir_op_fsat:
+      case nir_op_vec2:
+      case nir_op_vec3:
+      case nir_op_vec4:
+      case nir_op_vec5:
+      case nir_op_vec8:
+      case nir_op_vec16:
+         return 0.0f;
+
+      /* Multi-cycle SFU / transcendental ops. */
+      case nir_op_frcp:
+      case nir_op_frsq:
+      case nir_op_fsqrt:
+      case nir_op_flog2:
+      case nir_op_fexp2:
+      case nir_op_fsin:
+      case nir_op_fcos:
+         return 4.0f;
+
+      case nir_op_fdiv:
+      case nir_op_fmod:
+      case nir_op_frem:
+      case nir_op_fpow:
+         return 6.0f;
+
+      case nir_op_idiv:
+      case nir_op_udiv:
+      case nir_op_imod:
+      case nir_op_umod:
+      case nir_op_irem:
+         return 8.0f;
+
+      /* Integer multiplies and type conversions. */
+      case nir_op_imul:
+      case nir_op_imad:
+      case nir_op_imul_high:
+      case nir_op_umul_high:
+      case nir_op_imul_32x16:
+      case nir_op_umul_32x16:
+      case nir_op_imul_2x32_64:
+      case nir_op_umul_2x32_64:
+      case nir_op_f2i32:
+      case nir_op_f2u32:
+      case nir_op_i2f32:
+      case nir_op_u2f32:
+      case nir_op_i2f16:
+      case nir_op_u2f16:
+      case nir_op_f2f16:
+      case nir_op_f2f32:
+      case nir_op_f2fmp:
+         return 2.5f;
+
+      default:
+         return 1.0f;
+      }
 
    default:
       break;
    }
 
-   /* TODO: add an actual cost calculation. */
    return 1.0f;
 }
 
-static float rewrite_cost(UNUSED nir_def *def, UNUSED const void *data)
+static float rewrite_cost(nir_def *def, UNUSED const void *data)
 {
-   /* TODO: add an actual cost calculation. */
-   return 0.0f;
+   unsigned bit_size = def->bit_size < 32u ? 32u : def->bit_size;
+   unsigned dwords = DIV_ROUND_UP(bit_size, 32u) * def->num_components;
+   return PREAMBLE_REWRITE_COST_PER_DW * (float)dwords;
 }
 
 static bool avoid_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
@@ -91,10 +188,12 @@ static bool avoid_intr(const nir_intrinsic_instr *intr, UNUSED const void *data)
    case nir_intrinsic_load_vertex_id:
    case nir_intrinsic_load_instance_id:
    case nir_intrinsic_load_local_invocation_index:
-   /* Push constants already reside in shared registers; avoid copying bare
-    * loads into a second shared slot (ALU derived from them can still hoist).
+   /* Push constants and existing preamble values already reside in shared
+    * registers; avoid copying bare loads into a second shared slot (derived
+    * ALU chains can still hoist when profitable).
     */
    case nir_intrinsic_load_push_constant:
+   case nir_intrinsic_load_preamble:
    /* Keep descriptor indexing intact for pco_trans_nir. */
    case nir_intrinsic_vulkan_resource_index:
    case nir_intrinsic_vulkan_resource_reindex:
@@ -127,19 +226,51 @@ static bool avoid_instr(const nir_instr *instr, const void *data)
 
 bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data, bool is_volcanic)
 {
+   /* Do not run preamble extraction if the entrypoint itself writes preamble
+    * shared registers (e.g. internal/test shaders using store_preamble).
+    * Also detect load_workgroup_id directly so stale system_values_read can
+    * never let compute preambles clobber sh4..sh7 WGID spill layout.
+    */
+   bool uses_wgid = false;
+   nir_function_impl *entry = nir_shader_get_entrypoint(shader);
+   nir_foreach_block (block, entry) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if (op == nir_intrinsic_store_preamble ||
+             op == nir_intrinsic_store_preamble_dynamic)
+            return false;
+         if (op == nir_intrinsic_load_workgroup_id)
+            uses_wgid = true;
+      }
+   }
+
    unsigned preamble_start = data->common.preamble.start;
    unsigned init_count = data->common.preamble.count;
    unsigned budget = MAX_PREAMBLE_REGS;
 
    if (is_volcanic) {
-      /* Preserve trailing SH headroom for the Volcanic constant pool and stay
-       * within the fast draw shared ceiling when the shader already fits.
+      /* Preserve trailing SH headroom for the Volcanic constant pool and avoid
+       * crossing graphics shared-register tiers (416 fast draw / 448 in-SH
+       * descriptors) solely for preamble values.
        */
       const bool is_compute = shader->info.stage == MESA_SHADER_COMPUTE;
       const unsigned max_stage_sh = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
-      const unsigned sh_limit =
-         is_compute ? max_stage_sh
-                    : ((data->common.shareds <= 448U) ? 448U : max_stage_sh);
+      const unsigned base_sh = data->common.shareds;
+      const unsigned fast_sh_limit =
+         PCO_VOLCANIC_FAST_DRAW_SHAREDS - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      unsigned sh_limit;
+      if (is_compute) {
+         sh_limit = max_stage_sh;
+      } else if (base_sh <= fast_sh_limit) {
+         sh_limit = fast_sh_limit;
+      } else {
+         /* Above fast_sh_limit, avoid risking 416/448 tier crossings or high
+          * register-pressure regressions once const_pool reserves SH.
+          */
+         return false;
+      }
 
       if (init_count > 0U) {
          /* Existing nir_load_preamble ops already use [preamble_start,
@@ -157,7 +288,10 @@ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data, bool is_volcanic)
          preamble_start = data->common.shareds;
          /* Preserve sh4..sh7 WGID spill BO layout when WorkGroupID is used. */
          if (is_compute &&
-             data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U &&
+             (data->common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count > 0U ||
+              uses_wgid ||
+              BITSET_TEST(shader->info.system_values_read,
+                          SYSTEM_VALUE_WORKGROUP_ID)) &&
              preamble_start < 8U) {
             preamble_start = 8U;
          }

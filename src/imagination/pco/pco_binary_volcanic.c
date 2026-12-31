@@ -2941,6 +2941,7 @@ struct vemit_ctx {
    enum pco_tst_op_main p0_tst_op;
    struct pco_volcanic_reg p0_src;
    uint8_t next_scratch_temp;  /* Cycle through four 32-bit scratch TEMPs. */
+   bool in_preamble;
    unsigned ra_temps;
    unsigned live_temps;
    uint64_t live_temps_mask[2];
@@ -6382,6 +6383,17 @@ static void vemit_build_scratch_busy_mask(struct vemit_ctx *vc,
  * dead quad-aligned register hole below ra_temps before growing the register
  * footprint.
  */
+static inline void vemit_bump_temps(struct vemit_ctx *vc, unsigned needed)
+{
+   if (vc->in_preamble) {
+      vc->shader->data.common.preamble_temps =
+         MAX2(vc->shader->data.common.preamble_temps, needed);
+   } else {
+      vc->shader->data.common.temps =
+         MAX2(vc->shader->data.common.temps, needed);
+   }
+}
+
 static bool vemit_get_temp_pair_align(struct vemit_ctx *vc,
                                       unsigned align,
                                       struct pco_volcanic_reg *out)
@@ -6397,8 +6409,7 @@ static bool vemit_get_temp_pair_align(struct vemit_ctx *vc,
                   vc->even_temp_scratch = (uint16_t)q;
                   vemit_mark_temp_busy(vc->scratch_used_mask, q);
                   vemit_mark_temp_busy(vc->scratch_used_mask, q + 1U);
-                  vc->shader->data.common.temps =
-                     MAX2(vc->shader->data.common.temps, q + 2U);
+                  vemit_bump_temps(vc, q + 2U);
                   *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, vc->even_temp_scratch);
                   return true;
                }
@@ -6412,7 +6423,7 @@ static bool vemit_get_temp_pair_align(struct vemit_ctx *vc,
       vc->even_temp_scratch = (uint16_t)base;
       vemit_mark_temp_busy(vc->scratch_used_mask, base);
       vemit_mark_temp_busy(vc->scratch_used_mask, base + 1U);
-      vc->shader->data.common.temps = MAX2(vc->shader->data.common.temps, base + 2U);
+      vemit_bump_temps(vc, base + 2U);
    }
    *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, vc->even_temp_scratch);
    return true;
@@ -6440,8 +6451,7 @@ static bool vemit_alloc_scratch_temp(struct vemit_ctx *vc,
          if (((busy[t >> 6] >> (t & 63U)) & 1ULL) == 0ULL) {
             vc->scratch_temp_slots[slot] = (uint16_t)t;
             vemit_mark_temp_busy(vc->scratch_used_mask, t);
-            vc->shader->data.common.temps =
-               MAX2(vc->shader->data.common.temps, t + 1U);
+            vemit_bump_temps(vc, t + 1U);
             *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, t);
             return true;
          }
@@ -6455,7 +6465,7 @@ static bool vemit_alloc_scratch_temp(struct vemit_ctx *vc,
       return false;
    vc->scratch_temp_slots[slot] = (uint16_t)idx;
    vemit_mark_temp_busy(vc->scratch_used_mask, idx);
-   vc->shader->data.common.temps = MAX2(vc->shader->data.common.temps, idx + 1U);
+   vemit_bump_temps(vc, idx + 1U);
    *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, idx);
    return true;
 }
@@ -6531,7 +6541,7 @@ static bool vemit_get_mul64_temps(struct vemit_ctx *vc,
       if (base + 7U > 255U)
          return false;
       vc->mul64_temp_scratch = (uint16_t)base;
-      vc->shader->data.common.temps = MAX2(vc->shader->data.common.temps, base + 8U);
+      vemit_bump_temps(vc, base + 8U);
    }
    for (unsigned i = 0U; i < 8U; ++i)
       t[i] = pco_vreg(PCO_VOLCANIC_BANK_TEMP,
@@ -19745,6 +19755,17 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
 
    bool ok = true;
    pco_foreach_func_in_shader (func, shader) {
+      vc.in_preamble = (func->type == PCO_FUNC_TYPE_PREAMBLE);
+      vc.ra_temps = vc.in_preamble ? func->temps : shader->data.common.temps;
+      vc.live_temps = 0U;
+      memset(vc.live_temps_mask, 0, sizeof(vc.live_temps_mask));
+      memset(vc.scratch_used_mask, 0, sizeof(vc.scratch_used_mask));
+      vc.next_scratch_temp = 0U;
+      vc.scratch_temp_base = UINT16_MAX;
+      for (unsigned s = 0U; s < ARRAY_SIZE(vc.scratch_temp_slots); ++s)
+         vc.scratch_temp_slots[s] = UINT16_MAX;
+      vc.even_temp_scratch = UINT16_MAX;
+      vc.mul64_temp_scratch = UINT16_MAX;
       vc.func_dma_st_wait_mask = 0;
       vc.drc_wait_fence_mask = 0;
       vc.wf_chain_start = UINT32_MAX;

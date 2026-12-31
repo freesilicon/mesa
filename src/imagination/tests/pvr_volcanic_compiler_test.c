@@ -14130,10 +14130,14 @@ static void validate_and_measure_volcanic_gfx(pco_shader *shader,
    const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
    test_check(count > 0U, label);
 
-   st->dwords = count;
+   const unsigned entry_dw =
+      pco_shader_data(shader)->common.entry_offset / sizeof(*words);
+   test_check(entry_dw < count, label);
+
+   st->dwords = count - entry_dw;
    st->temps = pco_shader_data(shader)->common.temps;
 
-   for (unsigned pos = 0U; pos < count;) {
+   for (unsigned pos = entry_dw; pos < count;) {
       enum pco_volcanic_family fam;
       uint32_t uw[4];
       unsigned len = 0U;
@@ -38292,7 +38296,7 @@ test_volcanic_preamble_compile(pco_ctx *ctx)
       nir_def *prod = nir_imul_imm(&b, nir_iadd(&b, pc0, pc1), 0x12345679U);
       nir_def *wgid = nir_load_workgroup_id(&b);
       nir_def *lid = nir_load_local_invocation_index(&b);
-      nir_def *val = nir_iadd(&b, prod, nir_iadd(&b, nir_channel(&b, wgid, 0), lid));
+      nir_def *val = nir_ixor(&b, prod, nir_iadd(&b, nir_channel(&b, wgid, 0), lid));
 
       nir_def *uidx = nir_vulkan_resource_index(
          &b, 2, 32, zero, .binding = 0,
@@ -38442,6 +38446,60 @@ test_volcanic_preamble_compile(pco_ctx *ctx)
                  data.common.preamble.count > 4U &&
                  data.common.shareds == data.common.preamble.count,
                  "preserves start=0 and bumps count past existing preamble");
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Trivial load_preamble / get_ubo_size+iand must not launch a preamble. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_preamble_trivial");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *existing = nir_load_preamble(&b, 1, 32, .base = 1);
+      nir_def *ubo_sz = nir_get_ubo_size(&b, 32, nir_imm_ivec2(&b, 0, 0));
+      nir_def *aligned = nir_iand_imm(&b, ubo_sz, ~3U);
+      nir_store_output(&b, nir_vec2(&b, existing, aligned), zero,
+                       .base = 0, .write_mask = 0x3,
+                       .src_type = nir_type_uint32,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+
+      pco_data data = { 0 };
+      data.common.preamble = (pco_range){ .start = 0U, .count = 4U };
+      data.common.shareds = 4U;
+      test_check(!pco_nir_opt_preamble(b.shader, &data, true),
+                 "trivial load_preamble/get_ubo_size chain skipped");
+      test_check(data.common.preamble.count == 4U && data.common.shareds == 4U,
+                 "skipped trivial preamble leaves shareds untouched");
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Graphics shader below FAST_DRAW_SHAREDS (416) must not cross cliff. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_preamble_fast_cap");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *acc = nir_imm_float(&b, 0.0f);
+      for (unsigned i = 0; i < 12U; ++i) {
+         nir_def *pc = nir_load_push_constant(&b, 1, 32, zero,
+                                              .base = i * 4U, .range = 4);
+         nir_def *r = nir_frcp(&b, nir_fadd_imm(&b, pc, 1.0f + (float)i));
+         acc = nir_fadd(&b, acc, r);
+      }
+      nir_store_output(&b, acc, zero, .base = 0, .write_mask = 1,
+                       .src_type = nir_type_float32,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+
+      pco_data data = { 0 };
+      data.common.shareds = 412U;
+      bool opt = pco_nir_opt_preamble(b.shader, &data, true);
+      if (opt) {
+         test_check(data.common.shareds <= 416U,
+                    "graphics preamble preserves FAST_DRAW_SHAREDS=416 ceiling");
+         test_check(data.common.preamble.start == 412U &&
+                    data.common.preamble.start + data.common.preamble.count <= 416U,
+                    "graphics preamble range fits within 416 shareds");
+      }
       ralloc_free(b.shader);
    }
 
