@@ -5396,7 +5396,8 @@ static bool vemit_mov(struct vemit_ctx *vc, struct pco_volcanic_mov m)
  */
 static bool vemit_batch_load(struct vemit_ctx *vc, const struct pco_volcanic_dma *ld)
 {
-   if (vc->ld_batch_count == ARRAY_SIZE(vc->ld_batch) || ld->burst_bytes.index == 12U) {
+   if (vc->ld_batch_count == ARRAY_SIZE(vc->ld_batch) ||
+       (ld->burst_bytes.index == 12U && !vc->ld_block_unguarded)) {
       if (!vemit_flush_ld_batch_d0(vc))
          return false;
    }
@@ -5435,7 +5436,9 @@ static bool vemit_can_batch_load(const struct vemit_ctx *vc,
                                  const struct pco_volcanic_dma *d)
 {
    return (vc->dma_ld_batch ||
-           (vc->shader->stage == MESA_SHADER_VERTEX && vc->ld_block_unguarded)) &&
+           ((vc->shader->stage == MESA_SHADER_VERTEX ||
+             vc->shader->stage == MESA_SHADER_FRAGMENT) &&
+            vc->ld_block_unguarded)) &&
           d->op == PCO_VOLCANIC_DMA_LD &&
       d->sf == 1U && d->fence_set == 1U && d->cc == PCO_VOLCANIC_CC_EXEC_MASK &&
       d->dst.bank == PCO_VOLCANIC_BANK_TEMP && !d->cache_bypass && !d->cache_coherent &&
@@ -18968,6 +18971,7 @@ static bool vreg_overlaps_ref(const pco_instr *instr, pco_ref target,
  * overwritten between `def` and `before`.
  */
 static bool vresolve_block_offset(const pco_block *block,
+                                  const pco_instr *span_first,
                                   const pco_instr *before,
                                   pco_ref ref,
                                   bool allow_in_place_def,
@@ -19066,6 +19070,29 @@ static bool vresolve_block_offset(const pco_block *block,
          if ((uint64_t)accum + imm > UINT32_MAX)
             return false;
          if (bcls == PCO_REG_CLASS_TEMP) {
+            bool def_in_span = false;
+            if (allow_in_place_def && span_first && span_first != orig_before) {
+               for (struct list_head *m = span_first->link.next;
+                    m != &block->instrs;
+                    m = m->next) {
+                  const pco_instr *mi = list_entry(m, pco_instr, link);
+                  if (mi == orig_before)
+                     break;
+                  if (mi == def) {
+                     def_in_span = true;
+                     break;
+                  }
+               }
+            }
+            if (vreg_overlaps_ref(def, b, 1U) && !def_in_span) {
+               if (depth == 0U && !pco_ref_has_mods_set(ref)) {
+                  *has_base = true;
+                  *base_out = ref;
+                  *const_out = accum;
+                  return true;
+               }
+               return false;
+            }
             for (struct list_head *n = orig_before->link.prev;
                  n != &def->link;
                  n = n->prev) {
@@ -19073,8 +19100,6 @@ static bool vresolve_block_offset(const pco_block *block,
                if (vreg_overlaps_ref(mid, b, 1U))
                   return false;
             }
-            if (!allow_in_place_def && vreg_overlaps_ref(def, b, 1U))
-               return false;
          }
          *has_base = true;
          *base_out = b;
@@ -19557,6 +19582,20 @@ static bool vtry_emit_shr_and_bit(struct vemit_ctx *vc, pco_instr *instr,
    return true;
 }
 
+static bool vbrlt_is_tracked_instr(const struct vemit_ctx *vc,
+                                   const pco_instr *instr)
+{
+   for (unsigned d = 0U; d < vc->brlt_depth; ++d) {
+      const struct vbrlt_loop *st = &vc->brlt_stack[d];
+      if (instr == st->prologue_br_instr ||
+          instr == st->idx_copy_instr ||
+          instr == st->idx_inc_instr ||
+          instr == st->br_back_instr)
+         return true;
+   }
+   return false;
+}
+
 static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
                                             pco_block *block,
                                             pco_instr *first,
@@ -19564,9 +19603,17 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
                                             bool *fatal)
 {
    *fatal = false;
-   if (vc->ld_block_unguarded || vc->brlt_depth ||
-       !vld_block_is_eligible(first))
+   if (vc->ld_block_unguarded || !vld_block_is_eligible(first))
       return false;
+   if (vc->brlt_depth) {
+      for (unsigned d = 0U; d < vc->brlt_depth; ++d) {
+         const struct vbrlt_loop *st = &vc->brlt_stack[d];
+         if (block == st->guard_cond_block || block == st->guard_then_block)
+            return false;
+      }
+      if (vbrlt_is_tracked_instr(vc, first))
+         return false;
+   }
 
    enum { MAX_LD_BLOCK_BASES = 8 };
    bool has_base = false;
@@ -19575,7 +19622,7 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
    unsigned num_bases = 0U;
    pco_ref first_base = pco_ref_null();
    uint32_t max_off = 0U;
-   if (!vresolve_block_offset(block, first, first->src[3], false,
+   if (!vresolve_block_offset(block, first, first, first->src[3], false,
                               &has_base, &first_base, &max_off, NULL))
       return false;
    if (has_base) {
@@ -19596,7 +19643,8 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
    for (pco_instr *cur = pco_next_instr(first);
         cur && cur->parent_block == block && span_len < 256U;
         cur = pco_next_instr(cur), span_len++) {
-      if (!vld_block_span_op_safe(cur, &pred_live))
+      if (vbrlt_is_tracked_instr(vc, cur) ||
+          !vld_block_span_op_safe(cur, &pred_live))
          break;
       if (cur->op == PCO_OP_LD_BLOCK) {
          bool cur_has_base = false;
@@ -19605,7 +19653,7 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
          const pco_instr *cur_def = NULL;
          if (!vld_block_is_eligible(cur) ||
              !vld_block_key_match(first, cur) ||
-             !vresolve_block_offset(block, cur, cur->src[3], true,
+             !vresolve_block_offset(block, first, cur, cur->src[3], true,
                                     &cur_has_base, &cur_base, &off_i,
                                     &cur_def))
             break;

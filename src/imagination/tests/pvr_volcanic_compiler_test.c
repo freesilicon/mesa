@@ -22307,6 +22307,8 @@ static void test_volcanic_bool_not_folds(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 static void test_volcanic_compact_binary(pco_ctx *ctx, bool short_branches);
+static void test_volcanic_dead_smp_dce(pco_ctx *ctx);
+static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
@@ -22539,10 +22541,12 @@ int main(void)
    test_volcanic_vs_ld_block_ubo(volcanic_ctx);
    test_volcanic_vs_ld_block_coalesce_and_batch(volcanic_ctx);
    test_volcanic_vs_ld_block_12b_head(volcanic_ctx);
+   test_volcanic_fs_ld_block_12b_batch(volcanic_ctx);
    test_volcanic_bool_not_folds(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_compact_binary(volcanic_ctx, true);
+   test_volcanic_dead_smp_dce(volcanic_ctx);
    {
       /* CSF4 parts keep two-word branches. */
       struct pvr_device_info csf4_info = { 0 };
@@ -39054,6 +39058,151 @@ test_volcanic_vs_ld_block_12b_head(pco_ctx *volcanic_ctx)
 }
 
 static void
+test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx)
+{
+   /* 1) Loop-only FS scheduling: inside a loop, interleaved FS ld.blocks
+    * are scheduled; outside a loop, FS is untouched.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "fs_ld_block_loop_gate");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 32U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref lim = pco_ref_hwreg(2U, PCO_REG_CLASS_SHARED);
+      pco_ref blim = pco_ref_hwreg(3U, PCO_REG_CLASS_SHARED);
+      pco_ref offs[4] = {
+         pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP),
+         pco_ref_hwreg(13U, PCO_REG_CLASS_TEMP),
+         pco_ref_hwreg(14U, PCO_REG_CLASS_TEMP),
+         pco_ref_hwreg(15U, PCO_REG_CLASS_TEMP),
+      };
+      pco_ref dsts[4] = {
+         pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 3U),
+         pco_ref_hwreg_vec(3U, PCO_REG_CLASS_TEMP, 3U),
+         pco_ref_hwreg_vec(6U, PCO_REG_CLASS_TEMP, 3U),
+         pco_ref_hwreg_vec(9U, PCO_REG_CLASS_TEMP, 3U),
+      };
+      for (unsigned i = 0; i < 4; ++i) {
+         pco_iadd32(&b, offs[i], pco_ref_hwreg(4U, PCO_REG_CLASS_SHARED),
+                    pco_ref_imm32(i * 16U), pco_ref_null());
+      }
+      for (unsigned i = 0; i < 4; ++i) {
+         pco_ld_block(&b, dsts[i], pco_ref_drc(PCO_DRC_0), pco_ref_imm8(3U),
+                      sh_addr, offs[i], lim, blim,
+                      .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      }
+      pco_nop(&b, .end = true);
+
+      /* Outside a loop, FS ld.block scheduling does not trigger (no
+       * PCO_OP_KEEP_DMA_OFFSET inserted and ld.block ops stay interleaved).
+       */
+      (void)pco_schedule(s);
+      unsigned keeps = 0U;
+      pco_foreach_instr_in_func (in, func) {
+         if (in->op == PCO_OP_KEEP_DMA_OFFSET)
+            keeps++;
+      }
+      test_check(keeps == 0U,
+                 "straight-line FS ld.block span is not reordered");
+
+      /* Remove any WDF inserted by pco_schedule() so we test encoding of
+       * 4 consecutive 12B FS ld.blocks directly.
+       */
+      pco_foreach_instr_in_func_safe (in, func) {
+         if (in->op == PCO_OP_WDF)
+            pco_instr_delete(in);
+      }
+
+      /* Encoding 4 consecutive 12B FS ld.blocks collapses 4 waits into 1. */
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "fs_ld_block_12b_batch encode OK");
+      unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
+      count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
+                                &dma_em, &dma_p0, &gt, &lt);
+      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 4U,
+                 "4 consecutive 12B FS ld.blocks coalesce into 1 diamond");
+      test_check(dma_em == 4U && dma_p0 == 8U,
+                 "4 consecutive 12B FS ld.blocks emit 4 fast + 8 slow DMAs");
+      test_check(s->data.volcanic.dma_loads == 12U &&
+                    s->data.volcanic.dma_load_waits == 9U,
+                 "4 consecutive 12B FS ld.blocks collapse 4 waits into 1 (12->9)");
+      ralloc_free(nir.shader);
+   }
+
+   /* 2) Inside a loop, FS ld.block span scheduling is enabled. */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "fs_ld_block_in_loop_sched");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      s->data.common.temps = 32U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_loop *lp = pco_loop_create(func);
+      lp->cf_node.parent = &func->cf_node;
+      lp->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&lp->cf_node.link, &func->body);
+      pco_block *pro = pco_block_create(func);
+      pro->cf_node.parent = &lp->cf_node;
+      pro->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&pro->cf_node.link, &lp->prologue);
+      pco_builder bpro = pco_builder_create(func, pco_cursor_after_block(pro));
+      pco_nop(&bpro);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &lp->cf_node;
+      blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&blk->cf_node.link, &lp->body);
+      pco_block *inter = pco_block_create(func);
+      inter->cf_node.parent = &lp->cf_node;
+      inter->cf_node.flag = PCO_CF_NODE_FLAG_INTERLOGUE;
+      list_addtail(&inter->cf_node.link, &lp->interlogue);
+      pco_builder binter = pco_builder_create(func, pco_cursor_after_block(inter));
+      pco_nop(&binter);
+      pco_block *epi = pco_block_create(func);
+      epi->cf_node.parent = &lp->cf_node;
+      epi->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+      list_addtail(&epi->cf_node.link, &lp->epilogue);
+      pco_builder bepi = pco_builder_create(func, pco_cursor_after_block(epi));
+      pco_nop(&bepi);
+      pco_block *exit_blk = pco_block_create(func);
+      exit_blk->cf_node.parent = &func->cf_node;
+      exit_blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&exit_blk->cf_node.link, &func->body);
+      pco_builder bexit = pco_builder_create(func, pco_cursor_after_block(exit_blk));
+      pco_nop(&bexit, .end = true);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref lim = pco_ref_hwreg(2U, PCO_REG_CLASS_SHARED);
+      pco_ref blim = pco_ref_hwreg(3U, PCO_REG_CLASS_SHARED);
+      pco_ref base_in = pco_ref_hwreg(4U, PCO_REG_CLASS_SHARED);
+      for (unsigned i = 0; i < 4; ++i) {
+         pco_ref off = pco_ref_new_ssa32(func);
+         pco_ref dst = pco_ref_new_ssa(func, 32U, 3U);
+         pco_iadd32(&b, off, base_in, pco_ref_imm32(i * 16U), pco_ref_null());
+         pco_ld_block(&b, dst, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(3U),
+                      sh_addr, off, lim, blim,
+                      .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      }
+      test_check(pco_schedule(s), "fs_ld_block_in_loop_sched scheduled in loop");
+      ralloc_free(nir.shader);
+   }
+
+   printf("PASS: volcanic_fs_ld_block_12b_batch\n");
+}
+
+static void
 test_volcanic_bool_not_folds(pco_ctx *volcanic_ctx)
 {
    /* 1) pco_peel_volcanic_bool_not + pco_cf: canonical bool xnor/xor peeled. */
@@ -39640,4 +39789,59 @@ test_volcanic_compact_binary(pco_ctx *ctx, bool short_branches)
               "compact_br uses 2 dwords past the limit");
 
    printf("PASS: volcanic_compact_binary\n");
+}
+
+static void
+test_volcanic_dead_smp_dce(pco_ctx *ctx)
+{
+   for (unsigned mode = 0U; mode < 4U; ++mode) {
+      const bool is_internal = (mode == 1U);
+      const bool is_write = (mode == 2U);
+      const bool has_sb = (mode == 3U);
+      pco_builder b = volcanic_schedule_test_builder(ctx, "dead_smp_dce");
+      pco_func *func = b.func;
+      pco_shader *sh = func->parent_shader;
+      sh->stage = MESA_SHADER_FRAGMENT;
+      sh->is_internal = is_internal;
+
+      pco_ref coord = pco_ref_new_ssa32(func);
+      pco_fadd(&b, coord, pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP),
+               pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP));
+      pco_ref drc = pco_ref_drc(PCO_DRC_0);
+      pco_ref img = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4);
+      pco_ref smp_st = pco_ref_hwreg_vec(8U, PCO_REG_CLASS_SHARED, 4);
+      pco_ref dst = pco_ref_chans(pco_ref_new_ssa32(func), 4);
+      if (is_write) {
+         pco_smp_wrt(&b, drc, img, coord, smp_st, pco_ref_null(),
+                     pco_ref_imm8(4), .dim = PCO_DIM_2D, .fcnorm = true);
+      } else {
+         pco_smp(&b, dst, drc, img, coord, smp_st, pco_ref_null(),
+                 pco_ref_imm8(4), .dim = PCO_DIM_2D, .fcnorm = true,
+                 .sb_mode = has_sb ? PCO_SB_MODE_RAWDATA : PCO_SB_MODE_NONE);
+      }
+      pco_nop(&b, .end = true);
+
+      bool progress;
+      do {
+         progress = pco_dce(sh);
+      } while (progress);
+
+      unsigned smps = 0U, fadds = 0U;
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_SMP || instr->op == PCO_OP_SMP_WRT)
+            smps++;
+         else if (instr->op == PCO_OP_FADD)
+            fadds++;
+      }
+      if (mode == 0U) {
+         test_check(smps == 0U && fadds == 0U,
+                    "dead_smp_dce drops unused user PCO_OP_SMP and its dead coord ALU");
+      } else {
+         test_check(smps == 1U && fadds == 1U,
+                    "dead_smp_dce keeps internal, write, and sideband PCO_OP_SMP");
+      }
+      ralloc_free(sh->nir);
+   }
+
+   printf("PASS: volcanic_dead_smp_dce\n");
 }
