@@ -8131,7 +8131,7 @@ static void test_volcanic_wait_scoreboard_edges(pco_ctx *ctx)
       expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
       if (consumer == 0) {
          EXPECT_PACKET(&stream, ctrl, ctrl);
-         assert(ctrl.op == PCO_VOLCANIC_CTRL_BR && ctrl.fence_wait == 2 && ctrl.imm == 2);
+         assert(ctrl.op == PCO_VOLCANIC_CTRL_BR && ctrl.fence_wait == 2 && ctrl.imm == 1);
          expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 0);
       } else if (consumer == 1) {
          expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_MUTEX, 2);
@@ -22306,6 +22306,7 @@ static void test_volcanic_vs_ld_block_12b_head(pco_ctx *ctx);
 static void test_volcanic_bool_not_folds(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
+static void test_volcanic_compact_binary(pco_ctx *ctx, bool short_branches);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
 
@@ -22541,6 +22542,17 @@ int main(void)
    test_volcanic_bool_not_folds(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
+   test_volcanic_compact_binary(volcanic_ctx, true);
+   {
+      /* CSF4 parts keep two-word branches. */
+      struct pvr_device_info csf4_info = { 0 };
+      test_check(pvr_device_info_init(&csf4_info, PVR_BVNC_PACK(70, 3, 2448, 1042)) == 0,
+                 "pvr_device_info_init(csf4) == 0");
+      pco_ctx *csf4_ctx = pco_ctx_create(&csf4_info, &runtime_info, NULL);
+      test_check(csf4_ctx != NULL, "pco_ctx_create csf4");
+      test_volcanic_compact_binary(csf4_ctx, false);
+      ralloc_free(csf4_ctx);
+   }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
    test_volcanic_tail_fence_block_boundary(volcanic_ctx);
    test_volcanic_psb_wr_validator(volcanic_ctx);
@@ -39465,4 +39477,167 @@ test_volcanic_bool_not_folds(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_bool_not_folds\n");
+}
+
+static void
+test_volcanic_compact_binary(pco_ctx *ctx, bool short_branches)
+{
+   /* 1. FMUL/FMAD/FADD commute when that drops a word. SH operands and
+    *    unprofitable swaps stay as written.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "volcanic_compact_fop");
+      pco_shader *sh = b.func->parent_shader;
+      sh->data.common.temps = 24U;
+      sh->data.common.shareds = 16U;
+      pco_ref r[24];
+      for (unsigned i = 0U; i < ARRAY_SIZE(r); ++i)
+         r[i] = pco_ref_hwreg(i, PCO_REG_CLASS_TEMP);
+      pco_ref sh4 = pco_ref_hwreg(4U, PCO_REG_CLASS_SHARED);
+
+      pco_fmul(&b, r[1], r[0], r[5]);
+      pco_fmad(&b, r[2], r[0], r[6], r[3]);
+      pco_fadd(&b, r[4], r[3], r[17]);
+      pco_fadd(&b, r[7], pco_ref_neg(r[3]), pco_ref_abs(r[17]));
+      pco_fmul(&b, r[16], sh4, r[6]);
+      pco_fmul(&b, r[17], r[6], sh4);
+      pco_nop(&b, .end = true);
+
+      pco_index(sh, false);
+      pco_encode_ir(ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "compact_fop encodes cleanly");
+
+      const uint32_t *w = pco_shader_binary_data(sh);
+      const unsigned dw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      unsigned seen = 0U;
+      for (unsigned off = 0U, len; off < dw; off += len) {
+         len = pco_volcanic_packet_len(w + off, dw - off);
+         assert(len);
+         struct pco_volcanic_fop f;
+         if (!pco_volcanic_decode_fop(w + off, dw - off, &f, NULL) ||
+             f.dst0.bank != PCO_VOLCANIC_BANK_TEMP)
+            continue;
+         switch (f.dst0.index) {
+         case 1:
+            test_check(f.op == PCO_VOLCANIC_FOP_FMUL && f.src0.index == 5U &&
+                          f.src1.index == 0U && len == 1U,
+                       "compact_fop commutes FMUL to 1 dword");
+            break;
+         case 2:
+            test_check(f.op == PCO_VOLCANIC_FOP_FMAD && f.src0.index == 6U &&
+                          f.src1.index == 0U && f.src2.index == 3U,
+                       "compact_fop commutes the FMAD product");
+            break;
+         case 4:
+            test_check(f.op == PCO_VOLCANIC_FOP_FADD && f.src0.index == 17U &&
+                          f.src2.index == 3U && !f.src0_neg && !f.src2_neg,
+                       "compact_fop commutes FADD");
+            break;
+         case 7:
+            test_check(f.op == PCO_VOLCANIC_FOP_FADD &&
+                          (f.src0.index == 17U
+                              ? (f.src0_abs && !f.src0_neg && f.src2_neg && !f.src2_abs)
+                              : (f.src0_neg && !f.src0_abs && f.src2_abs && !f.src2_neg)),
+                       "compact_fop keeps modifiers with their operand");
+            break;
+         case 16:
+            test_check(f.src0.bank == PCO_VOLCANIC_BANK_SH &&
+                          f.src1.bank == PCO_VOLCANIC_BANK_TEMP,
+                       "compact_fop keeps SH in src0");
+            break;
+         case 17:
+            test_check(f.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                          f.src1.bank == PCO_VOLCANIC_BANK_SH,
+                       "compact_fop keeps SH in src1");
+            break;
+         default:
+            continue;
+         }
+         seen |= BITFIELD_BIT(f.dst0.index);
+      }
+      test_check(seen == (BITFIELD_BIT(1) | BITFIELD_BIT(2) | BITFIELD_BIT(4) |
+                          BITFIELD_BIT(7) | BITFIELD_BIT(16) | BITFIELD_BIT(17)),
+                 "compact_fop saw every FOP");
+      ralloc_free(sh->nir);
+   }
+
+   /* 2. A forward ALLINST branch takes one word up to offset 127 where that is
+    *    enabled, two otherwise, and always lands on the target. Backward
+    *    branches keep two.
+    */
+   unsigned max_short = 0U, min_long = UINT32_MAX;
+   for (unsigned pad = 0U; pad < 16U; ++pad) {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "volcanic_compact_br");
+      pco_shader *sh = b.func->parent_shader;
+      sh->data.common.temps = 24U;
+      pco_ref r20 = pco_ref_hwreg(20U, PCO_REG_CLASS_TEMP);
+      pco_ref r21 = pco_ref_hwreg(21U, PCO_REG_CLASS_TEMP);
+      pco_block *blk[3];
+      blk[0] = pco_func_first_block(b.func);
+      for (unsigned i = 1U; i < ARRAY_SIZE(blk); ++i) {
+         blk[i] = pco_block_create(b.func);
+         blk[i]->cf_node.parent = &b.func->cf_node;
+         list_addtail(&blk[i]->cf_node.link, &b.func->body);
+      }
+      pco_br(&b, &blk[2]->cf_node, .branch_cnd = PCO_BRANCH_CND_ALLINST);
+
+      b = pco_builder_create(b.func, pco_cursor_after_block(blk[1]));
+      for (unsigned i = 0U; i < 39U; ++i)
+         pco_iadd32(&b, r20, r20, pco_ref_imm32(1U), pco_ref_null());
+      /* Independent 1-dword packets step the distance across the limit. */
+      for (unsigned i = 0U; i < pad; ++i)
+         pco_fadd(&b, pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP),
+                  pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP),
+                  pco_ref_hwreg(2U, PCO_REG_CLASS_TEMP));
+
+      b = pco_builder_create(b.func, pco_cursor_after_block(blk[2]));
+      pco_iadd32(&b, r21, r21, pco_ref_imm32(1U), pco_ref_null());
+      pco_br(&b, &blk[0]->cf_node, .branch_cnd = PCO_BRANCH_CND_ALLINST);
+      pco_nop(&b, .end = true);
+
+      pco_index(sh, false);
+      pco_encode_ir(ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "compact_br encodes cleanly");
+
+      const uint32_t *w = pco_shader_binary_data(sh);
+      const unsigned dw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+      unsigned r21_off = UINT32_MAX, fwd_off = UINT32_MAX, branches = 0U;
+      unsigned fwd_target = 0U;
+      for (unsigned off = 0U, len; off < dw; off += len) {
+         len = pco_volcanic_packet_len(w + off, dw - off);
+         assert(len);
+         struct pco_volcanic_ctrl c;
+         struct pco_volcanic_int alu;
+         if (pco_volcanic_decode_int(w + off, dw - off, &alu, NULL) &&
+             alu.dst0.bank == PCO_VOLCANIC_BANK_TEMP && alu.dst0.index == 21U)
+            r21_off = off;
+         if (!pco_volcanic_decode_ctrl(w + off, dw - off, &c, NULL) ||
+             c.op != PCO_VOLCANIC_CTRL_BR)
+            continue;
+         if (branches++ == 0U) {
+            fwd_off = off;
+            fwd_target = off + c.imm;
+            test_check(len == (short_branches && c.imm < 128U ? 1U : 2U),
+                       "compact_br forward length follows the offset");
+            if (len == 1U)
+               max_short = MAX2(max_short, c.imm);
+            else
+               min_long = MIN2(min_long, c.imm);
+         } else {
+            test_check(len == 2U && off + c.imm - (1U << 30) == fwd_off,
+                       "compact_br backward branch keeps 2 dwords and its target");
+         }
+      }
+      test_check(branches == 2U && fwd_target == r21_off,
+                 "compact_br forward branch lands on the target packet");
+      ralloc_free(sh->nir);
+   }
+   test_check(max_short == (short_branches ? 127U : 0U),
+              "compact_br uses 1 dword up to the limit");
+   test_check(short_branches ? min_long == 129U : min_long < 128U,
+              "compact_br uses 2 dwords past the limit");
+
+   printf("PASS: volcanic_compact_binary\n");
 }

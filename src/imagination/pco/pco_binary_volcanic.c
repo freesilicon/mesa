@@ -2778,6 +2778,12 @@ struct vnode_offset {
    uint32_t dword_offset;
 };
 
+struct vfunc_start {
+   pco_func *func;
+   uint32_t pad_dword; /* start of the alignment padding before the function */
+   uint32_t dword;
+};
+
 struct vssbo_addr {
    bool valid;
    bool raw_pair;    /* sh_base holds a quad-aligned TEMP pair (no addr_off) */
@@ -2844,6 +2850,7 @@ struct vemit_ctx {
    struct util_dynarray br_patches;
    struct util_dynarray block_offsets;
    struct util_dynarray instr_offsets;
+   struct util_dynarray func_starts;
    /* A zero batch limit selects the legacy one-instruction fence chain. */
    unsigned wf_batch_limit;
    bool wf_tail_enabled;
@@ -17775,6 +17782,197 @@ static bool vpatch_branches(struct vemit_ctx *vc)
    return true;
 }
 
+/* Shorten an emitted FOP packet without changing what it computes: drop
+ * trailing words that already hold the family default, then commute the
+ * multiply or add operands if that lets another word go. SH operands stay in
+ * their slot.
+ */
+static unsigned vcompact_fop(uint32_t words[4], unsigned len)
+{
+   uint32_t w[4], alt[4];
+   if (!pco_volcanic_unpack_words(words, len, NULL, w, NULL))
+      return 0;
+   const unsigned best = pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_FOP, w, 1, words);
+   struct pco_volcanic_fop f;
+   if (best <= 1U || !pco_volcanic_decode_fop(words, best, &f, NULL))
+      return best;
+
+   if (f.op == PCO_VOLCANIC_FOP_FMUL || f.op == PCO_VOLCANIC_FOP_FMAD) {
+      /* src1 has no modifiers. src0_neg negates the product either way. */
+      if (f.src0_abs || f.src0_flr || f.src0_fmt != PCO_VOLCANIC_FOP_FMT_F32 ||
+          f.src1_fmt != PCO_VOLCANIC_FOP_FMT_F32 ||
+          f.src0.bank == PCO_VOLCANIC_BANK_SH || f.src1.bank == PCO_VOLCANIC_BANK_SH)
+         return best;
+      SWAP(f.src0, f.src1);
+   } else if (f.op == PCO_VOLCANIC_FOP_FADD) {
+      if (f.src0_fmt != PCO_VOLCANIC_FOP_FMT_F32 ||
+          f.src2_fmt != PCO_VOLCANIC_FOP_FMT_F32 ||
+          f.src0.bank == PCO_VOLCANIC_BANK_SH || f.src2.bank == PCO_VOLCANIC_BANK_SH)
+         return best;
+      SWAP(f.src0, f.src2);
+      SWAP(f.src0_neg, f.src2_neg);
+      SWAP(f.src0_abs, f.src2_abs);
+      SWAP(f.src0_flr, f.src2_flr);
+   } else {
+      return best;
+   }
+
+   const unsigned alt_len = pco_volcanic_encode_fop(&f, alt);
+   if (!alt_len || alt_len >= best)
+      return best;
+   memcpy(words, alt, alt_len * sizeof(*words));
+   return alt_len;
+}
+
+struct vcompact_pkt {
+   uint32_t old_dword;
+   uint32_t target; /* old dword of the branch target, or UINT32_MAX */
+   uint32_t w[4];
+   uint8_t len;
+   bool func_start;
+   bool can_relax;
+};
+
+/* Assign new dword offsets, keeping every function 16B-aligned. */
+static unsigned vcompact_layout(const struct vcompact_pkt *pkts, unsigned count,
+                                uint32_t *new_dword)
+{
+   unsigned pos = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      if (pkts[i].func_start)
+         pos = align(pos, 4);
+      new_dword[pkts[i].old_dword] = pos;
+      pos += pkts[i].len;
+   }
+   return pos;
+}
+
+/* Compact the finished stream. Fence placement patches packets in place while
+ * emitting, which needs some words that end up holding only defaults, and
+ * branches reserve two words until their offset is known. Nothing depends on
+ * packet sizes any more here, so drop those words and relocate the branches.
+ */
+static bool vcompact_binary(struct vemit_ctx *vc)
+{
+   const uint32_t *old = vc->dwords.data;
+   const unsigned num_old = vemit_cur_dword(vc);
+   if (!num_old)
+      return true;
+
+   /* One-word CTRL.BR is only verified on CSF5 (DXT) silicon so far. */
+   const bool short_branches = vemit_cdm_csf(vc) >= 5U;
+   struct vcompact_pkt *pkts = ralloc_array(vc->mem_ctx, struct vcompact_pkt, num_old);
+   uint32_t *new_dword = ralloc_array(vc->mem_ctx, uint32_t, num_old + 1U);
+   if (!pkts || !new_dword)
+      return false;
+   memset(new_dword, 0xff, (num_old + 1U) * sizeof(*new_dword));
+
+   const unsigned num_funcs =
+      util_dynarray_num_elements(&vc->func_starts, struct vfunc_start);
+   const struct vfunc_start *funcs = vc->func_starts.data;
+   unsigned count = 0;
+   for (unsigned fi = 0; fi < num_funcs; ++fi) {
+      const unsigned begin = funcs[fi].dword;
+      const unsigned end = fi + 1U < num_funcs ? funcs[fi + 1U].pad_dword : num_old;
+      for (unsigned pos = begin, len; pos < end; pos += len) {
+         len = pco_volcanic_packet_len(&old[pos], end - pos);
+         if (!len)
+            return false;
+         struct vcompact_pkt *pkt = &pkts[count++];
+         *pkt = (struct vcompact_pkt){
+            .old_dword = pos,
+            .target = UINT32_MAX,
+            .len = len,
+            .func_start = pos == begin,
+         };
+         memcpy(pkt->w, &old[pos], len * sizeof(*old));
+
+         const enum pco_volcanic_family fam = pco_volcanic_classify_w0(old[pos]);
+         struct pco_volcanic_ctrl c;
+         if (fam == PCO_VOLCANIC_FAM_FOP) {
+            pkt->len = vcompact_fop(pkt->w, len);
+            if (!pkt->len)
+               return false;
+         } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
+            if (!pco_volcanic_decode_ctrl(&old[pos], len, &c, NULL))
+               return false;
+            if (c.op == PCO_VOLCANIC_CTRL_BR || c.op == PCO_VOLCANIC_CTRL_BRLT) {
+               pkt->target = pos + (uint32_t)util_sign_extend(c.imm, 30);
+               /* Offsets inside a function only ever shrink. */
+               pkt->can_relax = short_branches && pkt->target >= begin &&
+                                pkt->target <= end;
+            }
+         }
+      }
+   }
+
+   unsigned num_new;
+   bool progress;
+   do {
+      progress = false;
+      num_new = vcompact_layout(pkts, count, new_dword);
+      new_dword[num_old] = num_new;
+      for (unsigned i = 0; i < count; ++i) {
+         struct vcompact_pkt *pkt = &pkts[i];
+         if (pkt->target == UINT32_MAX)
+            continue;
+         struct pco_volcanic_ctrl c;
+         if (pkt->target > num_old || new_dword[pkt->target] == UINT32_MAX ||
+             !pco_volcanic_decode_ctrl(&old[pkt->old_dword], num_old - pkt->old_dword,
+                                       &c, NULL))
+            return false;
+         const uint32_t rel = new_dword[pkt->target] - new_dword[pkt->old_dword];
+         if (pkt->can_relax && pkt->len > 1U && (int32_t)rel > 0) {
+            /* Dropping this branch's own second word moves the target closer. */
+            c.imm = rel - 1U;
+            c.min_words = 1U;
+            if (pco_volcanic_encode_ctrl(&c, pkt->w) == 1U) {
+               pkt->len = 1U;
+               progress = true;
+               continue;
+            }
+         }
+         c.imm = rel & 0x3fffffffU;
+         c.min_words = pkt->len;
+         if (pco_volcanic_encode_ctrl(&c, pkt->w) != pkt->len)
+            return false;
+      }
+   } while (progress);
+
+   uint32_t *out = ralloc_array(vc->mem_ctx, uint32_t, num_new);
+   if (!out)
+      return false;
+   unsigned pos = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      const unsigned dst = new_dword[pkts[i].old_dword];
+      if (pos < dst) {
+         uint32_t pad[4];
+         const unsigned len = pco_volcanic_encode_ctrl(&(struct pco_volcanic_ctrl){
+            .op = PCO_VOLCANIC_CTRL_NOP,
+            .min_words = (uint8_t)(dst - pos),
+         }, pad);
+         if (len != dst - pos)
+            return false;
+         memcpy(&out[pos], pad, len * sizeof(*out));
+      }
+      memcpy(&out[dst], pkts[i].w, pkts[i].len * sizeof(*out));
+      pos = dst + pkts[i].len;
+   }
+   assert(pos == num_new && num_new <= num_old);
+
+   for (unsigned fi = 0; fi < num_funcs; ++fi) {
+      pco_func *func = funcs[fi].func;
+      func->enc_offset = new_dword[funcs[fi].dword] * sizeof(uint32_t);
+      if (func->type == PCO_FUNC_TYPE_PREAMBLE)
+         vc->shader->data.common.preamble_offset = func->enc_offset;
+      else if (func->type == PCO_FUNC_TYPE_ENTRYPOINT)
+         vc->shader->data.common.entry_offset = func->enc_offset;
+   }
+   memcpy(vc->dwords.data, out, num_new * sizeof(*out));
+   vc->dwords.size = num_new * sizeof(*out);
+   return true;
+}
+
 static bool vemit_chain_block_wait(struct vemit_ctx *vc, pco_block *block)
 {
    pco_instr *last = pco_last_instr(block);
@@ -19890,6 +20088,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
    util_dynarray_init(&vc.br_patches, mem_ctx);
    util_dynarray_init(&vc.block_offsets, mem_ctx);
    util_dynarray_init(&vc.instr_offsets, mem_ctx);
+   util_dynarray_init(&vc.func_starts, mem_ctx);
    struct util_dynarray br_targets;
    util_dynarray_init(&br_targets, mem_ctx);
    vcollect_branch_targets(shader, &br_targets);
@@ -19930,6 +20129,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       vc.spill_sh_base = 0U;
 
       /* Align subsequent functions to 16B (4 dwords) via CTRL.NOP. */
+      const uint32_t pad_dword = vemit_cur_dword(&vc);
       unsigned rem = vemit_cur_dword(&vc) & 3U;
       if (rem != 0) {
          unsigned pad = 4U - rem;
@@ -19947,6 +20147,8 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       else if (func->type == PCO_FUNC_TYPE_ENTRYPOINT)
          shader->data.common.entry_offset = byte_off;
       func->enc_offset = byte_off;
+      const struct vfunc_start start = { func, pad_dword, vemit_cur_dword(&vc) };
+      util_dynarray_append(&vc.func_starts, start);
 
       /* If this function uses any execution-mask control flow, emit a single
        * standalone Volcanic INITEMC (0x8001001e: CNDST ALWAYS p0=0 W0[16]=1)
@@ -20258,6 +20460,12 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       ok = vpatch_branches(&vc);
       if (!ok)
          mesa_loge("pco-volcanic: vpatch_branches failed (stage=%d)", shader->stage);
+   }
+
+   if (ok && !vc.failed) {
+      ok = vcompact_binary(&vc);
+      if (!ok)
+         mesa_loge("pco-volcanic: vcompact_binary failed (stage=%d)", shader->stage);
    }
 
    if (ok && !vc.failed && vc.dwords.size > 0) {
