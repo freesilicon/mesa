@@ -1607,6 +1607,8 @@ struct pvr_volcanic_sub_cmd {
    uint8_t frag_writes_count;
    bool vs_read_unknown;
    uint8_t vs_read_count;
+   bool gfx_read_unknown;
+   uint8_t gfx_read_count;
    uint32_t clear_value_count;
    VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t isp_ctl;
@@ -1707,6 +1709,8 @@ struct pvr_volcanic_sub_cmd {
    uint64_t frag_writes_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
    uint64_t vs_read_addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
    uint64_t vs_read_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t gfx_read_addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t gfx_read_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
 };
 
 struct pvr_volcanic_vertex_binding_state {

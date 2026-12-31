@@ -4090,6 +4090,117 @@ pvr_volcanic_draw_geom_wait_kind(
 }
 
 static void
+pvr_volcanic_sub_cmd_record_gfx_reads(
+   const struct pvr_volcanic_cmd_buffer *cmd,
+   struct pvr_volcanic_sub_cmd *sub,
+   const struct pvr_volcanic_pipeline *pipe)
+{
+   if (!sub || sub->gfx_read_unknown)
+      return;
+   if (!pipe) {
+      sub->gfx_read_unknown = true;
+      return;
+   }
+
+   const bool check_all_sets =
+      pipe->graphics.is_tess || pipe->graphics.has_gs;
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      const bool fs_used = pipe->graphics.fs_desc_set_used[s];
+      const bool vs_used = pipe->graphics.vs_uses_non_ubo_desc &&
+                           pipe->graphics.vs_non_ubo_bindings[s] != 0ULL;
+      const bool other_used =
+         check_all_sets && cmd->draw.gfx_desc_sets[s] != NULL;
+      if (!fs_used && !vs_used && !other_used)
+         continue;
+
+      uint64_t used_mask = 0ULL;
+      bool check_all_bindings = other_used;
+      if (fs_used) {
+         const uint64_t fs_mask = pipe->graphics.fs_non_ubo_bindings[s];
+         if (fs_mask & BITFIELD64_BIT(63))
+            check_all_bindings = true;
+         else
+            used_mask |= fs_mask;
+      }
+      if (vs_used) {
+         const uint64_t vs_mask = pipe->graphics.vs_non_ubo_bindings[s];
+         if (vs_mask & PVR_VOLCANIC_VS_NON_UBO_UNKNOWN)
+            check_all_bindings = true;
+         else
+            used_mask |= vs_mask;
+      }
+      if (!check_all_bindings && !used_mask)
+         continue;
+
+      const struct pvr_descriptor_set *set = cmd->draw.gfx_desc_sets[s];
+      if (!set || !set->layout || set->layout->has_update_after_bind ||
+          set->layout->has_variable_descriptor_count ||
+          set->layout->has_mutable_descriptor) {
+         sub->gfx_read_unknown = true;
+         return;
+      }
+      for (uint32_t b = 0U; b < set->layout->binding_count; b++) {
+         if (!check_all_bindings &&
+             (b >= 63U || !(used_mask & BITFIELD64_BIT(b))))
+            continue;
+         const struct pvr_descriptor_set_layout_binding *binding =
+            &set->layout->bindings[b];
+         switch (binding->type) {
+         case VK_DESCRIPTOR_TYPE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+            continue;
+         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            break;
+         default:
+            sub->gfx_read_unknown = true;
+            return;
+         }
+         if (binding->flags &
+             (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+              VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+              VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT)) {
+            sub->gfx_read_unknown = true;
+            return;
+         }
+         const uint32_t count = binding->descriptor_count;
+         if (count == 0U)
+            continue;
+         if (count > PVR_VOLCANIC_MAX_VS_DESC_ELEMS) {
+            sub->gfx_read_unknown = true;
+            return;
+         }
+         for (uint32_t e = 0U; e < count; e++) {
+            uint64_t addr = 0U, size = 0U;
+            if (!pvr_volcanic_sampled_slot_range(set, binding, e, &addr, &size)) {
+               sub->gfx_read_unknown = true;
+               return;
+            }
+            if (!addr && !size)
+               continue;
+            if (!addr || !size) {
+               sub->gfx_read_unknown = true;
+               return;
+            }
+            pvr_volcanic_frag_range_add(&sub->gfx_read_unknown,
+                                        &sub->gfx_read_count,
+                                        sub->gfx_read_addrs,
+                                        sub->gfx_read_ends,
+                                        addr, size);
+            if (sub->gfx_read_unknown)
+               return;
+         }
+      }
+   }
+}
+
+static void
 pvr_volcanic_sub_cmd_check_draw_geom_hazard(
    const struct pvr_volcanic_cmd_buffer *cmd,
    struct pvr_volcanic_sub_cmd *sub,
@@ -18021,6 +18132,7 @@ vbo_pds_done:;
        */
       pvr_volcanic_sub_cmd_check_draw_geom_hazard(
          cmd_buffer, sub_cmd, pipe, hw_indirect && !hw_indirect->driver_internal);
+      pvr_volcanic_sub_cmd_record_gfx_reads(cmd_buffer, sub_cmd, pipe);
       if (pipe && (pipe->graphics.fs_writes_memory || pipe->graphics.vs_writes_memory))
          sub_cmd->has_mem_write = true;
    } else {
@@ -21671,6 +21783,7 @@ pvr_volcanic_record_tess_draw(struct pvr_volcanic_cmd_buffer *cmd,
       return;
 
    pvr_volcanic_sub_cmd_check_draw_geom_hazard(cmd, gfx_sub, pipe, false);
+   pvr_volcanic_sub_cmd_record_gfx_reads(cmd, gfx_sub, pipe);
    if (pipe->graphics.fs_writes_memory || pipe->graphics.vs_writes_memory)
       gfx_sub->has_mem_write = true;
 
@@ -22292,6 +22405,7 @@ pvr_volcanic_try_record_direct_gs_hw_indirect(struct pvr_volcanic_cmd_buffer *cm
    if (!gs_sub)
       return true;
    pvr_volcanic_sub_cmd_check_draw_geom_hazard(cmd, gfx_sub, pipe, false);
+   pvr_volcanic_sub_cmd_record_gfx_reads(cmd, gfx_sub, pipe);
    if (pipe->graphics.fs_writes_memory || pipe->graphics.vs_writes_memory)
       gfx_sub->has_mem_write = true;
    if (gs_sub->tess_batch_ops.size > 0U)
@@ -22396,6 +22510,7 @@ static void record_direct_draw(struct pvr_volcanic_cmd_buffer *cmd, bool indexed
            sub = sub->next_view) {
          pvr_volcanic_sub_cmd_check_draw_geom_hazard(cmd, sub, pipe,
                                                      cmd->xfb.active);
+         pvr_volcanic_sub_cmd_record_gfx_reads(cmd, sub, pipe);
          if (pipe &&
              (pipe->graphics.fs_writes_memory || pipe->graphics.vs_writes_memory))
             sub->has_mem_write = true;
