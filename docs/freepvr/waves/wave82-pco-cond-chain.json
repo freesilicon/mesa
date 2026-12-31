@@ -1,0 +1,46 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave82-pco-cond-chain",
+  "target_sha": "895eebccb7a79951dd1a35f92c9c4d307484d78f",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-if-cond-p0-chain",
+      "title": "Evaluate short compound IF conditions as predicated compares in p0",
+      "change_ref": "src/imagination/pco/pco_schedule.c:chain_volcanic_if_conds",
+      "attribution": "A compound IF condition took two packets per compare plus the ANDs and a TSTZ, with fences between the pipes. Chaining the compares on p0 drops the selects, ANDs and TSTZ. w3_c6dad1f2 (two innermost loops with four compares per iteration): DXT-48-1536 16.9924 -> 14.5131 ms (-14.59%, 8/8 pairs), CXTP-48-1536 locked at 1286 MHz 13.5984 -> 11.4352 ms (-15.91%, 8/8 pairs). 20 of 778 corpus fragment shaders change; no spills or occupancy bucket increases.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 895eebccb7a79951dd1a35f92c9c4d307484d78f touching src/imagination/pco/pco_schedule.c and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader w3_c6dad1f2 (longest of the 11 measured game shaders; loops which exit on a compound compare)",
+    "silicon_profile": "DXT-48-1536 (CSF5, unrooted, 4 rounds x fwd+rev = 8 paired runs, 48 reps)",
+    "matched_frame_time_ms": {
+      "baseline_median": 16.9924,
+      "candidate_median": 14.5131,
+      "baseline_tail": 17.3136,
+      "candidate_tail": 14.8974,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
