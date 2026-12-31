@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave84-vulkan-layered-clear-blit",
+  "target_sha": "c6dec5be9aabca929aa0fa8d80ac2de80c12139e",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-layered-clear-color",
+      "title": "Clear up to 256 layers of a color image mip in a single layered render pass",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c:pvr_volcanic_try_gpu_clear_color,pvr_volcanic_xfer_pass_layers",
+      "attribution": "Replaces the per-layer CreateImageView + dynamic render pass + DestroyImageView loop with one VK_IMAGE_VIEW_TYPE_2D_ARRAY load-op-clear pass per mip. Applies to 3 or more layers of at most 512x512; other shapes keep the per-layer path because layered passes were neutral or slower there. Measured on CXTP-48-1536 locked 1286 MHz (4 rounds x fwd+rev = 8 paired runs, one process per case, warmup=8, reps=24, batch=4), FBCDC=1: rgba16f_256x6 0.3614 -> 0.2137 ms (-40.9%, p95 -48.7%, 8/8), rgba16f_512x6 0.3905 -> 0.2776 ms (-28.9%, p95 -28.3%, 8/8), rgba8_128x32 1.6321 -> 0.4501 ms (-72.4%, p95 -73.1%, 8/8), rgba8_256x16 0.7768 -> 0.2973 ms (-61.7%, p95 -61.7%, 8/8), rgba8_256x3 0.2124 -> 0.1451 ms (-31.7%, p95 -30.0%, 8/8), rgba8_256x6 0.3705 -> 0.1813 ms (-51.1%, p95 -59.0%, 8/8), rgba8_512x3 0.2043 -> 0.1696 ms (-17.0%, p95 -15.4%, 7/8), rgba8_512x6 0.3816 -> 0.2207 ms (-42.2%, p95 -28.5%, 8/8), rgba8_64x64 3.3788 -> 0.7825 ms (-76.8%, p95 -76.6%, 8/8).",
+      "independent": true
+    },
+    {
+      "id": "h2-layered-clear-depth-stencil",
+      "title": "Clear up to 256 layers of a depth/stencil image mip in a single layered render pass",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c:pvr_volcanic_try_gpu_clear_ds; src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:activate_clear_layers",
+      "attribution": "Same collapse for depth/stencil, with the no-write triangle per layer now also binned for depth and stencil load-op clears so that every layer is visited (fixing 10 pre-existing empty layered D/S pass bugs). Applies to 3 or more layers of at most 512x512; other shapes keep the per-layer path because layered passes were neutral or slower there. Measured on CXTP-48-1536 locked 1286 MHz (4 rounds x fwd+rev = 8 paired runs, one process per case, warmup=8, reps=24, batch=4), FBCDC=1: d16_512x6 0.3797 -> 0.1777 ms (-53.2%, p95 -58.5%, 8/8), d24s8_256x6 0.3684 -> 0.1706 ms (-53.7%, p95 -59.5%, 8/8), d24s8_512x3 0.2329 -> 0.1587 ms (-31.9%, p95 -35.3%, 8/8), d32_256x3 0.1963 -> 0.1541 ms (-21.5%, p95 -33.6%, 8/8), d32_256x6 0.3856 -> 0.1604 ms (-58.4%, p95 -68.0%, 8/8), d32_512x4 0.2889 -> 0.1623 ms (-43.8%, p95 -60.9%, 8/8), d32_64x64 3.3108 -> 0.7459 ms (-77.5%, p95 -76.6%, 8/8), d32s8_256x6 0.3722 -> 0.1770 ms (-52.4%, p95 -61.4%, 8/8), d32s8_512x6 0.4275 -> 0.3508 ms (-17.9%, p95 -15.5%, 8/8), s8_256x6 0.3824 -> 0.1550 ms (-59.5%, p95 -58.4%, 8/8).",
+      "independent": true
+    },
+    {
+      "id": "h3-layered-blit",
+      "title": "Blit up to 256 layers in a single instanced layered draw",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c:pvr_volcanic_try_gpu_blit_2d,build_layered_blit_vs,build_blit_fs,pvr_volcanic_get_gpu_blit_pipeline",
+      "attribution": "Replaces N view pairs, descriptor writes, render passes and draws with one 2D-array source and target, one descriptor write and CmdDraw(count = layers), with gl_Layer from gl_InstanceIndex and the source layer from the layer being rendered. Applies to 3 or more layers of at most 512x512; other shapes keep the per-layer path because layered passes were neutral or slower there. Measured on CXTP-48-1536 locked 1286 MHz (4 rounds x fwd+rev = 8 paired runs, one process per case, warmup=8, reps=24, batch=4), FBCDC=1: d16_near_512x6 0.4486 -> 0.2608 ms (-41.9%, p95 -44.4%, 8/8), d32_near_256x6 0.4513 -> 0.2133 ms (-52.7%, p95 -64.9%, 8/8), rgba16f_lin_512to256x6 0.4605 -> 0.2875 ms (-37.6%, p95 -43.3%, 8/8), rgba8_lin_1024to512x6 0.5206 -> 0.4187 ms (-19.6%, p95 -16.4%, 8/8), rgba8_lin_128to64x32 1.8679 -> 0.5940 ms (-68.2%, p95 -66.3%, 8/8), rgba8_lin_256to128x3 0.2438 -> 0.1659 ms (-32.0%, p95 -38.0%, 8/8), rgba8_lin_256to128x6 0.4065 -> 0.2079 ms (-48.9%, p95 -62.2%, 8/8), rgba8_near_64x64 3.7586 -> 1.0425 ms (-72.3%, p95 -72.5%, 8/8).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit c6dec5be9aabca929aa0fa8d80ac2de80c12139e touching src/imagination/vulkan/pvr_device.h, src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c, src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c, and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "vkCmdClearColorImage across a 64-layer 64x64 RGBA8 FBCDC image array (h1_rgba8_64x64)",
+    "silicon_profile": "CXTP-48-1536 locked 1286 MHz (4 rounds x fwd+rev = 8 paired runs, one process per case, warmup=8, reps=24, batch=4), FBCDC=1, HWR +0",
+    "matched_frame_time_ms": {
+      "baseline_median": 3.3788,
+      "candidate_median": 0.7825,
+      "baseline_tail": 3.8256,
+      "candidate_tail": 0.8958,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "CXTP-48-1536 locked 1286 MHz (4 rounds x fwd+rev = 8 paired runs, one process per case, warmup=8, reps=24, batch=4), ABBA interleaved",
+      "candidate": "CXTP-48-1536 locked 1286 MHz (4 rounds x fwd+rev = 8 paired runs, one process per case, warmup=8, reps=24, batch=4), ABBA interleaved",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
