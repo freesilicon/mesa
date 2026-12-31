@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave81-vulkan-xfer-opt",
+  "target_sha": "db0abf56f5f29062be9a35710a21653a87d6b9e6",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-twiddle-aligned-interior-tail",
+      "title": "Split non-tile-aligned 4B/16B 2D twiddle copies into aligned fast interior plus disjoint remainder strips",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c:pvr_volcanic_try_dispatch_twiddle_fast",
+      "attribution": "Routes the tile-aligned interior (>= 64x64 with 16B-aligned row pitch) through branchless 128-bit twiddle_fast_pipes and covers up to two disjoint right/bottom strips via twiddle_copy_pipe without extra barriers. On DXT-48-1536 (8/8 paired ABBA wins): tw4b_t2l_rgba8_2046x2046x2_p 3.4575 -> 2.1715 ms (-37.2%, p95 -34.0%), tw4b_l2t_rgba8_2046x2046x2_p 3.3911 -> 2.5027 ms (-26.2%, p95 -24.9%), tw4b_t2t_rgba8_2046x2046x2 3.7761 -> 3.1332 ms (-17.0%, p95 -16.2%), tw16b_l2t_bc3_4092x4092x1 1.4838 -> 1.3221 ms (-10.9%, p95 -12.9%), tw16b_t2t_bc3_4092x4092x1 1.3287 -> 1.2239 ms (-7.9%).",
+      "independent": true
+    },
+    {
+      "id": "h2-fbcdc-i2b-array-z-dispatch",
+      "title": "Batch multi-layer FBCDC image-to-buffer copies through a single 2D_ARRAY view and Z dispatch",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c:build_rgba8_i2b_cs,build_fbcdc_generic_i2b_array_cs,build_fbcdc_extra_i2b_cs,build_fbcdc_stencil_i2b_cs,build_fbcdc_int_i2b_cs,pvr_volcanic_try_gpu_fbcdc_i2b",
+      "attribution": "Replaces the per-layer CreateImageView + descriptor write + compute dispatch + DestroyImageView loop with a single VK_IMAGE_VIEW_TYPE_2D_ARRAY view and gz=layers dispatch across lazily-compiled sampler2DArray NIR variants sharing fbcdc_i2b_dsl/pl/sampler (dst_layer_pitch appended at offset 36 so the SPIR-V push constants stay unchanged). On DXT-48-1536 (4 rounds x fwd+rev = 8 paired runs): fbcdc_i2b_rgba16f_256x6 0.9372 -> 0.2484 ms (-73.5%, p95 -70.8%, 6/8), fbcdc_i2b_r32f_256x6 0.4297 -> 0.1637 ms (-61.9%, p95 -67.0%, 6/8), fbcdc_i2b_rgba8_128x32 0.7015 -> 0.3371 ms (-51.9%, p95 -45.2%, 7/8), fbcdc_i2b_rgba8_64x64 0.3114 -> 0.1613 ms (-48.2%, p95 -45.9%, 6/8).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit db0abf56f5f29062be9a35710a21653a87d6b9e6 touching src/imagination/vulkan/pvr_device.h, src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c, and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "non-tile-aligned 4B/16B 2D twiddle copies (tw4b_t2l_rgba8_2046x2046x2_p) and multi-layer FBCDC image-to-buffer readback dispatches",
+    "silicon_profile": "DXT-48-1536 (prime-core pinned, unrooted, 4 rounds x fwd+rev = 8 paired runs, warmup=20, reps=32, batch=8)",
+    "matched_frame_time_ms": {
+      "baseline_median": 3.4575,
+      "candidate_median": 2.1715,
+      "baseline_tail": 3.6593,
+      "candidate_tail": 2.4139,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "DXT-48-1536 prime-core pinned ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, warmup=20, reps=32, batch=8)",
+      "candidate": "DXT-48-1536 prime-core pinned ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, warmup=20, reps=32, batch=8)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
