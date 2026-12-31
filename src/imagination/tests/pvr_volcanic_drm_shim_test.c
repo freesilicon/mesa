@@ -6225,6 +6225,39 @@ static void check_async_gpu_transfer_and_pipelining(
    p_vkCmdCopyImageToBuffer(gpu_xfer_cb, gpu_blit_img.image, VK_IMAGE_LAYOUT_GENERAL,
                             buf, 1, &full_groups);
    check_wide_fbcdc_i2b_pipe(dev->volcanic.fbcdc_rgba8_i2b_pipe);
+
+   /* Multi-layer FBCDC i2b batches all layers through a single Z dispatch. */
+   struct transfer_test_image arr_fbcdc_img =
+      make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_R8G8B8A8_UNORM,
+                      (VkExtent3D){ 32, 8, 1 }, 1, 4,
+                      xfer_usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_SAMPLED_BIT);
+   struct pvr_image *arr_pvr = pvr_image_from_handle(arr_fbcdc_img.image);
+   const bool arr_was_fbcdc = arr_pvr->fbcdc.bound;
+   arr_pvr->fbcdc.bound = true;
+   arr_pvr->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+   arr_pvr->fbcdc.encoded_addr = PVR_DEV_ADDR(UINT64_C(0x800030000000));
+   VkCommandBuffer arr_cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, cb_alloc, &arr_cb) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(arr_cb, &begin) == VK_SUCCESS);
+   const VkBufferImageCopy arr_copy = {
+      .bufferOffset = 0,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 4 },
+      .imageExtent = { 32, 8, 1 },
+   };
+   p_vkCmdCopyImageToBuffer(arr_cb, arr_fbcdc_img.image, VK_IMAGE_LAYOUT_GENERAL,
+                            buf, 1, &arr_copy);
+   assert(p_vkEndCommandBuffer(arr_cb) == VK_SUCCESS);
+   struct pvr_volcanic_sub_cmd *arr_sc = list_first_entry(
+      &pvr_volcanic_cmd_buffer_from_handle(arr_cb)->sub_cmds,
+      struct pvr_volcanic_sub_cmd, link);
+   assert(arr_sc->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+          arr_sc->dispatch_count == 1U);
+   assert(dev->volcanic.fbcdc_rgba8_i2b_array_pipe != VK_NULL_HANDLE);
+   arr_pvr->fbcdc.bound = arr_was_fbcdc;
+   p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &arr_cb);
+   p_vkDestroyImage(device, arr_fbcdc_img.image, NULL);
+   p_vkFreeMemory(device, arr_fbcdc_img.memory, NULL);
    clr_pvr->fbcdc.bound = clr_was_fbcdc;
    blit_pvr->fbcdc.bound = blit_was_fbcdc;
    assert(p_vkEndCommandBuffer(gpu_xfer_cb) == VK_SUCCESS);
@@ -61675,6 +61708,48 @@ run_twiddle_vec_and_copy3d_128b_child(void)
    assert(pvr_dev->volcanic.twiddle_fast_pipes[0][0] != VK_NULL_HANDLE);
    assert(pvr_volcanic_pipeline_from_handle(pvr_dev->volcanic.twiddle_fast_pipes[0][0])
              ->compute.prof_hash == PVR_KICK_HASH_TWIDDLE_COPY);
+
+   /* Non-tile-aligned region >= 64x64 with 16B-aligned row pitch splits into
+    * fast aligned interior + disjoint remainder strips (3 dispatches for odd
+    * width+height, 2 dispatches for odd height only); tiny regions stay 1. */
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdCopyBufferToImage(cb, src_buf, tw_rgba,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U,
+      &(VkBufferImageCopy){
+         .bufferRowLength = 128U,
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+         .imageExtent = { 127U, 93U, 1U },
+      });
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE && sc->dispatch_count == 3U);
+
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdCopyBufferToImage(cb, src_buf, tw_rgba,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U,
+      &(VkBufferImageCopy){
+         .bufferRowLength = 124U,
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+         .imageExtent = { 124U, 65U, 1U },
+      });
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE && sc->dispatch_count == 2U);
+
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdCopyBufferToImage(cb, src_buf, tw_rgba,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U,
+      &(VkBufferImageCopy){
+         .bufferRowLength = 64U,
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+         .imageExtent = { 63U, 63U, 1U },
+      });
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE && sc->dispatch_count == 1U);
 
    assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
    assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
