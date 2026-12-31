@@ -1961,6 +1961,7 @@ bool pco_opt(pco_shader *shader);
 bool pco_volcanic_opt_s8888(pco_shader *shader);
 bool pco_volcanic_opt_reuse_consts(pco_shader *shader);
 bool pco_volcanic_opt_cse_vecs(pco_shader *shader);
+bool pco_volcanic_opt_loops(pco_shader *shader);
 bool pco_volcanic_wf_tail_enabled(void);
 bool pco_volcanic_direct_limm_enabled(void);
 bool pco_volcanic_sc_f16_enabled(void);
