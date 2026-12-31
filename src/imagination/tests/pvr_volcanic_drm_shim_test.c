@@ -61656,6 +61656,26 @@ run_twiddle_vec_and_copy3d_128b_child(void)
    assert(pvr_volcanic_pipeline_from_handle(pvr_dev->volcanic.twiddle_copy_pipe)
              ->compute.prof_hash == PVR_KICK_HASH_TWIDDLE_COPY);
 
+   /* Aligned 4B (4x4 tile) and 16B (2x1 tile) hit specialized fast pipes. */
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+   p_vkCmdCopyBufferToImage(cb, src_buf, tw_rgba,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U,
+      &(VkBufferImageCopy){
+         .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+         .imageExtent = { 64U, 64U, 1U },
+      });
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+   assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE && !sc->uses_barrier);
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+   assert(sc->prof_geom_hash[0] == PVR_KICK_HASH_TWIDDLE_COPY);
+   assert(sc->prof_xfer_bytes == 64U * 64U * 4U);
+#endif
+   assert(pvr_dev->volcanic.twiddle_fast_pipes[0][0] != VK_NULL_HANDLE);
+   assert(pvr_volcanic_pipeline_from_handle(pvr_dev->volcanic.twiddle_fast_pipes[0][0])
+             ->compute.prof_hash == PVR_KICK_HASH_TWIDDLE_COPY);
+
    assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
    assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
    p_vkCmdCopyBufferToImage(cb, src_buf, tw_r8,
