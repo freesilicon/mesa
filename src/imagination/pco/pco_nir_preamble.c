@@ -35,9 +35,11 @@
 #define PCO_VOLCANIC_MAX_DRAW_SHAREDS  448u
 
 /* Per-dword cost charged for materialising a preamble result into a shared
- * register and launching/wiring the preamble consumer.
+ * register and launching/wiring the preamble consumer. 1.5f keeps trivial
+ * load_const, get_ubo_size+iand, and bare ALU copies out of the preamble
+ * while still hoisting real uniform load_ubo + SFU/ALU chains.
  */
-#define PREAMBLE_REWRITE_COST_PER_DW 3.0f
+#define PREAMBLE_REWRITE_COST_PER_DW 1.5f
 
 static void def_size(nir_def *def,
                      unsigned *size,
@@ -224,6 +226,75 @@ static bool avoid_instr(const nir_instr *instr, const void *data)
    return false;
 }
 
+/* Estimate descriptor, UBO-span, and push-constant SH usage from NIR.
+ * pco_nir_opt_preamble() runs before graphics descriptor layout and UBO-SH
+ * promotion, when data->common.shareds still reflects only fixed prefixes.
+ */
+static unsigned estimate_volcanic_gfx_sh_usage(nir_shader *shader)
+{
+   unsigned n_tex = 0u, n_smp = 0u, n_ubo = 0u, n_ubo_off = 0u;
+   unsigned max_pc = 0u;
+   uint64_t seen_tex = 0ULL, seen_smp = 0ULL, seen_buf = 0ULL, seen_off = 0ULL;
+
+   nir_function_impl *entry = nir_shader_get_entrypoint(shader);
+   nir_foreach_block (block, entry) {
+      nir_foreach_instr (instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_load_tex_state_pco: {
+            unsigned key = (nir_intrinsic_desc_set(intr) * 31u +
+                            nir_intrinsic_binding(intr)) & 63u;
+            if (!(seen_tex & (1ULL << key))) {
+               seen_tex |= 1ULL << key;
+               n_tex++;
+            }
+            break;
+         }
+         case nir_intrinsic_load_smp_state_pco: {
+            unsigned key = (nir_intrinsic_desc_set(intr) * 31u +
+                            nir_intrinsic_binding(intr)) & 63u;
+            if (!(seen_smp & (1ULL << key))) {
+               seen_smp |= 1ULL << key;
+               n_smp++;
+            }
+            break;
+         }
+         case nir_intrinsic_load_ubo:
+         case nir_intrinsic_load_ubo_vec4: {
+            unsigned key = nir_src_is_const(intr->src[0])
+                              ? (nir_src_as_uint(intr->src[0]) & 63u)
+                              : 0u;
+            if (!(seen_buf & (1ULL << key))) {
+               seen_buf |= 1ULL << key;
+               n_ubo++;
+            }
+            if (nir_src_is_const(intr->src[1])) {
+               unsigned ok =
+                  ((nir_src_as_uint(intr->src[1]) >> 2) ^ (key * 13u)) & 63u;
+               if (!(seen_off & (1ULL << ok))) {
+                  seen_off |= 1ULL << ok;
+                  n_ubo_off++;
+               }
+            }
+            break;
+         }
+         case nir_intrinsic_load_push_constant: {
+            unsigned end = nir_intrinsic_base(intr) + nir_intrinsic_range(intr);
+            max_pc = MAX2(max_pc, end);
+            break;
+         }
+         default:
+            break;
+         }
+      }
+   }
+
+   return n_tex * 16u + n_smp * 4u + n_ubo * 4u + DIV_ROUND_UP(max_pc, 4u) +
+          n_ubo_off * 2u;
+}
+
 bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data, bool is_volcanic)
 {
    /* Do not run preamble extraction if the entrypoint itself writes preamble
@@ -257,7 +328,9 @@ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data, bool is_volcanic)
        */
       const bool is_compute = shader->info.stage == MESA_SHADER_COMPUTE;
       const unsigned max_stage_sh = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
-      const unsigned base_sh = data->common.shareds;
+      const unsigned est_gfx_sh =
+         is_compute ? 0U : estimate_volcanic_gfx_sh_usage(shader);
+      const unsigned base_sh = MAX2(data->common.shareds, est_gfx_sh);
       const unsigned fast_sh_limit =
          PCO_VOLCANIC_FAST_DRAW_SHAREDS - PCO_VOLCANIC_CONST_POOL_HEADROOM;
       unsigned sh_limit;
@@ -280,7 +353,9 @@ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data, bool is_volcanic)
          if (preamble_start + init_count < data->common.shareds)
             return false;
          unsigned used_end = preamble_start + init_count;
-         unsigned avail = (sh_limit > used_end) ? (sh_limit - used_end) : 0U;
+         unsigned reserved_end = MAX2(used_end, est_gfx_sh + init_count);
+         unsigned avail =
+            (sh_limit > reserved_end) ? (sh_limit - reserved_end) : 0U;
          if (!avail)
             return false;
          budget = init_count + MIN2(MAX_PREAMBLE_REGS, avail);
@@ -295,8 +370,9 @@ bool pco_nir_opt_preamble(nir_shader *shader, pco_data *data, bool is_volcanic)
              preamble_start < 8U) {
             preamble_start = 8U;
          }
+         unsigned reserved_end = MAX2(preamble_start, est_gfx_sh);
          unsigned avail =
-            (sh_limit > preamble_start) ? (sh_limit - preamble_start) : 0U;
+            (sh_limit > reserved_end) ? (sh_limit - reserved_end) : 0U;
          if (!avail)
             return false;
          budget = MIN2(MAX_PREAMBLE_REGS, avail);
