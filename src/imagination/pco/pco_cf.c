@@ -93,7 +93,7 @@ static inline bool body_has_non_preds(struct list_head *body)
    return last_instr->op == PCO_OP_BR;
 }
 
-static inline bool is_single_jump_if(pco_if *pif)
+static inline bool is_volcanic_short_jump_if(pco_if *pif)
 {
    if (!list_is_empty(&pif->else_body) || list_length(&pif->then_body) != 1)
       return false;
@@ -103,11 +103,42 @@ static inline bool is_single_jump_if(pco_if *pif)
       return false;
 
    pco_block *block = pco_cf_node_as_block(node);
-   if (list_length(&block->instrs) != 1)
+   unsigned len = list_length(&block->instrs);
+   if (len == 0 || len > 5)
       return false;
 
-   pco_instr *instr = pco_first_instr(block);
-   return instr->op == PCO_OP_BREAK || instr->op == PCO_OP_CONTINUE;
+   pco_instr *last = pco_last_instr(block);
+   if (last->op != PCO_OP_BREAK && last->op != PCO_OP_CONTINUE)
+      return false;
+
+   /* Allow up to 4 pure scalar moves (e.g. loop-exit phi copies) before the
+    * jump: Volcanic MOV/MBYP supports E1_Z0/E1_Z1 without touching p0.
+    */
+   pco_foreach_instr_in_block (instr, block) {
+      if (instr == last)
+         break;
+
+      if ((instr->op != PCO_OP_MBYP && instr->op != PCO_OP_MOV) ||
+          !pco_instr_has_exec_cnd(instr) ||
+          !pco_instr_has_default_exec(instr) ||
+          (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) != 1) ||
+          (pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) ||
+          (pco_instr_has_end(instr) && pco_instr_get_end(instr)) ||
+          (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)))
+         return false;
+
+      pco_foreach_instr_src (psrc, instr) {
+         if (pco_ref_is_pred(*psrc))
+            return false;
+      }
+
+      pco_foreach_instr_dest (pdest, instr) {
+         if (pco_ref_is_pred(*pdest))
+            return false;
+      }
+   }
+
+   return true;
 }
 
 static bool cf_list_has_continue(struct list_head *cf_nodes)
@@ -149,12 +180,13 @@ static inline bool can_pred_exec(pco_if *pif, const pco_func *func)
       return false;
 
    /* Volcanic backend lowers BCMP/SCMP/BCSEL/CSEL/FMIN/FMAX/ADD64_32/UADD_CARRY
-    * using hardware predicate p0. Use predicated execution only for a single
-    * break/continue with an empty else body so no inner instruction can clobber
-    * p0 before CNDSM consumes it.
+    * using hardware predicate p0. Use predicated execution only for a
+    * break/continue (optionally preceded by a few pure scalar moves) with an
+    * empty else body so no inner instruction can clobber p0 before CNDSM
+    * consumes it.
     */
    if (func->parent_shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
-      return is_single_jump_if(pif);
+      return is_volcanic_short_jump_if(pif);
 
    /* Skip if there is any nesting. */
    if (list_length(&pif->then_body) > 1 || list_length(&pif->else_body) > 1)
@@ -653,6 +685,204 @@ static inline void lower_break_continue(pco_instr *instr,
    pco_instr_delete(instr);
 }
 
+static bool is_volcanic_loop_exit_const(pco_ref ref)
+{
+   if (pco_ref_has_mods_set(ref) || pco_ref_get_chans(ref) != 1U ||
+       !pco_ref_is_hwreg(ref))
+      return false;
+
+   enum pco_reg_class cls = pco_ref_get_reg_class(ref);
+   return cls == PCO_REG_CLASS_CONST || cls == PCO_REG_CLASS_VOLCANIC_CONST;
+}
+
+static bool is_plain_vreg_write(const pco_instr *in, unsigned vreg)
+{
+   if (in->num_dests != 1U || !pco_ref_is_vreg(in->dest[0]) ||
+       in->dest[0].val != vreg || pco_ref_get_chans(in->dest[0]) != 1U ||
+       pco_ref_get_bits(in->dest[0]) != 32U ||
+       pco_ref_has_mods_set(in->dest[0]))
+      return false;
+
+   return pco_instr_has_default_exec(in) &&
+          (!pco_instr_has_rpt(in) || pco_instr_get_rpt(in) == 1U) &&
+          (!pco_instr_has_atom(in) || !pco_instr_get_atom(in)) &&
+          (!pco_instr_has_end(in) || !pco_instr_get_end(in)) &&
+          (!pco_instr_has_olchk(in) || !pco_instr_get_olchk(in));
+}
+
+struct loop_exit_vreg_scan {
+   bool has_unstructured_exit;
+   unsigned num_breaks;
+   pco_block *break_blocks[16];
+   bool *read_in_loop;
+   bool *bad_write;
+   unsigned *break_write_count;
+};
+
+static void scan_loop_for_exit_vregs(struct list_head *nodes,
+                                     struct loop_exit_vreg_scan *st,
+                                     unsigned num_vregs,
+                                     bool in_nested_loop)
+{
+   list_for_each_entry (pco_cf_node, cf, nodes, link) {
+      switch (cf->type) {
+      case PCO_CF_NODE_TYPE_BLOCK: {
+         pco_block *b = pco_cf_node_as_block(cf);
+         pco_instr *last = pco_last_instr(b);
+         bool is_outer_break = !in_nested_loop && last &&
+                               last->op == PCO_OP_BREAK;
+         if (is_outer_break) {
+            if (st->num_breaks < ARRAY_SIZE(st->break_blocks))
+               st->break_blocks[st->num_breaks] = b;
+            st->num_breaks++;
+         }
+         pco_foreach_instr_in_block (in, b) {
+            if (in->op == PCO_OP_BR ||
+                (pco_instr_has_end(in) && pco_instr_get_end(in)))
+               st->has_unstructured_exit = true;
+            pco_foreach_instr_src_vreg (psrc, in) {
+               if (psrc->val < num_vregs)
+                  st->read_in_loop[psrc->val] = true;
+            }
+            pco_foreach_instr_dest_vreg (pdest, in) {
+               if (pdest->val >= num_vregs)
+                  continue;
+               if (!is_outer_break || !is_plain_vreg_write(in, pdest->val))
+                  st->bad_write[pdest->val] = true;
+               else
+                  st->break_write_count[pdest->val]++;
+            }
+         }
+         break;
+      }
+      case PCO_CF_NODE_TYPE_IF: {
+         pco_if *pif = pco_cf_node_as_if(cf);
+         if (pco_ref_is_vreg(pif->cond) && pif->cond.val < num_vregs)
+            st->read_in_loop[pif->cond.val] = true;
+         scan_loop_for_exit_vregs(&pif->then_body, st, num_vregs,
+                                  in_nested_loop);
+         scan_loop_for_exit_vregs(&pif->else_body, st, num_vregs,
+                                  in_nested_loop);
+         break;
+      }
+      case PCO_CF_NODE_TYPE_LOOP: {
+         pco_loop *inner = pco_cf_node_as_loop(cf);
+         scan_loop_for_exit_vregs(&inner->body, st, num_vregs, true);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+}
+
+/* Hoist constant writes to pure loop-exit vregs into the immediately preceding
+ * preheader block. If a vreg is never read inside a loop and is written once on
+ * every break edge exiting that loop, initializing it to one exit's constant
+ * right before the loop (under the exact same execution mask) lets us delete
+ * that constant move from the break block, shrinking predicated loop-exit
+ * guards and unlocking CTRL.BRLT on counted loops.
+ */
+static bool hoist_volcanic_loop_exit_consts_list(pco_func *func,
+                                                 struct list_head *nodes,
+                                                 void *mem_ctx)
+{
+   bool progress = false;
+   const unsigned num_vregs = func->next_vreg;
+   if (!num_vregs)
+      return false;
+
+   list_for_each_entry (pco_cf_node, cf, nodes, link) {
+      if (cf->type == PCO_CF_NODE_TYPE_IF) {
+         pco_if *pif = pco_cf_node_as_if(cf);
+         progress |= hoist_volcanic_loop_exit_consts_list(func, &pif->then_body,
+                                                          mem_ctx);
+         progress |= hoist_volcanic_loop_exit_consts_list(func, &pif->else_body,
+                                                          mem_ctx);
+         continue;
+      }
+      if (cf->type != PCO_CF_NODE_TYPE_LOOP)
+         continue;
+
+      pco_loop *loop = pco_cf_node_as_loop(cf);
+      progress |= hoist_volcanic_loop_exit_consts_list(func, &loop->body,
+                                                       mem_ctx);
+
+      if (cf->link.prev == nodes)
+         continue;
+      pco_cf_node *prev_node = list_entry(cf->link.prev, pco_cf_node, link);
+      if (prev_node->type != PCO_CF_NODE_TYPE_BLOCK)
+         continue;
+      pco_block *preheader = pco_cf_node_as_block(prev_node);
+      pco_instr *pre_last = pco_last_instr(preheader);
+      if (pre_last && (pre_last->op == PCO_OP_BREAK ||
+                       pre_last->op == PCO_OP_CONTINUE ||
+                       pre_last->op == PCO_OP_BR))
+         continue;
+
+      struct loop_exit_vreg_scan st = {
+         .read_in_loop = rzalloc_array(mem_ctx, bool, num_vregs),
+         .bad_write = rzalloc_array(mem_ctx, bool, num_vregs),
+         .break_write_count = rzalloc_array(mem_ctx, unsigned, num_vregs),
+      };
+      scan_loop_for_exit_vregs(&loop->body, &st, num_vregs, false);
+      if (st.has_unstructured_exit || st.num_breaks == 0U ||
+          st.num_breaks > ARRAY_SIZE(st.break_blocks))
+         continue;
+
+      for (unsigned bidx = 0U; bidx < st.num_breaks; ++bidx) {
+         pco_block *bb = st.break_blocks[bidx];
+         pco_foreach_instr_in_block_safe (in, bb) {
+            if ((in->op != PCO_OP_MBYP && in->op != PCO_OP_MOV) ||
+                !pco_ref_is_vreg(in->dest[0]) ||
+                !is_volcanic_loop_exit_const(in->src[0]))
+               continue;
+
+            unsigned v = in->dest[0].val;
+            if (v >= num_vregs || st.read_in_loop[v] || st.bad_write[v] ||
+                st.break_write_count[v] != st.num_breaks)
+               continue;
+
+            bool ok = true;
+            for (unsigned k = 0U; k < st.num_breaks; ++k) {
+               unsigned cnt = 0U;
+               pco_foreach_instr_in_block (bi, st.break_blocks[k]) {
+                  if (bi->num_dests == 1U && pco_ref_is_vreg(bi->dest[0]) &&
+                      bi->dest[0].val == v)
+                     cnt++;
+               }
+               if (cnt != 1U) {
+                  ok = false;
+                  break;
+               }
+            }
+            if (!ok)
+               continue;
+
+            pco_ref cref = in->src[0];
+            pco_ref vref = in->dest[0];
+            pco_builder b =
+               pco_builder_create(func, pco_cursor_after_block(preheader));
+            pco_mbyp(&b, vref, cref);
+
+            for (unsigned k = 0U; k < st.num_breaks; ++k) {
+               pco_foreach_instr_in_block_safe (bi, st.break_blocks[k]) {
+                  if ((bi->op == PCO_OP_MBYP || bi->op == PCO_OP_MOV) &&
+                      pco_ref_is_vreg(bi->dest[0]) && bi->dest[0].val == v &&
+                      pco_refs_are_equal(bi->src[0], cref, true))
+                     pco_instr_delete(bi);
+               }
+            }
+
+            st.bad_write[v] = true;
+            progress = true;
+         }
+      }
+   }
+
+   return progress;
+}
+
 static inline bool pco_lower_cf(pco_func *func)
 {
    bool progress = false;
@@ -660,6 +890,8 @@ static inline bool pco_lower_cf(pco_func *func)
    void *mem_ctx = ralloc_context(NULL);
    const bool volcanic =
       func->parent_shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+   if (volcanic)
+      progress |= hoist_volcanic_loop_exit_consts_list(func, &func->body, mem_ctx);
    unsigned num_ssa = (volcanic && func->next_ssa) ? func->next_ssa : 0U;
    pco_instr **ssa_defs = NULL;
    if (num_ssa) {

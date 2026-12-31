@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave83-pco-pred-break",
+  "target_sha": "c15b13d3235a3d4762ba168e7091d7aae57169f5",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-pred-short-break-cond-chain",
+      "title": "Predicate short move+break IFs on p0 and chain compound compares into predicated prologues",
+      "change_ref": "src/imagination/pco/pco_cf.c:is_volcanic_short_jump_if; src/imagination/pco/pco_schedule.c:chain_volcanic_if_cond",
+      "attribution": "Loop-exit guards and early-break checks with 1-2 phi-copy moves before BREAK fell back to CNDST + taken BR.ALLINST + CNDEND + BR.ALLINST on every iteration. Allowing up to 4 pure scalar MBYP/MOV ops before BREAK/CONTINUE in predicated execution and extending chain_volcanic_if_cond to predicated IFs eliminates both CNDST/CNDEND pairs and taken forward branches from w3_c6dad1f2's hot loops. Standalone DXT-48-1536 ABBA (8 pairs, 48 reps): w3_c6dad1f2 14.4159 -> 13.4957 ms (-6.38%, 8/8 pairs won, bit-exact).",
+      "independent": true
+    },
+    {
+      "id": "h2-hoist-loop-exit-const-vreg",
+      "title": "Hoist constant writes to pure loop-exit vregs into the loop preheader",
+      "change_ref": "src/imagination/pco/pco_cf.c:hoist_volcanic_loop_exit_consts_list",
+      "attribution": "When a loop-exit vreg is never read inside the loop and is written once on every break exiting the loop, initializing it to one exit's constant in the immediately preceding preheader deletes that move from the break block. Combined with H1, this removes an extra predicated move from every iteration of w3_c6dad1f2's first loop and clears the second loop's uniform counted-loop guard down to a bare break so CTRL.BRLT promotion fires. Combined DXT-48-1536 ABBA (8 pairs, 48 reps): w3_c6dad1f2 14.5242 -> 13.3546 ms (-8.05% median, -9.94% p95, 8/8 pairs won, bit-exact). 4 of 778 corpus fragment shaders change (-20 bytes total, 0 spills, 0 occupancy bucket increases); the other 10 suite shaders are byte-identical.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit c15b13d3235a3d4762ba168e7091d7aae57169f5 touching src/imagination/pco/pco_cf.c, src/imagination/pco/pco_schedule.c, and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader w3_c6dad1f2 (slowest of the 11 measured game shaders; hot loops with move+break guards and compound-compare early exits)",
+    "silicon_profile": "DXT-48-1536 (CSF5, unrooted, 4 rounds x fwd+rev = 8 paired runs, 48 reps)",
+    "matched_frame_time_ms": {
+      "baseline_median": 14.5242,
+      "candidate_median": 13.3546,
+      "baseline_tail": 20.7132,
+      "candidate_tail": 18.6537,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

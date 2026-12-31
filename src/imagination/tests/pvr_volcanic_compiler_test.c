@@ -2001,6 +2001,205 @@ static void test_volcanic_cond_chain(pco_ctx *ctx)
    }
 }
 
+/* Short move+break IFs predicate directly on p0 (including compound AND
+ * compare chains), and pure loop-exit constant vreg moves hoist into the loop
+ * preheader so break guards shrink and counted loops can promote to CTRL.BRLT.
+ */
+static void test_volcanic_pred_break_and_exit_hoist(pco_ctx *ctx)
+{
+   enum {
+      HOIST_AND_PRED_CHAIN,
+      /* A vreg read inside the loop cannot be overwritten in the preheader. */
+      VREG_READ_IN_LOOP,
+      /* A vreg missing from one break edge may carry a live-in value. */
+      VREG_PARTIAL_BREAK,
+      MODE_COUNT,
+   };
+
+   for (unsigned mode = HOIST_AND_PRED_CHAIN; mode < MODE_COUNT; ++mode) {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "pred_break_hoist");
+      pco_func *func = b.func;
+      pco_shader *shader = func->parent_shader;
+      shader->stage = shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+      memset(&shader->data.cs, 0, sizeof(shader->data.cs));
+      pco_block *preheader = pco_func_first_block(func);
+      preheader->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+
+      const pco_ref sh0 = pco_ref_hwreg(0U, PCO_REG_CLASS_SHARED);
+      const pco_ref sh1 = pco_ref_hwreg(1U, PCO_REG_CLASS_SHARED);
+      const pco_ref sh2 = pco_ref_hwreg(2U, PCO_REG_CLASS_SHARED);
+      const pco_ref sh3 = pco_ref_hwreg(3U, PCO_REG_CLASS_SHARED);
+      const pco_ref vsc0 = pco_ref_hwreg(0U, PCO_REG_CLASS_VOLCANIC_CONST);
+      const pco_ref vsc1 = pco_ref_hwreg(1U, PCO_REG_CLASS_VOLCANIC_CONST);
+      const pco_ref vsc33 = pco_ref_hwreg(33U, PCO_REG_CLASS_VOLCANIC_CONST);
+      const pco_ref vsc36 = pco_ref_hwreg(36U, PCO_REG_CLASS_VOLCANIC_CONST);
+      const pco_ref out = pco_ref_hwreg(0U, PCO_REG_CLASS_PIXOUT);
+
+      pco_ref idx = pco_ref_new_vreg(func);
+      pco_ref flag = pco_ref_new_vreg(func);
+      pco_mbyp(&b, idx, vsc0);
+      if (mode != HOIST_AND_PRED_CHAIN)
+         pco_mbyp(&b, flag, vsc1);
+
+      pco_loop *loop = pco_loop_create(func);
+      loop->cf_node.parent = &func->cf_node;
+      loop->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&loop->cf_node.link, &func->body);
+
+      /* Loop header block + exit guard IF0. */
+      pco_block *hdr = pco_block_create(func);
+      hdr->cf_node.parent = &loop->cf_node;
+      hdr->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&hdr->cf_node.link, &loop->body);
+      b.cursor = pco_cursor_after_block(hdr);
+      pco_ref cur_i = pco_ref_new_ssa32(func);
+      pco_mbyp(&b, cur_i, idx);
+      pco_instr *hdr_cmp =
+         pco_bcmp(&b, pco_p0, cur_i, sh0,
+                  .tst_type_main = PCO_TST_TYPE_MAIN_S32,
+                  .tst_op_main = PCO_TST_OP_MAIN_LESS);
+
+      pco_if *if0 = pco_if_create(func);
+      if0->cf_node.parent = &loop->cf_node;
+      if0->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      if0->cond = pco_p0;
+      if0->predicate_compare = hdr_cmp;
+      if0->predicate_is_cond = true;
+      list_addtail(&if0->cf_node.link, &loop->body);
+
+      pco_block *if0_then = pco_block_create(func);
+      if0_then->cf_node.parent = &if0->cf_node;
+      if0_then->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&if0_then->cf_node.link, &if0->then_body);
+      b.cursor = pco_cursor_after_block(if0_then);
+      pco_mbyp(&b, flag, vsc0);
+      pco_break(&b);
+
+      /* Middle block with compound 3-compare AND condition for IF1. */
+      pco_block *mid = pco_block_create(func);
+      mid->cf_node.parent = &loop->cf_node;
+      mid->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&mid->cf_node.link, &loop->body);
+      b.cursor = pco_cursor_after_block(mid);
+      pco_ref base_v = pco_ref_new_ssa32(func);
+      if (mode == VREG_READ_IN_LOOP)
+         pco_mbyp(&b, base_v, flag);
+      else
+         pco_mbyp(&b, base_v, cur_i);
+      pco_ref c0 = pco_ref_new_ssa32(func);
+      pco_ref c1 = pco_ref_new_ssa32(func);
+      pco_ref c2 = pco_ref_new_ssa32(func);
+      pco_ref j0 = pco_ref_new_ssa32(func);
+      pco_ref j1 = pco_ref_new_ssa32(func);
+      pco_bcmp(&b, c0, base_v, sh1, .tst_type_main = PCO_TST_TYPE_MAIN_F32,
+               .tst_op_main = PCO_TST_OP_MAIN_LESS);
+      pco_bcmp(&b, c1, base_v, sh2, .tst_type_main = PCO_TST_TYPE_MAIN_F32,
+               .tst_op_main = PCO_TST_OP_MAIN_LESS);
+      pco_bcmp(&b, c2, base_v, sh3, .tst_type_main = PCO_TST_TYPE_MAIN_F32,
+               .tst_op_main = PCO_TST_OP_MAIN_LESS);
+      pco_logical(&b, j0, pco_ref_null(), c0, pco_ref_null(), c1,
+                  .logiop = PCO_LOGIOP_AND);
+      pco_logical(&b, j1, pco_ref_null(), j0, pco_ref_null(), c2,
+                  .logiop = PCO_LOGIOP_AND);
+
+      pco_if *if1 = pco_if_create(func);
+      if1->cf_node.parent = &loop->cf_node;
+      if1->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      if1->cond = j1;
+      list_addtail(&if1->cf_node.link, &loop->body);
+
+      pco_block *if1_then = pco_block_create(func);
+      if1_then->cf_node.parent = &if1->cf_node;
+      if1_then->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&if1_then->cf_node.link, &if1->then_body);
+      b.cursor = pco_cursor_after_block(if1_then);
+      if (mode != VREG_PARTIAL_BREAK)
+         pco_mbyp(&b, flag, vsc36);
+      pco_break(&b);
+
+      /* Loop latch incrementing idx. */
+      pco_block *latch = pco_block_create(func);
+      latch->cf_node.parent = &loop->cf_node;
+      latch->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&latch->cf_node.link, &loop->body);
+      b.cursor = pco_cursor_after_block(latch);
+      pco_ref next_i = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, next_i, cur_i, vsc33, pco_ref_null());
+      pco_mbyp(&b, idx, next_i);
+
+      /* Post-loop use of flag. */
+      pco_block *after = pco_block_create(func);
+      after->cf_node.parent = &func->cf_node;
+      after->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&after->cf_node.link, &func->body);
+      b.cursor = pco_cursor_after_block(after);
+      pco_mbyp(&b, out, flag);
+      pco_nop(&b, .end = true);
+
+      pco_cf(shader);
+      pco_const_imms(shader);
+      pco_opt(shader);
+      pco_dce(shader);
+      pco_schedule(shader);
+
+      test_check(if0->pred_exec && if1->pred_exec,
+                 "short move+break IFs use predicated execution");
+
+      unsigned pre_flag_zeros = 0U, if0_mbyps = 0U, if1_pred_mbyps = 0U;
+      unsigned if1_chained_cmps = 0U, if1_tstz = 0U;
+      enum pco_cnd if1_cndsm = PCO_CND_NEVER;
+
+      pco_foreach_instr_in_block (in, preheader) {
+         if (in->op == PCO_OP_MBYP && pco_ref_is_vreg(in->dest[0]) &&
+             in->dest[0].val == flag.val &&
+             pco_refs_are_equal(in->src[0], vsc0, true))
+            pre_flag_zeros++;
+      }
+      pco_foreach_instr_in_block (in, if0_then) {
+         if (in->op == PCO_OP_MBYP)
+            if0_mbyps++;
+      }
+      pco_foreach_instr_in_block (
+         in, pco_cf_node_as_block(pco_cf_node_head(&if1->prologue))) {
+         if (in->op == PCO_OP_BCMP && pco_ref_is_pred(in->dest[0]) &&
+             pco_instr_get_exec_cnd(in) == PCO_EXEC_CND_E1_Z1)
+            if1_chained_cmps++;
+         if (in->op == PCO_OP_TSTZ)
+            if1_tstz++;
+      }
+      pco_foreach_instr_in_block (in, if1_then) {
+         if (in->op == PCO_OP_MBYP &&
+             pco_instr_get_exec_cnd(in) == PCO_EXEC_CND_E1_Z1)
+            if1_pred_mbyps++;
+         if (in->op == PCO_OP_CNDSM)
+            if1_cndsm = pco_instr_get_cnd(in);
+      }
+
+      /* In all modes, IF1's 3-compare AND chain folds into p0 and flips the
+       * predicated break body to E1_Z1 / P0_TRUE.
+       */
+      test_check(if1_chained_cmps == 2U && if1_tstz == 0U &&
+                    if1_cndsm == PCO_CND_P0_TRUE,
+                 "pred_exec compound break chains compares in p0");
+      if (mode != VREG_PARTIAL_BREAK)
+         test_check(if1_pred_mbyps == 1U,
+                    "pred_exec compound break flips move predicate to E1_Z1");
+
+      if (mode == HOIST_AND_PRED_CHAIN) {
+         test_check(pre_flag_zeros == 1U && if0_mbyps == 0U,
+                    "pure loop-exit const vreg hoists into preheader");
+      } else {
+         test_check(pre_flag_zeros == 0U && if0_mbyps == 1U,
+                    "impure or partial loop-exit vreg is not hoisted");
+      }
+
+      pco_ra(shader);
+      test_check(pco_encode_volcanic_shader(ctx, shader),
+                 "pred_break_and_exit_hoist encodes");
+      ralloc_free(shader->nir);
+   }
+}
+
 /* Non-shmem compute selects lower to tail-fence-shareable FMOVC_PRED,
  * including when dst aliases true_val or false_val; CC_ALWAYS keeps its
  * predicated copy path.
@@ -22519,6 +22718,7 @@ int main(void)
       test_volcanic_select_group(volcanic_ctx, select_stages[i], false, true);
    }
    test_volcanic_cond_chain(volcanic_ctx);
+   test_volcanic_pred_break_and_exit_hoist(volcanic_ctx);
    test_volcanic_select_group_non_shmem_compute(volcanic_ctx);
    for (unsigned is_max = 0; is_max < 2; is_max++) {
       test_volcanic_fminmax_encoding(volcanic_ctx, is_max, PCO_TST_TYPE_MAIN_F32);
