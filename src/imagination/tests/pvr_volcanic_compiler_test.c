@@ -22307,7 +22307,6 @@ static void test_volcanic_bool_not_folds(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 static void test_volcanic_compact_binary(pco_ctx *ctx, bool short_branches);
-static void test_volcanic_dead_smp_dce(pco_ctx *ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -22546,7 +22545,6 @@ int main(void)
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_compact_binary(volcanic_ctx, true);
-   test_volcanic_dead_smp_dce(volcanic_ctx);
    {
       /* CSF4 parts keep two-word branches. */
       struct pvr_device_info csf4_info = { 0 };
@@ -39789,59 +39787,4 @@ test_volcanic_compact_binary(pco_ctx *ctx, bool short_branches)
               "compact_br uses 2 dwords past the limit");
 
    printf("PASS: volcanic_compact_binary\n");
-}
-
-static void
-test_volcanic_dead_smp_dce(pco_ctx *ctx)
-{
-   for (unsigned mode = 0U; mode < 4U; ++mode) {
-      const bool is_internal = (mode == 1U);
-      const bool is_write = (mode == 2U);
-      const bool has_sb = (mode == 3U);
-      pco_builder b = volcanic_schedule_test_builder(ctx, "dead_smp_dce");
-      pco_func *func = b.func;
-      pco_shader *sh = func->parent_shader;
-      sh->stage = MESA_SHADER_FRAGMENT;
-      sh->is_internal = is_internal;
-
-      pco_ref coord = pco_ref_new_ssa32(func);
-      pco_fadd(&b, coord, pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP),
-               pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP));
-      pco_ref drc = pco_ref_drc(PCO_DRC_0);
-      pco_ref img = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4);
-      pco_ref smp_st = pco_ref_hwreg_vec(8U, PCO_REG_CLASS_SHARED, 4);
-      pco_ref dst = pco_ref_chans(pco_ref_new_ssa32(func), 4);
-      if (is_write) {
-         pco_smp_wrt(&b, drc, img, coord, smp_st, pco_ref_null(),
-                     pco_ref_imm8(4), .dim = PCO_DIM_2D, .fcnorm = true);
-      } else {
-         pco_smp(&b, dst, drc, img, coord, smp_st, pco_ref_null(),
-                 pco_ref_imm8(4), .dim = PCO_DIM_2D, .fcnorm = true,
-                 .sb_mode = has_sb ? PCO_SB_MODE_RAWDATA : PCO_SB_MODE_NONE);
-      }
-      pco_nop(&b, .end = true);
-
-      bool progress;
-      do {
-         progress = pco_dce(sh);
-      } while (progress);
-
-      unsigned smps = 0U, fadds = 0U;
-      pco_foreach_instr_in_func (instr, func) {
-         if (instr->op == PCO_OP_SMP || instr->op == PCO_OP_SMP_WRT)
-            smps++;
-         else if (instr->op == PCO_OP_FADD)
-            fadds++;
-      }
-      if (mode == 0U) {
-         test_check(smps == 0U && fadds == 0U,
-                    "dead_smp_dce drops unused user PCO_OP_SMP and its dead coord ALU");
-      } else {
-         test_check(smps == 1U && fadds == 1U,
-                    "dead_smp_dce keeps internal, write, and sideband PCO_OP_SMP");
-      }
-      ralloc_free(sh->nir);
-   }
-
-   printf("PASS: volcanic_dead_smp_dce\n");
 }

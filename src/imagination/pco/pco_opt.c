@@ -1546,7 +1546,7 @@ bool pco_opt(pco_shader *shader)
  * \param[in] instr Instruction to check.
  * \return True if the instruction has side-effects.
  */
-static inline bool instr_has_side_effects(pco_instr *instr, bool volcanic_user)
+static inline bool instr_has_side_effects(pco_instr *instr)
 {
    /* Atomic instructions. */
    if (pco_instr_has_atom(instr) && pco_instr_get_atom(instr))
@@ -1557,17 +1557,11 @@ static inline bool instr_has_side_effects(pco_instr *instr, bool volcanic_user)
    case PCO_OP_ATOMIC_LOCAL:
    case PCO_OP_FDSX:
    case PCO_OP_FDSY:
-      return true;
 
+   /* TODO: we don't really want to mark this as having side-effects, but
+    * idfwdf does smp without using the results.
+    */
    case PCO_OP_SMP:
-      /* Read-only texture samples have no side effects in user shaders;
-       * internal shaders such as idfwdf issue SMP without consuming its dest.
-       */
-      if (volcanic_user &&
-          pco_instr_get_sb_mode(instr) == PCO_SB_MODE_NONE &&
-          (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr)))
-         return false;
-      return true;
    case PCO_OP_SMP_WRT:
    case PCO_OP_SMP_WRT_DYNIDX:
 
@@ -1608,11 +1602,6 @@ bool pco_dce(pco_shader *shader)
    bool progress = false;
    BITSET_WORD *ssa_used;
    BITSET_WORD *vreg_used;
-
-   const bool volcanic_user =
-      !shader->is_internal &&
-      shader->ctx && shader->ctx->dev_info &&
-      shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
 
    pco_foreach_func_in_shader (func, shader) {
       ssa_used = rzalloc_array_size(NULL,
@@ -1655,8 +1644,7 @@ bool pco_dce(pco_shader *shader)
                dests_used |= BITSET_TEST(vreg_used, pdest->val);
          }
 
-         if (has_dce_dests && !dests_used &&
-             !instr_has_side_effects(instr, volcanic_user)) {
+         if (has_dce_dests && !dests_used && !instr_has_side_effects(instr)) {
             pco_instr_delete(instr);
             progress = true;
          } else if (instr->op == PCO_OP_UADD_CARRY) {
