@@ -36858,7 +36858,14 @@ run_tess_prefix_order_child(const char *bvnc)
             }, VK_NULL_HANDLE) == VK_SUCCESS);
             assert(g_tess_ovf_cdm_spy.compute_calls == 1U);
             assert(g_tess_ovf_cdm_spy.render_calls == 2U);
-            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+            /* On drm-shim, cdm_sync_fd is already signaled, so ovf=0 may be
+             * opportunistically reaped without blocking while ovf=1 stays
+             * deferred until QueueWaitIdle.
+             */
+            if (ovf_i)
+               assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+            else
+               assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) <= 1);
             assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
             assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
             assert(g_tess_ovf_cdm_spy.render_calls == (ovf_i ? 3U : 2U));
