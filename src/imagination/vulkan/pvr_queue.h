@@ -47,6 +47,7 @@ struct pvr_queue {
    struct vk_sync *volcanic_geom_wait_sync;
    bool volcanic_wait_sync_is_frag_only;
    bool volcanic_geom_overlap_allowed;
+   bool volcanic_saw_gs_pre_compute;
    /* Only set while application dispatches and graphics may overlap: covers all
     * graphics jobs or all application dispatches, and what these had to wait
     * for. volcanic_wait_sync still covers everything. If NULL, the next job of
@@ -84,6 +85,7 @@ struct pvr_queue {
    simple_mtx_t volcanic_tess_ovf_guard_mtx;
    simple_mtx_t volcanic_tess_submit_mtx;
    int32_t volcanic_tess_ovf_guard_count;
+   uint64_t volcanic_tess_submit_id;
    /* Order of timestamps written on this queue: a lower bound for the next
     * one, and the merged fences of those still pending, or -1.
     */

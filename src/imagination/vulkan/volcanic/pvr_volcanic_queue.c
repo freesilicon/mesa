@@ -3119,6 +3119,9 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
          wait_sync = queue->volcanic_wait_sync;
    }
 
+   if (sub_cmd->is_gs_pre_compute)
+      queue->volcanic_saw_gs_pre_compute = true;
+
    const uint32_t join_reasons = pvr_volcanic_sub_cmd_can_overlap_gfx(sub_cmd)
                                     ? PVR_DA_BLK_NONE
                                     : PVR_DA_BLK_NON_APP_COMP;
@@ -4932,6 +4935,52 @@ pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(
    }
 }
 
+/* Whether no later sub-command in this submit will run after this pass, so
+ * preserving volcanic_geom_wait_sync lets the next submit's gs_pre_compute
+ * overlap this pass's fragment work.
+ */
+static bool
+pvr_volcanic_sub_cmd_is_submit_tail(
+   const struct vk_queue_submit *submit,
+   uint32_t cb_idx,
+   const struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   if (!submit || sub_cmd->has_xfb_writes ||
+       sub_cmd->writes_external_bo || sub_cmd->writes_imported_bo ||
+       sub_cmd->post_timestamp_ops.size != 0U || sub_cmd->query_ops.size != 0U)
+      return false;
+
+   const struct list_head *link = sub_cmd->link.next;
+   while (true) {
+      while (link == &cmd_buffer->sub_cmds) {
+         if (cmd_buffer->geom_wait_frag_pending)
+            return false;
+         if (++cb_idx >= submit->command_buffer_count)
+            return true;
+         cmd_buffer = container_of(submit->command_buffers[cb_idx],
+                                   struct pvr_volcanic_cmd_buffer,
+                                   vk);
+         link = cmd_buffer->sub_cmds.next;
+      }
+
+      const struct pvr_volcanic_sub_cmd *next =
+         list_entry(link, struct pvr_volcanic_sub_cmd, link);
+      if (next->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+          !next->fbcdc_storage_skip &&
+          next->draw_count == 0U && next->color_clear_mask == 0U &&
+          !next->depth_clear && !next->stencil_clear &&
+          next->indirect_draws.size == 0U &&
+          next->pre_timestamp_ops.size == 0U &&
+          next->post_timestamp_ops.size == 0U &&
+          next->query_ops.size == 0U) {
+         link = link->next;
+         continue;
+      }
+      return false;
+   }
+}
+
 static bool
 pvr_volcanic_sub_cmd_is_kickable_gfx(
    const struct pvr_volcanic_sub_cmd *sub_cmd)
@@ -5658,7 +5707,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
                                          slot_done);
    pvr_volcanic_clear_geom_wait_sync(device, queue);
    if (signal_sync_geom) {
-      if (need_geom_sync && kick_ok && !sub_cmd->has_xfb_writes) {
+      if (need_geom_sync && kick_ok && !sub_cmd->has_xfb_writes &&
+          signal_sync_frag != NULL) {
          queue->volcanic_geom_wait_sync = signal_sync_geom;
       } else {
          pvr_volcanic_queue_release_sync(device, queue, signal_sync_geom);
@@ -7789,17 +7839,100 @@ static VkResult pvr_volcanic_execute_query_ops(
    return VK_SUCCESS;
 }
 
+#define PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER 8U
+
 struct pvr_volcanic_tess_ovf_guard {
    struct list_head link;
    struct pvr_volcanic_cmd_buffer *recorded;
    struct pvr_volcanic_sub_cmd *source;
    struct pvr_volcanic_deferred_bo_batch *recorded_batch;
+   uint64_t submit_id;
+   uint32_t submit_cb_idx;
    int cdm_sync_fd;
    int done_sync_fd;
    bool cdm_sync_is_fallback;
    uint32_t draw_cmd_count;
    struct pvr_volcanic_tess_draw_cmd **draw_cmds;
 };
+
+static bool
+pvr_volcanic_range_sets_overlap(
+   uint8_t count_a,
+   const uint64_t addrs_a[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES],
+   const uint64_t ends_a[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES],
+   uint8_t count_b,
+   const uint64_t addrs_b[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES],
+   const uint64_t ends_b[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES])
+{
+   for (uint8_t i = 0U; i < count_a; i++) {
+      for (uint8_t j = 0U; j < count_b; j++) {
+         if (addrs_a[i] < ends_b[j] && addrs_b[j] < ends_a[i])
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+pvr_volcanic_tess_guard_conflicts_sub_cmd(
+   const struct pvr_volcanic_tess_ovf_guard *guard,
+   const struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool ordered,
+   bool needs_cpu_arg_wait,
+   uint64_t submit_id,
+   uint32_t submit_cb_idx)
+{
+   if (guard->recorded == cmd_buffer &&
+       (guard->submit_id != submit_id || guard->submit_cb_idx != submit_cb_idx))
+      return true;
+
+   if (ordered || sub_cmd->has_mem_write || sub_cmd->has_storage_image_write ||
+       sub_cmd->has_xfb_writes || sub_cmd->writes_external_bo ||
+       sub_cmd->writes_imported_bo)
+      return true;
+
+   /* Geometry/tess pre-compute passes write only their own fresh scratch BOs
+    * (never app memory or attachments), so they cannot race with a replay.
+    */
+   if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+       sub_cmd->is_gs_pre_compute &&
+       sub_cmd->tess_grid_vbos == 0U &&
+       !sub_cmd->wait_idle_before && !sub_cmd->wait_idle_after)
+      return false;
+
+   /* A graphics pass may pass a pending guard only when its written
+    * attachments AND all sampled/texel descriptor reads are proven disjoint
+    * from the guarded pass's written attachments (fail-closed on any unknown).
+    */
+   if (sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
+       needs_cpu_arg_wait ||
+       sub_cmd->vis_test_base.addr != 0ULL ||
+       !sub_cmd->frag_writes_recorded || sub_cmd->frag_writes_unknown ||
+       sub_cmd->gfx_read_unknown ||
+       !guard->source || !guard->source->frag_writes_recorded ||
+       guard->source->frag_writes_unknown)
+      return true;
+
+   const struct pvr_volcanic_sub_cmd *src = guard->source;
+   if (pvr_volcanic_range_sets_overlap(src->frag_writes_count,
+                                       src->frag_writes_addrs,
+                                       src->frag_writes_ends,
+                                       sub_cmd->frag_writes_count,
+                                       sub_cmd->frag_writes_addrs,
+                                       sub_cmd->frag_writes_ends))
+      return true;
+
+   if (pvr_volcanic_range_sets_overlap(src->frag_writes_count,
+                                       src->frag_writes_addrs,
+                                       src->frag_writes_ends,
+                                       sub_cmd->gfx_read_count,
+                                       sub_cmd->gfx_read_addrs,
+                                       sub_cmd->gfx_read_ends))
+      return true;
+
+   return false;
+}
 
 static bool
 pvr_volcanic_sync_fd_is_ready(int fd)
@@ -8020,10 +8153,79 @@ pvr_volcanic_export_sync_fd_dup(struct pvr_device *device,
 }
 
 static VkResult
+pvr_volcanic_queue_resolve_tess_guards_for_sub_cmd(
+   struct pvr_queue *queue,
+   const struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool ordered,
+   bool needs_cpu_arg_wait,
+   uint64_t submit_id,
+   uint32_t submit_cb_idx)
+{
+   const int32_t count = p_atomic_read(&queue->volcanic_tess_ovf_guard_count);
+   if (count == 0)
+      return VK_SUCCESS;
+
+   bool must_wait = (count >= (int32_t)PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER);
+   if (!must_wait) {
+      simple_mtx_lock(&queue->volcanic_tess_ovf_guard_mtx);
+      list_for_each_entry (struct pvr_volcanic_tess_ovf_guard,
+                           guard,
+                           &queue->volcanic_tess_ovf_guards,
+                           link) {
+         if (pvr_volcanic_tess_guard_conflicts_sub_cmd(guard,
+                                                       cmd_buffer,
+                                                       sub_cmd,
+                                                       ordered,
+                                                       needs_cpu_arg_wait,
+                                                       submit_id,
+                                                       submit_cb_idx)) {
+            must_wait = true;
+            break;
+         }
+      }
+      simple_mtx_unlock(&queue->volcanic_tess_ovf_guard_mtx);
+   }
+
+   if (must_wait)
+      return pvr_volcanic_queue_resolve_tess_guards_ex(queue, true, true, true);
+
+   /* Opportunistically retire already-signaled non-overflowed head guards
+    * without stalling the CPU submit thread.
+    */
+   struct pvr_device *device = queue->device;
+   struct list_head to_free;
+   list_inithead(&to_free);
+   simple_mtx_lock(&queue->volcanic_tess_ovf_guard_mtx);
+   list_for_each_entry_safe (struct pvr_volcanic_tess_ovf_guard,
+                             guard,
+                             &queue->volcanic_tess_ovf_guards,
+                             link) {
+      if (!pvr_volcanic_sync_fd_is_ready(guard->cdm_sync_fd) ||
+          pvr_volcanic_tess_guard_overflowed(guard))
+         break;
+      list_del(&guard->link);
+      list_addtail(&guard->link, &to_free);
+   }
+   simple_mtx_unlock(&queue->volcanic_tess_ovf_guard_mtx);
+   list_for_each_entry_safe (struct pvr_volcanic_tess_ovf_guard,
+                             guard,
+                             &to_free,
+                             link) {
+      list_del(&guard->link);
+      p_atomic_dec(&queue->volcanic_tess_ovf_guard_count);
+      pvr_volcanic_free_tess_guard(device, guard);
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
 pvr_volcanic_submit_speculative_tess(struct pvr_queue *queue,
                                      struct pvr_volcanic_cmd_buffer *recorded,
                                      struct pvr_volcanic_sub_cmd *sub_cmd,
                                      bool request_geom_sync,
+                                     uint64_t submit_id,
+                                     uint32_t submit_cb_idx,
                                      bool *ext_wait_pending_out,
                                      bool *imp_wait_pending_out,
                                      bool *any_work_accepted_out,
@@ -8131,6 +8333,8 @@ pvr_volcanic_submit_speculative_tess(struct pvr_queue *queue,
       .recorded = recorded,
       .source = sub_cmd,
       .recorded_batch = recorded_batch,
+      .submit_id = submit_id,
+      .submit_cb_idx = submit_cb_idx,
       .cdm_sync_fd = cdm_sync_fd,
       .done_sync_fd = done_sync_fd,
       .cdm_sync_is_fallback = cdm_sync_is_fallback,
@@ -8329,6 +8533,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    bool ext_wait_pending = false;
    bool imp_wait_pending = false;
    struct pvr_volcanic_imp_sync_set imp_sync = { 0 };
+   const uint64_t tess_submit_id = ++queue->volcanic_tess_submit_id;
    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
       struct pvr_volcanic_cmd_buffer *cmd_buffer =
          container_of(submit->command_buffers[i],
@@ -8369,23 +8574,24 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
             (!previous_plain_indirect || !plain_indirect ||
              sub_cmd->geom_wait_frag);
          previous_plain_indirect = plain_indirect;
-         /* An overflowed pass is replayed in full, so nothing may be kicked
-          * between it and its replay. Clearing every attachment does not make
-          * a pass independent: it can sample or overwrite what the replay
-          * writes, or overwrite what the replay reads, and a fragment-only
-          * barrier recorded between passes leaves no trace on the sub-command.
-          */
-         if (p_atomic_read(&queue->volcanic_tess_ovf_guard_count) > 0) {
-            result = pvr_volcanic_queue_resolve_tess_guards_ex(queue, true,
-                                                               true, true);
-            if (result != VK_SUCCESS)
-               goto out;
-         }
          const bool ordered =
             (sub_cmd->type != PVR_SUB_CMD_TYPE_COMPUTE &&
              sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS) ||
             sub_cmd->query_ops.size || sub_cmd->pre_timestamp_ops.size ||
             sub_cmd->post_timestamp_ops.size;
+         /* An overflowed pass is replayed in full, so wait before any
+          * sub-command that could alias its attachments, read its outputs,
+          * mutate app memory/images, or resubmit its command buffer.
+          * Independent pre-compute passes and provably disjoint graphics
+          * passes continue without stalling on cdm_sync_fd.
+          */
+         if (p_atomic_read(&queue->volcanic_tess_ovf_guard_count) > 0) {
+            result = pvr_volcanic_queue_resolve_tess_guards_for_sub_cmd(
+               queue, cmd_buffer, sub_cmd, ordered, needs_cpu_arg_wait,
+               tess_submit_id, i);
+            if (result != VK_SUCCESS)
+               goto out;
+         }
          uint32_t da_join_reasons = sub_cmd->da_wait_reasons;
          if (unlikely(device->volcanic.draw_attr) && ordered) {
             if (sub_cmd->type == PVR_SUB_CMD_TYPE_EVENT)
@@ -8532,17 +8738,26 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                   goto out;
             }
             if (sub_cmd->indirect_draws.size) {
+               const bool keep_tail_geom =
+                  queue->volcanic_saw_gs_pre_compute &&
+                  (submit->signal_count > 0U ||
+                   device->ws->features.volcanic_direct_kmd_info) &&
+                  pvr_volcanic_sub_cmd_is_submit_tail(submit, i, cmd_buffer,
+                                                      sub_cmd);
                const bool request_geom_sync =
                   pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(submit,
                                                                      i,
                                                                      cmd_buffer,
-                                                                     sub_cmd);
+                                                                     sub_cmd) ||
+                  keep_tail_geom;
                if (pvr_volcanic_sub_cmd_can_speculate_tess(sub_cmd)) {
                   result = pvr_volcanic_submit_speculative_tess(
                      queue,
                      cmd_buffer,
                      sub_cmd,
                      request_geom_sync,
+                     tess_submit_id,
+                     i,
                      &ext_wait_pending,
                      &imp_wait_pending,
                      &any_work_accepted,
@@ -8589,11 +8804,6 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                         sub_cmd->depth_clear || sub_cmd->stencil_clear)) {
                bool kicked = false;
                pvr_volcanic_queue_reap_completed_compute_sync(device, queue);
-               const bool request_geom_sync =
-                  pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(submit,
-                                                                     i,
-                                                                     cmd_buffer,
-                                                                     sub_cmd);
                const bool allow_elide_frag_signal =
                   pvr_volcanic_sub_cmd_can_elide_frag_signal(device,
                                                              queue,
@@ -8601,6 +8811,19 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                              i,
                                                              cmd_buffer,
                                                              sub_cmd);
+               const bool keep_tail_geom =
+                  queue->volcanic_saw_gs_pre_compute &&
+                  !allow_elide_frag_signal &&
+                  (submit->signal_count > 0U ||
+                   device->ws->features.volcanic_direct_kmd_info) &&
+                  pvr_volcanic_sub_cmd_is_submit_tail(submit, i, cmd_buffer,
+                                                      sub_cmd);
+               const bool request_geom_sync =
+                  pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(submit,
+                                                                     i,
+                                                                     cmd_buffer,
+                                                                     sub_cmd) ||
+                  keep_tail_geom;
                result = pvr_volcanic_submit_graphics_sub_cmd(device,
                                                              queue,
                                                              sub_cmd,
