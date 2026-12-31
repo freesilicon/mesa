@@ -323,12 +323,16 @@ static bool is_bool_const_ref(pco_ref ref, uint32_t *val)
    return false;
 }
 
-static bool is_logical_not_instr(const pco_instr *instr, pco_ref *src_out)
+bool pco_is_volcanic_logical_not(const pco_instr *instr, pco_ref *src_out)
 {
    if (!instr || instr->op != PCO_OP_LOGICAL ||
        !pco_ref_is_null(instr->src[0]) || !pco_ref_is_null(instr->src[2]) ||
        pco_ref_has_mods_set(instr->src[1]) ||
-       pco_ref_has_mods_set(instr->src[3]))
+       pco_ref_has_mods_set(instr->src[3]) ||
+       (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) != 1U) ||
+       (pco_instr_has_end(instr) && pco_instr_get_end(instr)) ||
+       (pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) ||
+       (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)))
       return false;
 
    enum pco_logiop op = pco_instr_get_logiop(instr);
@@ -374,6 +378,11 @@ static bool is_canonical_bool(pco_instr **defs, unsigned num_ssa,
    case PCO_OP_MOV:
       return !pco_ref_has_mods_set(def->src[0]) &&
              is_canonical_bool(defs, num_ssa, def->src[0], depth + 1U);
+   case PCO_OP_BCSEL:
+      return !pco_ref_has_mods_set(def->src[1]) &&
+             !pco_ref_has_mods_set(def->src[2]) &&
+             is_canonical_bool(defs, num_ssa, def->src[1], depth + 1U) &&
+             is_canonical_bool(defs, num_ssa, def->src[2], depth + 1U);
    case PCO_OP_LOGICAL: {
       if (!pco_ref_is_null(def->src[0]) || !pco_ref_is_null(def->src[2]) ||
           pco_ref_has_mods_set(def->src[1]) ||
@@ -381,7 +390,7 @@ static bool is_canonical_bool(pco_instr **defs, unsigned num_ssa,
          return false;
 
       pco_ref inner;
-      if (is_logical_not_instr(def, &inner))
+      if (pco_is_volcanic_logical_not(def, &inner))
          return is_canonical_bool(defs, num_ssa, inner, depth + 1U);
 
       enum pco_logiop op = pco_instr_get_logiop(def);
@@ -406,7 +415,7 @@ bool pco_peel_volcanic_bool_not(pco_instr **ssa_defs,
    bool inverted = false;
    pco_ref inner;
    while (pco_ref_is_ssa(cond) && cond.val < num_ssa &&
-          is_logical_not_instr(ssa_defs[cond.val], &inner) &&
+          pco_is_volcanic_logical_not(ssa_defs[cond.val], &inner) &&
           is_canonical_bool(ssa_defs, num_ssa, inner, 0U)) {
       cond = inner;
       inverted = !inverted;
@@ -450,8 +459,10 @@ static inline void lower_if(pco_if *pif, pco_func *func,
    if (!pif->predicate_compare && ssa_defs) {
       pco_ref peeled;
       bool flipped = false;
-      if (pco_peel_volcanic_bool_not(ssa_defs, num_ssa, pif->cond,
-                                     &peeled, &flipped)) {
+      pco_peel_volcanic_bool_not(ssa_defs, num_ssa, pif->cond,
+                                 &peeled, &flipped);
+      if (flipped || peeled.type != pif->cond.type ||
+          peeled.val != pif->cond.val) {
          pif->cond = peeled;
          invert_cond ^= flipped;
       }

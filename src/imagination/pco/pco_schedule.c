@@ -13,6 +13,7 @@
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
+#include "pco_volcanic_isa.h"
 #include "util/macros.h"
 
 #include <stdbool.h>
@@ -3400,6 +3401,192 @@ static bool schedule_volcanic_vs_ld_block_bases(pco_shader *shader)
    return progress;
 }
 
+static bool ref_may_alias_instr_dest(pco_ref ref, pco_instr *mid)
+{
+   if (pco_ref_is_imm(ref) || pco_ref_is_null(ref))
+      return false;
+   if (pco_ref_is_ssa(ref)) {
+      pco_foreach_instr_dest_ssa (pdest, mid) {
+         if (pdest->val == ref.val)
+            return true;
+      }
+      return false;
+   }
+   if (pco_ref_is_reg(ref)) {
+      enum pco_reg_class cls = pco_ref_get_reg_class(ref);
+      unsigned start = pco_ref_get_reg_index(ref);
+      unsigned end = start + pco_ref_get_chans(ref);
+      for (unsigned d = 0; d < mid->num_dests; ++d) {
+         pco_ref dst = mid->dest[d];
+         if (dst.type != ref.type || !pco_ref_is_reg(dst) ||
+             pco_ref_get_reg_class(dst) != cls)
+            continue;
+         unsigned ds = pco_ref_get_reg_index(dst);
+         unsigned de = ds + pco_ref_get_chans(dst);
+         if (start < de && ds < end)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool sink_xnor_barrier(const pco_instr *mid, enum pco_exec_cnd expected_cc)
+{
+   if (mid->op == PCO_OP_BR_SKIP_NEXT || mid->op == PCO_OP_BR ||
+       mid->op == PCO_OP_CNDST || mid->op == PCO_OP_CNDEF ||
+       mid->op == PCO_OP_CNDEND ||
+       mid->op == PCO_OP_CNDSM || mid->op == PCO_OP_CNDLT ||
+       mid->op == PCO_OP_MUTEX || mid->op == PCO_OP_NOP)
+      return true;
+   if ((pco_instr_has_rpt(mid) && pco_instr_get_rpt(mid) != 1U) ||
+       (pco_instr_has_end(mid) && pco_instr_get_end(mid)) ||
+       (pco_instr_has_atom(mid) && pco_instr_get_atom(mid)) ||
+       (pco_instr_has_olchk(mid) && pco_instr_get_olchk(mid)))
+      return true;
+   if (pco_op_info[mid->op].type != PCO_OP_TYPE_PSEUDO) {
+      enum pco_exec_cnd mcc = pco_instr_has_exec_cnd(mid)
+                                 ? pco_instr_get_exec_cnd(mid)
+                                 : PCO_EXEC_CND_E1_ZX;
+      if (mcc != expected_cc)
+         return true;
+   }
+   return false;
+}
+
+static bool is_fusible_logical_consumer(const pco_instr *cons,
+                                        unsigned prod_ssa,
+                                        enum pco_exec_cnd prod_cc)
+{
+   if (!cons || cons->op != PCO_OP_LOGICAL ||
+       !pco_ref_is_null(cons->src[0]) || !pco_ref_is_null(cons->src[2]) ||
+       pco_ref_has_mods_set(cons->src[1]) ||
+       pco_ref_has_mods_set(cons->src[3]) ||
+       (pco_instr_has_rpt(cons) && pco_instr_get_rpt(cons) != 1U) ||
+       (pco_instr_has_end(cons) && pco_instr_get_end(cons)) ||
+       (pco_instr_has_atom(cons) && pco_instr_get_atom(cons)) ||
+       (pco_instr_has_olchk(cons) && pco_instr_get_olchk(cons)) ||
+       !pco_ref_is_ssa(cons->dest[0]) ||
+       pco_ref_get_chans(cons->dest[0]) != 1U)
+      return false;
+
+   enum pco_exec_cnd ccc = pco_instr_has_exec_cnd(cons)
+                              ? pco_instr_get_exec_cnd(cons)
+                              : PCO_EXEC_CND_E1_ZX;
+   if (ccc != prod_cc)
+      return false;
+
+   enum pco_logiop op = pco_instr_get_logiop(cons);
+   if (op != PCO_LOGIOP_AND && op != PCO_LOGIOP_OR &&
+       op != PCO_LOGIOP_XOR && op != PCO_LOGIOP_NAND &&
+       op != PCO_LOGIOP_NOR && op != PCO_LOGIOP_XNOR)
+      return false;
+
+   bool match_s1 = pco_ref_is_ssa(cons->src[1]) &&
+                   pco_ref_get_chans(cons->src[1]) == 1U &&
+                   cons->src[1].val == prod_ssa;
+   bool match_s3 = pco_ref_is_ssa(cons->src[3]) &&
+                   pco_ref_get_chans(cons->src[3]) == 1U &&
+                   cons->src[3].val == prod_ssa;
+   if (match_s1 == match_s3)
+      return false;
+
+   pco_ref other = match_s1 ? cons->src[3] : cons->src[1];
+   if (pco_ref_is_imm(other) &&
+       pco_volcanic_sc_lookup(pco_ref_get_imm(other)) < 0)
+      return false;
+
+   return true;
+}
+
+static bool sink_volcanic_xnor_logical(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      if (!func->next_ssa)
+         continue;
+
+      unsigned *use_count = rzalloc_array_size(NULL, sizeof(*use_count),
+                                               func->next_ssa);
+      pco_foreach_instr_in_func (it, func) {
+         pco_foreach_instr_src_ssa (psrc, it) {
+            if (psrc->val < func->next_ssa)
+               use_count[psrc->val]++;
+         }
+      }
+      pco_foreach_vreg_ssa_if_in_func (pif, func) {
+         if (pco_ref_is_ssa(pif->cond) && pif->cond.val < func->next_ssa)
+            use_count[pif->cond.val]++;
+      }
+
+      pco_foreach_block_in_func (block, func) {
+         pco_instr *next_it;
+         for (pco_instr *prod = pco_first_instr(block);
+              prod && prod->parent_block == block;
+              prod = next_it) {
+            next_it = pco_next_instr(prod);
+
+            pco_ref xnor_src;
+            if (!pco_is_volcanic_logical_not(prod, &xnor_src) ||
+                !pco_ref_is_ssa(prod->dest[0]) ||
+                pco_ref_get_chans(prod->dest[0]) != 1U ||
+                prod->dest[0].val >= func->next_ssa ||
+                use_count[prod->dest[0].val] != 1U)
+               continue;
+
+            if (pco_ref_is_imm(xnor_src) &&
+                pco_volcanic_sc_lookup(pco_ref_get_imm(xnor_src)) < 0)
+               continue;
+
+            const pco_instr *prev = pco_prev_instr(prod);
+            if (prev && prev->parent_block == block &&
+                prev->op == PCO_OP_BR_SKIP_NEXT)
+               continue;
+
+            enum pco_exec_cnd pcc = pco_instr_has_exec_cnd(prod)
+                                       ? pco_instr_get_exec_cnd(prod)
+                                       : PCO_EXEC_CND_E1_ZX;
+            unsigned prod_ssa = prod->dest[0].val;
+
+            bool saw_non_pseudo = false;
+            pco_instr *cons = NULL;
+            for (pco_instr *scan = pco_next_instr(prod);
+                 scan && scan->parent_block == block;
+                 scan = pco_next_instr(scan)) {
+               bool uses_prod = false;
+               pco_foreach_instr_src_ssa (psrc, scan) {
+                  if (psrc->val == prod_ssa) {
+                     uses_prod = true;
+                     break;
+                  }
+               }
+               if (uses_prod) {
+                  if (saw_non_pseudo &&
+                      is_fusible_logical_consumer(scan, prod_ssa, pcc))
+                     cons = scan;
+                  break;
+               }
+               if (sink_xnor_barrier(scan, pcc) ||
+                   ref_may_alias_instr_dest(xnor_src, scan))
+                  break;
+               if (pco_op_info[scan->op].type != PCO_OP_TYPE_PSEUDO)
+                  saw_non_pseudo = true;
+            }
+
+            if (cons) {
+               list_del(&prod->link);
+               list_addtail(&prod->link, &cons->link);
+               progress = true;
+            }
+         }
+      }
+
+      ralloc_free(use_count);
+   }
+
+   return progress;
+}
+
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
@@ -3520,6 +3707,9 @@ bool pco_schedule(pco_shader *shader)
          }
       }
    }
+
+   if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      progress |= sink_volcanic_xnor_logical(shader);
 
    return progress;
 }

@@ -956,6 +956,205 @@ static inline bool try_fwd_prop_instr(pco_instr **writes,
    return progress;
 }
 
+static bool is_simple_volcanic_logical(const pco_instr *instr)
+{
+   return instr && instr->op == PCO_OP_LOGICAL &&
+          pco_ref_is_null(instr->src[0]) && pco_ref_is_null(instr->src[2]) &&
+          !pco_ref_has_mods_set(instr->src[1]) &&
+          !pco_ref_has_mods_set(instr->src[3]) &&
+          pco_instr_has_default_exec(instr) &&
+          (!pco_instr_has_rpt(instr) || pco_instr_get_rpt(instr) == 1U) &&
+          (!pco_instr_has_end(instr) || !pco_instr_get_end(instr)) &&
+          (!pco_instr_has_atom(instr) || !pco_instr_get_atom(instr)) &&
+          (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr)) &&
+          pco_ref_get_chans(instr->dest[0]) == 1U;
+}
+
+static bool volcanic_ref_ok_for_logical_fold(pco_ref repl, pco_ref orig)
+{
+   if (pco_ref_is_null(repl) || pco_ref_has_mods_set(repl) ||
+       pco_ref_get_chans(repl) != 1U ||
+       pco_ref_get_bits(repl) != pco_ref_get_bits(orig))
+      return false;
+   if (pco_ref_is_imm(repl) &&
+       pco_volcanic_sc_lookup(pco_ref_get_imm(repl)) < 0)
+      return false;
+   return true;
+}
+
+static bool volcanic_negate_logiop(enum pco_logiop op, enum pco_logiop *out)
+{
+   switch (op) {
+   case PCO_LOGIOP_AND:  *out = PCO_LOGIOP_NAND; return true;
+   case PCO_LOGIOP_OR:   *out = PCO_LOGIOP_NOR;  return true;
+   case PCO_LOGIOP_XOR:  *out = PCO_LOGIOP_XNOR; return true;
+   case PCO_LOGIOP_NAND: *out = PCO_LOGIOP_AND;  return true;
+   case PCO_LOGIOP_NOR:  *out = PCO_LOGIOP_OR;   return true;
+   case PCO_LOGIOP_XNOR: *out = PCO_LOGIOP_XOR;  return true;
+   default: return false;
+   }
+}
+
+static bool logical_not_only_free_peels(pco_func *func, pco_ref outer,
+                                        pco_block *outer_block,
+                                        unsigned num_ssa)
+{
+   if (!pco_ref_is_ssa(outer) || outer.val >= num_ssa)
+      return false;
+
+   bool saw_use = false;
+   pco_foreach_vreg_ssa_if_in_func (pif, func) {
+      if (pco_ref_is_ssa(pif->cond) && pif->cond.val == outer.val)
+         saw_use = true;
+   }
+   pco_foreach_instr_in_func (it, func) {
+      pco_foreach_instr_src_ssa (psrc, it) {
+         if (psrc->val != outer.val)
+            continue;
+         if ((it->op == PCO_OP_BCSEL && psrc == &it->src[0]) ||
+             (it->op == PCO_OP_TSTZ && psrc == &it->src[0]) ||
+             (it->op == PCO_OP_LOGICAL &&
+              it->parent_block == outer_block &&
+              is_simple_volcanic_logical(it) &&
+              (psrc == &it->src[1] || psrc == &it->src[3]))) {
+            saw_use = true;
+            continue;
+         }
+         return false;
+      }
+   }
+   return saw_use;
+}
+
+static bool try_opt_volcanic_logical(pco_instr **writes,
+                                     unsigned *use_count,
+                                     unsigned num_ssa,
+                                     pco_instr *instr)
+{
+   if (!is_simple_volcanic_logical(instr))
+      return false;
+
+   bool progress = false;
+   pco_ref inner_ref;
+
+   /* Case A: not(logical_op(a, b)) -> negated_op(a, b) when inner is single-use,
+    * and not(not(x)) -> mov x.
+    */
+   if (pco_is_volcanic_logical_not(instr, &inner_ref) &&
+       pco_ref_is_ssa(inner_ref) && inner_ref.val < num_ssa &&
+       use_count[inner_ref.val] == 1U) {
+      pco_instr *inner = writes[inner_ref.val];
+      if (is_simple_volcanic_logical(inner)) {
+         pco_ref x;
+         if (pco_is_volcanic_logical_not(inner, &x) &&
+             pco_ref_is_ssa(instr->dest[0]) &&
+             volcanic_ref_ok_for_logical_fold(x, instr->dest[0])) {
+            pco_builder b = pco_builder_create(instr->parent_block->parent_func,
+                                               pco_cursor_before_instr(instr));
+            pco_instr *mov = pco_mov(&b, instr->dest[0], x);
+            writes[instr->dest[0].val] = mov;
+            use_count[inner_ref.val]--;
+            if (pco_ref_is_ssa(x) && x.val < num_ssa)
+               use_count[x.val]++;
+            pco_instr_delete(instr);
+            return true;
+         }
+
+         enum pco_logiop iop = pco_instr_get_logiop(inner);
+         enum pco_logiop neg_op;
+         /* On Volcanic BIT_LUT16, AND (0x8888), OR (0xeeee), and XOR (0x6666)
+          * elide word 3 (lut[0] == 0), while NAND/NOR/XNOR force word 3
+          * (+4-8 B). Do not invert AND/OR/XOR into NAND/NOR/XNOR when the
+          * outer NOT is only consumed by an if/bcsel/tstz or same-block
+          * logical op that peels/fuses it at equal or lower byte cost.
+          */
+         bool expands_lut = (iop == PCO_LOGIOP_AND || iop == PCO_LOGIOP_OR ||
+                             iop == PCO_LOGIOP_XOR);
+         if (volcanic_negate_logiop(iop, &neg_op) &&
+             pco_ref_is_ssa(instr->dest[0]) &&
+             !(expands_lut &&
+               logical_not_only_free_peels(instr->parent_block->parent_func,
+                                           instr->dest[0], instr->parent_block,
+                                           num_ssa)) &&
+             volcanic_ref_ok_for_logical_fold(inner->src[1], inner->dest[0]) &&
+             volcanic_ref_ok_for_logical_fold(inner->src[3], inner->dest[0])) {
+            /* Mutate inner in place so its operands do not stay live down to
+             * outer, then replace outer with a mov that fwd_prop eliminates.
+             */
+            pco_instr_set_logiop(inner, neg_op);
+            pco_builder b = pco_builder_create(instr->parent_block->parent_func,
+                                               pco_cursor_before_instr(instr));
+            pco_instr *mov = pco_mov(&b, instr->dest[0], inner_ref);
+            writes[instr->dest[0].val] = mov;
+            pco_instr_delete(instr);
+            return true;
+         }
+      }
+   }
+
+   /* Do not undo canonical not() forms here. */
+   if (pco_is_volcanic_logical_not(instr, &inner_ref))
+      return progress;
+
+   /* Case B: Bitwise De Morgan / negation-push across OM_LOGIOP ops. */
+   pco_ref s1 = instr->src[1];
+   pco_ref s3 = instr->src[3];
+   pco_ref a = pco_ref_null();
+   pco_ref b = pco_ref_null();
+   bool not1 = pco_ref_is_ssa(s1) && s1.val < num_ssa &&
+               is_simple_volcanic_logical(writes[s1.val]) &&
+               pco_is_volcanic_logical_not(writes[s1.val], &a) &&
+               volcanic_ref_ok_for_logical_fold(a, s1);
+   bool not3 = pco_ref_is_ssa(s3) && s3.val < num_ssa &&
+               is_simple_volcanic_logical(writes[s3.val]) &&
+               pco_is_volcanic_logical_not(writes[s3.val], &b) &&
+               volcanic_ref_ok_for_logical_fold(b, s3);
+
+   enum pco_logiop op = pco_instr_get_logiop(instr);
+   if (not1 && not3) {
+      enum pco_logiop new_op;
+      switch (op) {
+      case PCO_LOGIOP_AND:  new_op = PCO_LOGIOP_NOR;  break;
+      case PCO_LOGIOP_OR:   new_op = PCO_LOGIOP_NAND; break;
+      case PCO_LOGIOP_NAND: new_op = PCO_LOGIOP_OR;   break;
+      case PCO_LOGIOP_NOR:  new_op = PCO_LOGIOP_AND;  break;
+      case PCO_LOGIOP_XOR:  new_op = PCO_LOGIOP_XOR;  break;
+      case PCO_LOGIOP_XNOR: new_op = PCO_LOGIOP_XNOR; break;
+      default: return progress;
+      }
+      use_count[s1.val]--;
+      use_count[s3.val]--;
+      if (pco_ref_is_ssa(a) && a.val < num_ssa)
+         use_count[a.val]++;
+      if (pco_ref_is_ssa(b) && b.val < num_ssa)
+         use_count[b.val]++;
+      instr->src[1] = a;
+      instr->src[3] = b;
+      pco_instr_set_logiop(instr, new_op);
+      return true;
+   }
+
+   if (not1 != not3 && (op == PCO_LOGIOP_XOR || op == PCO_LOGIOP_XNOR)) {
+      enum pco_logiop new_op =
+         (op == PCO_LOGIOP_XOR) ? PCO_LOGIOP_XNOR : PCO_LOGIOP_XOR;
+      if (not1) {
+         use_count[s1.val]--;
+         if (pco_ref_is_ssa(a) && a.val < num_ssa)
+            use_count[a.val]++;
+         instr->src[1] = a;
+      } else {
+         use_count[s3.val]--;
+         if (pco_ref_is_ssa(b) && b.val < num_ssa)
+            use_count[b.val]++;
+         instr->src[3] = b;
+      }
+      pco_instr_set_logiop(instr, new_op);
+      return true;
+   }
+
+   return progress;
+}
+
 /**
  * \brief Instruction forward-propagation pass.
  *
@@ -974,24 +1173,56 @@ static inline bool pco_opt_fwd_prop(pco_shader *shader)
       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
    pco_foreach_func_in_shader (func, shader) {
       writes = rzalloc_array_size(NULL, sizeof(*writes), func->next_ssa);
+      unsigned *use_count = NULL;
+      if (volcanic && func->next_ssa) {
+         use_count = rzalloc_array_size(writes, sizeof(*use_count),
+                                        func->next_ssa);
+         pco_foreach_instr_in_func (it, func) {
+            pco_foreach_instr_src_ssa (psrc, it) {
+               if (psrc->val < func->next_ssa)
+                  use_count[psrc->val]++;
+            }
+         }
+         pco_foreach_vreg_ssa_if_in_func (pif, func) {
+            if (pco_ref_is_ssa(pif->cond) && pif->cond.val < func->next_ssa)
+               use_count[pif->cond.val]++;
+         }
+      }
 
-      pco_foreach_instr_in_func (instr, func) {
+      pco_foreach_instr_in_func_safe (instr, func) {
          pco_foreach_instr_dest_ssa (pdest, instr) {
             writes[pdest->val] = instr;
          }
 
          progress |= try_fwd_prop_instr(writes, instr, &pool);
 
+         if (volcanic && instr->op == PCO_OP_LOGICAL && use_count) {
+            progress |= try_opt_volcanic_logical(writes, use_count,
+                                                 func->next_ssa, instr);
+            continue;
+         }
+
          if (volcanic && instr->op == PCO_OP_BCSEL &&
              !pco_ref_has_mods_set(instr->src[0])) {
             pco_ref peeled;
             bool flipped = false;
-            if (pco_peel_volcanic_bool_not(writes, func->next_ssa,
-                                           instr->src[0], &peeled, &flipped)) {
+            pco_peel_volcanic_bool_not(writes, func->next_ssa,
+                                       instr->src[0], &peeled, &flipped);
+            if (flipped || peeled.type != instr->src[0].type ||
+                peeled.val != instr->src[0].val) {
+               if (use_count) {
+                  if (pco_ref_is_ssa(instr->src[0]) &&
+                      instr->src[0].val < func->next_ssa)
+                     use_count[instr->src[0].val]--;
+                  if (pco_ref_is_ssa(peeled) && peeled.val < func->next_ssa)
+                     use_count[peeled.val]++;
+               }
                instr->src[0] = peeled;
-               pco_ref tmp = instr->src[1];
-               instr->src[1] = instr->src[2];
-               instr->src[2] = tmp;
+               if (flipped) {
+                  pco_ref tmp = instr->src[1];
+                  instr->src[1] = instr->src[2];
+                  instr->src[2] = tmp;
+               }
                progress = true;
             }
          }
