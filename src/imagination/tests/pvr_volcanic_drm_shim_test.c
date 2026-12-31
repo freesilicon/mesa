@@ -13651,6 +13651,8 @@ static int run_shim_test_cache(enum fence_mode mode,
       assert(cmd->last_indexed_draw_addr.addr == PVR_DEV_ADDR_INVALID.addr);
       for (unsigned i = 0; i < ARRAY_SIZE(cmd->gfx_load_code_offsets); i++)
          assert(!cmd->gfx_load_code_offsets[i]);
+      for (unsigned i = 0; i < ARRAY_SIZE(cmd->gfx_load_preamble_code_offsets); i++)
+         assert(!cmd->gfx_load_preamble_code_offsets[i]);
       p_vkDestroyPipeline(device, pipe, NULL);
       p_vkDestroyShaderModule(device, stages[1].module, NULL);
       p_vkDestroyPipelineLayout(device, layout, NULL);
@@ -15534,11 +15536,14 @@ static int run_cs_shareds_over_128_and_512(const char *bvnc)
          const struct pvr_volcanic_cmd_buffer *cb = pvr_volcanic_cmd_buffer_from_handle(cmd);
          const unsigned valid = ranges[r] / 4;
          const unsigned bursts = base + spans * (valid && valid < 4 ? 2 : 1) + pool;
-         assert(cb->shared_load_code_offsets[bursts - 1]);
+         const unsigned dma_bursts = bursts + (p->compute.has_preamble ? 1U : 0U);
+         assert(p->compute.has_preamble
+                   ? cb->shared_load_preamble_code_offsets[bursts - 1]
+                   : cb->shared_load_code_offsets[bursts - 1]);
          const struct pvr_suballoc_bo *bo = cb->shared_pds_upload.bo;
-         assert(bo && cb->shared_pds_upload.next_offset >= bursts * 16);
+         assert(bo && cb->shared_pds_upload.next_offset >= dma_bursts * 16);
          const uint32_t *dma = (const uint32_t *)((const uint8_t *)bo->bo->bo->map +
-            bo->offset + cb->shared_pds_upload.next_offset - bursts * 16);
+            bo->offset + cb->shared_pds_upload.next_offset - dma_bursts * 16);
          const uint64_t sh_va = dma[0] | ((uint64_t)dma[1] << 32);
          const struct pvr_suballoc_bo *regs = cb->shared_regs_upload.bo;
          assert(regs && sh_va >= regs->dev_addr.addr &&
@@ -45427,9 +45432,13 @@ static void check_dynamic_ubo_preload(const char *bvnc, bool game)
                      assert(tmpl && tmpl->pipe == gp);
                      const uint64_t data_va =
                         cmd->device->heaps.pds_heap->base_addr.addr + tmpl->data_offset;
+                     const bool has_preamble =
+                        s == 1 ? gp->graphics.vs_has_preamble
+                               : gp->graphics.fs_has_preamble;
                      const struct test_ubo_dma dma = test_decode_ubo_dma(
                         cmd, test_upload_map(cmd, data_va),
-                        tmpl->data_dw / 4, progs[s].shareds);
+                        tmpl->data_dw / 4 - (has_preamble ? 1U : 0U),
+                        progs[s].shareds);
                      test_check_ubo_spans(&dma, progs[s].spans, progs[s].count, ubos);
                      /* Either the address or the last word has the offset. */
                      for (unsigned j = 0; j < 2; j++) {
@@ -60276,60 +60285,67 @@ run_sh_cache_512_and_push_const_pool_child(void)
    });
 
    /* A. Verify stage_push_only + const_pool MRU hit, push update, pipe switch,
-    * and >64 dword non-truncation. */
+    * and >64 dword non-truncation. Under PCO_DEBUG=preamble, preambles shift
+    * push_const_start > 0 which intentionally bypasses stage_push_only. */
+   const bool expect_push_only =
+      !(pa->graphics.fs_has_preamble && pa->graphics.fs_push_const_start != 0U) &&
+      !(pb->graphics.fs_has_preamble && pb->graphics.fs_push_const_start != 0U) &&
+      !(pw->graphics.fs_has_preamble && pw->graphics.fs_push_const_start != 0U);
    const uint32_t pc_v1[4] = { 0x11111111U, 0x22222222U, 0x33333333U, 0x44444444U };
    const uint32_t pc_v2[4] = { 0xaaaa1111U, 0xbbbb2222U, 0xcccc3333U, 0xdddd4444U };
    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_a);
    p_vkCmdPushConstants(cb, pl_push, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(pc_v1), pc_v1);
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    const struct pvr_volcanic_vs_push_upload *fp = &cmd->caches->fs_push;
-   assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pa);
-   assert(fp->const_pool_count == pa->graphics.fs_const_pool_count);
-   assert(fp->const_pool_sh_start == pa->graphics.fs_const_pool_sh_start);
-   assert(memcmp(fp->words, pc_v1, sizeof(pc_v1)) == 0);
-   for (uint32_t j = fp->push_dw; j < fp->const_pool_sh_start; j++)
-      assert(fp->words[j] == 0U);
-   assert(memcmp(fp->words + fp->const_pool_sh_start, pa->graphics.fs_const_pool,
-                 pa->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
-   const uint32_t a1_code = fp->code_offset, a1_data = fp->data_offset;
-   assert(cmd->caches->last_fs_desc_tmpl == NULL);
+   if (expect_push_only) {
+      assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pa);
+      assert(fp->const_pool_count == pa->graphics.fs_const_pool_count);
+      assert(fp->const_pool_sh_start == pa->graphics.fs_const_pool_sh_start);
+      assert(memcmp(fp->words, pc_v1, sizeof(pc_v1)) == 0);
+      for (uint32_t j = fp->push_dw; j < fp->const_pool_sh_start; j++)
+         assert(fp->words[j] == 0U);
+      assert(memcmp(fp->words + fp->const_pool_sh_start, pa->graphics.fs_const_pool,
+                    pa->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
+      const uint32_t a1_code = fp->code_offset, a1_data = fp->data_offset;
+      assert(cmd->caches->last_fs_desc_tmpl == NULL);
 
-   /* Re-push identical bytes: MRU hit, exact same offsets. */
-   p_vkCmdPushConstants(cb, pl_push, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(pc_v1), pc_v1);
-   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
-   assert(fp->code_offset == a1_code && fp->data_offset == a1_data);
+      /* Re-push identical bytes: MRU hit, exact same offsets. */
+      p_vkCmdPushConstants(cb, pl_push, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(pc_v1), pc_v1);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(fp->code_offset == a1_code && fp->data_offset == a1_data);
 
-   /* New push bytes on same pipe: const_pool preserved, offsets updated. */
-   p_vkCmdPushConstants(cb, pl_push, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(pc_v2), pc_v2);
-   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
-   assert(fp->pipe == pa && memcmp(fp->words, pc_v2, sizeof(pc_v2)) == 0);
-   assert(memcmp(fp->words + fp->const_pool_sh_start, pa->graphics.fs_const_pool,
-                 pa->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
-   const uint32_t a2_data = fp->data_offset;
-   assert(a2_data != a1_data);
+      /* New push bytes on same pipe: const_pool preserved, offsets updated. */
+      p_vkCmdPushConstants(cb, pl_push, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(pc_v2), pc_v2);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(fp->pipe == pa && memcmp(fp->words, pc_v2, sizeof(pc_v2)) == 0);
+      assert(memcmp(fp->words + fp->const_pool_sh_start, pa->graphics.fs_const_pool,
+                    pa->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
+      const uint32_t a2_data = fp->data_offset;
+      assert(a2_data != a1_data);
 
-   /* Switch to pipe_b with identical push bytes/gen/dw: MUST refresh const_pool. */
-   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_b);
-   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
-   assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pb);
-   assert(memcmp(fp->words, pc_v2, sizeof(pc_v2)) == 0);
-   assert(memcmp(fp->words + fp->const_pool_sh_start, pb->graphics.fs_const_pool,
-                 pb->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
-   assert(fp->data_offset != a2_data);
+      /* Switch to pipe_b with identical push bytes/gen/dw: MUST refresh const_pool. */
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_b);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pb);
+      assert(memcmp(fp->words, pc_v2, sizeof(pc_v2)) == 0);
+      assert(memcmp(fp->words + fp->const_pool_sh_start, pb->graphics.fs_const_pool,
+                    pb->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
+      assert(fp->data_offset != a2_data);
 
-   /* Switch back to pipe_a with pc_v1: hits sh_cache directly. */
-   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_a);
-   p_vkCmdPushConstants(cb, pl_push, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(pc_v1), pc_v1);
-   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
-   assert(fp->pipe == pa && fp->code_offset == a1_code && fp->data_offset == a1_data);
+      /* Switch back to pipe_a with pc_v1: hits sh_cache directly. */
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_a);
+      p_vkCmdPushConstants(cb, pl_push, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(pc_v1), pc_v1);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(fp->pipe == pa && fp->code_offset == a1_code && fp->data_offset == a1_data);
 
-   /* Wide push-only + const_pool (>64 dwords): must fit without truncation. */
-   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_wide);
-   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
-   assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pw);
-   assert(fp->total_dw == pw->graphics.fs_usc_shareds && fp->total_dw > 64U);
-   assert(memcmp(fp->words + fp->const_pool_sh_start, pw->graphics.fs_const_pool,
-                 pw->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
+      /* Wide push-only + const_pool (>64 dwords): must fit without truncation. */
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_wide);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pw);
+      assert(fp->total_dw == pw->graphics.fs_usc_shareds && fp->total_dw > 64U);
+      assert(memcmp(fp->words + fp->const_pool_sh_start, pw->graphics.fs_const_pool,
+                    pw->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
+   }
 
    /* A2. Cycling push constants + pipeline switches with large const_pool
     * (PCO_VOLCANIC_MAX_CONST_POOL = 256 dw, total_sh_dw >= 256 dw) under
@@ -60391,6 +60407,9 @@ run_sh_cache_512_and_push_const_pool_child(void)
       for (unsigned j = 0U; j < 64U; j++)
          pc_cyc[k][j] = 0x50000000U + k * 0x01000000U + j;
    }
+   const bool expect_big_push_only =
+      !(pbig[0]->graphics.fs_has_preamble && pbig[0]->graphics.fs_push_const_start != 0U) &&
+      !(pbig[1]->graphics.fs_has_preamble && pbig[1]->graphics.fs_push_const_start != 0U);
    uint32_t big_code[2][4] = { { 0 } }, big_data[2][4] = { { 0 } };
    /* Populate sh_cache for both pipelines x 4 push constant variants. */
    for (unsigned p = 0U; p < 2U; p++) {
@@ -60399,16 +60418,21 @@ run_sh_cache_512_and_push_const_pool_child(void)
          p_vkCmdPushConstants(cb, pl_push64, VK_SHADER_STAGE_FRAGMENT_BIT,
                               0U, sizeof(pc_cyc[k]), pc_cyc[k]);
          p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
-         assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pbig[p]);
-         assert(fp->push_dw == 64U && fp->total_dw == pbig[p]->graphics.fs_usc_shareds);
-         assert(memcmp(fp->words, pc_cyc[k], sizeof(pc_cyc[k])) == 0);
-         for (uint32_t j = fp->push_dw; j < fp->const_pool_sh_start; j++)
-            assert(fp->words[j] == 0U);
-         assert(memcmp(fp->words + fp->const_pool_sh_start,
-                       pbig[p]->graphics.fs_const_pool,
-                       pbig[p]->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
-         big_code[p][k] = fp->code_offset;
-         big_data[p][k] = fp->data_offset;
+         if (expect_big_push_only) {
+            assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pbig[p]);
+            assert(fp->push_dw == 64U && fp->total_dw == pbig[p]->graphics.fs_usc_shareds);
+            assert(memcmp(fp->words, pc_cyc[k], sizeof(pc_cyc[k])) == 0);
+            for (uint32_t j = fp->push_dw; j < fp->const_pool_sh_start; j++)
+               assert(fp->words[j] == 0U);
+            assert(memcmp(fp->words + fp->const_pool_sh_start,
+                          pbig[p]->graphics.fs_const_pool,
+                          pbig[p]->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
+            big_code[p][k] = fp->code_offset;
+            big_data[p][k] = fp->data_offset;
+         } else {
+            assert(sh_cache_find_entry(cmd, pbig[p], pc_cyc[k], 64U,
+                                       &big_code[p][k], &big_data[p][k]));
+         }
       }
       assert(sh_cache_count_entries(cmd, pbig[p]) == 4U);
    }
@@ -60420,20 +60444,27 @@ run_sh_cache_512_and_push_const_pool_child(void)
       for (unsigned p = 0U; p < 2U; p++) {
          p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, big_vk[p]);
          p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
-         assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pbig[p]);
-         assert(fp->code_offset == big_code[p][k] &&
-                fp->data_offset == big_data[p][k]);
-         assert(memcmp(fp->words, pc_cyc[k], sizeof(pc_cyc[k])) == 0);
-         for (uint32_t j = fp->push_dw; j < fp->const_pool_sh_start; j++)
-            assert(fp->words[j] == 0U);
-         assert(memcmp(fp->words + fp->const_pool_sh_start,
-                       pbig[p]->graphics.fs_const_pool,
-                       pbig[p]->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
+         if (expect_big_push_only) {
+            assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pbig[p]);
+            assert(fp->code_offset == big_code[p][k] &&
+                   fp->data_offset == big_data[p][k]);
+            assert(memcmp(fp->words, pc_cyc[k], sizeof(pc_cyc[k])) == 0);
+            for (uint32_t j = fp->push_dw; j < fp->const_pool_sh_start; j++)
+               assert(fp->words[j] == 0U);
+            assert(memcmp(fp->words + fp->const_pool_sh_start,
+                          pbig[p]->graphics.fs_const_pool,
+                          pbig[p]->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
+         } else {
+            uint32_t c = 0U, d = 0U;
+            assert(sh_cache_find_entry(cmd, pbig[p], pc_cyc[k], 64U, &c, &d));
+            assert(c == big_code[p][k] && d == big_data[p][k]);
+         }
       }
    }
    assert(sh_cache_count_entries(cmd, pbig[0]) == 4U);
    assert(sh_cache_count_entries(cmd, pbig[1]) == 4U);
-   assert(cmd->caches->last_fs_desc_tmpl == NULL);
+   if (expect_big_push_only)
+      assert(cmd->caches->last_fs_desc_tmpl == NULL);
 
    p_vkDestroyPipeline(device, pipe_big2, NULL);
    p_vkDestroyPipeline(device, pipe_big1, NULL);

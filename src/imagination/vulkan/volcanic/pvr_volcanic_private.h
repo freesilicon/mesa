@@ -2082,6 +2082,7 @@ struct pvr_volcanic_vs_push_upload {
    uint32_t const_pool_count;
    uint32_t words[PVR_VOLCANIC_MAX_STAGE_SHAREDS];
    uint32_t code_offset, data_offset;
+   bool has_preamble;
 };
 
 #define PVR_VOLCANIC_CS_SH_TMPL_CACHE_WAYS 4U
@@ -2356,7 +2357,9 @@ struct pvr_volcanic_cmd_buffer {
    struct pvr_volcanic_upload_chunk vdm_dce_upload;
    /* Immutable shared-load PDS code for up to 32 DOUTD packets. */
    uint32_t shared_load_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
+   uint32_t shared_load_preamble_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
    uint32_t gfx_load_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
+   uint32_t gfx_load_preamble_code_offsets[PVR_VOLCANIC_MAX_DOUTD_BURSTS];
    struct pvr_volcanic_eot_cache last_eot[PVR_VOLCANIC_EOT_L1_CACHE_SLOTS];
    uint8_t last_eot_next;
    struct pvr_volcanic_eot_usc_cache *eot_cache;

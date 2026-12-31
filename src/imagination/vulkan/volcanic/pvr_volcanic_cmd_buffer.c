@@ -1333,14 +1333,22 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    }
 
    const uint32_t dirty = cmd_buffer->reset_dirty_flags;
-   if (release_resources || (dirty & PVR_VOLCANIC_RESET_SHARED_LOAD_OFFSETS))
+   if (release_resources || (dirty & PVR_VOLCANIC_RESET_SHARED_LOAD_OFFSETS)) {
       memset(cmd_buffer->shared_load_code_offsets,
              0,
              sizeof(cmd_buffer->shared_load_code_offsets));
-   if (release_resources || (dirty & PVR_VOLCANIC_RESET_GFX_LOAD_OFFSETS))
+      memset(cmd_buffer->shared_load_preamble_code_offsets,
+             0,
+             sizeof(cmd_buffer->shared_load_preamble_code_offsets));
+   }
+   if (release_resources || (dirty & PVR_VOLCANIC_RESET_GFX_LOAD_OFFSETS)) {
       memset(cmd_buffer->gfx_load_code_offsets,
              0,
              sizeof(cmd_buffer->gfx_load_code_offsets));
+      memset(cmd_buffer->gfx_load_preamble_code_offsets,
+             0,
+             sizeof(cmd_buffer->gfx_load_preamble_code_offsets));
+   }
    for (uint32_t i = 0U; i < PVR_VOLCANIC_EOT_L1_CACHE_SLOTS; i++)
       cmd_buffer->last_eot[i].usc_dwords = 0U;
    cmd_buffer->last_eot_next = 0U;
@@ -5496,6 +5504,7 @@ pvr_volcanic_cs_sh_tmpl_bucket(const struct pvr_volcanic_cs_sh_tmpl_key *key)
 static VkResult
 pvr_volcanic_get_cs_sh_load_pds_code(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                      uint32_t chunk_idx,
+                                     bool has_preamble,
                                      const uint32_t *code_buf,
                                      uint32_t code_size_dw,
                                      uint32_t *code_offset_out)
@@ -5505,17 +5514,27 @@ pvr_volcanic_get_cs_sh_load_pds_code(struct pvr_volcanic_cmd_buffer *cmd_buffer,
           chunk_idx <= ARRAY_SIZE(cmd_buffer->shared_load_code_offsets));
    STATIC_ASSERT(ARRAY_SIZE(device->volcanic.cs_sh_load_pds) ==
                  PVR_VOLCANIC_MAX_DOUTD_BURSTS);
+   STATIC_ASSERT(ARRAY_SIZE(device->volcanic.cs_sh_load_preamble_pds) ==
+                 PVR_VOLCANIC_MAX_DOUTD_BURSTS);
 
-   uint32_t *code_offset = &cmd_buffer->shared_load_code_offsets[chunk_idx - 1U];
+   uint32_t *offsets = has_preamble
+      ? cmd_buffer->shared_load_preamble_code_offsets
+      : cmd_buffer->shared_load_code_offsets;
+   uint32_t *ready_ptr = has_preamble
+      ? &device->volcanic.cs_sh_load_preamble_pds_ready
+      : &device->volcanic.cs_sh_load_pds_ready;
+   struct pvr_pds_upload *uploads = has_preamble
+      ? device->volcanic.cs_sh_load_preamble_pds
+      : device->volcanic.cs_sh_load_pds;
+
+   uint32_t *code_offset = &offsets[chunk_idx - 1U];
    if (!*code_offset) {
       const uint32_t cache_idx = chunk_idx - 1U;
       const uint32_t cache_bit = BITFIELD_BIT(cache_idx);
-      uint32_t ready =
-         __atomic_load_n(&device->volcanic.cs_sh_load_pds_ready,
-                         __ATOMIC_ACQUIRE);
+      uint32_t ready = __atomic_load_n(ready_ptr, __ATOMIC_ACQUIRE);
       if (!(ready & cache_bit)) {
          simple_mtx_lock(&device->volcanic.cs_sh_load_pds_mtx);
-         ready = device->volcanic.cs_sh_load_pds_ready;
+         ready = *ready_ptr;
          if (!(ready & cache_bit)) {
             struct pvr_pds_upload code_upload;
             VkResult result = pvr_gpu_upload_pds(device,
@@ -5532,14 +5551,12 @@ pvr_volcanic_get_cs_sh_load_pds_code(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                cmd_buffer->status = result;
                return result;
             }
-            device->volcanic.cs_sh_load_pds[cache_idx] = code_upload;
-            __atomic_store_n(&device->volcanic.cs_sh_load_pds_ready,
-                             ready | cache_bit,
-                             __ATOMIC_RELEASE);
+            uploads[cache_idx] = code_upload;
+            __atomic_store_n(ready_ptr, ready | cache_bit, __ATOMIC_RELEASE);
          }
          simple_mtx_unlock(&device->volcanic.cs_sh_load_pds_mtx);
       }
-      *code_offset = device->volcanic.cs_sh_load_pds[cache_idx].code_offset;
+      *code_offset = uploads[cache_idx].code_offset;
       cmd_buffer->reset_dirty_flags |= PVR_VOLCANIC_RESET_SHARED_LOAD_OFFSETS;
    }
 
@@ -5708,9 +5725,6 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
    uint32_t data_offset = 0U;
    const uint32_t *pds_data_ptr = NULL;
 
-   if (unlikely(has_preamble))
-      cache_key_ok = false;
-
    if (likely(cache_key_ok)) {
       const struct pvr_descriptor_set *push = use_gfx_sets
          ? cmd_buffer->push_set_gfx.set : cmd_buffer->push_set_compute.set;
@@ -5814,9 +5828,12 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
                }
             }
          }
+         uint32_t *cached_cs_offsets = has_preamble
+            ? cmd_buffer->shared_load_preamble_code_offsets
+            : cmd_buffer->shared_load_code_offsets;
          if (hit && hit->chunk_idx > 0U &&
              hit->chunk_idx <= ARRAY_SIZE(cmd_buffer->shared_load_code_offsets) &&
-             cmd_buffer->shared_load_code_offsets[hit->chunk_idx - 1U] != 0U) {
+             cached_cs_offsets[hit->chunk_idx - 1U] != 0U) {
             if (need_global_shmem) {
                sub_cmd->uses_global_shmem = true;
                sub_cmd->global_shmem_size =
@@ -5835,9 +5852,9 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
             sh_addr = PVR_DEV_ADDR(hit->sh_addr);
             sh_img = hit->sh_img;
             chunk_idx = hit->chunk_idx;
-            data_size_dw = chunk_idx * 4U;
-            code_size_dw = chunk_idx + 1U;
-            code_offset = &cmd_buffer->shared_load_code_offsets[chunk_idx - 1U];
+            data_size_dw = (chunk_idx + has_preamble) * 4U;
+            code_size_dw = chunk_idx + 1U + has_preamble;
+            code_offset = &cached_cs_offsets[chunk_idx - 1U];
             data_offset = hit->data_offset;
             pds_data_ptr = hit->pds_data_ptr;
             goto emit_cdm_kernel;
@@ -6162,7 +6179,6 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
    assert(chunk_idx > 0U && chunk_idx <= ARRAY_SIZE(cmd_buffer->shared_load_code_offsets));
    pvr_volcanic_pack_doutd_bursts(bursts, chunk_idx, data_buf, code_buf);
-   uint32_t preamble_code_offset = 0U;
    if (has_preamble) {
       /* Keep DOUTD_SRC1.last=true for the final DMA burst while clearing the
        * PDS instruction end bit so execution proceeds into preamble DOUTU.
@@ -6181,19 +6197,7 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
 
       data_size_dw = (chunk_idx + 1U) * 4U;
       code_size_dw = chunk_idx + 2U;
-      pvr_dev_addr_t code_addr;
-      const uint32_t code_bytes = code_size_dw * sizeof(uint32_t);
-      void *code_dst = pvr_volcanic_alloc_upload(cmd_buffer,
-                                                 &cmd_buffer->shared_pds_upload,
-                                                 &device->suballoc_pds,
-                                                 code_bytes,
-                                                 &code_addr);
-      if (!code_dst)
-         return cmd_buffer->status;
-      memcpy(code_dst, code_buf, code_bytes);
-      preamble_code_offset =
-         (uint32_t)(code_addr.addr - device->heaps.pds_heap->base_addr.addr);
-      code_offset = &preamble_code_offset;
+      code_offset = &cmd_buffer->shared_load_preamble_code_offsets[chunk_idx - 1U];
    } else {
       code_buf[chunk_idx] = pvr_volcanic_pack_pds_inst_halt(false);
 
@@ -6203,14 +6207,15 @@ static VkResult pvr_volcanic_emit_compute_shared_load(
        * destination offsets are all in the per-dispatch data segment.
        */
       code_offset = &cmd_buffer->shared_load_code_offsets[chunk_idx - 1U];
-      VkResult code_res = pvr_volcanic_get_cs_sh_load_pds_code(cmd_buffer,
-                                                               chunk_idx,
-                                                               code_buf,
-                                                               code_size_dw,
-                                                               NULL);
-      if (code_res != VK_SUCCESS)
-         return code_res;
    }
+   VkResult code_res = pvr_volcanic_get_cs_sh_load_pds_code(cmd_buffer,
+                                                            chunk_idx,
+                                                            has_preamble,
+                                                            code_buf,
+                                                            code_size_dw,
+                                                            NULL);
+   if (code_res != VK_SUCCESS)
+      return code_res;
 
    {
       pvr_dev_addr_t data_addr;
@@ -8953,6 +8958,7 @@ static VkResult pvr_volcanic_emit_cached_transfer_dispatch_sub(
       };
       VkResult code_res = pvr_volcanic_get_cs_sh_load_pds_code(cmd_buffer,
                                                                1U,
+                                                               false,
                                                                sh_code,
                                                                2U,
                                                                &sh_code_offset);
@@ -13277,13 +13283,22 @@ static bool pvr_volcanic_upload_sh_dma_pds(
       prog_out->code_size_dw = n + 1U;
       prog_out->data_size_dw = 4U * (n + 1U);
       prog_out->temps_used = 1U;
-      return pvr_volcanic_cmd_upload_pds(cmd_buffer,
-                                         prog_out->data,
-                                         prog_out->data_size_dw,
-                                         prog_out->code,
-                                         prog_out->code_size_dw,
-                                         data_offset_out,
-                                         code_offset_out);
+      /* Preamble DOUTD...DOUTU code depends only on burst count n. */
+      STATIC_ASSERT(ARRAY_SIZE(bursts) <=
+                    ARRAY_SIZE(cmd_buffer->gfx_load_preamble_code_offsets));
+      uint32_t *cached = &cmd_buffer->gfx_load_preamble_code_offsets[n - 1U];
+      if (!*cached)
+         cmd_buffer->reset_dirty_flags |= PVR_VOLCANIC_RESET_GFX_LOAD_OFFSETS;
+      if (!pvr_volcanic_cmd_upload_pds(cmd_buffer,
+                                       prog_out->data,
+                                       prog_out->data_size_dw,
+                                       *cached ? NULL : prog_out->code,
+                                       *cached ? 0U : prog_out->code_size_dw,
+                                       data_offset_out,
+                                       *cached ? NULL : cached))
+         return false;
+      *code_offset_out = *cached;
+      return true;
    }
    prog_out->code_size_dw = n;
    prog_out->data_size_dw = 4 * n;
@@ -14837,10 +14852,9 @@ upload_image:
    const bool has_preamble =
       fragment ? pipe->graphics.fs_has_preamble : pipe->graphics.vs_has_preamble;
    const bool by_content =
-      !has_preamble &&
-      (!tmpl ||
-       (total_sh_dw <= PVR_VOLCANIC_MAX_STAGE_SHAREDS &&
-        (push_const_count || tmpl->dyn_patch_count)));
+      !tmpl ||
+      (total_sh_dw <= PVR_VOLCANIC_MAX_STAGE_SHAREDS &&
+       (push_const_count || tmpl->dyn_patch_count));
    uint32_t sh_data_offset = 0U, sh_code_offset = 0U;
    uint64_t sh_hash = 0ULL;
    uint32_t sh_bucket = 0U;
@@ -15130,7 +15144,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
    const bool has_preamble =
       fragment ? pipe->graphics.fs_has_preamble : pipe->graphics.vs_has_preamble;
    const bool stage_push_only =
-      use_template && !has_preamble && !scratch_size && !spill_size &&
+      use_template && !scratch_size && !spill_size &&
       !sg_shmem_size &&
       !ubo_sh->count && !push_const_start && push_const_count &&
       push_const_count <= PVR_MAX_PUSH_CONSTANTS_SIZE / sizeof(uint32_t) &&
@@ -15157,7 +15171,8 @@ static bool pvr_volcanic_build_stage_sh_pds(
          push->total_dw == total_sh_dw &&
          push->const_pool_count == const_pool_count &&
          push->const_pool_sh_start == const_pool_sh_start &&
-         (!const_pool_count || push->pipe == pipe);
+         push->has_preamble == has_preamble &&
+         ((!const_pool_count && !has_preamble) || push->pipe == pipe);
       if (!mru_meta_match ||
           (push->push_gen != stage_push_gen &&
            memcmp(push->words, cmd_buffer->draw.push_constants, bytes) != 0)) {
@@ -15210,6 +15225,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
                   push->pipe = pipe;
                   push->const_pool_sh_start = const_pool_sh_start;
                   push->const_pool_count = const_pool_count;
+                  push->has_preamble = has_preamble;
                   push->push_gen = stage_push_gen;
                   push->valid_gen = cmd_buffer->cache_gen;
                   goto push_only_hit;
@@ -15217,10 +15233,33 @@ static bool pvr_volcanic_build_stage_sh_pds(
             }
          }
 
+         uint64_t preamble_doutu_src0 = 0ULL;
+         if (unlikely(has_preamble)) {
+            const struct pvr_suballoc_bo *shader_bo =
+               fragment ? pipe->graphics.fs_shader_bo
+                        : pipe->graphics.vs_shader_bo;
+            const uint32_t preamble_off =
+               fragment ? pipe->graphics.fs_preamble_offset
+                        : pipe->graphics.vs_preamble_offset;
+            const uint32_t preamble_temps =
+               fragment ? pipe->graphics.fs_preamble_temps
+                        : pipe->graphics.vs_preamble_temps;
+            const pvr_dev_addr_t preamble_exec = PVR_DEV_ADDR(
+               (shader_bo->dev_addr.addr -
+                device->heaps.usc_heap->base_addr.addr) +
+               preamble_off);
+            preamble_doutu_src0 = pvr_volcanic_pack_pds_doutu_src0_for_dev(
+               &device->pdevice->dev_info,
+               preamble_exec,
+               preamble_temps,
+               false,
+               false);
+         }
          pvr_dev_addr_t addr;
          if (!pvr_volcanic_cmd_upload(cmd_buffer, total, 16U, push->words, &addr) ||
              !pvr_volcanic_upload_sh_dma_pds(cmd_buffer, addr, total_sh_dw,
-                                             push->words, ubo_sh, false, 0ULL,
+                                             push->words, ubo_sh, has_preamble,
+                                             preamble_doutu_src0,
                                              out_prog, &push->code_offset,
                                              &push->data_offset))
             return false;
@@ -15259,19 +15298,22 @@ static bool pvr_volcanic_build_stage_sh_pds(
          push->pipe = pipe;
          push->const_pool_sh_start = const_pool_sh_start;
          push->const_pool_count = const_pool_count;
+         push->has_preamble = has_preamble;
          push->push_gen = stage_push_gen;
          push->valid_gen = cmd_buffer->cache_gen;
       } else {
          push->push_gen = stage_push_gen;
       }
-push_only_hit:
+push_only_hit:;
+      const uint32_t push_code_dw = 1U + (has_preamble ? 1U : 0U);
+      const uint32_t push_data_dw = push_code_dw * 4U;
       if (prog_out) {
-         prog_out->code_size_dw = 1U;
-         prog_out->data_size_dw = 4U;
+         prog_out->code_size_dw = push_code_dw;
+         prog_out->data_size_dw = push_data_dw;
       }
       *code_off_out = PVR_DEV_ADDR(push->code_offset);
       *data_off_out = PVR_DEV_ADDR(push->data_offset);
-      *data_dw_out = 4U;
+      *data_dw_out = push_data_dw;
       return true;
    }
 
@@ -15336,9 +15378,7 @@ have_tmpl:;
          return true;
       }
    have_tmpl_miss:
-      if (!(fragment ? pipe->graphics.fs_has_preamble
-                     : pipe->graphics.vs_has_preamble) &&
-          (push_const_count > 0U || tmpl->dyn_patch_count > 0U) &&
+      if ((push_const_count > 0U || tmpl->dyn_patch_count > 0U) &&
           total_sh_dw <= PVR_VOLCANIC_MAX_STAGE_SHAREDS &&
           likely(!PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))) {
          const pco_gfx_ubo_sh *ubo_sh_miss = fragment ? &pipe->graphics.fs_ubo_sh
