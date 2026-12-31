@@ -1710,10 +1710,47 @@ static bool volcanic_if_body_is_short(pco_if *pif)
              VOLCANIC_COND_CHAIN_MAX_BODY;
 }
 
+static bool volcanic_pred_body_can_flip(pco_block *tbody)
+{
+   pco_foreach_instr_in_block (in, tbody) {
+      if (in->op == PCO_OP_CNDSM) {
+         if (!pco_instr_has_cnd(in))
+            return false;
+         enum pco_cnd c = pco_instr_get_cnd(in);
+         if (c != PCO_CND_P0_FALSE && c != PCO_CND_P0_TRUE)
+            return false;
+         continue;
+      }
+      if (in->op == PCO_OP_BR) {
+         if (!pco_instr_has_branch_cnd(in) ||
+             pco_instr_get_branch_cnd(in) != PCO_BRANCH_CND_ALLINST)
+            return false;
+         continue;
+      }
+      if ((in->op != PCO_OP_MBYP && in->op != PCO_OP_MOV &&
+           in->op != PCO_OP_MOVI32) ||
+          !pco_instr_has_exec_cnd(in))
+         return false;
+      enum pco_exec_cnd ec = pco_instr_get_exec_cnd(in);
+      if (ec != PCO_EXEC_CND_E1_Z0 && ec != PCO_EXEC_CND_E1_Z1)
+         return false;
+      pco_foreach_instr_src (s, in) {
+         if (pco_ref_is_pred(*s))
+            return false;
+      }
+      pco_foreach_instr_dest (d, in) {
+         if (pco_ref_is_pred(*d))
+            return false;
+      }
+   }
+   return true;
+}
+
 static bool chain_volcanic_if_cond(pco_block *prologue, pco_instr **defs,
                                    const unsigned *uses)
 {
-   if (!volcanic_if_body_is_short(pco_cf_node_as_if(prologue->cf_node.parent)))
+   pco_if *pif_obj = pco_cf_node_as_if(prologue->cf_node.parent);
+   if (!volcanic_if_body_is_short(pif_obj))
       return false;
 
    pco_instr *tst = pco_first_instr(prologue);
@@ -1728,12 +1765,29 @@ static bool chain_volcanic_if_cond(pco_block *prologue, pco_instr **defs,
       return false;
 
    pco_instr *cndst = pco_next_instr(tst);
-   if (!cndst || cndst->op != PCO_OP_CNDST)
-      return false;
+   if (cndst && cndst->parent_block != prologue)
+      cndst = NULL;
 
-   const enum pco_cnd cnd = pco_instr_get_cnd(cndst);
-   if (cnd != PCO_CND_P0_FALSE && cnd != PCO_CND_P0_TRUE)
-      return false;
+   pco_block *pred_tbody = NULL;
+   enum pco_cnd cnd = PCO_CND_ALWAYS;
+   if (pif_obj->pred_exec) {
+      if (cndst || !list_is_empty(&pif_obj->else_body) ||
+          !list_is_singular(&pif_obj->then_body))
+         return false;
+      pco_cf_node *tn = pco_cf_node_head(&pif_obj->then_body);
+      if (tn->type != PCO_CF_NODE_TYPE_BLOCK)
+         return false;
+      pred_tbody = pco_cf_node_as_block(tn);
+      if (!volcanic_pred_body_can_flip(pred_tbody))
+         return false;
+   } else {
+      if (!cndst || cndst->op != PCO_OP_CNDST)
+         return false;
+
+      cnd = pco_instr_get_cnd(cndst);
+      if (cnd != PCO_CND_P0_FALSE && cnd != PCO_CND_P0_TRUE)
+         return false;
+   }
 
    const pco_instr *def = defs[tst->src[0].val];
    if (!def)
@@ -1765,9 +1819,25 @@ static bool chain_volcanic_if_cond(pco_block *prologue, pco_instr **defs,
    }
 
    /* TSTZ sets P0 if the condition is false, but the chain if it is true. */
-   pco_instr_set_cnd(cndst,
-                     cnd == PCO_CND_P0_FALSE ? PCO_CND_P0_TRUE
-                                             : PCO_CND_P0_FALSE);
+   if (pred_tbody) {
+      pco_foreach_instr_in_block (in, pred_tbody) {
+         if (in->op == PCO_OP_CNDSM) {
+            enum pco_cnd cur = pco_instr_get_cnd(in);
+            pco_instr_set_cnd(in,
+                              cur == PCO_CND_P0_FALSE ? PCO_CND_P0_TRUE
+                                                      : PCO_CND_P0_FALSE);
+         } else if (in->op != PCO_OP_BR) {
+            enum pco_exec_cnd ec = pco_instr_get_exec_cnd(in);
+            pco_instr_set_exec_cnd(
+               in, ec == PCO_EXEC_CND_E1_Z0 ? PCO_EXEC_CND_E1_Z1
+                                            : PCO_EXEC_CND_E1_Z0);
+         }
+      }
+   } else {
+      pco_instr_set_cnd(cndst,
+                        cnd == PCO_CND_P0_FALSE ? PCO_CND_P0_TRUE
+                                                : PCO_CND_P0_FALSE);
+   }
 
    pco_instr_delete(tst);
    for (unsigned i = 0U; i < chain.num_joins; ++i)
