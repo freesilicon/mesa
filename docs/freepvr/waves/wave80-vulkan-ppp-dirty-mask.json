@@ -1,0 +1,46 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave80-vulkan-ppp-dirty-mask",
+  "target_sha": "0ac12e6fbcc5a42fcf9fd4e8852f961061bf0fb8",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-ppp-relevant-dirty-mask",
+      "title": "Filter ppp_base_hit dirty check to PPP-relevant dynamic states",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_ppp_dynamic_dirty,pvr_volcanic_emit_dce_draw_common",
+      "attribution": "Replaces !vk_dynamic_graphics_state_any_dirty(dyn) in ppp_base_hit with a thread-safe compile-time 64-bit mask covering only dynamic states that feed TA_STATE_*, DCE scissor/depth-bias, or speculative tess replay tracking (including MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES when spec_load_replay_mode != PVR_VOLCANIC_SPEC_LOAD_BLOCKED), cutting blend_const_126 record time by 36.5% (0.1457 -> 0.0925 ms, 8/8 runs) and total frame median/p95 by 4.41%/8.07% on DXT-48-1536.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert the wave80 driver commit targeting src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c.",
+      "Re-run host imagination tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "126-draw/pass render pass with non-PPP dynamic state updates (blend constants) triggering full PPP repack/compare",
+    "silicon_profile": "DXT-48-1536 (prime-core pinned)",
+    "matched_frame_time_ms": {
+      "baseline_median": 1.7304,
+      "candidate_median": 1.6541,
+      "baseline_tail": 1.9137,
+      "candidate_tail": 1.7592,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "DXT-48-1536 prime-core pinned ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, warmup=16, iters=80)",
+      "candidate": "DXT-48-1536 prime-core pinned ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, warmup=16, iters=80)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
