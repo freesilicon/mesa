@@ -2924,9 +2924,465 @@ static bool fold_volcanic_vreg_acc_wrappers(pco_shader *shader)
    return progress;
 }
 
+static bool is_vs_ld_block_const_ref(pco_ref ref)
+{
+   if (pco_ref_is_imm(ref))
+      return true;
+   if (!pco_ref_is_reg(ref))
+      return false;
+   const enum pco_reg_class cls = pco_ref_get_reg_class(ref);
+   return cls == PCO_REG_CLASS_CONST || cls == PCO_REG_CLASS_VOLCANIC_CONST;
+}
+
+static bool is_vs_ld_block_eligible(const pco_instr *in)
+{
+   if (in->op != PCO_OP_LD_BLOCK)
+      return false;
+   if (pco_instr_has_exec_cnd(in) && !pco_instr_has_default_exec(in))
+      return false;
+   if (!pco_ref_is_imm(in->src[1]))
+      return false;
+   const unsigned dwords = pco_ref_get_imm(in->src[1]);
+   if (dwords == 0U || dwords > 4U)
+      return false;
+   if (!pco_ref_is_reg(in->src[2]) ||
+       pco_ref_get_reg_class(in->src[2]) != PCO_REG_CLASS_SHARED)
+      return false;
+   if (!pco_ref_is_ssa(in->src[3]) &&
+       (!pco_ref_is_reg(in->src[3]) ||
+        pco_ref_get_reg_class(in->src[3]) != PCO_REG_CLASS_SHARED))
+      return false;
+   if (!(pco_ref_is_ssa(in->src[4]) ||
+         (pco_ref_is_reg(in->src[4]) &&
+          pco_ref_get_reg_class(in->src[4]) == PCO_REG_CLASS_SHARED)))
+      return false;
+   if (!(pco_ref_is_ssa(in->src[5]) ||
+         (pco_ref_is_reg(in->src[5]) &&
+          pco_ref_get_reg_class(in->src[5]) == PCO_REG_CLASS_SHARED)))
+      return false;
+   return true;
+}
+
+static bool is_vs_ld_block_key_match(const pco_instr *a, const pco_instr *b)
+{
+   return pco_refs_are_equal(a->src[2], b->src[2], true) &&
+          pco_refs_are_equal(a->src[4], b->src[4], true) &&
+          pco_refs_are_equal(a->src[5], b->src[5], true);
+}
+
+static bool is_vs_ld_block_span_safe(const pco_instr *in, bool *pred_live)
+{
+   if (pco_instr_has_exec_cnd(in) && !pco_instr_has_default_exec(in))
+      return false;
+   if (pco_instr_has_end(in) && pco_instr_get_end(in))
+      return false;
+   if (pco_op_info[in->op].has_target_cf_node)
+      return false;
+   pco_foreach_instr_dest (pdest, in) {
+      if (pco_ref_is_null(*pdest) || pco_ref_is_pred(*pdest) ||
+          pco_ref_is_ssa(*pdest))
+         continue;
+      if (!pco_ref_is_reg(*pdest))
+         return false;
+      const enum pco_reg_class cls = pco_ref_get_reg_class(*pdest);
+      if (cls != PCO_REG_CLASS_TEMP && cls != PCO_REG_CLASS_INTERN)
+         return false;
+   }
+   pco_foreach_instr_src (psrc, in) {
+      if (pco_ref_is_pred(*psrc) && !*pred_live)
+         return false;
+   }
+   switch (in->op) {
+   case PCO_OP_MOV:
+   case PCO_OP_MOVI32:
+   case PCO_OP_MOVS1:
+   case PCO_OP_MBYP:
+   case PCO_OP_MBYP2:
+   case PCO_OP_FABS:
+   case PCO_OP_FNEG:
+   case PCO_OP_FADD:
+   case PCO_OP_FADD_HALF:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_PACKED_FADD:
+   case PCO_OP_PACKED_FMUL:
+   case PCO_OP_PACKED_FMAD:
+   case PCO_OP_PACK_HALF:
+   case PCO_OP_PACK_HALF_MUL:
+   case PCO_OP_MERGE_HALVES:
+   case PCO_OP_PCK:
+   case PCO_OP_PCK_PROG:
+   case PCO_OP_UNPCK:
+   case PCO_OP_FCEIL:
+   case PCO_OP_FFLR:
+   case PCO_OP_FRCP:
+   case PCO_OP_FRED:
+   case PCO_OP_FRSQ:
+   case PCO_OP_FSQRT:
+   case PCO_OP_FSIN:
+   case PCO_OP_FCOS:
+   case PCO_OP_FSINC:
+   case PCO_OP_FEXP:
+   case PCO_OP_FLOG:
+   case PCO_OP_FLOGCN:
+   case PCO_OP_FSIGN:
+   case PCO_OP_COPYSIGN:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+   case PCO_OP_IMADD32:
+   case PCO_OP_UADD_CARRY:
+   case PCO_OP_UADD_SAT:
+   case PCO_OP_ISIGN:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_SHIFT:
+   case PCO_OP_BFI:
+   case PCO_OP_IBFE:
+   case PCO_OP_UBFE:
+   case PCO_OP_SEXT_BYTE:
+   case PCO_OP_ALIGN_DOWN:
+   case PCO_OP_UDOT8:
+   case PCO_OP_BCMP:
+   case PCO_OP_BCSEL:
+   case PCO_OP_CSEL:
+   case PCO_OP_SCMP:
+   case PCO_OP_TSTZ:
+   case PCO_OP_PSEL:
+   case PCO_OP_PSEL_TRIG:
+   case PCO_OP_WDF:
+   case PCO_OP_KEEP_DMA_OFFSET:
+   case PCO_OP_LD_BOUNDED:
+   case PCO_OP_LD_BUFFER:
+   case PCO_OP_LD_BLOCK:
+   case PCO_OP_COMP:
+   case PCO_OP_VEC:
+      break;
+   default:
+      return false;
+   }
+   pco_foreach_instr_dest (pdest, in) {
+      if (pco_ref_is_pred(*pdest))
+         *pred_live = true;
+   }
+   return true;
+}
+
+static bool is_vs_ld_block_addr_op(const pco_instr *in)
+{
+   if (pco_instr_has_exec_cnd(in) && !pco_instr_has_default_exec(in))
+      return false;
+   if (pco_instr_has_end(in) && pco_instr_get_end(in))
+      return false;
+   pco_foreach_instr_dest (pdest, in) {
+      if (pco_ref_is_null(*pdest))
+         continue;
+      if (!pco_ref_is_ssa(*pdest))
+         return false;
+   }
+   pco_foreach_instr_src (psrc, in) {
+      if (pco_ref_is_pred(*psrc))
+         return false;
+      if (pco_ref_is_ssa(*psrc) || pco_ref_is_imm(*psrc) ||
+          pco_ref_is_null(*psrc) || pco_ref_is_io(*psrc))
+         continue;
+      if (!pco_ref_is_reg(*psrc))
+         return false;
+      const enum pco_reg_class cls = pco_ref_get_reg_class(*psrc);
+      if (cls != PCO_REG_CLASS_VTXIN && cls != PCO_REG_CLASS_SHARED &&
+          cls != PCO_REG_CLASS_CONST && cls != PCO_REG_CLASS_VOLCANIC_CONST)
+         return false;
+   }
+   switch (in->op) {
+   case PCO_OP_MOV:
+   case PCO_OP_MOVI32:
+   case PCO_OP_MOVS1:
+   case PCO_OP_MBYP:
+   case PCO_OP_FABS:
+   case PCO_OP_FNEG:
+   case PCO_OP_FMUL:
+   case PCO_OP_FADD:
+   case PCO_OP_FMAD:
+   case PCO_OP_PCK:
+   case PCO_OP_PCK_PROG:
+   case PCO_OP_UNPCK:
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+   case PCO_OP_IMADD32:
+   case PCO_OP_SHIFT:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_UBFE:
+   case PCO_OP_IBFE:
+   case PCO_OP_BFI:
+   case PCO_OP_COMP:
+   case PCO_OP_VEC:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Search backwards in [start, end) for the SSA instruction defining `ref`. */
+static pco_instr *find_ssa_def_in_range(pco_instr *start, pco_instr *end,
+                                        pco_ref ref)
+{
+   if (!pco_ref_is_ssa(ref))
+      return NULL;
+   for (pco_instr *it = pco_prev_instr(end); it; it = pco_prev_instr(it)) {
+      if (it->parent_block != start->parent_block)
+         break;
+      pco_foreach_instr_dest (pdest, it) {
+         if (pco_ref_is_ssa(*pdest) && pdest->val == ref.val)
+            return it;
+      }
+      if (it == start)
+         break;
+   }
+   return NULL;
+}
+
+static bool collect_addr_slice(pco_instr *first, pco_instr *before,
+                               pco_ref ref, unsigned depth,
+                               pco_instr **slice, unsigned *slice_count,
+                               unsigned max_slice)
+{
+   if (!pco_ref_is_ssa(ref))
+      return true;
+   pco_instr *def = find_ssa_def_in_range(first, before, ref);
+   if (!def)
+      return true; /* Already defined before `first`. */
+   for (unsigned i = 0U; i < *slice_count; ++i) {
+      if (slice[i] == def)
+         return true;
+   }
+   if (depth == 0U || *slice_count >= max_slice || !is_vs_ld_block_addr_op(def))
+      return false;
+   pco_foreach_instr_src (psrc, def) {
+      if (!collect_addr_slice(first, def, *psrc, depth - 1U, slice, slice_count,
+                              max_slice))
+         return false;
+   }
+   if (*slice_count >= max_slice)
+      return false;
+   slice[(*slice_count)++] = def;
+   return true;
+}
+
+/* Hoist pure per-bone base-offset ALU chains computed inline between
+ * same-key PCO_OP_LD_BLOCK ops ahead of the first load in the vertex shader
+ * span, then cluster up to `max_batch` independent same-key PCO_OP_LD_BLOCK
+ * ops back-to-back (with their offset defs ahead of the batch) so
+ * vtry_emit_ld_block_guarded_span() collapses the group into one CNDST/BR
+ * diamond and vemit_batch_load() issues the group before a single wait.
+ */
+static bool schedule_volcanic_vs_ld_block_bases(pco_shader *shader)
+{
+   if (shader->stage != MESA_SHADER_VERTEX)
+      return false;
+
+   enum {
+      MAX_BASES = 8,
+      MAX_SLICE_PER_BASE = 8,
+      MAX_HOISTED_PER_SPAN = 32,
+      MAX_SPAN_LEN = 256,
+      MAX_BATCH = 4,
+   };
+
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         pco_instr *first = pco_first_instr(block);
+         while (first && first->parent_block == block) {
+            if (!is_vs_ld_block_eligible(first)) {
+               first = pco_next_instr(first);
+               continue;
+            }
+
+            pco_ref seen_bases[MAX_BASES];
+            unsigned num_bases = 0U;
+            unsigned total_hoisted = 0U;
+            bool pred_live = false;
+
+            /* Record the base of `first` (peeling iadd32(base, const)). */
+            pco_ref fbase = first->src[3];
+            if (pco_ref_is_ssa(fbase)) {
+               pco_instr *fd = find_ssa_def_in_range(pco_first_instr(block),
+                                                     first, fbase);
+               if (fd && fd->op == PCO_OP_IADD32 && pco_ref_is_null(fd->src[2])) {
+                  if (is_vs_ld_block_const_ref(fd->src[1]) &&
+                      pco_ref_is_ssa(fd->src[0]))
+                     fbase = fd->src[0];
+                  else if (is_vs_ld_block_const_ref(fd->src[0]) &&
+                           pco_ref_is_ssa(fd->src[1]))
+                     fbase = fd->src[1];
+               }
+               seen_bases[num_bases++] = fbase;
+            }
+
+            pco_instr *span_lds[64];
+            unsigned span_ld_count = 1U;
+            span_lds[0] = first;
+            pco_instr *last_ld = first;
+            unsigned span_len = 1U;
+            pco_instr *cur = pco_next_instr(first);
+            while (cur && cur->parent_block == block &&
+                   span_len < MAX_SPAN_LEN) {
+               pco_instr *next = pco_next_instr(cur);
+               if (!is_vs_ld_block_span_safe(cur, &pred_live))
+                  break;
+               span_len++;
+               if (cur->op != PCO_OP_LD_BLOCK) {
+                  cur = next;
+                  continue;
+               }
+               if (!is_vs_ld_block_eligible(cur) ||
+                   !is_vs_ld_block_key_match(first, cur))
+                  break;
+
+               /* Peel MOV/MBYP and simple carry-free IADD32(base, const) to
+                * expose the underlying per-bone base SSA value.
+                */
+               pco_ref base = cur->src[3];
+               for (unsigned d = 0U; d < 4U && pco_ref_is_ssa(base); ++d) {
+                  pco_instr *def = find_ssa_def_in_range(first, cur, base);
+                  if (!def)
+                     break;
+                  if (def->op == PCO_OP_MOV || def->op == PCO_OP_MOVI32 ||
+                      def->op == PCO_OP_MBYP) {
+                     if (!pco_ref_has_mods_set(def->src[0])) {
+                        base = def->src[0];
+                        continue;
+                     }
+                     break;
+                  }
+                  if (def->op == PCO_OP_IADD32 &&
+                      pco_ref_is_null(def->src[2]) &&
+                      !pco_ref_has_mods_set(def->src[0]) &&
+                      !pco_ref_has_mods_set(def->src[1])) {
+                     if (is_vs_ld_block_const_ref(def->src[1]) &&
+                         pco_ref_is_ssa(def->src[0]))
+                        base = def->src[0];
+                     else if (is_vs_ld_block_const_ref(def->src[0]) &&
+                              pco_ref_is_ssa(def->src[1]))
+                        base = def->src[1];
+                  }
+                  break;
+               }
+
+               bool already = false;
+               for (unsigned k = 0U; k < num_bases; ++k) {
+                  if (pco_refs_are_equal(seen_bases[k], base, true)) {
+                     already = true;
+                     break;
+                  }
+               }
+               if (!already && num_bases < MAX_BASES && pco_ref_is_ssa(base)) {
+                  if (find_ssa_def_in_range(first, cur, base)) {
+                     pco_instr *slice[MAX_SLICE_PER_BASE];
+                     unsigned slice_count = 0U;
+                     unsigned cap = MIN2(MAX_SLICE_PER_BASE,
+                                         MAX_HOISTED_PER_SPAN - total_hoisted);
+                     if (cap > 0U &&
+                         collect_addr_slice(first, cur, base, 6U, slice,
+                                            &slice_count, cap)) {
+                        for (unsigned i = 0U; i < slice_count; ++i) {
+                           list_del(&slice[i]->link);
+                           list_addtail(&slice[i]->link, &first->link);
+                        }
+                        total_hoisted += slice_count;
+                        seen_bases[num_bases++] = base;
+                        progress = true;
+                     } else {
+                        break;
+                     }
+                  } else {
+                     seen_bases[num_bases++] = base;
+                  }
+               }
+               if (span_ld_count < ARRAY_SIZE(span_lds))
+                  span_lds[span_ld_count++] = cur;
+               last_ld = cur;
+               cur = next;
+            }
+
+            /* Save resume point before clustering may move last_ld earlier. */
+            pco_instr *resume = pco_next_instr(last_ld);
+
+            /* Cluster consecutive independent loads within the coalesced span
+             * so their guarded fast-path DMA.LDs issue back-to-back before a
+             * single deschedule wait.
+             */
+            const unsigned max_batch = MAX_BATCH;
+            for (unsigned i = 0U; i < span_ld_count; ) {
+               pco_instr *head = span_lds[i];
+               pco_instr *tail = head;
+               unsigned batch_count = 1U;
+               while (i + batch_count < span_ld_count &&
+                      batch_count < max_batch) {
+                  pco_instr *cand = span_lds[i + batch_count];
+                  /* Check whether cand's offset def sits in [head, cand). */
+                  pco_instr *off_def = find_ssa_def_in_range(head, cand,
+                                                             cand->src[3]);
+                  if (off_def) {
+                     if (!is_vs_ld_block_addr_op(off_def))
+                        break;
+                     bool off_ok = true;
+                     pco_foreach_instr_src (psrc, off_def) {
+                        if (find_ssa_def_in_range(head, off_def, *psrc)) {
+                           off_ok = false;
+                           break;
+                        }
+                     }
+                     if (!off_ok)
+                        break;
+                  }
+                  /* Ensure cand itself has no SSA dependence on [head, cand)
+                   * other than off_def.
+                   */
+                  bool cand_ok = true;
+                  pco_foreach_instr_src (psrc, cand) {
+                     pco_instr *d = find_ssa_def_in_range(head, cand, *psrc);
+                     if (d && d != off_def) {
+                        cand_ok = false;
+                        break;
+                     }
+                  }
+                  if (!cand_ok)
+                     break;
+                  if (off_def) {
+                     list_del(&off_def->link);
+                     list_addtail(&off_def->link, &head->link);
+                  }
+                  list_del(&cand->link);
+                  list_add(&cand->link, &tail->link);
+                  tail = cand;
+                  batch_count++;
+                  progress = true;
+               }
+               if (batch_count >= 2U) {
+                  pco_builder kb =
+                     pco_builder_create(func, pco_cursor_after_instr(tail));
+                  for (unsigned k = 0U; k + 1U < batch_count; ++k) {
+                     pco_ref off = span_lds[i + k]->src[3];
+                     if (pco_ref_is_ssa(off))
+                        pco_keep_dma_offset(&kb, off);
+                  }
+               }
+               i += batch_count;
+            }
+            first = resume;
+         }
+      }
+   }
+   return progress;
+}
+
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
+   if (shader->stage == MESA_SHADER_VERTEX &&
+       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      progress |= schedule_volcanic_vs_ld_block_bases(shader);
    if ((shader->stage == MESA_SHADER_FRAGMENT ||
         shader->stage == MESA_SHADER_VERTEX ||
         shader->stage == MESA_SHADER_COMPUTE) &&
