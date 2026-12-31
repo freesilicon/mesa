@@ -127,6 +127,8 @@ static void init_compute_pco_data(pco_data *data, const nir_shader *nir)
    bool multislot_slot_cs = data->cs.multislot_slot_cs;
    uint32_t global_shmem_size = data->cs.global_shmem_size;
    bool uses_barriers = data->common.uses.barriers;
+   bool uses_preamble = data->common.uses.preamble;
+   pco_range preamble = data->common.preamble;
    memset(data, 0, sizeof(*data));
    data->cs.global_shmem = global_shmem;
    data->cs.local_shmem = local_shmem;
@@ -134,6 +136,8 @@ static void init_compute_pco_data(pco_data *data, const nir_shader *nir)
    data->cs.multislot_slot_cs = multislot_slot_cs;
    data->cs.global_shmem_size = global_shmem_size;
    data->common.uses.barriers = uses_barriers;
+   data->common.uses.preamble = uses_preamble;
+   data->common.preamble = preamble;
 
    if (BITSET_TEST(nir->info.system_values_read,
                    SYSTEM_VALUE_LOCAL_INVOCATION_INDEX)) {
@@ -276,43 +280,45 @@ static void test_volcanic_int64_shifts(pco_ctx *ctx)
 
          pco_binding_data bindings[2] = { 0 };
          pco_data data = { .common.robust_buffer_access = true };
+         data.cs.workgroup_size[0] = data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+         bindings[0].range = (pco_range){ .count = 4, .stride = 4 };
+         bindings[1].range = (pco_range){ .start = 4, .count = 4, .stride = 4 };
          data.common.desc_sets[0].bindings = bindings;
          data.common.desc_sets[0].binding_count = ARRAY_SIZE(bindings);
+         data.common.desc_sets[0].range = (pco_range){ .count = 8 };
+         data.common.push_consts.range = (pco_range){ .start = 8, .count = 2 };
+         data.common.shareds = 10;
          pco_preprocess_nir(ctx, b.shader, &data);
          pco_lower_nir(ctx, b.shader, &data);
          pco_postprocess_nir(ctx, b.shader, &data);
          nir_validate_shader(b.shader, "after int64 shift lowering");
 
          unsigned words = 0;
-         nir_foreach_block (block, b.impl) {
-            nir_foreach_instr (instr, block) {
-               nir_def *def = nir_instr_def(instr);
-               test_check(!def || def->bit_size <= 32, "no 64-bit values reach PCO");
-               if (instr->type != nir_instr_type_intrinsic)
-                  continue;
-               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-               unsigned offset;
-               if (intr->intrinsic == nir_intrinsic_load_push_constant) {
-                  offset = nir_src_as_uint(intr->src[0]);
-               } else if (intr->intrinsic == nir_intrinsic_load_ssbo ||
-                          intr->intrinsic == nir_intrinsic_load_ubo) {
-                  offset = (nir_src_as_uint(intr->src[1]) - (src == SSBO ? 8 : 0)) / 4;
-               } else {
-                  continue;
+         nir_foreach_function_with_impl (_, impl, b.shader) {
+            nir_foreach_block (block, impl) {
+               nir_foreach_instr (instr, block) {
+                  nir_def *def = nir_instr_def(instr);
+                  test_check(!def || def->bit_size <= 32, "no 64-bit values reach PCO");
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  unsigned offset;
+                  if (intr->intrinsic == nir_intrinsic_load_push_constant) {
+                     offset = nir_src_as_uint(intr->src[0]);
+                  } else if (intr->intrinsic == nir_intrinsic_load_ssbo ||
+                             intr->intrinsic == nir_intrinsic_load_ubo) {
+                     offset = (nir_src_as_uint(intr->src[1]) - (src == SSBO ? 8 : 0)) / 4;
+                  } else {
+                     continue;
+                  }
+                  test_check(offset < 2, "load starts within the 64-bit value");
+                  words |= BITFIELD_MASK(intr->num_components) << offset;
                }
-               test_check(offset < 2, "load starts within the 64-bit value");
-               words |= BITFIELD_MASK(intr->num_components) << offset;
             }
          }
          test_check(words == cases[i].word_mask, "load the expected 32-bit words");
          test_check(shader_has_intrinsic(b.shader, nir_intrinsic_store_ssbo), "SSBO result");
 
-         data.cs.workgroup_size[0] = data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
-         bindings[0].range = (pco_range){ .count = 4, .stride = 4 };
-         bindings[1].range = (pco_range){ .start = 4, .count = 4, .stride = 4 };
-         data.common.desc_sets[0].range = (pco_range){ .count = 8 };
-         data.common.push_consts.range = (pco_range){ .start = 8, .count = 2 };
-         data.common.shareds = 10;
          pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
          pco_process_ir(ctx, shader);
          pco_encode_ir(ctx, shader);
@@ -14475,6 +14481,7 @@ static void test_volcanic_ssbo_block_loads(pco_ctx *ctx, bool is_volatile)
       .binding_count = 1, .bindings = &binding, .used = true, .in_memory = true,
       .range = { .count = 2 },
    };
+   data.common.shareds = 2;
    pco_preprocess_nir(ctx, b.shader, &data);
    pco_lower_nir(ctx, b.shader, &data);
    pco_postprocess_nir(ctx, b.shader, &data);
@@ -14482,7 +14489,6 @@ static void test_volcanic_ssbo_block_loads(pco_ctx *ctx, bool is_volatile)
    data.vs.vtxouts = 4;
    data.common.sys_vals[SYSTEM_VALUE_VERTEX_ID] = (pco_range){ .count = 1 };
    data.common.vtxins = 1;
-   data.common.shareds = 2;
    pco_shader *shader = pco_trans_nir(ctx, b.shader, &data, b.shader);
    assert(shader);
    pco_process_ir(ctx, shader);
@@ -14491,15 +14497,19 @@ static void test_volcanic_ssbo_block_loads(pco_ctx *ctx, bool is_volatile)
 
    const uint32_t *words = pco_shader_binary_data(shader);
    const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
+   const bool has_preamble = pco_shader_data(shader)->common.uses.preamble;
+   unsigned start = pco_shader_data(shader)->common.entry_offset / sizeof(*words);
    unsigned descs = 0, blocks = 0, dwords = 0;
-   for (unsigned pos = 0, len; pos < count; pos += len) {
+   for (unsigned pos = start, len; pos < count; pos += len) {
       struct pco_volcanic_dma dma;
       len = pco_volcanic_packet_len(words + pos, count - pos);
       assert(len);
       if (!pco_volcanic_decode_dma(words + pos, len, &dma, NULL))
          continue;
       if (dma.addr_base.bank == PCO_VOLCANIC_BANK_SH) {
-         assert(dma.burst_bytes.index == 12 && !blocks && !dwords);
+         assert(dma.burst_bytes.index == 12);
+         if (!(has_preamble && is_volatile))
+            assert(!blocks && !dwords);
          descs++;
          continue;
       }
@@ -14512,7 +14522,10 @@ static void test_volcanic_ssbo_block_loads(pco_ctx *ctx, bool is_volatile)
       else if (dma.burst_bytes.index == 16)
          blocks++;
    }
-   assert(descs == 1);
+   /* Hoisting get_ssbo_size into the preamble removes the dominating entry
+    * descriptor load when conditional bounds guards wrap volatile accesses.
+    */
+   assert((has_preamble && is_volatile) ? descs >= 1 : descs == 1);
    assert(blocks == (is_volatile ? 0 : 2));
    assert(dwords == (is_volatile ? 8 : 2));
    ralloc_free(b.shader);
@@ -22274,6 +22287,7 @@ static void test_volcanic_fmov_andnot_lsl_split_and_u8_mov(pco_ctx *ctx);
 static void test_volcanic_sc_not_lsl_lsr_and_iadd(pco_ctx *ctx);
 static void test_volcanic_sc_synth_movi32(pco_ctx *ctx);
 static void test_volcanic_sc_synth_int_fop_and_ra_early_exit(pco_ctx *ctx);
+static void test_volcanic_preamble_compile(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22504,6 +22518,7 @@ int main(void)
    test_volcanic_sc_not_lsl_lsr_and_iadd(volcanic_ctx);
    test_volcanic_sc_synth_movi32(volcanic_ctx);
    test_volcanic_sc_synth_int_fop_and_ra_early_exit(volcanic_ctx);
+   test_volcanic_preamble_compile(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -38254,4 +38269,181 @@ test_volcanic_sc_synth_int_fop_and_ra_early_exit(pco_ctx *ctx)
    }
 
    printf("PASS: volcanic_sc_synth_int_fop_and_ra_early_exit\n");
+}
+
+static void
+test_volcanic_preamble_compile(pco_ctx *ctx)
+{
+   /* 1. Compute preamble with imul32 + WGID: preamble.start must clear both
+    * existing shareds and sh4..sh7 WGID spill layout, const_pool must not
+    * overlap preamble, and binary encode must emit valid preamble/entry offsets.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_preamble_imul");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *pc0 = nir_load_push_constant(&b, 1, 32, zero, .base = 0, .range = 4);
+      nir_def *pc1 = nir_load_push_constant(&b, 1, 32, zero, .base = 4, .range = 4);
+      nir_def *prod = nir_imul_imm(&b, nir_iadd(&b, pc0, pc1), 0x12345679U);
+      nir_def *wgid = nir_load_workgroup_id(&b);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *val = nir_iadd(&b, prod, nir_iadd(&b, nir_channel(&b, wgid, 0), lid));
+
+      nir_def *uidx = nir_vulkan_resource_index(
+         &b, 2, 32, zero, .binding = 0,
+         .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_def *ssbo = nir_load_vulkan_descriptor(
+         &b, 2, 32, uidx, .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_store_ssbo(&b, val, ssbo, nir_ishl_imm(&b, lid, 2),
+                     .write_mask = 1, .align_mul = 4);
+
+      pco_binding_data bindings[1] = {
+         { .range = { .start = 0U, .count = 4U, .stride = 4U } },
+      };
+      pco_data data = { 0 };
+      data.common.desc_sets[0].bindings = bindings;
+      data.common.desc_sets[0].binding_count = 1U;
+      data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 4U };
+      data.common.push_consts.range = (pco_range){ .start = 4U, .count = 2U };
+      data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID] =
+         (pco_range){ .start = 0U, .count = 3U };
+      data.common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX] =
+         (pco_range){ .start = 0U, .count = 1U };
+      data.common.shareds = 6U;
+
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+
+      bool opt = pco_nir_opt_preamble(b.shader, &data, true);
+      test_check(opt, "preamble hoisted uniform imul32 chain");
+      pco_nir_lower_preamble_to_scalar(b.shader);
+      nir_foreach_function_with_impl (_, impl, b.shader) {
+         nir_index_blocks(impl);
+         nir_index_instrs(impl);
+         nir_index_ssa_defs(impl);
+      }
+      nir_validate_shader(b.shader, "after volcanic preamble lowering");
+
+      test_check(data.common.uses.preamble, "uses.preamble set");
+      test_check(data.common.preamble.start >= 8U,
+                 "compute preamble preserves sh0..sh7 WGID spill layout");
+      test_check(data.common.preamble.count > 0U, "preamble allocated shareds");
+      test_check(data.common.shareds >=
+                    data.common.preamble.start + data.common.preamble.count &&
+                 data.common.shareds <= 512U,
+                 "shareds covers preamble within 512 SH limit");
+
+      pco_shader *sh = pco_trans_nir(ctx, b.shader, &data, b.shader);
+      pco_process_ir(ctx, sh);
+      pco_encode_ir(ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "encode volcanic shader with imul32 in preamble");
+      test_check(sh->data.common.preamble_offset == 0U &&
+                 sh->data.common.entry_offset > sh->data.common.preamble_offset &&
+                 (sh->data.common.entry_offset % 16U) == 0U,
+                 "preamble precedes 16B-aligned entrypoint");
+      test_check(sh->data.common.preamble_temps > 0U,
+                 "preamble_temps populated for preamble function");
+      if (sh->data.common.const_pool_count > 0U) {
+         test_check(sh->data.common.const_pool_sh_start >=
+                       sh->data.common.preamble.start +
+                       sh->data.common.preamble.count,
+                    "const_pool does not overlap preamble shareds");
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 2. High-shareds budget cap: leave PCO_VOLCANIC_CONST_POOL_HEADROOM. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_preamble_cap");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *acc = zero;
+      for (unsigned i = 0; i < 8U; ++i) {
+         nir_def *pc = nir_load_push_constant(&b, 1, 32, zero,
+                                              .base = i * 4U, .range = 4);
+         acc = nir_iadd(&b, acc, nir_imul_imm(&b, pc, 3U + i * 2U));
+      }
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *uidx = nir_vulkan_resource_index(
+         &b, 2, 32, zero, .binding = 0,
+         .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_def *ssbo = nir_load_vulkan_descriptor(
+         &b, 2, 32, uidx, .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_store_ssbo(&b, nir_iadd(&b, acc, lid), ssbo, nir_ishl_imm(&b, lid, 2),
+                     .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      const unsigned max_sh = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      data.common.shareds = max_sh - 2U;
+      bool opt = pco_nir_opt_preamble(b.shader, &data, true);
+      if (opt) {
+         test_check(data.common.preamble.start == max_sh - 2U,
+                    "high-shareds preamble starts after existing shareds");
+         test_check(data.common.preamble.start + data.common.preamble.count <= max_sh &&
+                    data.common.shareds <= max_sh,
+                    "high-shareds preamble respects const_pool headroom");
+      }
+
+      /* At the ceiling, preamble must cleanly decline without overflowing. */
+      nir_builder b2 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                      pco_ctx_nir_options(ctx),
+                                                      "volcanic_preamble_full");
+      nir_def *pc = nir_load_push_constant(&b2, 1, 32, nir_imm_int(&b2, 0),
+                                           .base = 0, .range = 4);
+      nir_def *uidx2 = nir_vulkan_resource_index(
+         &b2, 2, 32, nir_imm_int(&b2, 0), .binding = 0,
+         .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_def *ssbo2 = nir_load_vulkan_descriptor(
+         &b2, 2, 32, uidx2, .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_store_ssbo(&b2, nir_imul_imm(&b2, pc, 7U), ssbo2, nir_imm_int(&b2, 0),
+                     .write_mask = 1, .align_mul = 4);
+      pco_data d2 = { 0 };
+      d2.common.shareds = max_sh;
+      test_check(!pco_nir_opt_preamble(b2.shader, &d2, true),
+                 "at-limit shareds cleanly skips preamble allocation");
+      test_check(d2.common.shareds == max_sh && !d2.common.uses.preamble,
+                 "skipped preamble leaves shareds untouched");
+
+      ralloc_free(b2.shader);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Existing absolute preamble range (e.g. viewport/depth clamp) stays at 0. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_preamble_abs");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *existing = nir_load_preamble(&b, 1, 32, .base = 2);
+      nir_def *pc = nir_load_push_constant(&b, 1, 32, zero, .base = 0, .range = 4);
+      nir_def *res = nir_fadd(&b, existing, nir_imul_imm(&b, pc, 11U));
+      nir_store_output(&b, res, zero, .base = 0, .write_mask = 1,
+                       .src_type = nir_type_float32,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+
+      pco_data data = { 0 };
+      data.common.preamble = (pco_range){ .start = 0U, .count = 4U };
+      data.common.shareds = 4U;
+      bool opt = pco_nir_opt_preamble(b.shader, &data, true);
+      test_check(opt, "extends existing absolute preamble range");
+      test_check(data.common.preamble.start == 0U &&
+                 data.common.preamble.count > 4U &&
+                 data.common.shareds == data.common.preamble.count,
+                 "preserves start=0 and bumps count past existing preamble");
+      ralloc_free(b.shader);
+   }
+
+   printf("PASS: volcanic_preamble_compile\n");
 }

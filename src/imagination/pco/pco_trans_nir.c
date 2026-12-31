@@ -3697,11 +3697,19 @@ trans_preamble(trans_ctx *tctx,
                bool is_load)
 {
    const pco_common_data *common = &tctx->shader->data.common;
-   unsigned base = common->preamble.start + nir_intrinsic_base(intr);
+   unsigned rel_base = nir_intrinsic_base(intr);
+   unsigned base = common->preamble.start + rel_base;
    unsigned chans = is_load ? pco_ref_get_chans(dest) : pco_ref_get_chans(src);
 
+   const unsigned max_shareds =
+      (tctx->pco_ctx->dev_info &&
+       tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+         ? 512U
+         : ROGUE_MAX_COMPUTE_SHARED_REGISTERS;
+
    /* Internal/pre-compiled shaders use preamble in a different manner. */
-   assert(((base + chans) <= common->preamble.count) ||
+   assert((((rel_base + chans) <= common->preamble.count) &&
+           ((base + chans) <= max_shareds)) ||
           (!common->preamble.count && tctx->shader->is_internal));
 
    pco_ref reg = pco_ref_hwreg_vec(base, PCO_REG_CLASS_SHARED, chans);
