@@ -38503,5 +38503,66 @@ test_volcanic_preamble_compile(pco_ctx *ctx)
       ralloc_free(b.shader);
    }
 
+   /* 6. Graphics shader whose estimated descriptor SH already exceeds 384
+    * (416 - CONST_POOL_HEADROOM) skips preamble extraction even before
+    * descriptor layout populates data.common.shareds.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_preamble_est_cap");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *acc = nir_imm_float(&b, 0.0f);
+      for (unsigned i = 0; i < 25U; ++i) {
+         nir_def *tex = nir_load_tex_state_pco(&b, 4, zero,
+                                               .desc_set = 0,
+                                               .binding = i,
+                                               .component = 0);
+         nir_def *pc = nir_load_push_constant(&b, 1, 32, zero,
+                                              .base = i * 4U, .range = 4);
+         nir_def *r = nir_frcp(&b, nir_fadd_imm(&b, pc, 1.0f + (float)i));
+         acc = nir_fadd(&b, acc, nir_fadd(&b, r, nir_channel(&b, tex, 0)));
+      }
+      nir_store_output(&b, acc, zero, .base = 0, .write_mask = 1,
+                       .src_type = nir_type_float32,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+
+      pco_data data = { 0 };
+      data.common.shareds = 4U;
+      data.common.preamble = (pco_range){ .start = 0U, .count = 4U };
+      test_check(!pco_nir_opt_preamble(b.shader, &data, true),
+                 "high estimated descriptor SH skips graphics preamble");
+      test_check(data.common.preamble.count == 4U && data.common.shareds == 4U,
+                 "skipped high-est preamble leaves shareds untouched");
+      ralloc_free(b.shader);
+   }
+
+   /* 7. Uniform load_ubo + ALU chain still hoists under 1.5f rewrite cost. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_preamble_ubo_chain");
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *u0 = nir_load_ubo(&b, 1, 32, zero, zero,
+                                 .align_mul = 4, .align_offset = 0,
+                                 .range_base = 0, .range = 4);
+      nir_def *u1 = nir_load_ubo(&b, 1, 32, zero, nir_imm_int(&b, 4),
+                                 .align_mul = 4, .align_offset = 0,
+                                 .range_base = 4, .range = 4);
+      nir_def *val = nir_fadd(&b, nir_fmul_imm(&b, u0, 2.5f), u1);
+      nir_store_output(&b, val, zero, .base = 0, .write_mask = 1,
+                       .src_type = nir_type_float32,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+
+      pco_data data = { 0 };
+      data.common.shareds = 4U;
+      data.common.preamble = (pco_range){ .start = 0U, .count = 4U };
+      test_check(pco_nir_opt_preamble(b.shader, &data, true),
+                 "uniform load_ubo + fmul + fadd chain hoists at rw=1.5f");
+      test_check(data.common.uses.preamble && data.common.preamble.count > 4U,
+                 "ubo chain allocated preamble shared register");
+      ralloc_free(b.shader);
+   }
+
    printf("PASS: volcanic_preamble_compile\n");
 }
