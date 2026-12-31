@@ -271,8 +271,10 @@ VkResult pvr_CreateDescriptorSetLayout(
       (layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
 
    unsigned dynamic_buffer_idx = 0;
-   for (unsigned i = 0; i < binding_count; ++i)
+   for (unsigned i = 0; i < binding_count; ++i) {
       layout_bindings[i].sampled_slot_offset = ~0U;
+      layout_bindings[i].fbcdc_slot_offset = ~0U;
+   }
 
    for (unsigned b = 0; b < pCreateInfo->bindingCount; ++b) {
       const VkDescriptorSetLayoutBinding *binding = &bindings[b];
@@ -343,6 +345,19 @@ VkResult pvr_CreateDescriptorSetLayout(
             if (layout->sampled_slot_count <= UINT32_MAX - add) {
                layout_binding->sampled_slot_offset = layout->sampled_slot_count;
                layout->sampled_slot_count += add;
+            }
+         }
+
+         if (is_volcanic &&
+             !(bflags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) &&
+             (binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+              binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+              binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+              binding->descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+              binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)) {
+            if (layout->fbcdc_slot_count <= UINT32_MAX - binding->descriptorCount) {
+               layout_binding->fbcdc_slot_offset = layout->fbcdc_slot_count;
+               layout->fbcdc_slot_count += binding->descriptorCount;
             }
          }
 
@@ -745,6 +760,7 @@ pvr_descriptor_set_create(struct pvr_device *device,
    set->layout = layout;
    set->pool = pool;
    set->track_fbcdc_storage = true;
+   set->fbcdc_storage_ref_first = UINT32_MAX;
 
    list_addtail(&set->link, &pool->desc_sets);
 

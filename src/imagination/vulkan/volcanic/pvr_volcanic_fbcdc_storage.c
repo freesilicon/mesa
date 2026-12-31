@@ -643,8 +643,7 @@ static uint32_t
 storage_slot(const struct pvr_descriptor_set_layout_binding *binding,
              uint32_t elem)
 {
-   return (binding->offset / (uint32_t)sizeof(struct pvr_image_descriptor)) +
-          elem;
+   return binding->fbcdc_slot_offset + elem;
 }
 
 /* Map a tracked storage slot back to its Vulkan binding. Fail closed if the
@@ -661,7 +660,8 @@ storage_slot_binding(const struct pvr_descriptor_set *set,
    for (uint32_t b = 0U; b < set->layout->binding_count; b++) {
       const struct pvr_descriptor_set_layout_binding *lb =
          &set->layout->bindings[b];
-      if (lb->offset == ~0U || lb->descriptor_count == 0U)
+      if (lb->offset == ~0U || lb->fbcdc_slot_offset == ~0U ||
+          lb->descriptor_count == 0U)
          continue;
       if (lb->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
           !(lb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
@@ -669,7 +669,7 @@ storage_slot_binding(const struct pvr_descriptor_set *set,
              BITFIELD_BIT(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE))))
          continue;
       const uint32_t base = storage_slot(lb, 0U);
-      if (slot >= base && slot < base + lb->descriptor_count) {
+      if (slot >= base && slot - base < lb->descriptor_count) {
          *binding_out = b;
          return true;
       }
@@ -749,10 +749,22 @@ static void sync_sets(struct pvr_volcanic_cmd_buffer *cmd,
    /* Flush first, in case one image is used both ways. */
    for (uint32_t storage = 0U; storage < 2U; storage++) {
       u_foreach_bit (s, ref_mask) {
-         for (uint32_t i = 0U; i < sets[s]->fbcdc_storage_ref_count; i++) {
-            const uint32_t ref = sets[s]->fbcdc_storage_refs[i];
+         const struct pvr_descriptor_set *set = sets[s];
+         const uint32_t total_used = set->fbcdc_storage_refs_used;
+         const uint32_t storage_used = set->fbcdc_storage_refs_storage_used;
+         uint32_t remaining = storage ? storage_used : (total_used - storage_used);
+         if (!remaining || !set->fbcdc_storage_ref_count)
+            continue;
+         const uint32_t start = MIN2(set->fbcdc_storage_ref_first,
+                                     set->fbcdc_storage_ref_count);
+         const uint32_t last = set->fbcdc_storage_ref_last;
+         for (uint32_t i = start;
+              i <= last && i < set->fbcdc_storage_ref_count && remaining;
+              i++) {
+            const uint32_t ref = set->fbcdc_storage_refs[i];
             if (!ref || (ref & 1U) != storage)
                continue;
+            remaining--;
 
             if (!storage) {
                if (!sync_sampled(cmd, table, &sync, ref))
@@ -761,7 +773,7 @@ static void sync_sets(struct pvr_volcanic_cmd_buffer *cmd,
             }
 
             bool may_write = true;
-            if (!storage_ref_usage(usage, sets[s], s, i, &may_write))
+            if (!storage_ref_usage(usage, set, s, i, &may_write))
                continue;
 
             struct pvr_image *image =

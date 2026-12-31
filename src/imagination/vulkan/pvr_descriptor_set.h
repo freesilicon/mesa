@@ -49,6 +49,9 @@ struct pvr_descriptor_set_layout_binding {
 
    /* Compact Volcanic sampled/combined/input/uniform-texel slot base (~0U if unused). */
    uint32_t sampled_slot_offset;
+
+   /* Compact Volcanic FBCDC storage-tracking slot base (~0U if unused or UAB). */
+   uint32_t fbcdc_slot_offset;
 };
 
 struct pvr_descriptor_set_layout {
@@ -87,6 +90,7 @@ struct pvr_descriptor_set_layout {
    uint32_t fixed_mutable_slot_count;
    uint32_t sampled_slot_count;
    uint32_t fixed_sampled_slot_count;
+   uint32_t fbcdc_slot_count;
 };
 
 struct pvr_descriptor_pool {
@@ -150,6 +154,9 @@ struct pvr_descriptor_set {
    uint32_t *fbcdc_storage_refs;
    uint32_t fbcdc_storage_ref_count;
    uint32_t fbcdc_storage_refs_used; /** Number of slots that aren't 0. */
+   uint32_t fbcdc_storage_refs_storage_used; /** Number of storage (ref & 1) slots. */
+   uint32_t fbcdc_storage_ref_first; /** Conservative lowest non-zero slot (UINT32_MAX if empty). */
+   uint32_t fbcdc_storage_ref_last; /** Conservative highest non-zero slot (0 if empty). */
    /* Has copies of update-after-bind descriptors, which aren't tracked. */
    bool has_unknown_fbcdc_refs;
 

@@ -329,6 +329,16 @@ pvr_volcanic_side_array_new_count(uint32_t slot, size_t elem_size)
 }
 
 static uint32_t
+pvr_volcanic_fbcdc_slot(const struct pvr_descriptor_set_layout_binding *binding,
+                        uint32_t elem)
+{
+   if (binding->fbcdc_slot_offset == ~0U ||
+       elem >= UINT32_MAX - binding->fbcdc_slot_offset)
+      return UINT32_MAX;
+   return binding->fbcdc_slot_offset + elem;
+}
+
+static uint32_t
 pvr_volcanic_storage_slot(const struct pvr_descriptor_set_layout_binding *binding,
                           uint32_t elem)
 {
@@ -584,7 +594,12 @@ static void pvr_volcanic_set_fbcdc_storage_ref(
       return;
    }
 
-   const uint32_t slot = pvr_volcanic_storage_slot(binding, elem);
+   const uint32_t slot = pvr_volcanic_fbcdc_slot(binding, elem);
+   if (slot == UINT32_MAX) {
+      if (ref)
+         set->has_unknown_fbcdc_refs = true;
+      return;
+   }
    if (slot >= set->fbcdc_storage_ref_count) {
       if (!ref)
          return;
@@ -610,12 +625,29 @@ static void pvr_volcanic_set_fbcdc_storage_ref(
       set->fbcdc_storage_ref_count = new_count;
    }
 
-   if (set->fbcdc_storage_refs[slot] == ref)
+   const uint32_t old_ref = set->fbcdc_storage_refs[slot];
+   if (old_ref == ref)
       return;
 
-   set->fbcdc_storage_refs_used += (ref != 0U);
-   set->fbcdc_storage_refs_used -= (set->fbcdc_storage_refs[slot] != 0U);
+   const uint32_t old_used = set->fbcdc_storage_refs_used;
+   set->fbcdc_storage_refs_used = old_used + (ref != 0U) - (old_ref != 0U);
+   set->fbcdc_storage_refs_storage_used +=
+      (ref & 1U) - (old_ref & 1U);
    set->fbcdc_storage_refs[slot] = ref;
+   if (set->fbcdc_storage_refs_used == 0U) {
+      set->fbcdc_storage_ref_first = UINT32_MAX;
+      set->fbcdc_storage_ref_last = 0U;
+   } else if (ref != 0U) {
+      if (old_used == 0U) {
+         set->fbcdc_storage_ref_first = slot;
+         set->fbcdc_storage_ref_last = slot;
+      } else {
+         if (slot < set->fbcdc_storage_ref_first)
+            set->fbcdc_storage_ref_first = slot;
+         if (slot > set->fbcdc_storage_ref_last)
+            set->fbcdc_storage_ref_last = slot;
+      }
+   }
 }
 
 /* Remember which descriptors refer to images that may have a storage shadow. */
@@ -1238,8 +1270,7 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                  src_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
                  src_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE))
                dst->has_unknown_fbcdc_refs = true;
-            const uint32_t src_ref_slot =
-               sb->offset == ~0U ? UINT32_MAX : pvr_volcanic_storage_slot(sb, si);
+            const uint32_t src_ref_slot = pvr_volcanic_fbcdc_slot(sb, si);
             pvr_volcanic_set_fbcdc_storage_ref(
                device, dst, db, di,
                (!src_unset && src_ref_slot < src->fbcdc_storage_ref_count)
@@ -1266,6 +1297,7 @@ void pvr_volcanic_update_descriptor_set_with_template(
    set->update_gen++;
 
    struct pvr_volcanic_publish_run run = { .set = set };
+   bool wrote_gpu_mem = false;
 
    for (uint32_t i = 0; i < templ->entry_count; i++) {
       const struct vk_descriptor_template_entry *entry = &templ->entries[i];
@@ -1279,6 +1311,7 @@ void pvr_volcanic_update_descriptor_set_with_template(
          pvr_volcanic_publish_run_flush(&run);
          pvr_volcanic_write_inline_block(set, binding, entry->array_element,
                                          data, entry->array_count);
+         wrote_gpu_mem |= entry->array_count != 0U;
          continue;
       }
 
@@ -1298,6 +1331,7 @@ void pvr_volcanic_update_descriptor_set_with_template(
             memcpy(&view, elem_data, sizeof(view));
             pvr_volcanic_write_buffer_view(device, set, binding, elem, view,
                                            entry->type);
+            wrote_gpu_mem = true;
             break;
          }
 
@@ -1314,6 +1348,9 @@ void pvr_volcanic_update_descriptor_set_with_template(
                                            binfo,
                                            entry->type,
                                            entry->binding);
+            if (entry->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
+                entry->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+               wrote_gpu_mem = true;
             break;
          }
 
@@ -1327,6 +1364,7 @@ void pvr_volcanic_update_descriptor_set_with_template(
                                        VK_FORMAT_UNDEFINED,
                                        VK_DESCRIPTOR_TYPE_SAMPLER,
                                        true);
+            wrote_gpu_mem = true;
             break;
          }
 
@@ -1338,6 +1376,7 @@ void pvr_volcanic_update_descriptor_set_with_template(
             VK_FROM_HANDLE(pvr_image_view, iview, info->imageView);
             pvr_volcanic_write_image(device, set, binding, elem, iview,
                                      entry->type);
+            wrote_gpu_mem = true;
             break;
          }
 
@@ -1347,6 +1386,7 @@ void pvr_volcanic_update_descriptor_set_with_template(
             VK_FROM_HANDLE(pvr_image_view, iview, info->imageView);
             VK_FROM_HANDLE(pvr_sampler, sampler, binding->immutable_samplers ? VK_NULL_HANDLE : info->sampler);
             pvr_volcanic_write_combined(device, set, binding, elem, iview, sampler);
+            wrote_gpu_mem = true;
             break;
          }
 
@@ -1358,7 +1398,8 @@ void pvr_volcanic_update_descriptor_set_with_template(
    }
 
    pvr_volcanic_publish_run_flush(&run);
-   pvr_volcanic_desc_write_barrier();
+   if (wrote_gpu_mem)
+      pvr_volcanic_desc_write_barrier();
 }
 
 void PVR_PER_ARCH(UpdateDescriptorSetWithTemplate)(

@@ -18,7 +18,9 @@
 #include "pvr_bo.h"
 #include "pvr_buffer.h"
 #include "pvr_descriptor_set.h"
+#include "pvr_image.h"
 #include "pvr_sampler.h"
+#include "volcanic/pvr_volcanic_fbcdc_storage.h"
 
 #define LOAD_INST(name) \
    PFN_##name p_##name = (PFN_##name)p_vkGetInstanceProcAddr(instance, #name); \
@@ -43,6 +45,15 @@ struct test_vk {
    PFN_vkUpdateDescriptorSetWithTemplate UpdateDescriptorSetWithTemplate;
    PFN_vkCreateSampler CreateSampler;
    PFN_vkDestroySampler DestroySampler;
+   PFN_vkCreateImage CreateImage;
+   PFN_vkDestroyImage DestroyImage;
+   PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements;
+   PFN_vkBindImageMemory BindImageMemory;
+   PFN_vkCreateImageView CreateImageView;
+   PFN_vkDestroyImageView DestroyImageView;
+   PFN_vkAllocateMemory AllocateMemory;
+   PFN_vkFreeMemory FreeMemory;
+   VkPhysicalDeviceMemoryProperties mem_props;
 };
 
 static uint8_t *
@@ -713,6 +724,311 @@ now_ns(void)
    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static uint64_t
+now_ns(void);
+
+static void
+test_compact_fbcdc_slot_offsets_and_refs(const struct test_vk *tv)
+{
+   /* Layout A: bindless UAB combined samplers + UBOs + tracked storage/sampled. */
+   const VkDescriptorSetLayoutBinding bindings_a[4] = {
+      { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024, VK_SHADER_STAGE_VERTEX_BIT, NULL },
+      { 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+   };
+   const VkDescriptorBindingFlags flags_a[4] = {
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+      0, 0, 0,
+   };
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo bfci_a = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = 4, .pBindingFlags = flags_a,
+   };
+   VkDescriptorSetLayout layout_a = VK_NULL_HANDLE;
+   assert(tv->CreateDescriptorSetLayout(tv->device,
+      &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &bfci_a,
+         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+         .bindingCount = 4, .pBindings = bindings_a,
+      }, NULL, &layout_a) == VK_SUCCESS);
+
+   const struct pvr_descriptor_set_layout *la =
+      pvr_descriptor_set_layout_from_handle(layout_a);
+   assert(la->bindings[0].fbcdc_slot_offset == ~0U);
+   assert(la->bindings[1].fbcdc_slot_offset == ~0U);
+   assert(la->bindings[2].fbcdc_slot_offset == 0U);
+   assert(la->bindings[3].fbcdc_slot_offset == 1U);
+   assert(la->fbcdc_slot_count == 2U);
+
+   /* Layout B: non-UAB combined samplers + UBOs + tracked storage/sampled.
+    * Compact offsets charge 1 slot per combined descriptor instead of stride/16.
+    */
+   const VkDescriptorSetLayoutBinding bindings_b[4] = {
+      { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024, VK_SHADER_STAGE_VERTEX_BIT, NULL },
+      { 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+      { 3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+   };
+   VkDescriptorSetLayout layout_b = VK_NULL_HANDLE;
+   assert(tv->CreateDescriptorSetLayout(tv->device,
+      &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 4, .pBindings = bindings_b,
+      }, NULL, &layout_b) == VK_SUCCESS);
+
+   const struct pvr_descriptor_set_layout *lb =
+      pvr_descriptor_set_layout_from_handle(layout_b);
+   assert(lb->bindings[0].fbcdc_slot_offset == 0U);
+   assert(lb->bindings[1].fbcdc_slot_offset == ~0U);
+   assert(lb->bindings[2].fbcdc_slot_offset == 1024U);
+   assert(lb->bindings[3].fbcdc_slot_offset == 1025U);
+   assert(lb->fbcdc_slot_count == 1026U);
+
+   /* Allocate a set from layout A and verify side-array footprint & bounds. */
+   const VkDescriptorPoolSize sizes_a[4] = {
+      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384 },
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024 },
+      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 },
+      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 },
+   };
+   VkDescriptorPool pool = VK_NULL_HANDLE;
+   assert(tv->CreateDescriptorPool(tv->device,
+      &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+         .maxSets = 1, .poolSizeCount = 4, .pPoolSizes = sizes_a,
+      }, NULL, &pool) == VK_SUCCESS);
+
+   VkDescriptorSet set = VK_NULL_HANDLE;
+   assert(tv->AllocateDescriptorSets(tv->device,
+      &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &layout_a,
+      }, &set) == VK_SUCCESS);
+
+   struct pvr_descriptor_set *drv = pvr_descriptor_set_from_handle(set);
+   assert(drv->fbcdc_storage_ref_first == UINT32_MAX);
+   assert(drv->fbcdc_storage_ref_last == 0U);
+   assert(drv->fbcdc_storage_refs_used == 0U);
+   assert(drv->fbcdc_storage_refs_storage_used == 0U);
+
+   VkImage img = VK_NULL_HANDLE;
+   assert(tv->CreateImage(tv->device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = { 64, 64, 1 },
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_STORAGE_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   }, NULL, &img) == VK_SUCCESS);
+
+   VkMemoryRequirements req;
+   tv->GetImageMemoryRequirements(tv->device, img, &req);
+   uint32_t mem_idx = 0;
+   for (; mem_idx < tv->mem_props.memoryTypeCount; mem_idx++) {
+      if (req.memoryTypeBits & (1U << mem_idx))
+         break;
+   }
+   assert(mem_idx < tv->mem_props.memoryTypeCount);
+   VkDeviceMemory img_mem = VK_NULL_HANDLE;
+   assert(tv->AllocateMemory(tv->device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = req.size, .memoryTypeIndex = mem_idx,
+   }, NULL, &img_mem) == VK_SUCCESS);
+   assert(tv->BindImageMemory(tv->device, img, img_mem, 0) == VK_SUCCESS);
+
+   VkImageView view = VK_NULL_HANDLE;
+   assert(tv->CreateImageView(tv->device, &(VkImageViewCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+   }, NULL, &view) == VK_SUCCESS);
+
+   struct pvr_image *pimg = pvr_image_from_handle(img);
+   /* Exercise tracked-ref storage/sampled counts and bounds directly when the
+    * noop drm-shim lacks an FBCDC heap (image->fbcdc.storage remains false so
+    * no shadow BO is allocated; restore storage_id to 0 before DestroyImage).
+    */
+   const bool fake_sid = (pimg->fbcdc.storage_id == 0U);
+   if (fake_sid)
+      pimg->fbcdc.storage_id = 42U;
+   const uint32_t sid = pimg->fbcdc.storage_id;
+   assert(sid != 0U);
+   {
+      const VkDescriptorImageInfo ii = {
+         .imageView = view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+      const VkDescriptorImageInfo null_ii = {
+         .imageView = VK_NULL_HANDLE,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      };
+
+      /* Sampled ref at binding 3 -> compact slot 1 (cap 16 = 64 B vs old 256 KiB). */
+      tv->UpdateDescriptorSets(tv->device, 1, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set, .dstBinding = 3, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &ii,
+      }, 0, NULL);
+      assert(drv->fbcdc_storage_ref_count == 16U);
+      assert(drv->fbcdc_storage_refs_used == 1U);
+      assert(drv->fbcdc_storage_refs_storage_used == 0U);
+      assert(drv->fbcdc_storage_ref_first == 1U);
+      assert(drv->fbcdc_storage_ref_last == 1U);
+      assert(drv->fbcdc_storage_refs[1] == PVR_FBCDC_STORAGE_REF(sid, false));
+
+      /* Add storage ref at binding 2 -> compact slot 0. */
+      tv->UpdateDescriptorSets(tv->device, 1, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set, .dstBinding = 2, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &ii,
+      }, 0, NULL);
+      assert(drv->fbcdc_storage_ref_count == 16U);
+      assert(drv->fbcdc_storage_refs_used == 2U);
+      assert(drv->fbcdc_storage_refs_storage_used == 1U);
+      assert(drv->fbcdc_storage_ref_first == 0U);
+      assert(drv->fbcdc_storage_ref_last == 1U);
+      assert((drv->fbcdc_storage_refs[0] & ~PVR_VOLCANIC_FBCDC_REF_SHADOW) ==
+             PVR_FBCDC_STORAGE_REF(sid, true));
+
+      /* Clear storage ref only -> sampled count remains 1, storage count 0. */
+      tv->UpdateDescriptorSets(tv->device, 1, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set, .dstBinding = 2, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         .pImageInfo = &null_ii,
+      }, 0, NULL);
+      assert(drv->fbcdc_storage_refs_used == 1U);
+      assert(drv->fbcdc_storage_refs_storage_used == 0U);
+      assert(drv->fbcdc_storage_ref_first <= 1U);
+      assert(drv->fbcdc_storage_ref_last >= 1U);
+
+      /* Clear remaining sampled ref -> reset bounds to empty. */
+      tv->UpdateDescriptorSets(tv->device, 1, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set, .dstBinding = 3, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &null_ii,
+      }, 0, NULL);
+      assert(drv->fbcdc_storage_refs_used == 0U);
+      assert(drv->fbcdc_storage_refs_storage_used == 0U);
+      assert(drv->fbcdc_storage_ref_first == UINT32_MAX);
+      assert(drv->fbcdc_storage_ref_last == 0U);
+   }
+   if (fake_sid)
+      pimg->fbcdc.storage_id = 0U;
+
+   /* Copying from UAB binding 0 into non-UAB binding 3 must still fail closed. */
+   assert(!drv->has_unknown_fbcdc_refs);
+   tv->UpdateDescriptorSets(tv->device, 0, NULL, 1, &(VkCopyDescriptorSet){
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = set, .srcBinding = 0, .srcArrayElement = 0,
+      .dstSet = set, .dstBinding = 3, .dstArrayElement = 0,
+      .descriptorCount = 1,
+   });
+   assert(drv->has_unknown_fbcdc_refs);
+
+   tv->DestroyImageView(tv->device, view, NULL);
+   tv->DestroyImage(tv->device, img, NULL);
+   tv->FreeMemory(tv->device, img_mem, NULL);
+   tv->DestroyDescriptorPool(tv->device, pool, NULL);
+   tv->DestroyDescriptorSetLayout(tv->device, layout_b, NULL);
+   tv->DestroyDescriptorSetLayout(tv->device, layout_a, NULL);
+   printf("PASS: compact fbcdc_slot_offset and tracked refs (storage_id=%u%s, ref_cap=16)\n",
+          sid, fake_sid ? "/synthetic" : "");
+}
+
+static void
+test_dynamic_only_template(const struct test_vk *tv)
+{
+   const VkDescriptorSetLayoutBinding bindings[2] = {
+      { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2, VK_SHADER_STAGE_VERTEX_BIT, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
+   };
+   VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+   assert(tv->CreateDescriptorSetLayout(tv->device,
+      &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 2, .pBindings = bindings,
+      }, NULL, &layout) == VK_SUCCESS);
+
+   const VkDescriptorPoolSize sizes[2] = {
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2 },
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1 },
+   };
+   VkDescriptorPool pool = VK_NULL_HANDLE;
+   assert(tv->CreateDescriptorPool(tv->device,
+      &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = sizes,
+      }, NULL, &pool) == VK_SUCCESS);
+
+   VkDescriptorSet set = VK_NULL_HANDLE;
+   assert(tv->AllocateDescriptorSets(tv->device,
+      &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &layout,
+      }, &set) == VK_SUCCESS);
+
+   const VkDescriptorUpdateTemplateEntry entries[2] = {
+      { 0, 0, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0, sizeof(VkDescriptorBufferInfo) },
+      { 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 2 * sizeof(VkDescriptorBufferInfo), sizeof(VkDescriptorBufferInfo) },
+   };
+   VkDescriptorUpdateTemplate tmpl = VK_NULL_HANDLE;
+   assert(tv->CreateDescriptorUpdateTemplate(tv->device,
+      &(VkDescriptorUpdateTemplateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+         .descriptorUpdateEntryCount = 2,
+         .pDescriptorUpdateEntries = entries,
+         .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+         .descriptorSetLayout = layout,
+      }, NULL, &tmpl) == VK_SUCCESS);
+
+   const VkDescriptorBufferInfo data[3] = {
+      { tv->buf, 0, 128 },
+      { tv->buf, 256, 64 },
+      { tv->buf, 512, 256 },
+   };
+   tv->UpdateDescriptorSetWithTemplate(tv->device, set, tmpl, data);
+
+   const struct pvr_descriptor_set *drv = pvr_descriptor_set_from_handle(set);
+   assert(drv->dynamic_buffers[0].size == 128U);
+   assert(drv->dynamic_buffers[1].size == 64U);
+   assert(drv->dynamic_buffers[2].size == 256U);
+   assert(drv->dynamic_buffers[1].addr - drv->dynamic_buffers[0].addr == 256U);
+   assert(drv->dynamic_buffers[2].addr - drv->dynamic_buffers[0].addr == 512U);
+
+   if (getenv("PVR_DESC_PUBLISH_BENCH")) {
+      const uint32_t iters = 200000;
+      for (uint32_t i = 0; i < 2000; i++)
+         tv->UpdateDescriptorSetWithTemplate(tv->device, set, tmpl, data);
+      const uint64_t t0 = now_ns();
+      for (uint32_t i = 0; i < iters; i++)
+         tv->UpdateDescriptorSetWithTemplate(tv->device, set, tmpl, data);
+      const uint64_t dt = now_ns() - t0;
+      printf("BENCH: dyn_template iters=%u total_ms=%.2f ns_per_call=%.1f\n",
+             iters, (double)dt / 1e6, (double)dt / iters);
+   }
+
+   tv->DestroyDescriptorUpdateTemplate(tv->device, tmpl, NULL);
+   tv->DestroyDescriptorPool(tv->device, pool, NULL);
+   tv->DestroyDescriptorSetLayout(tv->device, layout, NULL);
+   printf("PASS: dynamic-only update template\n");
+}
+
 static void
 bench_contiguous_writes(const struct test_vk *tv)
 {
@@ -837,6 +1153,12 @@ main(void)
    LOAD_DEV(vkUpdateDescriptorSetWithTemplate);
    LOAD_DEV(vkCreateSampler);
    LOAD_DEV(vkDestroySampler);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
 
    VkBuffer buf = VK_NULL_HANDLE;
    assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
@@ -881,6 +1203,15 @@ main(void)
       .UpdateDescriptorSetWithTemplate = p_vkUpdateDescriptorSetWithTemplate,
       .CreateSampler = p_vkCreateSampler,
       .DestroySampler = p_vkDestroySampler,
+      .CreateImage = p_vkCreateImage,
+      .DestroyImage = p_vkDestroyImage,
+      .GetImageMemoryRequirements = p_vkGetImageMemoryRequirements,
+      .BindImageMemory = p_vkBindImageMemory,
+      .CreateImageView = p_vkCreateImageView,
+      .DestroyImageView = p_vkDestroyImageView,
+      .AllocateMemory = p_vkAllocateMemory,
+      .FreeMemory = p_vkFreeMemory,
+      .mem_props = mp,
    };
 
    test_write_contiguous_runs(&tv);
@@ -890,6 +1221,8 @@ main(void)
    test_template_early_break(&tv);
    test_immutable_samplers_batched(&tv);
    test_pool_mapping_null_fast_path(&tv);
+   test_compact_fbcdc_slot_offsets_and_refs(&tv);
+   test_dynamic_only_template(&tv);
    if (getenv("PVR_DESC_PUBLISH_BENCH"))
       bench_contiguous_writes(&tv);
 
