@@ -36714,6 +36714,145 @@ test_volcanic_post_ra_mbyp(pco_ctx *ctx)
               "volcanic_post_ra_mbyp encodes cleanly");
 
    ralloc_free(sh->nir);
+
+   /* Extended cases: non-adjacent fold, async ld->wdf->mbyp, mbyp chain,
+    * intervening dst read guard, and live-out across block end guard.
+    */
+   {
+      pco_builder b2 = volcanic_schedule_test_builder(ctx, "volcanic_post_ra_mbyp_ext");
+      pco_shader *sh2 = b2.func->parent_shader;
+      sh2->stage = sh2->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+      pco_ref t0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref t1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref t2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref t3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+      pco_ref t4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+      pco_ref t5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+      pco_ref t6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+      pco_ref t7 = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+      pco_ref t8 = pco_ref_hwreg(8, PCO_REG_CLASS_TEMP);
+      pco_ref t9 = pco_ref_hwreg(9, PCO_REG_CLASS_TEMP);
+      pco_ref t10 = pco_ref_hwreg(10, PCO_REG_CLASS_TEMP);
+      pco_ref t11 = pco_ref_hwreg(11, PCO_REG_CLASS_TEMP);
+      pco_ref addr = pco_ref_hwreg_vec(4, PCO_REG_CLASS_TEMP, 2);
+      pco_ref drc0 = pco_ref_drc(PCO_DRC_0);
+
+      /* 1. Non-adjacent sync fold: fadd t0 -> unrelated fmul t1 -> mbyp t2, t0. */
+      pco_fadd(&b2, t0, t4, t5);
+      pco_fmul(&b2, t1, t4, t5);
+      pco_mbyp(&b2, t2, t0);
+
+      /* 2. Copy-chain fold: mbyp t0, t5 -> mbyp t3, t0. */
+      pco_mbyp(&b2, t0, t5);
+      pco_mbyp(&b2, t3, t0);
+
+      /* 3. Negative non-adjacent: intervening read of dst (t6) blocks fold. */
+      pco_fadd(&b2, t0, t4, t5);
+      pco_fadd(&b2, t1, t6, t5);
+      pco_mbyp(&b2, t6, t0);
+
+      /* 4. Async 1-dword ld -> wdf drc0 -> mbyp t7, t0 (t7 not in addr). */
+      pco_ld(&b2, t0, drc0, pco_ref_imm8(1U), addr);
+      pco_wdf(&b2, drc0);
+      pco_mbyp(&b2, t7, t0);
+
+      /* 5. Negative async: ld addr reads dst (t4) so fold must be rejected. */
+      pco_ld(&b2, t0, drc0, pco_ref_imm8(1U), addr);
+      pco_wdf(&b2, drc0);
+      pco_mbyp(&b2, t4, t0);
+
+      /* 6. Dead-at-exit fold inside then_body (t0 overwritten in epilogue). */
+      pco_if *pif = pco_if_create(b2.func);
+      pif->cf_node.parent = &b2.func->cf_node;
+      pif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      pif->cond = t4;
+      list_addtail(&pif->cf_node.link, &b2.func->body);
+      pco_block *pro = pco_block_create(b2.func);
+      pro->cf_node.parent = &pif->cf_node;
+      pro->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&pro->cf_node.link, &pif->prologue);
+      pco_block *thn = pco_block_create(b2.func);
+      thn->cf_node.parent = &pif->cf_node;
+      thn->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&thn->cf_node.link, &pif->then_body);
+      pco_block *epi = pco_block_create(b2.func);
+      epi->cf_node.parent = &pif->cf_node;
+      epi->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+      list_addtail(&epi->cf_node.link, &pif->epilogue);
+
+      pco_block *after = pco_block_create(b2.func);
+      after->cf_node.parent = &b2.func->cf_node;
+      after->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&after->cf_node.link, &b2.func->body);
+
+      b2.cursor = pco_cursor_after_block(thn);
+      pco_fadd(&b2, t0, t1, t2);
+      pco_mbyp(&b2, t8, t0);
+      /* 7. Negative cross-block: t9 IS read in epilogue, so must NOT fold. */
+      pco_fadd(&b2, t9, t1, t2);
+      pco_mbyp(&b2, t10, t9);
+
+      b2.cursor = pco_cursor_after_block(epi);
+      pco_fadd(&b2, t0, t8, t9);
+      b2.cursor = pco_cursor_after_block(after);
+      pco_mbyp(&b2, t11, t0, .end = true);
+
+      sh2->is_grouped = false;
+      pco_post_ra_legalize(sh2);
+      pco_end(sh2);
+
+      bool saw_t6_from_t0 = false;
+      bool saw_t4_from_t0 = false;
+      bool saw_t10_from_t9 = false;
+      bool saw_folded_t2 = false;
+      bool saw_folded_t3 = false;
+      bool saw_folded_t7 = false;
+      bool saw_folded_t8 = false;
+      pco_foreach_instr_in_func (instr, b2.func) {
+         if (instr->op == PCO_OP_MBYP &&
+             pco_ref_is_reg(instr->dest[0]) &&
+             pco_ref_get_reg_class(instr->dest[0]) == PCO_REG_CLASS_TEMP &&
+             pco_ref_is_reg(instr->src[0]) &&
+             pco_ref_get_reg_class(instr->src[0]) == PCO_REG_CLASS_TEMP) {
+            if (instr->dest[0].val == 6U && instr->src[0].val == 0U)
+               saw_t6_from_t0 = true;
+            if (instr->dest[0].val == 4U && instr->src[0].val == 0U)
+               saw_t4_from_t0 = true;
+            if (instr->dest[0].val == 10U && instr->src[0].val == 9U)
+               saw_t10_from_t9 = true;
+            if (instr->dest[0].val == 3U && instr->src[0].val == 5U)
+               saw_folded_t3 = true;
+         }
+         if (instr->op == PCO_OP_FADD &&
+             pco_ref_is_reg(instr->dest[0]) &&
+             pco_ref_get_reg_class(instr->dest[0]) == PCO_REG_CLASS_TEMP) {
+            if (instr->dest[0].val == 2U)
+               saw_folded_t2 = true;
+            if (instr->dest[0].val == 8U)
+               saw_folded_t8 = true;
+         }
+         if (instr->op == PCO_OP_LD &&
+             pco_ref_is_reg(instr->dest[0]) &&
+             pco_ref_get_reg_class(instr->dest[0]) == PCO_REG_CLASS_TEMP &&
+             instr->dest[0].val == 7U)
+            saw_folded_t7 = true;
+      }
+      test_check(saw_folded_t2, "non-adjacent fadd->mbyp folded into t2");
+      test_check(saw_folded_t3, "mbyp copy-chain folded into t3<-t5");
+      test_check(saw_folded_t7, "async 1-dw ld->wdf->mbyp folded into t7");
+      test_check(saw_folded_t8, "cross-block dead-temp fadd->mbyp folded into t8");
+      test_check(saw_t6_from_t0, "intervening read of dst blocks fold");
+      test_check(saw_t4_from_t0, "async ld reading dst in addr blocks fold");
+      test_check(saw_t10_from_t9, "live-out temp across block end blocks fold");
+
+      pco_encode_ir(ctx, sh2);
+      test_check(pco_shader_encode_status(sh2) == PCO_ENCODE_STATUS_OK,
+                 "volcanic_post_ra_mbyp_ext encodes cleanly");
+
+      ralloc_free(sh2->nir);
+   }
+
    printf("PASS: volcanic_post_ra_mbyp\n");
 }
 

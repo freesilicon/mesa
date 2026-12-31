@@ -13,7 +13,10 @@
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
+#include "util/bitset.h"
 #include "util/macros.h"
+#include "util/ralloc.h"
+#include "util/u_dynarray.h"
 
 #include <stdbool.h>
 
@@ -1165,7 +1168,7 @@ static bool volcanic_instr_exec_matches(const pco_instr *a, const pco_instr *b)
    return pco_instr_has_default_exec(a) && pco_instr_has_default_exec(b);
 }
 
-static bool volcanic_instr_is_safe_def_for_mbyp_fold(const pco_instr *def)
+static bool volcanic_instr_is_safe_sync_def_for_mbyp_fold(const pco_instr *def)
 {
    if ((pco_instr_has_rpt(def) && pco_instr_get_rpt(def) != 1U) ||
        (pco_instr_has_olchk(def) && pco_instr_get_olchk(def)) ||
@@ -1185,77 +1188,584 @@ static bool volcanic_instr_is_safe_def_for_mbyp_fold(const pco_instr *def)
    case PCO_OP_MAX:
    case PCO_OP_FFLR:
    case PCO_OP_FCEIL:
+   case PCO_OP_FNEG:
+   case PCO_OP_FABS:
+   case PCO_OP_FRCP:
+   case PCO_OP_FRSQ:
+   case PCO_OP_FEXP:
+   case PCO_OP_FLOG:
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+   case PCO_OP_IMADD32:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_SHIFT:
+   case PCO_OP_UNPCK:
+   case PCO_OP_PCK:
+   case PCO_OP_BCMP:
+   case PCO_OP_SCMP:
+   case PCO_OP_MOVI32:
+   case PCO_OP_MBYP:
       return true;
    default:
       return false;
    }
 }
 
-static bool volcanic_temp_overwritten_in_block(const pco_instr *after,
-                                               unsigned tmp_idx)
+static bool volcanic_instr_is_safe_async_def_for_mbyp_fold(const pco_instr *def,
+                                                           unsigned *drc_out)
 {
-   const pco_block *block = after->parent_block;
-   if (!block)
+   if ((pco_instr_has_rpt(def) && pco_instr_get_rpt(def) != 1U) ||
+       (pco_instr_has_olchk(def) && pco_instr_get_olchk(def)) ||
+       (pco_instr_has_end(def) && pco_instr_get_end(def)) ||
+       (pco_instr_has_atom(def) && pco_instr_get_atom(def)) ||
+       def->num_dests != 1U || def->num_srcs < 1U ||
+       !pco_ref_is_drc(def->src[0]))
       return false;
 
-   unsigned steps = 0U;
-   for (const pco_instr *scan = pco_next_instr((pco_instr *)after);
-        scan && scan->parent_block == block && steps < 64U;
-        scan = pco_next_instr((pco_instr *)scan), steps++) {
-      if (scan->op == PCO_OP_WDF)
+   switch (def->op) {
+   case PCO_OP_LD:
+      if (def->num_srcs < 2U || !pco_ref_is_imm(def->src[1]) ||
+          pco_ref_get_imm(def->src[1]) != 1U)
+         return false;
+      break;
+   case PCO_OP_FITR:
+      if (def->num_srcs < 3U || !pco_ref_is_imm(def->src[2]) ||
+          pco_ref_get_imm(def->src[2]) != 1U)
+         return false;
+      break;
+   case PCO_OP_FITRP:
+      if (def->num_srcs < 4U || !pco_ref_is_imm(def->src[3]) ||
+          pco_ref_get_imm(def->src[3]) != 1U)
+         return false;
+      break;
+   case PCO_OP_SMP:
+      if (pco_ref_get_chans(def->dest[0]) != 1U)
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   if (drc_out)
+      *drc_out = pco_ref_get_drc(def->src[0]);
+   return true;
+}
+
+static bool volcanic_instr_is_cf_or_side_effect(const pco_instr *instr)
+{
+   if (pco_op_info[instr->op].has_target_cf_node)
+      return true;
+
+   switch (instr->op) {
+   case PCO_OP_BR:
+   case PCO_OP_BR_NEXT:
+   case PCO_OP_BR_SKIP_NEXT:
+   case PCO_OP_BREAK:
+   case PCO_OP_CONTINUE:
+   case PCO_OP_CNDST:
+   case PCO_OP_CNDEF:
+   case PCO_OP_CNDSM:
+   case PCO_OP_CNDLT:
+   case PCO_OP_CNDEND:
+   case PCO_OP_NOP:
+   case PCO_OP_FENCE:
+   case PCO_OP_MUTEX:
+   case PCO_OP_VOTE:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool volcanic_instr_touches_temp_dest(const pco_instr *instr,
+                                             unsigned idx)
+{
+   for (unsigned d = 0U; d < instr->num_dests; ++d) {
+      if (!pco_ref_is_null(instr->dest[d]) &&
+          volcanic_ref_touches_temp(instr->dest[d], idx))
+         return true;
+   }
+   return false;
+}
+
+static bool volcanic_instr_is_async_drc_writer(const pco_instr *instr,
+                                               unsigned *drc_out)
+{
+   switch (instr->op) {
+   case PCO_OP_LD:
+   case PCO_OP_LD_BUFFER:
+   case PCO_OP_LD_BOUNDED:
+   case PCO_OP_LD_BLOCK:
+   case PCO_OP_LD_LOCAL:
+   case PCO_OP_LD_REGBL:
+   case PCO_OP_ST:
+   case PCO_OP_ST32:
+   case PCO_OP_ST32_BUFFER:
+   case PCO_OP_ST32_REGBL:
+   case PCO_OP_ST_LOCAL:
+   case PCO_OP_ST_REGBL:
+   case PCO_OP_ST_TILED:
+   case PCO_OP_FITR:
+   case PCO_OP_FITRP:
+   case PCO_OP_SMP:
+   case PCO_OP_SMP_WRT:
+   case PCO_OP_SMP_DYNIDX:
+   case PCO_OP_SMP_WRT_DYNIDX:
+   case PCO_OP_ATOMIC:
+   case PCO_OP_ATOMIC_LOCAL:
+      if (instr->num_srcs >= 1U && pco_ref_is_drc(instr->src[0])) {
+         if (drc_out)
+            *drc_out = pco_ref_get_drc(instr->src[0]);
+         return true;
+      }
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool volcanic_no_pending_async_write_to_dst(const pco_instr *def,
+                                                   unsigned dst_idx)
+{
+   unsigned waited_drc_mask = 0U;
+   for (const pco_instr *scan = pco_prev_instr((pco_instr *)def);
+        scan && scan->parent_block == def->parent_block;
+        scan = pco_prev_instr((pco_instr *)scan)) {
+      if (scan->op == PCO_OP_WDF && scan->num_srcs >= 1U &&
+          pco_ref_is_drc(scan->src[0])) {
+         waited_drc_mask |= (1U << pco_ref_get_drc(scan->src[0]));
          continue;
-      if (volcanic_instr_reads_temp(scan, tmp_idx))
-         return false;
-
-      if (pco_instr_has_rpt(scan) && pco_instr_get_rpt(scan) != 1U)
-         return false;
-      if (!pco_instr_has_default_exec(scan))
-         return false;
-
-      /* Reject control-flow or memory/async side effects before overwrite. */
-      switch (scan->op) {
-      case PCO_OP_PSEL:
-      case PCO_OP_BCSEL:
-      case PCO_OP_CSEL:
-      case PCO_OP_FADD:
-      case PCO_OP_FMUL:
-      case PCO_OP_FMAD:
-      case PCO_OP_MIN:
-      case PCO_OP_MAX:
-      case PCO_OP_FFLR:
-      case PCO_OP_FCEIL:
-      case PCO_OP_FNEG:
-      case PCO_OP_FABS:
-      case PCO_OP_MBYP:
-      case PCO_OP_MOV:
-      case PCO_OP_MOVI32:
-      case PCO_OP_IADD32:
-      case PCO_OP_IMUL32:
-      case PCO_OP_IMADD32:
-      case PCO_OP_LOGICAL:
-      case PCO_OP_SHIFT:
-      case PCO_OP_BCMP:
-      case PCO_OP_SCMP:
-      case PCO_OP_TSTZ:
-      case PCO_OP_UNPCK:
-      case PCO_OP_PCK:
-         break;
-      default:
-         return false;
       }
 
-      for (unsigned d = 0U; d < scan->num_dests; ++d) {
-         if (pco_ref_is_null(scan->dest[d]))
-            continue;
-         unsigned didx = 0U;
-         if (volcanic_is_plain_temp32(scan->dest[d], &didx) && didx == tmp_idx)
-            return true;
-         if (volcanic_ref_touches_temp(scan->dest[d], tmp_idx))
+      unsigned drc = ~0U;
+      if (volcanic_instr_is_async_drc_writer(scan, &drc) &&
+          volcanic_instr_touches_temp_dest(scan, dst_idx)) {
+         if (drc == ~0U || !(waited_drc_mask & (1U << drc)))
             return false;
       }
    }
+   return true;
+}
 
-   return false;
+static bool volcanic_instr_can_fold_into_mbyp(const pco_instr *def,
+                                              const pco_instr *mbyp,
+                                              unsigned dst_idx,
+                                              unsigned tmp_idx)
+{
+   if (!def || def->parent_block != mbyp->parent_block ||
+       !volcanic_instr_exec_matches(def, mbyp))
+      return false;
+
+   unsigned d_tmp = 0U;
+   if (!volcanic_is_plain_temp32(def->dest[0], &d_tmp) || d_tmp != tmp_idx)
+      return false;
+
+   if (volcanic_instr_reads_temp(def, dst_idx))
+      return false;
+
+   unsigned async_drc = ~0U;
+   bool is_async = false;
+   if (volcanic_instr_is_safe_sync_def_for_mbyp_fold(def)) {
+      is_async = false;
+   } else if (volcanic_instr_is_safe_async_def_for_mbyp_fold(def, &async_drc)) {
+      is_async = true;
+   } else {
+      return false;
+   }
+
+   bool saw_drc_wait = !is_async;
+   for (const pco_instr *scan = pco_next_instr((pco_instr *)def);
+        scan && scan != mbyp;
+        scan = pco_next_instr((pco_instr *)scan)) {
+      if (scan->parent_block != mbyp->parent_block)
+         return false;
+      if (scan->op == PCO_OP_WDF) {
+         if (is_async && scan->num_srcs >= 1U && pco_ref_is_drc(scan->src[0]) &&
+             pco_ref_get_drc(scan->src[0]) == async_drc)
+            saw_drc_wait = true;
+         continue;
+      }
+      if (volcanic_instr_is_cf_or_side_effect(scan))
+         return false;
+      if (!pco_instr_has_default_exec(scan))
+         return false;
+      if ((pco_instr_has_rpt(scan) && pco_instr_get_rpt(scan) != 1U) ||
+          (pco_instr_has_olchk(scan) && pco_instr_get_olchk(scan)) ||
+          (pco_instr_has_end(scan) && pco_instr_get_end(scan)) ||
+          (pco_instr_has_atom(scan) && pco_instr_get_atom(scan)))
+         return false;
+      if (volcanic_instr_reads_temp(scan, tmp_idx) ||
+          volcanic_instr_touches_temp_dest(scan, tmp_idx) ||
+          volcanic_instr_reads_temp(scan, dst_idx) ||
+          volcanic_instr_touches_temp_dest(scan, dst_idx))
+         return false;
+   }
+
+   if (!saw_drc_wait)
+      return false;
+   if (is_async && !volcanic_no_pending_async_write_to_dst(def, dst_idx))
+      return false;
+
+   return true;
+}
+
+static void mbyp_bitset_add_temp_ref(BITSET_WORD *set,
+                                     unsigned num_temps,
+                                     pco_ref ref)
+{
+   if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP)
+      return;
+   unsigned chans = MAX2(pco_ref_get_chans(ref), 1U);
+   for (unsigned c = 0U; c < chans; ++c) {
+      unsigned t = ref.val + c;
+      if (t < num_temps)
+         BITSET_SET(set, t);
+   }
+}
+
+static void mbyp_record_instr_liveness(const pco_instr *instr,
+                                       unsigned num_temps,
+                                       BITSET_WORD *live)
+{
+   if (instr->num_dests == 1U && pco_instr_has_default_exec(instr) &&
+       (!pco_instr_has_rpt(instr) || pco_instr_get_rpt(instr) == 1U)) {
+      unsigned d_idx = 0U;
+      if (volcanic_is_plain_temp32(instr->dest[0], &d_idx) &&
+          d_idx < num_temps)
+         BITSET_CLEAR(live, d_idx);
+   }
+
+   pco_foreach_instr_src (src, instr)
+      mbyp_bitset_add_temp_ref(live, num_temps, *src);
+}
+
+struct mbyp_block_info {
+   pco_block *block;
+   struct util_dynarray succs;
+   BITSET_WORD *use;
+   BITSET_WORD *kill;
+   BITSET_WORD *live_in;
+   BITSET_WORD *live_out;
+};
+
+struct mbyp_cfg {
+   void *mem_ctx;
+   struct mbyp_block_info *blocks;
+   unsigned num_blocks;
+   unsigned *blk_idx_map;
+   unsigned blk_idx_cap;
+   unsigned num_temps;
+   unsigned words;
+};
+
+static unsigned mbyp_cf_list_first_block(const struct mbyp_cfg *cfg,
+                                         const struct list_head *list)
+{
+   list_for_each_entry (pco_cf_node, cn, list, link) {
+      if (cn->type == PCO_CF_NODE_TYPE_BLOCK) {
+         pco_block *b = pco_cf_node_as_block(cn);
+         if (b->index < cfg->blk_idx_cap)
+            return cfg->blk_idx_map[b->index];
+         return ~0U;
+      } else if (cn->type == PCO_CF_NODE_TYPE_IF) {
+         pco_if *pif = pco_cf_node_as_if(cn);
+         unsigned idx = mbyp_cf_list_first_block(cfg, &pif->prologue);
+         if (idx != ~0U)
+            return idx;
+         idx = mbyp_cf_list_first_block(cfg, &pif->then_body);
+         if (idx != ~0U)
+            return idx;
+         idx = mbyp_cf_list_first_block(cfg, &pif->interlogue);
+         if (idx != ~0U)
+            return idx;
+         idx = mbyp_cf_list_first_block(cfg, &pif->else_body);
+         if (idx != ~0U)
+            return idx;
+         idx = mbyp_cf_list_first_block(cfg, &pif->epilogue);
+         if (idx != ~0U)
+            return idx;
+      } else if (cn->type == PCO_CF_NODE_TYPE_LOOP) {
+         pco_loop *lp = pco_cf_node_as_loop(cn);
+         unsigned idx = mbyp_cf_list_first_block(cfg, &lp->prologue);
+         if (idx != ~0U)
+            return idx;
+         idx = mbyp_cf_list_first_block(cfg, &lp->body);
+         if (idx != ~0U)
+            return idx;
+         idx = mbyp_cf_list_first_block(cfg, &lp->interlogue);
+         if (idx != ~0U)
+            return idx;
+         idx = mbyp_cf_list_first_block(cfg, &lp->epilogue);
+         if (idx != ~0U)
+            return idx;
+      }
+   }
+   return ~0U;
+}
+
+static unsigned mbyp_cf_node_entry(const struct mbyp_cfg *cfg,
+                                   pco_cf_node *cn)
+{
+   if (!cn)
+      return ~0U;
+   if (cn->type == PCO_CF_NODE_TYPE_BLOCK) {
+      const pco_block *b = pco_cf_node_as_block(cn);
+      return (b->index < cfg->blk_idx_cap) ? cfg->blk_idx_map[b->index] : ~0U;
+   }
+   if (cn->type == PCO_CF_NODE_TYPE_IF) {
+      const pco_if *pif = pco_cf_node_as_if(cn);
+      unsigned idx = mbyp_cf_list_first_block(cfg, &pif->prologue);
+      if (idx == ~0U)
+         idx = mbyp_cf_list_first_block(cfg, &pif->then_body);
+      if (idx == ~0U)
+         idx = mbyp_cf_list_first_block(cfg, &pif->interlogue);
+      if (idx == ~0U)
+         idx = mbyp_cf_list_first_block(cfg, &pif->else_body);
+      if (idx == ~0U)
+         idx = mbyp_cf_list_first_block(cfg, &pif->epilogue);
+      return idx;
+   }
+   if (cn->type == PCO_CF_NODE_TYPE_LOOP) {
+      const pco_loop *lp = pco_cf_node_as_loop(cn);
+      unsigned idx = mbyp_cf_list_first_block(cfg, &lp->prologue);
+      if (idx == ~0U)
+         idx = mbyp_cf_list_first_block(cfg, &lp->body);
+      if (idx == ~0U)
+         idx = mbyp_cf_list_first_block(cfg, &lp->interlogue);
+      if (idx == ~0U)
+         idx = mbyp_cf_list_first_block(cfg, &lp->epilogue);
+      return idx;
+   }
+   return ~0U;
+}
+
+static void mbyp_add_succ(struct mbyp_cfg *cfg, unsigned from, unsigned to)
+{
+   if (from == ~0U || to == ~0U || from >= cfg->num_blocks ||
+       to >= cfg->num_blocks)
+      return;
+   struct util_dynarray *succs = &cfg->blocks[from].succs;
+   util_dynarray_foreach (succs, unsigned, s) {
+      if (*s == to)
+         return;
+   }
+   util_dynarray_append_typed(succs, unsigned, to);
+}
+
+static unsigned mbyp_next_entry_after(const struct mbyp_cfg *cfg,
+                                      const struct list_head *list,
+                                      const pco_cf_node *node,
+                                      unsigned fallback)
+{
+   for (struct list_head *lh = node->link.next; lh != list; lh = lh->next) {
+      pco_cf_node *nxt = list_entry(lh, pco_cf_node, link);
+      unsigned idx = mbyp_cf_node_entry(cfg, nxt);
+      if (idx != ~0U)
+         return idx;
+   }
+   return fallback;
+}
+
+static void mbyp_build_cf_edges(struct mbyp_cfg *cfg,
+                                const struct list_head *list,
+                                unsigned after_idx,
+                                unsigned break_idx,
+                                unsigned cont_idx)
+{
+   list_for_each_entry (pco_cf_node, cn, list, link) {
+      unsigned nxt = mbyp_next_entry_after(cfg, list, cn, after_idx);
+      if (cn->type == PCO_CF_NODE_TYPE_BLOCK) {
+         pco_block *b = pco_cf_node_as_block(cn);
+         unsigned bi = (b->index < cfg->blk_idx_cap) ? cfg->blk_idx_map[b->index] : ~0U;
+         if (bi == ~0U)
+            continue;
+         bool has_end = false;
+         pco_foreach_instr_in_block (instr, b) {
+            if (pco_op_info[instr->op].has_target_cf_node &&
+                instr->target_cf_node) {
+               mbyp_add_succ(cfg, bi,
+                             mbyp_cf_node_entry(cfg, instr->target_cf_node));
+            }
+            if (instr->op == PCO_OP_BREAK)
+               mbyp_add_succ(cfg, bi, break_idx);
+            else if (instr->op == PCO_OP_CONTINUE)
+               mbyp_add_succ(cfg, bi, cont_idx);
+            if (pco_instr_has_end(instr) && pco_instr_get_end(instr))
+               has_end = true;
+         }
+         if (!has_end)
+            mbyp_add_succ(cfg, bi, nxt);
+      } else if (cn->type == PCO_CF_NODE_TYPE_IF) {
+         pco_if *pif = pco_cf_node_as_if(cn);
+         unsigned epi = mbyp_cf_list_first_block(cfg, &pif->epilogue);
+         unsigned join = (epi != ~0U) ? epi : nxt;
+         unsigned else_e = mbyp_cf_list_first_block(cfg, &pif->else_body);
+         unsigned inter_e = mbyp_cf_list_first_block(cfg, &pif->interlogue);
+         unsigned then_e = mbyp_cf_list_first_block(cfg, &pif->then_body);
+         unsigned alt = (inter_e != ~0U) ? inter_e :
+                        (else_e != ~0U) ? else_e : join;
+         unsigned pro_nxt = (then_e != ~0U) ? then_e : alt;
+
+         mbyp_build_cf_edges(cfg, &pif->prologue, pro_nxt, break_idx, cont_idx);
+         /* Connect prologue directly to alt as well for skipped then_body. */
+         if (!list_is_empty(&pif->prologue) && then_e != ~0U && alt != ~0U) {
+            pco_cf_node *last = list_last_entry(&pif->prologue, pco_cf_node, link);
+            if (last->type == PCO_CF_NODE_TYPE_BLOCK) {
+               pco_block *lb = pco_cf_node_as_block(last);
+               if (lb->index < cfg->blk_idx_cap)
+                  mbyp_add_succ(cfg, cfg->blk_idx_map[lb->index], alt);
+            }
+         }
+         mbyp_build_cf_edges(cfg, &pif->then_body, join, break_idx, cont_idx);
+         mbyp_build_cf_edges(cfg, &pif->interlogue,
+                             (else_e != ~0U) ? else_e : join,
+                             break_idx, cont_idx);
+         mbyp_build_cf_edges(cfg, &pif->else_body, join, break_idx, cont_idx);
+         mbyp_build_cf_edges(cfg, &pif->epilogue, nxt, break_idx, cont_idx);
+      } else if (cn->type == PCO_CF_NODE_TYPE_LOOP) {
+         pco_loop *lp = pco_cf_node_as_loop(cn);
+         unsigned epi = mbyp_cf_list_first_block(cfg, &lp->epilogue);
+         unsigned lp_exit = (epi != ~0U) ? epi : nxt;
+         unsigned inter_e = mbyp_cf_list_first_block(cfg, &lp->interlogue);
+         unsigned body_e = mbyp_cf_list_first_block(cfg, &lp->body);
+         unsigned lp_cont = (inter_e != ~0U) ? inter_e : body_e;
+         unsigned pro_nxt = (body_e != ~0U) ? body_e : lp_cont;
+
+         mbyp_build_cf_edges(cfg, &lp->prologue,
+                             (pro_nxt != ~0U) ? pro_nxt : lp_exit,
+                             lp_exit, lp_cont);
+         mbyp_build_cf_edges(cfg, &lp->body,
+                             (inter_e != ~0U) ? inter_e : body_e,
+                             lp_exit, lp_cont);
+         mbyp_build_cf_edges(cfg, &lp->interlogue,
+                             (body_e != ~0U) ? body_e : lp_exit,
+                             lp_exit, lp_cont);
+         /* Back-edge and exit from loop interlogue/body tail. */
+         if (!list_is_empty(&lp->interlogue) && lp_exit != ~0U) {
+            pco_cf_node *last =
+               list_last_entry(&lp->interlogue, pco_cf_node, link);
+            if (last->type == PCO_CF_NODE_TYPE_BLOCK) {
+               pco_block *lb = pco_cf_node_as_block(last);
+               if (lb->index < cfg->blk_idx_cap)
+                  mbyp_add_succ(cfg, cfg->blk_idx_map[lb->index], lp_exit);
+            }
+         } else if (inter_e == ~0U && !list_is_empty(&lp->body) &&
+                    lp_exit != ~0U) {
+            pco_cf_node *last = list_last_entry(&lp->body, pco_cf_node, link);
+            if (last->type == PCO_CF_NODE_TYPE_BLOCK) {
+               pco_block *lb = pco_cf_node_as_block(last);
+               if (lb->index < cfg->blk_idx_cap)
+                  mbyp_add_succ(cfg, cfg->blk_idx_map[lb->index], lp_exit);
+            }
+         }
+         mbyp_build_cf_edges(cfg, &lp->epilogue, nxt, break_idx, cont_idx);
+      }
+   }
+}
+
+static bool mbyp_compute_liveness(struct mbyp_cfg *cfg, pco_func *func)
+{
+   unsigned num_temps = 0U;
+   unsigned num_blocks = 0U;
+   pco_foreach_block_in_func (block, func) {
+      num_blocks++;
+      pco_foreach_instr_in_block (instr, block) {
+         pco_foreach_instr_src (src, instr) {
+            if (pco_ref_is_reg(*src) &&
+                pco_ref_get_reg_class(*src) == PCO_REG_CLASS_TEMP) {
+               unsigned end = src->val + MAX2(pco_ref_get_chans(*src), 1U);
+               if (end > num_temps)
+                  num_temps = end;
+            }
+         }
+         for (unsigned d = 0U; d < instr->num_dests; ++d) {
+            pco_ref dst = instr->dest[d];
+            if (!pco_ref_is_null(dst) && pco_ref_is_reg(dst) &&
+                pco_ref_get_reg_class(dst) == PCO_REG_CLASS_TEMP) {
+               unsigned end = dst.val + MAX2(pco_ref_get_chans(dst), 1U);
+               if (end > num_temps)
+                  num_temps = end;
+            }
+         }
+      }
+   }
+   if (!num_blocks || !num_temps || num_temps > 512U)
+      return false;
+
+   cfg->num_blocks = num_blocks;
+   cfg->num_temps = num_temps;
+   cfg->words = BITSET_WORDS(num_temps);
+   cfg->blk_idx_cap = MAX2(func->next_block, 1U);
+   cfg->blk_idx_map = ralloc_array(cfg->mem_ctx, unsigned, cfg->blk_idx_cap);
+   for (unsigned i = 0U; i < cfg->blk_idx_cap; ++i)
+      cfg->blk_idx_map[i] = ~0U;
+
+   cfg->blocks = rzalloc_array(cfg->mem_ctx, struct mbyp_block_info, num_blocks);
+   unsigned bi = 0U;
+   pco_foreach_block_in_func (block, func) {
+      struct mbyp_block_info *info = &cfg->blocks[bi];
+      info->block = block;
+      util_dynarray_init(&info->succs, cfg->mem_ctx);
+      info->use = rzalloc_array(cfg->mem_ctx, BITSET_WORD, cfg->words);
+      info->kill = rzalloc_array(cfg->mem_ctx, BITSET_WORD, cfg->words);
+      info->live_in = rzalloc_array(cfg->mem_ctx, BITSET_WORD, cfg->words);
+      info->live_out = rzalloc_array(cfg->mem_ctx, BITSET_WORD, cfg->words);
+      if (block->index < cfg->blk_idx_cap)
+         cfg->blk_idx_map[block->index] = bi;
+
+      pco_foreach_instr_in_block (instr, block) {
+         pco_foreach_instr_src (src, instr) {
+            if (!pco_ref_is_reg(*src) ||
+                pco_ref_get_reg_class(*src) != PCO_REG_CLASS_TEMP)
+               continue;
+            unsigned chans = MAX2(pco_ref_get_chans(*src), 1U);
+            for (unsigned c = 0U; c < chans; ++c) {
+               unsigned t = src->val + c;
+               if (t < num_temps && !BITSET_TEST(info->kill, t))
+                  BITSET_SET(info->use, t);
+            }
+         }
+         if (instr->num_dests == 1U && pco_instr_has_default_exec(instr) &&
+             (!pco_instr_has_rpt(instr) || pco_instr_get_rpt(instr) == 1U)) {
+            unsigned d_idx = 0U;
+            if (volcanic_is_plain_temp32(instr->dest[0], &d_idx) &&
+                d_idx < num_temps)
+               BITSET_SET(info->kill, d_idx);
+         }
+      }
+      bi++;
+   }
+
+   mbyp_build_cf_edges(cfg, &func->body, ~0U, ~0U, ~0U);
+
+   BITSET_WORD *new_in = rzalloc_array(cfg->mem_ctx, BITSET_WORD, cfg->words);
+   BITSET_WORD *new_out = rzalloc_array(cfg->mem_ctx, BITSET_WORD, cfg->words);
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      for (int i = (int)num_blocks - 1; i >= 0; --i) {
+         struct mbyp_block_info *info = &cfg->blocks[i];
+         memset(new_out, 0, cfg->words * sizeof(BITSET_WORD));
+         util_dynarray_foreach (&info->succs, unsigned, s) {
+            for (unsigned w = 0U; w < cfg->words; ++w)
+               new_out[w] |= cfg->blocks[*s].live_in[w];
+         }
+         bool diff = false;
+         for (unsigned w = 0U; w < cfg->words; ++w) {
+            new_in[w] = info->use[w] | (new_out[w] & ~info->kill[w]);
+            if (new_out[w] != info->live_out[w] ||
+                new_in[w] != info->live_in[w])
+               diff = true;
+         }
+         if (diff) {
+            memcpy(info->live_out, new_out, cfg->words * sizeof(BITSET_WORD));
+            memcpy(info->live_in, new_in, cfg->words * sizeof(BITSET_WORD));
+            changed = true;
+         }
+      }
+   }
+
+   return true;
 }
 
 static bool volcanic_fold_post_ra_mbyps(pco_shader *shader)
@@ -1263,41 +1773,89 @@ static bool volcanic_fold_post_ra_mbyps(pco_shader *shader)
    bool progress = false;
 
    pco_foreach_func_in_shader (func, shader) {
-      pco_foreach_instr_in_func_safe (mbyp, func) {
-         if (mbyp->op != PCO_OP_MBYP || mbyp->num_dests != 1U ||
-             mbyp->num_srcs != 1U || !mbyp->parent_block)
-            continue;
-         if ((pco_instr_has_rpt(mbyp) && pco_instr_get_rpt(mbyp) != 1U) ||
-             (pco_instr_has_olchk(mbyp) && pco_instr_get_olchk(mbyp)) ||
-             (pco_instr_has_end(mbyp) && pco_instr_get_end(mbyp)))
-            continue;
-
-         unsigned dst_idx = 0U, tmp_idx = 0U;
-         if (!volcanic_is_plain_temp32(mbyp->dest[0], &dst_idx) ||
-             !volcanic_is_plain_temp32(mbyp->src[0], &tmp_idx) ||
-             dst_idx == tmp_idx)
-            continue;
-
-         if (!volcanic_temp_overwritten_in_block(mbyp, tmp_idx))
-            continue;
-
-         pco_instr *prev = pco_prev_instr(mbyp);
-         if (!prev || prev->parent_block != mbyp->parent_block ||
-             !volcanic_instr_exec_matches(prev, mbyp) ||
-             !volcanic_instr_is_safe_def_for_mbyp_fold(prev))
-            continue;
-
-         unsigned p_dst = 0U;
-         if (!volcanic_is_plain_temp32(prev->dest[0], &p_dst) ||
-             p_dst != tmp_idx)
-            continue;
-
-         if (!volcanic_instr_reads_temp(prev, dst_idx)) {
-            prev->dest[0] = pco_ref_reset_mods(mbyp->dest[0]);
-            pco_instr_delete(mbyp);
-            progress = true;
+      bool iter_progress;
+      unsigned iters = 0U;
+      do {
+         iter_progress = false;
+         void *mem_ctx = ralloc_context(NULL);
+         struct mbyp_cfg cfg = { .mem_ctx = mem_ctx };
+         if (!mbyp_compute_liveness(&cfg, func)) {
+            ralloc_free(mem_ctx);
+            break;
          }
-      }
+
+         BITSET_WORD *live =
+            rzalloc_array(mem_ctx, BITSET_WORD, cfg.words);
+         for (unsigned bi = 0U; bi < cfg.num_blocks; ++bi) {
+            struct mbyp_block_info *info = &cfg.blocks[bi];
+            pco_block *block = info->block;
+            memcpy(live, info->live_out, cfg.words * sizeof(BITSET_WORD));
+
+            pco_instr *mbyp = list_is_empty(&block->instrs)
+                                 ? NULL
+                                 : list_last_entry(&block->instrs, pco_instr, link);
+            while (mbyp) {
+               pco_instr *prev_step = (mbyp->link.prev != &block->instrs)
+                                         ? list_entry(mbyp->link.prev, pco_instr, link)
+                                         : NULL;
+               if (mbyp->op == PCO_OP_MBYP && mbyp->num_dests == 1U &&
+                   mbyp->num_srcs == 1U &&
+                   (!pco_instr_has_rpt(mbyp) || pco_instr_get_rpt(mbyp) == 1U) &&
+                   (!pco_instr_has_olchk(mbyp) || !pco_instr_get_olchk(mbyp)) &&
+                   (!pco_instr_has_end(mbyp) || !pco_instr_get_end(mbyp))) {
+                  unsigned dst_idx = 0U, tmp_idx = 0U;
+                  if (volcanic_is_plain_temp32(mbyp->dest[0], &dst_idx) &&
+                      volcanic_is_plain_temp32(mbyp->src[0], &tmp_idx) &&
+                      dst_idx != tmp_idx &&
+                      tmp_idx < cfg.num_temps &&
+                      dst_idx < cfg.num_temps &&
+                      !BITSET_TEST(live, tmp_idx)) {
+                     pco_instr *def = prev_step;
+                     unsigned steps = 0U;
+                     while (def && steps < 32U) {
+                        unsigned d_tmp = 0U;
+                        if (def->num_dests == 1U &&
+                            volcanic_is_plain_temp32(def->dest[0], &d_tmp) &&
+                            d_tmp == tmp_idx)
+                           break;
+                        if (volcanic_instr_is_cf_or_side_effect(def) ||
+                            volcanic_instr_reads_temp(def, tmp_idx) ||
+                            volcanic_instr_touches_temp_dest(def, tmp_idx) ||
+                            volcanic_instr_reads_temp(def, dst_idx) ||
+                            volcanic_instr_touches_temp_dest(def, dst_idx)) {
+                           def = NULL;
+                           break;
+                        }
+                        def = (def->link.prev != &block->instrs)
+                                 ? list_entry(def->link.prev, pco_instr, link)
+                                 : NULL;
+                        steps++;
+                     }
+
+                     if (def && def->parent_block == block && steps < 32U &&
+                         volcanic_instr_can_fold_into_mbyp(def, mbyp,
+                                                           dst_idx, tmp_idx)) {
+                        def->dest[0] = pco_ref_reset_mods(mbyp->dest[0]);
+                        pco_instr_delete(mbyp);
+                        /* Skipping liveness update for the deleted mbyp keeps
+                         * `live` exact (dst stays live across [def, mbyp), tmp
+                         * stays dead).
+                         */
+                        iter_progress = true;
+                        progress = true;
+                        mbyp = prev_step;
+                        continue;
+                     }
+                  }
+               }
+
+               mbyp_record_instr_liveness(mbyp, cfg.num_temps, live);
+               mbyp = prev_step;
+            }
+         }
+
+         ralloc_free(mem_ctx);
+      } while (iter_progress && ++iters < 8U);
    }
 
    return progress;
