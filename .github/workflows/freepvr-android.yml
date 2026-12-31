@@ -10,6 +10,32 @@ on:
       - main
       - feat/pvr-volcanic-dxt-48-1536
   workflow_dispatch:
+    inputs:
+      publish_prerelease:
+        description: "Evaluate and optionally publish an experimental Android prerelease"
+        type: boolean
+        required: false
+        default: false
+      wave_manifest:
+        description: "Repository-relative path to wave manifest JSON"
+        type: string
+        required: false
+        default: ""
+      emergency_bypass:
+        description: "Bypass rolling 24h ordinary prerelease cap for human-approved lockup fix"
+        type: boolean
+        required: false
+        default: false
+      emergency_approval_ref:
+        description: "Human approval reference for emergency lockup fix bypass"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Validate admission and queue policy without creating a GitHub prerelease"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -94,7 +120,12 @@ jobs:
             case "$path" in
               bin/freepvr-feed*|\
               bin/freepvr-proof-bundle.sh|\
+              bin/freepvr-wave-gate.py|\
+              bin/test_freepvr_wave_gate.py|\
               feed/*|\
+              docs/freepvr/WAVE_POLICY.md|\
+              docs/freepvr/wave-manifest.schema.json|\
+              docs/freepvr/waves/*|\
               docs/freepvr/*|\
               .github/workflows/freepvr-android.yml)
                 MATCHED_FEED+="${path}"$'\n'
@@ -161,6 +192,7 @@ jobs:
       - name: Run FreePVR feed unit tests, manifest gates, and proof script checks
         run: |
           set -euo pipefail
+          python3 bin/test_freepvr_wave_gate.py
           python3 bin/freepvr-feed-test.py
           python3 bin/freepvr-feed.py verify \
             --index feed/index.json \
@@ -532,3 +564,220 @@ jobs:
             dist/SHA256SUMS.txt
             dist/index.draft.json
           retention-days: 14
+
+  pr-wave-admission:
+    name: FreePVR PR Wave Admission Gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout shallow PR diff
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Evaluate PR wave admission
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          CHANGED=""
+          if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            CHANGED="$(git diff --no-renames --name-only HEAD^1 HEAD || true)"
+          elif [[ -n "${BASE_SHA:-}" ]] && git fetch --no-tags --depth=1 origin "$BASE_SHA" >/dev/null 2>&1; then
+            CHANGED="$(git diff --no-renames --name-only "$BASE_SHA" HEAD || true)"
+          else
+            echo "ERROR: unable to compute PR diff for wave admission" >&2
+            exit 1
+          fi
+
+          if [[ -z "$CHANGED" ]]; then
+            echo "ERROR: empty PR diff; failing closed" >&2
+            exit 1
+          fi
+
+          printf '%s\n' "$CHANGED" > "$RUNNER_TEMP/changed_files.txt"
+          printf '%s' "${PR_BODY:-}" > "$RUNNER_TEMP/pr_body.txt"
+          printf '%s' "${PR_LABELS_JSON:-[]}" > "$RUNNER_TEMP/pr_labels.json"
+
+          python3 bin/freepvr-wave-gate.py admit-pr \
+            --changed-files "$RUNNER_TEMP/changed_files.txt" \
+            --pr-body-file "$RUNNER_TEMP/pr_body.txt" \
+            --labels "$RUNNER_TEMP/pr_labels.json" \
+            --repo-root . \
+            --json
+
+  prerelease-publish:
+    name: FreePVR Prerelease Admission & Publish
+    needs: [freepvr-feed-tests, android-arm64-llndk]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_prerelease == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: write
+    concurrency:
+      group: freepvr-prerelease-publish-serialized
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Download built Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: freepvr-android-arm64-llndk-${{ github.sha }}
+          path: dist
+
+      - name: Admit prerelease, enforce caps, and optionally publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAVE_MANIFEST: ${{ inputs.wave_manifest }}
+          EMERGENCY_BYPASS: ${{ inputs.emergency_bypass }}
+          EMERGENCY_APPROVAL_REF: ${{ inputs.emergency_approval_ref }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          CANDIDATE_ID: ${{ github.run_id }}
+          TARGET_SHA: ${{ github.sha }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${WAVE_MANIFEST:-}" || "${WAVE_MANIFEST}" == /* || "${WAVE_MANIFEST}" == *".."* || -L "${WAVE_MANIFEST}" || ! -f "${WAVE_MANIFEST}" ]]; then
+            echo "ERROR: wave_manifest input must be an existing non-symlink repo-relative file" >&2
+            exit 1
+          fi
+
+          gh api --paginate "repos/${GITHUB_REPO}/releases" > "$RUNNER_TEMP/releases.json"
+          gh api --paginate "repos/${GITHUB_REPO}/actions/workflows/freepvr-android.yml/runs?status=in_progress" > "$RUNNER_TEMP/runs_in_progress.json"
+          gh api --paginate "repos/${GITHUB_REPO}/actions/workflows/freepvr-android.yml/runs?status=queued" > "$RUNNER_TEMP/runs_queued.json"
+          gh api --paginate "repos/${GITHUB_REPO}/actions/workflows/freepvr-android.yml/runs?status=waiting" > "$RUNNER_TEMP/runs_waiting.json"
+
+          python3 - "$RUNNER_TEMP/runs_in_progress.json" "$RUNNER_TEMP/runs_queued.json" "$RUNNER_TEMP/runs_waiting.json" "$RUNNER_TEMP/runs_with_jobs.json" "$CANDIDATE_ID" "$GITHUB_REPO" <<'PY'
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          def load_stream_runs(path_str: str) -> list[dict]:
+              raw = Path(path_str).read_text(encoding="utf-8")
+              dec = json.JSONDecoder()
+              idx = 0
+              runs = []
+              while idx < len(raw):
+                  while idx < len(raw) and raw[idx].isspace():
+                      idx += 1
+                  if idx >= len(raw):
+                      break
+                  obj, idx = dec.raw_decode(raw, idx)
+                  runs.extend(obj.get("workflow_runs", []))
+              return runs
+
+          def load_run_jobs(repo: str, run_id: int) -> list[dict]:
+              proc = subprocess.run(
+                  ["gh", "api", "--paginate", f"repos/{repo}/actions/runs/{run_id}/jobs"],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              raw = proc.stdout
+              dec = json.JSONDecoder()
+              idx = 0
+              jobs = []
+              while idx < len(raw):
+                  while idx < len(raw) and raw[idx].isspace():
+                      idx += 1
+                  if idx >= len(raw):
+                      break
+                  obj, idx = dec.raw_decode(raw, idx)
+                  jobs.extend(obj.get("jobs", []))
+              return jobs
+
+          in_prog_path, queued_path, waiting_path, out_path, cand_id, repo = sys.argv[1:7]
+          seen: set[str] = set()
+          runs_with_jobs: list[dict] = []
+          for p in (in_prog_path, queued_path, waiting_path):
+              for run in load_stream_runs(p):
+                  rid = run.get("id")
+                  if rid is None:
+                      continue
+                  rid_str = str(rid)
+                  if rid_str == cand_id or rid_str in seen:
+                      continue
+                  if run.get("event") != "workflow_dispatch":
+                      continue
+                  seen.add(rid_str)
+                  runs_with_jobs.append({
+                      "id": rid,
+                      "event": run.get("event"),
+                      "status": run.get("status"),
+                      "created_at": run.get("created_at"),
+                      "jobs": load_run_jobs(repo, rid),
+                  })
+          Path(out_path).write_text(json.dumps(runs_with_jobs, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          python3 bin/freepvr-wave-gate.py build-queue \
+            --runs-json "$RUNNER_TEMP/runs_with_jobs.json" \
+            --candidate-id "$CANDIDATE_ID" \
+            --out "$RUNNER_TEMP/queue.json"
+
+          python3 bin/freepvr-wave-gate.py parse-github-releases \
+            --releases-json "$RUNNER_TEMP/releases.json" \
+            --out "$RUNNER_TEMP/history.json"
+
+          ADMIT_ARGS=(
+            admit-prerelease
+            --manifest "$WAVE_MANIFEST"
+            --repo-root .
+            --expected-target-sha "$TARGET_SHA"
+            --history-json "$RUNNER_TEMP/history.json"
+            --queue-json "$RUNNER_TEMP/queue.json"
+            --candidate-id "$CANDIDATE_ID"
+            --state-lock "$RUNNER_TEMP/prerelease.lock"
+            --json
+          )
+          if [[ "${EMERGENCY_BYPASS}" == "true" ]]; then
+            ADMIT_ARGS+=(--emergency-bypass --human-approval-ref "${EMERGENCY_APPROVAL_REF:-}")
+          fi
+
+          if ! python3 bin/freepvr-wave-gate.py "${ADMIT_ARGS[@]}" > "$RUNNER_TEMP/admission.json"; then
+            cat "$RUNNER_TEMP/admission.json" >&2 || true
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/admission.json"
+
+          while IFS= read -r rid; do
+            if [[ -n "$rid" ]]; then
+              echo "Cancelling superseded prerelease run: $rid"
+              gh api -X POST "repos/${GITHUB_REPO}/actions/runs/${rid}/cancel" || true
+            fi
+          done < <(python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); print("\n".join(str(x) for x in d.get("superseded_run_ids", [])))' "$RUNNER_TEMP/admission.json")
+
+          python3 bin/freepvr-wave-gate.py format-release-footer \
+            --admission-json "$RUNNER_TEMP/admission.json" \
+            --out "$RUNNER_TEMP/footer.md"
+
+          if [[ "${DRY_RUN}" != "false" ]]; then
+            echo "Dry-run mode enabled (dry_run=${DRY_RUN}); skipping GitHub prerelease creation."
+            exit 0
+          fi
+
+          SHORT_SHA="${TARGET_SHA::8}"
+          TAG="freepvr-android-${SHORT_SHA}"
+          {
+            echo "FreePVR experimental Android ARM64 LL-NDK prerelease for commit \`${TARGET_SHA}\`."
+            echo ""
+            cat "$RUNNER_TEMP/footer.md"
+          } > "$RUNNER_TEMP/notes.md"
+
+          gh release create "$TAG" dist/* \
+            --prerelease \
+            --target "$TARGET_SHA" \
+            --title "FreePVR Android ${SHORT_SHA}" \
+            --notes-file "$RUNNER_TEMP/notes.md"
