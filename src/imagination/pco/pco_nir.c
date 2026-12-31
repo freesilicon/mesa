@@ -10205,6 +10205,143 @@ pco_nir_remat_cs_alu_gaps(nir_shader *nir)
    return progress;
 }
 
+/* Resolve a source of an ALU in block to the value it has on one of the edges
+ * into the block.
+ */
+static nir_def *phi_edge_value(nir_def *def, const nir_block *block,
+                               nir_block *pred)
+{
+   if (nir_def_block(def) != block || nir_def_is_const(def))
+      return def;
+   if (!nir_def_is_phi(def))
+      return NULL;
+   return nir_phi_get_src_from_block(nir_def_as_phi(def), pred)->src.ssa;
+}
+
+static bool phi_edge_bool(nir_def *cond, const nir_block *block,
+                          nir_block *pred, bool *val)
+{
+   nir_op op = nir_op_mov;
+   uint64_t cmp = 0U;
+
+   if (nir_def_is_alu(cond) && cond->bit_size == 1U) {
+      nir_alu_instr *alu = nir_def_as_alu(cond);
+      if ((alu->op != nir_op_ine && alu->op != nir_op_ieq) ||
+          nir_src_num_components(alu->src[0].src) != 1U ||
+          nir_src_num_components(alu->src[1].src) != 1U ||
+          !nir_src_is_const(alu->src[1].src))
+         return false;
+      op = alu->op;
+      cmp = nir_src_as_uint(alu->src[1].src);
+      cond = alu->src[0].src.ssa;
+   }
+
+   if (!nir_def_is_phi(cond) || nir_def_block(cond) != block)
+      return false;
+
+   const nir_scalar scalar =
+      nir_get_scalar(phi_edge_value(cond, block, pred), 0U);
+   if (!nir_scalar_is_const(scalar))
+      return false;
+
+   const uint64_t v = nir_scalar_as_uint(scalar);
+   *val = op == nir_op_mov ? v != 0U : (op == nir_op_ine) == (v != cmp);
+   return true;
+}
+
+/* Whether def is, or compares, a phi which is dead without this use. */
+static bool phi_only_used_once(nir_def *def, const nir_block *block)
+{
+   if (!list_is_singular(&def->uses))
+      return false;
+   if (nir_def_is_alu(def) && def->bit_size == 1U)
+      def = nir_def_as_alu(def)->src[0].src.ssa;
+   return nir_def_is_phi(def) && nir_def_block(def) == block &&
+          list_is_singular(&def->uses);
+}
+
+/* A loop with several exits records which one it took and selects its result
+ * after the loop:
+ *
+ *    found = phi(limit: 0, hit: ~0)
+ *    index = phi(limit: 0, hit: i)
+ *    res = bcsel(found != 0, index, -1)
+ *
+ * Since every edge fixes the condition, res is just another phi. This drops a
+ * copy from each iteration of the loop, where phis are lowered to predicated
+ * moves in front of the break.
+ */
+static bool volcanic_fold_select_of_phis(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl (impl, nir) {
+      bool impl_progress = false;
+
+      nir_foreach_block (block, impl) {
+         /* Loop headers have edges from blocks which they dominate. */
+         if (nir_block_num_preds(block) < 2U ||
+             (block->cf_node.parent->type == nir_cf_node_loop &&
+              nir_cf_node_is_first(&block->cf_node)))
+            continue;
+
+         nir_foreach_instr_safe (instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *sel = nir_instr_as_alu(instr);
+            if (sel->op != nir_op_bcsel || sel->def.num_components != 1U ||
+                nir_src_num_components(sel->src[0].src) != 1U ||
+                nir_src_num_components(sel->src[1].src) != 1U ||
+                nir_src_num_components(sel->src[2].src) != 1U)
+               continue;
+
+            /* Every phi is a copy on each edge, so don't add more of them. */
+            if (!phi_only_used_once(sel->src[0].src.ssa, block) &&
+                !phi_only_used_once(sel->src[1].src.ssa, block) &&
+                !phi_only_used_once(sel->src[2].src.ssa, block))
+               continue;
+
+            nir_phi_instr *phi = nir_phi_instr_create(nir);
+            nir_def_init(&phi->instr, &phi->def, 1U, sel->def.bit_size);
+            phi->def.divergent = sel->def.divergent;
+
+            bool ok = true;
+            nir_foreach_pred (pred, block) {
+               bool cond;
+               nir_def *val = NULL;
+               ok = ok &&
+                    phi_edge_bool(sel->src[0].src.ssa, block, pred, &cond) &&
+                    (val = phi_edge_value(sel->src[cond ? 1 : 2].src.ssa,
+                                          block, pred));
+               if (!ok)
+                  break;
+               nir_phi_instr_add_src(phi, pred, val);
+            }
+            if (!ok) {
+               nir_instr_free(&phi->instr);
+               continue;
+            }
+
+            /* Make constants from this block available on its edges. */
+            nir_foreach_phi_src (src, phi) {
+               if (nir_def_block(src->src.ssa) == block &&
+                   nir_def_is_const(src->src.ssa))
+                  nir_instr_move(nir_before_impl(impl),
+                                 nir_def_instr(src->src.ssa));
+            }
+
+            nir_instr_insert_before_block(block, &phi->instr);
+            nir_def_replace(&sel->def, &phi->def);
+            impl_progress = true;
+         }
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
 void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
 {
    pco_diag_set_phase(PCO_COMPILE_PHASE_NIR_POSTPROCESS);
@@ -10583,6 +10720,13 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
    if (volcanic && nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, sink_sample_coords,
                nir_metadata_control_flow, NULL);
+
+   if (volcanic && !internal) {
+      bool folded_select = false;
+      NIR_PASS(folded_select, nir, volcanic_fold_select_of_phis);
+      if (folded_select)
+         NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    if (volcanic && !internal) {
       bool folded_orshl = false;

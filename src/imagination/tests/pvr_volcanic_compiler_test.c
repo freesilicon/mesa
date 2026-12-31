@@ -2200,6 +2200,230 @@ static void test_volcanic_pred_break_and_exit_hoist(pco_ctx *ctx)
    }
 }
 
+/* Short loops test their exit condition at the end, and fall through the last
+ * few instructions instead of branching over them.
+ */
+static void test_volcanic_rotate_loop(pco_ctx *ctx)
+{
+   enum {
+      ROTATE,
+      /* CTRL.BRLT has no exit test which could move. */
+      COUNTED,
+      /* The branches don't matter next to a large body. */
+      LARGE_BODY,
+      /* A load in the last block must not run without active lanes. */
+      LOAD_IN_TAIL,
+      COMPUTE,
+      MODE_COUNT,
+   };
+
+   for (unsigned mode = ROTATE; mode < MODE_COUNT; ++mode) {
+      pco_builder b = volcanic_schedule_test_builder(ctx, "rotate_loop");
+      pco_func *func = b.func;
+      pco_shader *shader = func->parent_shader;
+      if (mode != COMPUTE) {
+         shader->stage = shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+         memset(&shader->data.cs, 0, sizeof(shader->data.cs));
+      }
+      shader->data.common.temps = 8U;
+
+      const pco_ref idx = pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP);
+      const pco_ref limit = pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP);
+      const pco_ref val = pco_ref_hwreg(2U, PCO_REG_CLASS_TEMP);
+      const pco_ref sh0 = pco_ref_hwreg(0U, PCO_REG_CLASS_SHARED);
+      const pco_ref vsc0 = pco_ref_hwreg(0U, PCO_REG_CLASS_VOLCANIC_CONST);
+      const pco_ref vsc33 = pco_ref_hwreg(33U, PCO_REG_CLASS_VOLCANIC_CONST);
+
+      pco_mbyp(&b, val, pco_ref_hwreg(0U, PCO_REG_CLASS_COEFF));
+      pco_mbyp(&b, limit, pco_ref_hwreg(1U, PCO_REG_CLASS_COEFF));
+      pco_mbyp(&b, idx, vsc0);
+
+      pco_loop *loop = pco_loop_create(func);
+      loop->cf_node.parent = &func->cf_node;
+      list_addtail(&loop->cf_node.link, &func->body);
+
+      pco_block *body[3];
+      pco_if *exits[2];
+      pco_block *breaks[2];
+      for (unsigned i = 0U; i < ARRAY_SIZE(body); ++i) {
+         body[i] = pco_block_create(func);
+         body[i]->cf_node.parent = &loop->cf_node;
+         body[i]->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+         list_addtail(&body[i]->cf_node.link, &loop->body);
+         if (i == ARRAY_SIZE(exits))
+            break;
+
+         exits[i] = pco_if_create(func);
+         exits[i]->cf_node.parent = &loop->cf_node;
+         exits[i]->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+         exits[i]->cond = pco_p0;
+         exits[i]->predicate_is_cond = i != 0U;
+         list_addtail(&exits[i]->cf_node.link, &loop->body);
+
+         breaks[i] = pco_block_create(func);
+         breaks[i]->cf_node.parent = &exits[i]->cf_node;
+         breaks[i]->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+         list_addtail(&breaks[i]->cf_node.link, &exits[i]->then_body);
+         b.cursor = pco_cursor_after_block(breaks[i]);
+         pco_break(&b);
+      }
+
+      b.cursor = pco_cursor_after_block(body[0]);
+      exits[0]->predicate_compare =
+         pco_bcmp(&b, pco_p0, idx, mode == COUNTED ? sh0 : limit,
+                  .tst_type_main = PCO_TST_TYPE_MAIN_S32,
+                  .tst_op_main = PCO_TST_OP_MAIN_LESS);
+
+      b.cursor = pco_cursor_after_block(body[1]);
+      for (unsigned i = 0U; i < (mode == LARGE_BODY ? 40U : 1U); ++i)
+         pco_fmul(&b, val, val, val);
+      exits[1]->predicate_compare =
+         pco_bcmp(&b, pco_p0, val, sh0,
+                  .tst_type_main = PCO_TST_TYPE_MAIN_F32,
+                  .tst_op_main = PCO_TST_OP_MAIN_LESS);
+
+      b.cursor = pco_cursor_after_block(body[2]);
+      if (mode == LOAD_IN_TAIL)
+         pco_ld(&b, val, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
+                pco_ref_hwreg_vec(2U, PCO_REG_CLASS_SHARED, 2U));
+      pco_iadd32(&b, idx, idx, vsc33, pco_ref_null());
+
+      pco_block *after = pco_block_create(func);
+      after->cf_node.parent = &func->cf_node;
+      after->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&after->cf_node.link, &func->body);
+      b.cursor = pco_cursor_after_block(after);
+      if (mode != COMPUTE)
+         pco_mbyp(&b, pco_ref_hwreg(0U, PCO_REG_CLASS_PIXOUT), val);
+      pco_nop(&b, .end = true);
+
+      pco_cf(shader);
+      /* RA drops the software EMC. */
+      pco_foreach_instr_in_func (in, func) {
+         if (in->op != PCO_OP_CNDST && in->op != PCO_OP_CNDSM &&
+             in->op != PCO_OP_CNDEND)
+            continue;
+         if (in->op == PCO_OP_CNDSM)
+            in->src[1] = pco_ref_imm8(2U);
+         in->dest[1] = pco_ref_null();
+         if (pco_ref_is_ssa(in->src[0]) || pco_ref_is_vreg(in->src[0]))
+            in->src[0] = pco_ref_null();
+      }
+      pco_dce(shader);
+
+      const bool rotates = mode == ROTATE || mode == LOAD_IN_TAIL;
+      const bool drops = mode == ROTATE || mode == COUNTED;
+      test_check(pco_volcanic_opt_loops(shader) == (rotates || drops),
+                 "rotate_loop progress");
+
+      pco_block *latch =
+         pco_cf_node_as_block(pco_cf_node_head(&loop->interlogue));
+      pco_instr *back = pco_last_instr(latch);
+      test_check(back->op == PCO_OP_BR &&
+                    pco_instr_get_branch_cnd(back) == PCO_BRANCH_CND_ANYINST,
+                 "the latch ends in a branch back");
+      if (rotates) {
+         pco_instr *cmp = pco_first_instr(latch);
+         pco_instr *exit = pco_next_instr(cmp);
+         test_check(list_length(&latch->instrs) == 3U &&
+                       cmp->op == PCO_OP_BCMP && exit->op == PCO_OP_CNDSM,
+                    "the latch repeats the exit test");
+         test_check(back->target_cf_node == &body[1]->cf_node,
+                    "the branch back skips the first exit test");
+      } else {
+         test_check(list_length(&latch->instrs) == 1U &&
+                       back->target_cf_node == &body[0]->cf_node,
+                    "the exit test stays at the start");
+      }
+      test_check(pco_last_instr(breaks[0])->op == PCO_OP_BR,
+                 "the first exit still branches");
+      test_check((pco_last_instr(breaks[1])->op == PCO_OP_BR) == !drops,
+                 "only a short ALU tail drops the branch over it");
+
+      const enum pco_encode_status status =
+         pco_encode_volcanic_shader(ctx, shader) ? PCO_ENCODE_STATUS_OK
+                                                 : PCO_ENCODE_STATUS_NOT_ENCODED;
+      test_check(status == PCO_ENCODE_STATUS_OK, "rotate_loop encodes");
+      ralloc_free(shader->nir);
+   }
+}
+
+/* A select on which exit a loop took is a phi of the selected values. */
+static void test_volcanic_fold_select_of_phis(pco_ctx *ctx)
+{
+   /* The second mode doesn't know the condition on one of the edges. */
+   for (unsigned mode = 0U; mode < 2U; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "select_of_phis");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *limit = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                              .range = 4);
+      nir_variable *i_var =
+         nir_local_variable_create(b.impl, glsl_int_type(), "i");
+      nir_variable *index =
+         nir_local_variable_create(b.impl, glsl_int_type(), "index");
+      nir_variable *found =
+         nir_local_variable_create(b.impl, glsl_int_type(), "found");
+      nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, i_var);
+         nir_push_if(&b, nir_ige(&b, i, limit));
+         {
+            nir_store_var(&b, found, nir_imm_int(&b, 0), 1);
+            nir_store_var(&b, index, nir_imm_int(&b, 0), 1);
+            nir_jump(&b, nir_jump_break);
+         }
+         nir_pop_if(&b, NULL);
+
+         nir_def *hash = nir_imul(&b, nir_ixor(&b, i, tid),
+                                  nir_imm_int(&b, 0x9e3779b1));
+         nir_push_if(&b, nir_ult_imm(&b, hash, 0x1000000));
+         {
+            nir_store_var(&b, found, mode ? hash : nir_imm_int(&b, -1), 1);
+            nir_store_var(&b, index, i, 1);
+            nir_jump(&b, nir_jump_break);
+         }
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *res = nir_bcsel(&b,
+                               nir_ine_imm(&b, nir_load_var(&b, found), 0),
+                               nir_load_var(&b, index), nir_imm_int(&b, -1));
+      nir_def *dst = nir_vec2(&b,
+                              nir_iadd_imm(&b, nir_ishl_imm(&b, tid, 2), 0x80000),
+                              nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, res, dst, .write_mask = 1, .align_mul = 4);
+
+      pco_data data = { 0 };
+      pco_preprocess_nir(ctx, b.shader, &data);
+      pco_lower_nir(ctx, b.shader, &data);
+      pco_postprocess_nir(ctx, b.shader, &data);
+      nir_validate_shader(b.shader, "after select_of_phis");
+
+      unsigned selects = 0U;
+      nir_foreach_function_impl (impl, b.shader) {
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type == nir_instr_type_alu)
+                  selects += nir_instr_as_alu(instr)->op == nir_op_bcsel;
+            }
+         }
+      }
+      test_check(selects == mode, "a select of constant exits becomes a phi");
+      ralloc_free(b.shader);
+   }
+}
+
 /* Non-shmem compute selects lower to tail-fence-shareable FMOVC_PRED,
  * including when dst aliases true_val or false_val; CC_ALWAYS keeps its
  * predicated copy path.
@@ -22719,6 +22943,8 @@ int main(void)
    }
    test_volcanic_cond_chain(volcanic_ctx);
    test_volcanic_pred_break_and_exit_hoist(volcanic_ctx);
+   test_volcanic_rotate_loop(volcanic_ctx);
+   test_volcanic_fold_select_of_phis(volcanic_ctx);
    test_volcanic_select_group_non_shmem_compute(volcanic_ctx);
    for (unsigned is_max = 0; is_max < 2; is_max++) {
       test_volcanic_fminmax_encoding(volcanic_ctx, is_max, PCO_TST_TYPE_MAIN_F32);

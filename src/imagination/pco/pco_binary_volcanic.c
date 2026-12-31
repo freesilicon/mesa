@@ -9886,6 +9886,16 @@ static bool vssbo_reg_dead_after_block(const pco_block *blk, uint16_t reg)
             return false;
          const pco_cf_node *lp_hdr =
             list_first_entry(&lp->body, pco_cf_node, link);
+         /* A rotated loop branches back to the node after its exit test. */
+         if (list_is_singular(&lp->interlogue)) {
+            struct list_head *latch = (struct list_head *)&lp->interlogue;
+            const pco_instr *back =
+               pco_last_instr(pco_cf_node_as_block(pco_cf_node_head(latch)));
+            if (back && back->op == PCO_OP_BR && back->target_cf_node &&
+                back->target_cf_node->parent == parent &&
+                back->target_cf_node->flag == PCO_CF_NODE_FLAG_BODY)
+               lp_hdr = back->target_cf_node;
+         }
          /* Require no read in the remainder of the loop body, the loop
           * interlogue (allowing its backedge branch to lp_hdr), the full loop
           * body (covering backedges and any forward continue bypassing a kill),
@@ -18870,6 +18880,235 @@ static bool vbrlt_try_begin_loop(struct vemit_ctx *vc, pco_block *prologue)
    vc->brlt_stack[d].slot_idx = (uint8_t)pick_slot;
    vc->brlt_stack[d].prologue_loaded = false;
    return true;
+}
+
+static bool vloop_instr_is_plain(const pco_instr *in)
+{
+   return (!pco_instr_has_exec_cnd(in) || pco_instr_has_default_exec(in)) &&
+          (!pco_instr_has_rpt(in) || pco_instr_get_rpt(in) == 1U) &&
+          (!pco_instr_has_atom(in) || !pco_instr_get_atom(in)) &&
+          (!pco_instr_has_end(in) || !pco_instr_get_end(in)) &&
+          (!pco_instr_has_olchk(in) || !pco_instr_get_olchk(in));
+}
+
+#define VOLCANIC_LOOP_MAX_BODY 32U
+#define VOLCANIC_LOOP_TAIL_MAX 4U
+
+/* Whether a block is cheap and harmless to run without any active lanes. */
+static bool vloop_block_is_short_alu(pco_block *block)
+{
+   if (list_length(&block->instrs) > VOLCANIC_LOOP_TAIL_MAX)
+      return false;
+
+   pco_foreach_instr_in_block (in, block) {
+      if (!vloop_instr_is_plain(in) || !vbrlt_op_is_pure_uniform(in->op))
+         return false;
+      for (unsigned d = 0U; d < in->num_dests; ++d) {
+         if (!pco_ref_is_reg(in->dest[d]) ||
+             pco_ref_get_reg_class(in->dest[d]) != PCO_REG_CLASS_TEMP)
+            return false;
+      }
+   }
+   return true;
+}
+
+static bool vloop_is_branch(const pco_instr *in, enum pco_branch_cnd cnd,
+                            const pco_cf_node *target)
+{
+   return in && in->op == PCO_OP_BR && pco_instr_get_branch_cnd(in) == cnd &&
+          in->target_cf_node == target;
+}
+
+static pco_instr *vloop_clone_instr(const pco_instr *in)
+{
+   pco_instr *copy =
+      pco_instr_create(in->parent_func, in->num_dests, in->num_srcs);
+   copy->op = in->op;
+   memcpy(copy->dest, in->dest, in->num_dests * sizeof(*in->dest));
+   memcpy(copy->src, in->src, in->num_srcs * sizeof(*in->src));
+   memcpy(copy->mod, in->mod, sizeof(in->mod));
+   copy->live_temps = in->live_temps;
+   memcpy(copy->live_temps_mask, in->live_temps_mask,
+          sizeof(in->live_temps_mask));
+   return copy;
+}
+
+/* The last break in a loop branches to the exit once no lanes are left. If only
+ * a few ALU ops follow, fall through them instead: the loop's own branch exits
+ * too in that case, and every other iteration saves a branch.
+ */
+static bool vloop_drop_tail_branch(pco_loop *loop)
+{
+   const pco_cf_node *latch = pco_cf_node_head(&loop->interlogue);
+   const pco_cf_node *exit = pco_cf_node_head(&loop->epilogue);
+   pco_cf_node *tail = pco_cf_node_tail(&loop->body);
+   if (tail->type != PCO_CF_NODE_TYPE_BLOCK || tail->link.prev == &loop->body ||
+       !vloop_block_is_short_alu(pco_cf_node_as_block(tail)))
+      return false;
+
+   pco_cf_node *prev = list_entry(tail->link.prev, pco_cf_node, link);
+   if (prev->type != PCO_CF_NODE_TYPE_IF)
+      return false;
+
+   /* Skip the exit test. CTRL.BRLT and vloop_rotate() need its branch. */
+   pco_cf_node *head = pco_cf_node_head(&loop->body);
+   if (prev == head || prev->link.prev == &head->link)
+      return false;
+
+   pco_if *pif = pco_cf_node_as_if(prev);
+   struct list_head *list = pif->pred_exec ? &pif->then_body : &pif->epilogue;
+   if (!list_is_singular(list) ||
+       pco_cf_node_head(list)->type != PCO_CF_NODE_TYPE_BLOCK)
+      return false;
+
+   pco_instr *br = pco_last_instr(pco_cf_node_as_block(pco_cf_node_head(list)));
+   if (!vloop_is_branch(br, PCO_BRANCH_CND_ALLINST, exit) &&
+       !vloop_is_branch(br, PCO_BRANCH_CND_ALLINST, latch))
+      return false;
+
+   pco_instr_delete(br);
+   return true;
+}
+
+/* Repeat the exit test of a short loop at its end:
+ *
+ *    while (1) { if (!c) break; body; }  ->  if (c) do { body; } while (c);
+ *
+ * Each iteration then takes a single branch, instead of one for the test and
+ * one back to the start.
+ */
+static bool vloop_rotate(pco_loop *loop)
+{
+   pco_block *latch =
+      pco_cf_node_as_block(pco_cf_node_head(&loop->interlogue));
+   const pco_cf_node *exit = pco_cf_node_head(&loop->epilogue);
+   pco_cf_node *head = pco_cf_node_head(&loop->body);
+   if (head->type != PCO_CF_NODE_TYPE_BLOCK ||
+       !list_is_empty(&pco_cf_node_as_block(head)->instrs) ||
+       list_is_singular(&loop->body))
+      return false;
+
+   pco_cf_node *guard_node = list_entry(head->link.next, pco_cf_node, link);
+   if (guard_node->type != PCO_CF_NODE_TYPE_IF ||
+       guard_node->link.next == &loop->body)
+      return false;
+
+   pco_cf_node *entry = list_entry(guard_node->link.next, pco_cf_node, link);
+   pco_if *guard = pco_cf_node_as_if(guard_node);
+   if (entry->type != PCO_CF_NODE_TYPE_BLOCK || !guard->pred_exec ||
+       !list_is_singular(&guard->prologue) ||
+       !list_is_singular(&guard->then_body) ||
+       !list_is_empty(&guard->else_body))
+      return false;
+
+   pco_block *blocks[] = {
+      pco_cf_node_as_block(pco_cf_node_head(&guard->prologue)),
+      pco_cf_node_as_block(pco_cf_node_head(&guard->then_body)),
+   };
+   pco_foreach_instr_in_block (in, blocks[0]) {
+      if (in->op != PCO_OP_BCMP && in->op != PCO_OP_TSTZ)
+         return false;
+   }
+
+   pco_instr *exit_br = pco_last_instr(blocks[1]);
+   if (!vloop_is_branch(exit_br, PCO_BRANCH_CND_ALLINST, exit))
+      return false;
+
+   pco_instr *back = pco_last_instr(latch);
+   for (unsigned i = 0U; i < ARRAY_SIZE(blocks); ++i) {
+      pco_foreach_instr_in_block (in, blocks[i]) {
+         if (in == exit_br)
+            break;
+         pco_instr *copy = vloop_clone_instr(in);
+         copy->parent_block = latch;
+         list_addtail(&copy->link, &back->link);
+      }
+   }
+   back->target_cf_node = entry;
+   return true;
+}
+
+static bool vloop_opt(pco_loop *loop, bool counted)
+{
+   if (!list_is_singular(&loop->interlogue) ||
+       !list_is_singular(&loop->epilogue) || list_is_empty(&loop->body))
+      return false;
+
+   /* Without a continue, the latch is only the branch back. */
+   pco_block *latch =
+      pco_cf_node_as_block(pco_cf_node_head(&loop->interlogue));
+   if (list_length(&latch->instrs) != 1U ||
+       !vloop_is_branch(pco_first_instr(latch), PCO_BRANCH_CND_ANYINST,
+                        pco_cf_node_head(&loop->body)))
+      return false;
+
+   /* The branches don't matter next to a large body. */
+   unsigned num_instrs = 0U;
+   for (pco_block *block = pco_next_block(
+           pco_cf_node_as_block(pco_cf_node_head(&loop->prologue)));
+        block != latch; block = pco_next_block(block)) {
+      if (block->cf_node.parent->type == PCO_CF_NODE_TYPE_LOOP &&
+          block->cf_node.parent != &loop->cf_node)
+         return false;
+      num_instrs += list_length(&block->instrs);
+   }
+   if (num_instrs > VOLCANIC_LOOP_MAX_BODY)
+      return false;
+
+   bool progress = vloop_drop_tail_branch(loop);
+   if (!counted)
+      progress |= vloop_rotate(loop);
+   return progress;
+}
+
+/**
+ * \brief Removes redundant branches from short lowered Volcanic loops.
+ *
+ * Runs after RA, so this doesn't change the register allocation.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_volcanic_opt_loops(pco_shader *shader)
+{
+   if (shader->stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      if (!pco_func_first_loop(func))
+         continue;
+
+      /* CTRL.BRLT already drops the exit test of uniform counted loops. Match
+       * them the way the encoder will.
+       */
+      struct vemit_ctx *vc = rzalloc(NULL, struct vemit_ctx);
+      struct util_dynarray counted;
+      util_dynarray_init(&counted, vc);
+      pco_foreach_block_in_func (block, func) {
+         if (vbrlt_try_begin_loop(vc, block))
+            util_dynarray_append(&counted,
+                                 vc->brlt_stack[vc->brlt_depth - 1U].loop);
+         if (vc->brlt_depth &&
+             block == vc->brlt_stack[vc->brlt_depth - 1U].interlogue) {
+            vc->brlt_depth--;
+            vc->brlt_slot_mask &=
+               ~BITFIELD_BIT(vc->brlt_stack[vc->brlt_depth].slot_idx);
+         }
+      }
+
+      pco_foreach_loop_in_func (loop, func) {
+         bool is_counted = false;
+         util_dynarray_foreach (&counted, const pco_loop *, it)
+            is_counted |= *it == loop;
+         progress |= vloop_opt(loop, is_counted);
+      }
+      ralloc_free(vc);
+   }
+
+   if (progress)
+      pco_index(shader, true);
+   return progress;
 }
 
 static bool vbrlt_emit_prologue_load(struct vemit_ctx *vc)
