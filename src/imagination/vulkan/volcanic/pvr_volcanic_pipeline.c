@@ -6472,6 +6472,20 @@ static void pvr_volcanic_setup_ubo_sh_spans(pco_data *data,
       return;
 
    unsigned max_ubo_sh_end = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+   if (gfx && data->common.uses.preamble) {
+      /* Reserve trailing const-pool headroom below the graphics SH tier
+       * ceilings so preamble + UBO-SH + const_pool do not cross 416/448.
+       */
+      const unsigned reserve =
+         PCO_VOLCANIC_CONST_POOL_HEADROOM +
+         MIN2(pco_volcanic_alu_const_reserve(nir), 16U);
+      const unsigned fast_cap = PVR_VOLCANIC_FAST_DRAW_SHAREDS - reserve;
+      const unsigned max_cap = PVR_VOLCANIC_MAX_DRAW_SHAREDS - reserve;
+      if (data->common.shareds <= fast_cap)
+         max_ubo_sh_end = fast_cap;
+      else if (data->common.shareds <= max_cap)
+         max_ubo_sh_end = max_cap;
+   }
    if (data->common.shareds >= max_ubo_sh_end)
       return;
 
@@ -6634,10 +6648,20 @@ place_spans:
          uint64_t cur_loads = 0ULL;
          bool dropped = false;
          for (unsigned i = 0U; i < merged; i++) {
-            const unsigned dw = merged_cands[i].end_dw - merged_cands[i].start_dw;
-            if (cur_count >= max_spans || cur_shareds + dw > max_ubo_sh_end) {
+            unsigned dw = merged_cands[i].end_dw - merged_cands[i].start_dw;
+            if (cur_count >= max_spans) {
                dropped = true;
                continue;
+            }
+            if (cur_shareds + dw > max_ubo_sh_end) {
+               if (gfx && data->common.uses.preamble &&
+                   cur_shareds < max_ubo_sh_end) {
+                  dw = max_ubo_sh_end - cur_shareds;
+                  dropped = true;
+               } else {
+                  dropped = true;
+                  continue;
+               }
             }
             const pco_descriptor_set_data *ds =
                &data->common.desc_sets[merged_cands[i].set];
