@@ -5415,7 +5415,9 @@ static bool vemit_batch_load(struct vemit_ctx *vc, const struct pco_volcanic_dma
 static bool vemit_can_batch_load(const struct vemit_ctx *vc,
                                  const struct pco_volcanic_dma *d)
 {
-   return vc->dma_ld_batch && d->op == PCO_VOLCANIC_DMA_LD &&
+   return (vc->dma_ld_batch ||
+           (vc->shader->stage == MESA_SHADER_VERTEX && vc->ld_block_unguarded)) &&
+          d->op == PCO_VOLCANIC_DMA_LD &&
       d->sf == 1U && d->fence_set == 1U && d->cc == PCO_VOLCANIC_CC_EXEC_MASK &&
       d->dst.bank == PCO_VOLCANIC_BANK_TEMP && !d->cache_bypass && !d->cache_coherent &&
       d->addr_base.bank == PCO_VOLCANIC_BANK_SH &&
@@ -16309,7 +16311,8 @@ imadd64_unfolded:
             /* Caller guarded this span with max_off < block_limit on a
              * P0_TRUE branch; all lanes here are strictly in-bounds.
              */
-            vemit_flip_load_fence(vc, &ld);
+            if (!vemit_can_batch_load(vc, &ld))
+               vemit_flip_load_fence(vc, &ld);
             if (!vemit_dma(vc, ld))
                return false;
             vc->drc_wait_fence_mask &= (uint8_t)~(1U << (drc & 1U));

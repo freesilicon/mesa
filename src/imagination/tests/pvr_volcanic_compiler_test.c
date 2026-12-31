@@ -22293,6 +22293,7 @@ static void test_volcanic_sc_synth_movi32(pco_ctx *ctx);
 static void test_volcanic_sc_synth_int_fop_and_ra_early_exit(pco_ctx *ctx);
 static void test_volcanic_preamble_compile(pco_ctx *ctx);
 static void test_volcanic_vs_ld_block_ubo(pco_ctx *ctx);
+static void test_volcanic_vs_ld_block_coalesce_and_batch(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22525,6 +22526,7 @@ int main(void)
    test_volcanic_sc_synth_int_fop_and_ra_early_exit(volcanic_ctx);
    test_volcanic_preamble_compile(volcanic_ctx);
    test_volcanic_vs_ld_block_ubo(volcanic_ctx);
+   test_volcanic_vs_ld_block_coalesce_and_batch(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -38650,4 +38652,121 @@ test_volcanic_vs_ld_block_ubo(pco_ctx *ctx)
               "FS dynamic vec4 UBO does not take VS-only vec2..4 block path");
 
    printf("PASS: volcanic_vs_ld_block_ubo\n");
+}
+
+static void
+test_volcanic_vs_ld_block_coalesce_and_batch(pco_ctx *volcanic_ctx)
+{
+   nir_builder nir = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+      "vs_ld_block_coalesce_and_batch");
+   pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+   util_dynarray_init(&s->binary, s);
+   s->data.common.temps = 32U;
+   s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+   pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+   pco_block *blk = pco_block_create(func);
+   blk->cf_node.parent = &func->cf_node;
+   list_addtail(&blk->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+   pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+   pco_ref lim = pco_ref_hwreg(2U, PCO_REG_CLASS_SHARED);
+   pco_ref blim = pco_ref_hwreg(3U, PCO_REG_CLASS_SHARED);
+   pco_ref vi0 = pco_ref_hwreg(0U, PCO_REG_CLASS_VTXIN);
+   pco_ref vi1 = pco_ref_hwreg(1U, PCO_REG_CLASS_VTXIN);
+   pco_ref vi2 = pco_ref_hwreg(2U, PCO_REG_CLASS_VTXIN);
+   pco_ref vi3 = pco_ref_hwreg(3U, PCO_REG_CLASS_VTXIN);
+   pco_ref vis[4] = { vi0, vi1, vi2, vi3 };
+
+   pco_ref b0 = pco_ref_new_ssa32(func);
+   pco_ref b1 = pco_ref_new_ssa32(func);
+   pco_ref b2 = pco_ref_new_ssa32(func);
+   pco_ref b3 = pco_ref_new_ssa32(func);
+   pco_ref bases[4] = { b0, b1, b2, b3 };
+   pco_ref dsts[4];
+   for (unsigned i = 0; i < 4; ++i)
+      dsts[i] = pco_ref_new_ssa(func, 32U, 4U);
+
+   /* Interleave inline per-bone imul32 + ld.block + independent fadd so
+    * pco_schedule() must both hoist bases before load 0 and cluster loads.
+    */
+   pco_ref acc = pco_ref_new_ssa32(func);
+   pco_ref dummy = pco_ref_new_ssa32(func);
+   for (unsigned i = 0; i < 4; ++i) {
+      pco_imul32(&b, bases[i], vis[i], pco_ref_imm32(48U), pco_ref_null());
+      pco_ld_block(&b, dsts[i], pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, bases[i], lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      if (i == 0)
+         pco_fadd(&b, acc, vis[0], vis[1]);
+      else if (i == 1)
+         pco_fadd(&b, dummy, acc, vis[2]);
+   }
+   pco_uvsw_write_emit_endtask(&b, dummy, pco_ref_imm8(0U));
+   pco_nop(&b, .end = true);
+
+   test_check(pco_schedule(s), "vs_ld_block_coalesce_and_batch scheduled");
+
+   /* Assign concrete non-overlapping temps so encoding runs cleanly. */
+   pco_ref cur_dst[4] = {
+      pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 4U),
+      pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 4U),
+      pco_ref_hwreg_vec(8U, PCO_REG_CLASS_TEMP, 4U),
+      pco_ref_hwreg_vec(12U, PCO_REG_CLASS_TEMP, 4U),
+   };
+   pco_ref cur_base[4] = {
+      pco_ref_hwreg(16U, PCO_REG_CLASS_TEMP),
+      pco_ref_hwreg(17U, PCO_REG_CLASS_TEMP),
+      pco_ref_hwreg(18U, PCO_REG_CLASS_TEMP),
+      pco_ref_hwreg(19U, PCO_REG_CLASS_TEMP),
+   };
+   pco_ref cur_acc = pco_ref_hwreg(20U, PCO_REG_CLASS_TEMP);
+   pco_ref cur_dummy = pco_ref_hwreg(21U, PCO_REG_CLASS_TEMP);
+   pco_foreach_instr_in_func_safe (in, func) {
+      if (in->op == PCO_OP_KEEP_DMA_OFFSET || in->op == PCO_OP_WDF) {
+         list_del(&in->link);
+         continue;
+      }
+      pco_foreach_instr_dest (pd, in) {
+         for (unsigned i = 0; i < 4; ++i) {
+            if (pco_ref_is_ssa(*pd) && pd->val == bases[i].val)
+               *pd = cur_base[i];
+            else if (pco_ref_is_ssa(*pd) && pd->val == dsts[i].val)
+               *pd = cur_dst[i];
+         }
+         if (pco_ref_is_ssa(*pd) && pd->val == acc.val)
+            *pd = cur_acc;
+         else if (pco_ref_is_ssa(*pd) && pd->val == dummy.val)
+            *pd = cur_dummy;
+      }
+      pco_foreach_instr_src (ps, in) {
+         for (unsigned i = 0; i < 4; ++i) {
+            if (pco_ref_is_ssa(*ps) && ps->val == bases[i].val)
+               *ps = cur_base[i];
+            else if (pco_ref_is_ssa(*ps) && ps->val == dsts[i].val)
+               *ps = cur_dst[i];
+         }
+         if (pco_ref_is_ssa(*ps) && ps->val == acc.val)
+            *ps = cur_acc;
+         else if (pco_ref_is_ssa(*ps) && ps->val == dummy.val)
+            *ps = cur_dummy;
+      }
+   }
+
+   test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+              "vs_ld_block_coalesce_and_batch encode OK");
+   unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
+   count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
+                             &dma_em, &dma_p0, &gt, &lt);
+   test_check(cndst_t == 1U && cndef == 1U && cndst_f == 4U,
+              "4 inline per-bone VS ld.blocks coalesce into 1 CNDST/CNDEF diamond");
+   test_check(dma_em == 4U && dma_p0 == 8U,
+              "coalesced span emits 4 unpredicated fast DMAs + 8 slow DMAs");
+   test_check(s->data.volcanic.dma_loads == 12U &&
+              s->data.volcanic.dma_load_waits == 9U,
+              "4 batched fast-path DMA.LDs collapse 4 waits into 1 (12->9 total)");
+   ralloc_free(nir.shader);
+
+   printf("PASS: volcanic_vs_ld_block_coalesce_and_batch\n");
 }
