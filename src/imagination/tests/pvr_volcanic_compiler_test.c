@@ -33616,8 +33616,8 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
                  "const span emits 1 CNDST(P0_TRUE)/CNDEF and 3 slow diamonds");
       test_check(dma_em == 3U && dma_p0 == 6U,
                  "const span emits 3 unpredicated fast DMAs + 6 slow DMAs");
-      test_check(gt == 1U,
-                 "const span emits 1 unsigned GREATER guard against max_off");
+      test_check(gt == 2U,
+                 "const span emits 1 GREATER max_off guard + 1 dwords=3 GREATER clamp");
       test_check(count_volcanic_limm_imm(s, 0x40U) >= 1U,
                  "const span guards against max_off=0x40 (not last 0x20)");
       ralloc_free(nir.shader);
@@ -33667,8 +33667,8 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
                                 &dma_em, &dma_p0, &gt, &lt);
       test_check(cndst_t == 1U && cndef == 1U && cndst_f == 2U,
                  "dyn in-place span emits 1 CNDST(P0_TRUE)/CNDEF and 2 slow diamonds");
-      test_check(dma_em == 2U && dma_p0 == 4U && gt == 2U,
-                 "dyn in-place span emits overflow-free 2x GREATER guard");
+      test_check(dma_em == 2U && dma_p0 == 4U && gt == 1U,
+                 "dyn in-place span emits LEQUAL+GREATER overflow-free guard");
       ralloc_free(nir.shader);
    }
 
@@ -33762,7 +33762,7 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
                                 &dma_em, &dma_p0, &gt, &lt);
       test_check(cndst_t == 1U && cndef == 1U && cndst_f == 2U,
                  "last-ld key clobber still emits 1 guarded span diamond");
-      test_check(dma_em == 2U && dma_p0 == 4U && gt == 2U,
+      test_check(dma_em == 2U && dma_p0 == 4U && gt == 1U,
                  "last-ld key clobber emits 2 fast DMAs + 4 slow DMAs");
       ralloc_free(nir.shader);
    }
@@ -33810,8 +33810,8 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
                                 &dma_em, &dma_p0, &gt, &lt);
       test_check(cndst_t == 1U && cndef == 1U && cndst_f == 2U,
                  "multi-base span emits 1 CNDST(P0_TRUE)/CNDEF and 2 slow diamonds");
-      test_check(dma_em == 2U && dma_p0 == 4U && gt == 3U,
-                 "multi-base span emits max.u32 GT + overflow-free 2x GT guard");
+      test_check(dma_em == 2U && dma_p0 == 4U && gt == 2U,
+                 "multi-base span emits max.u32 GT + LEQUAL/GT overflow-free guard");
       ralloc_free(nir.shader);
    }
 
@@ -37531,15 +37531,22 @@ test_volcanic_imm_sc_folding_and_lod_pool(pco_ctx *ctx)
          } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
             struct pco_volcanic_bit bt;
             assert(pco_volcanic_decode_bit(w + off, dw - off, &bt, NULL));
-            if (bt.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
-                bt.src1.bank == PCO_VOLCANIC_BANK_SC) {
-               if (bt.dst0.index == 1U && bt.lut == 0x2222U && bt.src1.index == 111U)
+            if (bt.dst0.bank == PCO_VOLCANIC_BANK_TEMP) {
+               if (bt.dst0.index == 1U && bt.lut == 0x4444U &&
+                   bt.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                   bt.src0.index == 111U && len == 3U)
                   saw_and_f = true;
-               if (bt.dst0.index == 2U && bt.lut == 0x2222U && bt.src1.index == 50U)
+               if (bt.dst0.index == 2U && bt.lut == 0x2222U &&
+                   bt.src1.bank == PCO_VOLCANIC_BANK_SC &&
+                   bt.src1.index == 50U)
                   saw_and_3 = true;
-               if (bt.dst0.index == 3U && bt.lut == 0xbbbbU && bt.src1.index == 111U)
+               if (bt.dst0.index == 3U && bt.lut == 0xbbbbU &&
+                   bt.src1.bank == PCO_VOLCANIC_BANK_SC &&
+                   bt.src1.index == 111U)
                   saw_or_f = true;
-               if (bt.dst0.index == 4U && bt.lut == 0x9999U && bt.src1.index == 50U)
+               if (bt.dst0.index == 4U && bt.lut == 0x9999U &&
+                   bt.src1.bank == PCO_VOLCANIC_BANK_SC &&
+                   bt.src1.index == 50U)
                   saw_xor_3 = true;
             }
          } else if (fam == PCO_VOLCANIC_FAM_INT) {

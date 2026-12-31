@@ -5201,16 +5201,23 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
       if (b.src0.bank != PCO_VOLCANIC_BANK_SH &&
           b.src1.bank != PCO_VOLCANIC_BANK_SH &&
           (b.lut == 0x8888U || b.lut == 0xeeeeU || b.lut == 0x6666U ||
-           b.lut == 0x1111U || b.lut == 0x7777U || b.lut == 0x9999U)) {
+           b.lut == 0x1111U || b.lut == 0x7777U || b.lut == 0x9999U ||
+           b.lut == 0x2222U || b.lut == 0x4444U)) {
          struct pco_volcanic_bit probe = b;
          probe.sf = PCO_VOLCANIC_SF_0;
          probe.fence_wait = 0U;
          uint32_t probe_w[4];
          unsigned orig_len = pco_volcanic_encode_bit(&probe, probe_w);
          SWAP(probe.src0, probe.src1);
+         if (probe.lut == 0x2222U)
+            probe.lut = 0x4444U;
+         else if (probe.lut == 0x4444U)
+            probe.lut = 0x2222U;
          unsigned swap_len = pco_volcanic_encode_bit(&probe, probe_w);
-         if (orig_len && swap_len && swap_len < orig_len)
+         if (orig_len && swap_len && swap_len < orig_len) {
             SWAP(b.src0, b.src1);
+            b.lut = probe.lut;
+         }
       }
    }
    bool prod = vemit_reg_needs_wf(b.dst0) ||
@@ -6517,18 +6524,21 @@ static bool vemit_bit_mov(struct vemit_ctx *vc,
       src = tmp;
    }
 
+   /* Place non-SH src in src0 (lut=0xaaaa, mask_en=1, src_sel=3, tst_op0=0):
+    * src0 bits 0..6 live in words 0..1 whereas src1 bits 4..7 spill into words
+    * 2..3 (+4..8 B). Matches the dst=SH form above and preserves all 32 bits.
+    */
    struct pco_volcanic_bit mv = {
       .cc = cc,
       .sf = PCO_VOLCANIC_SF_NONE,
-      .mask_en = false,
-      .tst_op0 = 2, /* W0[12]=1 (ROT_SRC=2 -> val=src1) */
-      .src_sel = 2, /* PHASE2_OP=2 (LSL) */
-      .sft2_mode = 0, /* SH_C=0 (amt=src0=sc0=0 -> src1 << 0 = src1) */
-      .lut = 0xccccU,
+      .mask_en = true,
+      .tst_op0 = 0,
+      .src_sel = 3,
+      .lut = 0xaaaaU,
       .dst0 = dst,
       .dst1 = pco_vreg_none(),
-      .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
-      .src1 = src,
+      .src0 = src,
+      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
       .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
       .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
    };
@@ -9156,33 +9166,35 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
    if (!vemit_alloc_scratch_temp(vc, &avail) ||
        !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, avail,
                       limit, false, false, offset, true, false) ||
-       !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_LESS,
+       !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GEQUAL,
                             offset, false, false, limit, false, false) ||
-       !vemit_fmov_raw(vc, PCO_VOLCANIC_CC_NOT_P0, avail, zero,
+       !vemit_fmov_raw(vc, PCO_VOLCANIC_CC_P0, avail, zero,
                        false, false, false) ||
        !vemit_const_u32_ex(vc, 3U, true, &sc_3) ||
        !vemit_bit_lut2(vc, cc, 0x2222U, avail, avail, sc_3))
       return false;
    if (dwords == 3U) {
       /* Clamp to 12 without CTRL.LIMM 0xc (avoids SLOT clobber): since avail
-       * is 4-byte aligned, avail < 12 iff avail <= 8 (SC[46]), and on NOT_P0
-       * materialize 12 as 8 + 4 (SC[46] + SC[61]).
+       * is 4-byte aligned, avail < 12 iff avail <= 8 (SC[46]), and on P0
+       * (avail > 8) materialize 12 as 8 + 4 (SC[46] + SC[61]).
        */
       struct pco_volcanic_reg sc_4;
       if (!vemit_const_u32_ex(vc, 8U, true, &max_b) ||
           !vemit_const_u32_ex(vc, 4U, true, &sc_4) ||
-          !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_LEQUAL,
+          !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GREATER,
                                avail, false, false, max_b, false, false) ||
-          !vemit_bit_mov(vc, PCO_VOLCANIC_CC_NOT_P0, avail, max_b) ||
-          !vemit_int_add(vc, PCO_VOLCANIC_CC_NOT_P0, PCO_VOLCANIC_INT_FMT_U32, avail,
+          !vemit_bit_mov(vc, PCO_VOLCANIC_CC_P0, avail, max_b) ||
+          !vemit_int_add(vc, PCO_VOLCANIC_CC_P0, PCO_VOLCANIC_INT_FMT_U32, avail,
                          avail, false, false, sc_4, false, false))
          return false;
    } else {
       if (!vemit_const_u32_ex(vc, dwords * 4U, true, &max_b) ||
-          !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_LESS,
+          !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GEQUAL,
                                avail, false, false, max_b, false, false) ||
-          /* Bitwise copy avoids FTZ on subnormal byte counts (8, 16). */
-          !vemit_bit_mov(vc, PCO_VOLCANIC_CC_NOT_P0, avail, max_b))
+          /* Bitwise copy avoids FTZ on subnormal byte counts (8, 16); P0
+           * preserves the default CC high bit for 2-dw packing.
+           */
+          !vemit_bit_mov(vc, PCO_VOLCANIC_CC_P0, avail, max_b))
          return false;
    }
 
@@ -19619,10 +19631,10 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
                             PCO_VOLCANIC_INT_FMT_U32, rem,
                             blim_reg, false, false, max_reg, true, false) ||
              !vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_EXEC_MASK,
-                                  PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GREATER,
+                                  PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_LEQUAL,
                                   blim_reg, false, false,
                                   max_reg, false, false) ||
-             !vemit_fmov_raw(vc, PCO_VOLCANIC_CC_NOT_P0, rem, zero,
+             !vemit_fmov_raw(vc, PCO_VOLCANIC_CC_P0, rem, zero,
                              false, false, false) ||
              !vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_EXEC_MASK,
                                   PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GREATER,
