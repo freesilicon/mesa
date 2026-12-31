@@ -273,11 +273,17 @@ struct pvr_device {
       VkSampler fbcdc_i2b_sampler;
       VkShaderModule fbcdc_i2b_cs;
       VkPipeline fbcdc_i2b_pipe;
+      VkPipeline fbcdc_i2b_array_pipe;
       VkPipeline fbcdc_rgba8_i2b_pipe;
+      VkPipeline fbcdc_rgba8_i2b_array_pipe;
       VkPipeline fbcdc_extra_i2b_pipe;
+      VkPipeline fbcdc_extra_i2b_array_pipe;
       VkPipeline fbcdc_bgra8_i2b_pipe;
+      VkPipeline fbcdc_bgra8_i2b_array_pipe;
       VkPipeline fbcdc_stencil_i2b_pipe;
+      VkPipeline fbcdc_stencil_i2b_array_pipe;
       VkPipeline fbcdc_int_i2b_pipes[PVR_VOLCANIC_FBCDC_INT_MODE_COUNT];
+      VkPipeline fbcdc_int_i2b_array_pipes[PVR_VOLCANIC_FBCDC_INT_MODE_COUNT];
       simple_mtx_t internal_compute_mtx;
       struct pvr_volcanic_compute_ctx *internal_compute_ctx;
       /* Device-shared fixed-function tessellator generator compute pipelines
