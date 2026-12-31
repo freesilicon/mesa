@@ -28888,6 +28888,65 @@ run_rt_slot_seq_tracking_child(void)
       assert(g_rt_seq_spy.render_submit_count == 2U);
       assert(pvr_q0->volcanic_wait_sync_seq == pvr_q0->volcanic_submit_seq);
       assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) == 0);
+
+      /* 2c. Covered-slot overflow preference: when primary ds0 has an idle
+       * slot 1 whose sibling slot 0 is unfenced, and a matching overflow
+       * dataset ds1 has a covered free slot (both slots <= wait_sync_seq),
+       * the interior kick must select ds1 and elide signal_sync_frag instead
+       * of forcing a sync_file export on ds0 slot 1.
+       */
+      {
+         struct pvr_rt_dataset *ovf_rt = NULL;
+         for (uint32_t i = 0U; i < pvr_dev->volcanic_rt_cache.count; i++) {
+            struct pvr_volcanic_rt_cache_entry *ce =
+               &pvr_dev->volcanic_rt_cache.entries[i];
+            if (ce->rt_dataset != ds0 &&
+                ce->width == ds0->width && ce->height == ds0->height &&
+                ce->samples == ds0->samples && ce->layers == ds0->layers) {
+               ovf_rt = ce->rt_dataset;
+               break;
+            }
+         }
+         assert(ovf_rt != NULL);
+         const uint64_t pref_base_seq = pvr_q0->volcanic_wait_sync_seq;
+         mtx_lock(&ds0->volcanic_slot_mtx);
+         ds0->rt_data_idx = 1U;
+         ds0->rt_datas[0].slot_busy = false;
+         ds0->rt_datas[0].inflight_sync_fd = -1;
+         ds0->rt_datas[0].inflight_queue_idx = 0U;
+         ds0->rt_datas[0].inflight_seq = pref_base_seq + 1ULL;
+         ds0->rt_datas[1].slot_busy = false;
+         ds0->rt_datas[1].inflight_sync_fd = -1;
+         ds0->rt_datas[1].inflight_queue_idx = UINT32_MAX;
+         ds0->rt_datas[1].inflight_seq = 0ULL;
+         mtx_unlock(&ds0->volcanic_slot_mtx);
+         mtx_lock(&ovf_rt->volcanic_slot_mtx);
+         ovf_rt->rt_data_idx = 0U;
+         ovf_rt->rt_datas[0].slot_busy = false;
+         ovf_rt->rt_datas[0].inflight_sync_fd = -1;
+         ovf_rt->rt_datas[0].inflight_queue_idx = UINT32_MAX;
+         ovf_rt->rt_datas[0].inflight_seq = 0ULL;
+         ovf_rt->rt_datas[1].slot_busy = false;
+         ovf_rt->rt_datas[1].inflight_sync_fd = -1;
+         ovf_rt->rt_datas[1].inflight_queue_idx = UINT32_MAX;
+         ovf_rt->rt_datas[1].inflight_seq = 0ULL;
+         mtx_unlock(&ovf_rt->volcanic_slot_mtx);
+         g_rt_seq_spy.render_submit_count = 0U;
+         g_rt_seq_spy.render_submit_frag_wait_null = 0U;
+         g_rt_seq_spy.render_submit_frag_sig_null = 0U;
+         g_rt_seq_spy.render_submit_frag_wait_null_mask = 0U;
+         g_rt_seq_spy.render_submit_frag_sig_null_mask = 0U;
+         assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U,
+            .pCommandBuffers = &cb,
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_rt_seq_spy.render_submit_count == 2U);
+         assert(g_rt_seq_spy.render_submit_frag_sig_null == 1U);
+         assert(g_rt_seq_spy.render_submit_frag_sig_null_mask == 0x1U);
+         assert(pvr_q0->volcanic_wait_sync_seq == pvr_q0->volcanic_submit_seq);
+         assert(p_atomic_read(&pvr_dev->volcanic_unquiesced_loss) == 0);
+      }
       g_rt_seq_spy.force_timeout = false;
 
       /* 3. External-write boundary forces both fragment.wait and signal_sync_frag. */
@@ -28994,6 +29053,28 @@ run_rt_slot_seq_tracking_child(void)
       p_vkCmdEndRendering(xwrap[1]);
       assert(p_vkEndCommandBuffer(xwrap[1]) == VK_SUCCESS);
       const uint64_t xwrap_base_seq = pvr_q0->volcanic_wait_sync_seq;
+      /* Ensure matching cached overflow datasets (created by 2b) also have an
+       * uncovered sibling slot so 4b exercises the forced slot-wrap fallback.
+       */
+      for (uint32_t i = 0U; i < pvr_dev->volcanic_rt_cache.count; i++) {
+         struct pvr_volcanic_rt_cache_entry *ce =
+            &pvr_dev->volcanic_rt_cache.entries[i];
+         if (ce->rt_dataset != ds0 &&
+             ce->width == ds0->width && ce->height == ds0->height &&
+             ce->samples == ds0->samples && ce->layers == ds0->layers) {
+            mtx_lock(&ce->rt_dataset->volcanic_slot_mtx);
+            ce->rt_dataset->rt_data_idx = 1U;
+            ce->rt_dataset->rt_datas[0].slot_busy = false;
+            ce->rt_dataset->rt_datas[0].inflight_sync_fd = -1;
+            ce->rt_dataset->rt_datas[0].inflight_queue_idx = 0U;
+            ce->rt_dataset->rt_datas[0].inflight_seq = xwrap_base_seq + 1ULL;
+            ce->rt_dataset->rt_datas[1].slot_busy = false;
+            ce->rt_dataset->rt_datas[1].inflight_sync_fd = -1;
+            ce->rt_dataset->rt_datas[1].inflight_queue_idx = UINT32_MAX;
+            ce->rt_dataset->rt_datas[1].inflight_seq = 0ULL;
+            mtx_unlock(&ce->rt_dataset->volcanic_slot_mtx);
+         }
+      }
       mtx_lock(&ds0->volcanic_slot_mtx);
       ds0->rt_data_idx = 1U;
       ds0->rt_datas[0].slot_busy = false;
@@ -29018,6 +29099,20 @@ run_rt_slot_seq_tracking_child(void)
       assert(g_rt_seq_spy.render_submit_count == 2U);
       assert(g_rt_seq_spy.render_submit_frag_sig_null == 0U);
       assert(pvr_q0->volcanic_wait_sync_seq == pvr_q0->volcanic_submit_seq);
+      for (uint32_t i = 0U; i < pvr_dev->volcanic_rt_cache.count; i++) {
+         struct pvr_volcanic_rt_cache_entry *ce =
+            &pvr_dev->volcanic_rt_cache.entries[i];
+         if (ce->rt_dataset != ds0 &&
+             ce->width == ds0->width && ce->height == ds0->height &&
+             ce->samples == ds0->samples && ce->layers == ds0->layers) {
+            mtx_lock(&ce->rt_dataset->volcanic_slot_mtx);
+            ce->rt_dataset->rt_datas[0].inflight_queue_idx = UINT32_MAX;
+            ce->rt_dataset->rt_datas[0].inflight_seq = 0ULL;
+            ce->rt_dataset->rt_datas[1].inflight_queue_idx = UINT32_MAX;
+            ce->rt_dataset->rt_datas[1].inflight_seq = 0ULL;
+            mtx_unlock(&ce->rt_dataset->volcanic_slot_mtx);
+         }
+      }
 
       /* 4c. Cross-CB pending geom_wait_frag_pending forces fence on CB 0. */
       VkCommandBuffer xbar[2] = { xcb[2], xcb[3] };
