@@ -3178,7 +3178,8 @@ static bool collect_addr_slice(pco_instr *first, pco_instr *before,
  */
 static bool schedule_volcanic_vs_ld_block_bases(pco_shader *shader)
 {
-   if (shader->stage != MESA_SHADER_VERTEX)
+   if (shader->stage != MESA_SHADER_VERTEX &&
+       shader->stage != MESA_SHADER_FRAGMENT)
       return false;
 
    enum {
@@ -3192,6 +3193,8 @@ static bool schedule_volcanic_vs_ld_block_bases(pco_shader *shader)
    bool progress = false;
    pco_foreach_func_in_shader (func, shader) {
       pco_foreach_block_in_func (block, func) {
+         if (shader->stage == MESA_SHADER_FRAGMENT && !block_in_loop(block))
+            continue;
          pco_instr *first = pco_first_instr(block);
          while (first && first->parent_block == block) {
             if (!is_vs_ld_block_eligible(first)) {
@@ -3590,7 +3593,8 @@ static bool sink_volcanic_xnor_logical(pco_shader *shader)
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
-   if (shader->stage == MESA_SHADER_VERTEX &&
+   if ((shader->stage == MESA_SHADER_VERTEX ||
+        shader->stage == MESA_SHADER_FRAGMENT) &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
       progress |= schedule_volcanic_vs_ld_block_bases(shader);
    if ((shader->stage == MESA_SHADER_FRAGMENT ||
