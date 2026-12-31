@@ -22294,6 +22294,7 @@ static void test_volcanic_sc_synth_int_fop_and_ra_early_exit(pco_ctx *ctx);
 static void test_volcanic_preamble_compile(pco_ctx *ctx);
 static void test_volcanic_vs_ld_block_ubo(pco_ctx *ctx);
 static void test_volcanic_vs_ld_block_coalesce_and_batch(pco_ctx *ctx);
+static void test_volcanic_vs_ld_block_12b_head(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 
@@ -22527,6 +22528,7 @@ int main(void)
    test_volcanic_preamble_compile(volcanic_ctx);
    test_volcanic_vs_ld_block_ubo(volcanic_ctx);
    test_volcanic_vs_ld_block_coalesce_and_batch(volcanic_ctx);
+   test_volcanic_vs_ld_block_12b_head(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -38769,4 +38771,116 @@ test_volcanic_vs_ld_block_coalesce_and_batch(pco_ctx *volcanic_ctx)
    ralloc_free(nir.shader);
 
    printf("PASS: volcanic_vs_ld_block_coalesce_and_batch\n");
+}
+
+static void
+test_volcanic_vs_ld_block_12b_head(pco_ctx *volcanic_ctx)
+{
+   nir_builder nir = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, pco_ctx_nir_options(volcanic_ctx),
+      "vs_ld_block_12b_head");
+   pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+   util_dynarray_init(&s->binary, s);
+   s->data.common.temps = 32U;
+   s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+   pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+   pco_block *blk = pco_block_create(func);
+   blk->cf_node.parent = &func->cf_node;
+   list_addtail(&blk->cf_node.link, &func->body);
+   pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+   pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+   pco_ref lim = pco_ref_hwreg(2U, PCO_REG_CLASS_SHARED);
+   pco_ref blim = pco_ref_hwreg(3U, PCO_REG_CLASS_SHARED);
+   pco_ref vis[4] = {
+      pco_ref_hwreg(0U, PCO_REG_CLASS_VTXIN),
+      pco_ref_hwreg(1U, PCO_REG_CLASS_VTXIN),
+      pco_ref_hwreg(2U, PCO_REG_CLASS_VTXIN),
+      pco_ref_hwreg(3U, PCO_REG_CLASS_VTXIN),
+   };
+   const unsigned widths[4] = { 4U, 4U, 4U, 3U };
+   pco_ref bases[4];
+   pco_ref dsts[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      bases[i] = pco_ref_new_ssa32(func);
+      dsts[i] = pco_ref_new_ssa(func, 32U, widths[i]);
+      pco_imul32(&b, bases[i], vis[i], pco_ref_imm32(48U), pco_ref_null());
+      pco_ld_block(&b, dsts[i], pco_ref_drc(PCO_DRC_0),
+                   pco_ref_imm8(widths[i]), sh_addr, bases[i], lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+   }
+   pco_ref dummy = pco_ref_new_ssa32(func);
+   pco_fadd(&b, dummy, vis[0], vis[1]);
+   pco_uvsw_write_emit_endtask(&b, dummy, pco_ref_imm8(0U));
+   pco_nop(&b, .end = true);
+
+   test_check(pco_schedule(s), "vs_ld_block_12b_head scheduled");
+
+   /* Confirm the trailing 3-dword load rotated ahead of the 4-dword loads. */
+   unsigned seen = 0U;
+   unsigned order[4] = { 0 };
+   pco_foreach_instr_in_func (in, func) {
+      if (in->op == PCO_OP_LD_BLOCK && seen < 4U)
+         order[seen++] = pco_ref_get_imm(in->src[1]);
+   }
+   test_check(seen == 4U && order[0] == 3U && order[1] == 4U &&
+                 order[2] == 4U && order[3] == 4U,
+              "vs_ld_block_12b_head rotated [4,4,4,3] to [3,4,4,4]");
+
+   pco_ref cur_dst[4] = {
+      pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 4U),
+      pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 4U),
+      pco_ref_hwreg_vec(8U, PCO_REG_CLASS_TEMP, 4U),
+      pco_ref_hwreg_vec(12U, PCO_REG_CLASS_TEMP, 3U),
+   };
+   pco_ref cur_base[4] = {
+      pco_ref_hwreg(16U, PCO_REG_CLASS_TEMP),
+      pco_ref_hwreg(17U, PCO_REG_CLASS_TEMP),
+      pco_ref_hwreg(18U, PCO_REG_CLASS_TEMP),
+      pco_ref_hwreg(19U, PCO_REG_CLASS_TEMP),
+   };
+   pco_ref cur_dummy = pco_ref_hwreg(20U, PCO_REG_CLASS_TEMP);
+   pco_foreach_instr_in_func_safe (in, func) {
+      if (in->op == PCO_OP_KEEP_DMA_OFFSET || in->op == PCO_OP_WDF) {
+         list_del(&in->link);
+         continue;
+      }
+      pco_foreach_instr_dest (pd, in) {
+         for (unsigned i = 0; i < 4; ++i) {
+            if (pco_ref_is_ssa(*pd) && pd->val == bases[i].val)
+               *pd = cur_base[i];
+            else if (pco_ref_is_ssa(*pd) && pd->val == dsts[i].val)
+               *pd = cur_dst[i];
+         }
+         if (pco_ref_is_ssa(*pd) && pd->val == dummy.val)
+            *pd = cur_dummy;
+      }
+      pco_foreach_instr_src (ps, in) {
+         for (unsigned i = 0; i < 4; ++i) {
+            if (pco_ref_is_ssa(*ps) && ps->val == bases[i].val)
+               *ps = cur_base[i];
+            else if (pco_ref_is_ssa(*ps) && ps->val == dsts[i].val)
+               *ps = cur_dst[i];
+         }
+         if (pco_ref_is_ssa(*ps) && ps->val == dummy.val)
+            *ps = cur_dummy;
+      }
+   }
+
+   test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+              "vs_ld_block_12b_head encode OK");
+   unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
+   count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
+                             &dma_em, &dma_p0, &gt, &lt);
+   test_check(cndst_t == 1U && cndef == 1U && cndst_f == 4U,
+              "vs_ld_block_12b_head emits 1 CNDST/CNDEF diamond");
+   test_check(dma_em == 4U && dma_p0 == 8U,
+              "vs_ld_block_12b_head emits 4 fast DMAs + 8 slow DMAs");
+   test_check(s->data.volcanic.dma_loads == 12U &&
+                 s->data.volcanic.dma_load_waits == 9U &&
+                 s->data.volcanic.batched_xyz_loads == 1U,
+              "vs_ld_block_12b_head collapses [3,4,4,4] into 1 wait");
+   ralloc_free(nir.shader);
+
+   printf("PASS: volcanic_vs_ld_block_12b_head\n");
 }
