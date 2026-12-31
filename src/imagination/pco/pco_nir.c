@@ -10606,7 +10606,7 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          NIR_PASS(_, nir, nir_opt_dce);
    }
 
-   if (!internal && volcanic && PCO_DEBUG(PREAMBLE)) {
+   if (!internal && volcanic) {
       bool preamble_progress = false;
       NIR_PASS(preamble_progress, nir, pco_nir_opt_preamble, data, true);
       if (preamble_progress) {
