@@ -13545,10 +13545,17 @@ pvr_volcanic_fs_desc_may_alias_color(
    for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       if (!pipe->graphics.fs_desc_set_used[s])
          continue;
+      const uint64_t used_mask = pipe->graphics.fs_non_ubo_bindings[s];
+      if (!used_mask)
+         continue;
+      const bool check_all =
+         (used_mask & BITFIELD64_BIT(63)) != 0ULL;
       const struct pvr_descriptor_set *set = cmd->draw.gfx_desc_sets[s];
       if (!set || !set->layout)
          return true;
       for (uint32_t b = 0U; b < set->layout->binding_count; b++) {
+         if (!check_all && (b >= 63U || !(used_mask & BITFIELD64_BIT(b))))
+            continue;
          const struct pvr_descriptor_set_layout_binding *binding =
             &set->layout->bindings[b];
          if (!(binding->stage_flags & VK_SHADER_STAGE_FRAGMENT_BIT))
@@ -13675,9 +13682,11 @@ pvr_volcanic_try_elide_fullscreen_color_load(
    bool primitive_restart,
    bool rasterizer_discard,
    bool depth_test_enable,
-   bool depth_write_flag,
+   VkCompareOp depth_cmp_vk,
    bool stencil_enable,
-   bool draw_writes_stencil,
+   VkCompareOp stencil_front_cmp_vk,
+   bool stencil_two_sided,
+   VkCompareOp stencil_back_cmp_vk,
    bool indexed,
    bool has_indirect,
    const void *draw_data,
@@ -13706,8 +13715,14 @@ pvr_volcanic_try_elide_fullscreen_color_load(
        sub_cmd->view_index != 0U)
       return false;
 
-   if (depth_test_enable || depth_write_flag ||
-       stencil_enable || draw_writes_stencil)
+   /* Only color_load_mask is elided; depth/stencil attachments keep their own
+    * load/store state. Depth/stencil tests with VK_COMPARE_OP_ALWAYS never
+    * discard fragments, so color is still unconditionally overwritten.
+    */
+   if ((depth_test_enable && depth_cmp_vk != VK_COMPARE_OP_ALWAYS) ||
+       (stencil_enable &&
+        (stencil_front_cmp_vk != VK_COMPARE_OP_ALWAYS ||
+         (stencil_two_sided && stencil_back_cmp_vk != VK_COMPARE_OP_ALWAYS))))
       return false;
 
    /* vs_fullscreen_cover already proves VARYING_BIT_PSIZ is not written; do not
@@ -13767,6 +13782,14 @@ pvr_volcanic_try_elide_fullscreen_color_load(
       if (cover & PVR_VOLCANIC_FS_COVER_QUAD_POS_AREA)
          ndc_pos_area = true;
       else if (cover & PVR_VOLCANIC_FS_COVER_QUAD_NEG_AREA)
+         ndc_pos_area = false;
+      else
+         return false;
+   } else if (dr->vertex_count == 6U &&
+              topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
+      if (cover & PVR_VOLCANIC_FS_COVER_QUAD_LIST_POS_AREA)
+         ndc_pos_area = true;
+      else if (cover & PVR_VOLCANIC_FS_COVER_QUAD_LIST_NEG_AREA)
          ndc_pos_area = false;
       else
          return false;
@@ -16729,8 +16752,9 @@ static void pvr_volcanic_emit_dce_draw_common(
          (void)pvr_volcanic_try_elide_fullscreen_color_load(
             cmd_buffer, sub_cmd, pipe, topology, polygon_mode, cull_mode,
             front_face, primitive_restart, rasterizer_discard,
-            depth_test_enable, depth_write_flag, stencil_enable,
-            draw_writes_stencil, indexed, hw_indirect != NULL,
+            depth_test_enable, depth_cmp_vk, stencil_enable,
+            st_front.compareOp, two_sided, st_back.compareOp,
+            indexed, hw_indirect != NULL,
             draw_data, draw_data_size, sc_inactive, effective_vp_count,
             vps[0], sc_count > 0U ? scs[0] : sc, area, fb_w, fb_h);
       }

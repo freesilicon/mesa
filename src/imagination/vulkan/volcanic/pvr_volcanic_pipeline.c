@@ -61,7 +61,7 @@
 #define PVR_VOLCANIC_GPL_PROLOG_CACHE_MAGIC    0x50564750U /* "PVGP" */
 #define PVR_VOLCANIC_GPL_EPILOG_CACHE_MAGIC    0x50564745U /* "PVGE" */
 #define PVR_VOLCANIC_GPL_DEPTH_LTO_CACHE_MAGIC 0x50564744U /* "PVGD" */
-#define PVR_VOLCANIC_CACHE_VERSION             54U
+#define PVR_VOLCANIC_CACHE_VERSION             55U
 
 /* Take ownership of the returned reference, which may be an existing
  * binary after a concurrent insertion. Readers hold independent references.
@@ -222,6 +222,7 @@ struct pvr_volcanic_gfx_cache_header {
    bool fs_sample_rate;
    bool fs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
    bool fs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
+   uint64_t fs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_sh_start[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
@@ -1248,6 +1249,8 @@ pvr_volcanic_gfx_cache_header_size(const struct pvr_volcanic_gfx_cache_header *h
              !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
             return false;
       }
+      if (!pvr_cache_add_size(&sz, sizeof(hdr->fs_non_ubo_bindings)))
+         return false;
       if ((hdr->fs_fragcoord_vp_start != 0U || hdr->fs_fragcoord_vp_count != 0U) &&
           !pvr_cache_add_size(&sz, 2U * sizeof(uint32_t)))
          return false;
@@ -1581,6 +1584,8 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
             pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
          }
       }
+      pvr_cache_write_bytes(dst, &off, hdr->fs_non_ubo_bindings,
+                            sizeof(hdr->fs_non_ubo_bindings));
       if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_FRAGCOORD_VP) {
          uint32_t pair[2] = { hdr->fs_fragcoord_vp_start, hdr->fs_fragcoord_vp_count };
          pvr_cache_write_bytes(dst, &off, pair, sizeof(pair));
@@ -1908,6 +1913,9 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
             hdr->fs_desc_set_dyn_sh_count[s] = pair[1];
          }
       }
+      if (!pvr_cache_read_bytes(&r, hdr->fs_non_ubo_bindings,
+                                sizeof(hdr->fs_non_ubo_bindings)))
+         return false;
       if (fw.flags & PVR_VOLCANIC_GFX_FS_FLAG_HAS_FRAGCOORD_VP) {
          uint32_t pair[2];
          if (!pvr_cache_read_bytes(&r, pair, sizeof(pair)))
@@ -6218,6 +6226,77 @@ static bool pvr_vs_poly_covers_ndc_unit_square(const double (*pts)[2],
    return true;
 }
 
+static bool pvr_vs_pts_equal(const double a[2], const double b[2])
+{
+   return a[0] == b[0] && a[1] == b[1];
+}
+
+static bool pvr_vs_tri_list_quad_covers(const double ndc[6][2], bool *pos_area_out)
+{
+   const double t0 = pvr_vs_edge_cross(ndc[0][0], ndc[0][1],
+                                       ndc[1][0], ndc[1][1],
+                                       ndc[2][0], ndc[2][1]);
+   const double t1 = pvr_vs_edge_cross(ndc[3][0], ndc[3][1],
+                                       ndc[4][0], ndc[4][1],
+                                       ndc[5][0], ndc[5][1]);
+   if (fabs(t0) <= 1e-6 || fabs(t1) <= 1e-6 || !isfinite(t0) || !isfinite(t1))
+      return false;
+   const bool pos0 = t0 > 0.0;
+   const bool pos1 = t1 > 0.0;
+   if (pos0 != pos1)
+      return false;
+
+   /* Find the shared diagonal edge (exactly two vertex pairs match). */
+   unsigned shared_a[2] = { 0U, 0U };
+   unsigned shared_b[2] = { 0U, 0U };
+   unsigned shared_count = 0U;
+   bool used_a[3] = { false, false, false };
+   bool used_b[3] = { false, false, false };
+   for (unsigned i = 0U; i < 3U; i++) {
+      for (unsigned j = 0U; j < 3U; j++) {
+         if (used_b[j])
+            continue;
+         if (pvr_vs_pts_equal(ndc[i], ndc[3U + j])) {
+            if (shared_count >= 2U)
+               return false;
+            shared_a[shared_count] = i;
+            shared_b[shared_count] = 3U + j;
+            used_a[i] = true;
+            used_b[j] = true;
+            shared_count++;
+            break;
+         }
+      }
+   }
+   if (shared_count != 2U)
+      return false;
+
+   unsigned opp_a = 0U, opp_b = 0U;
+   for (unsigned i = 0U; i < 3U; i++) {
+      if (!used_a[i])
+         opp_a = i;
+      if (!used_b[i])
+         opp_b = 3U + i;
+   }
+
+   /* Opposite corners must lie on opposite sides of the shared diagonal so the
+    * union forms a non-self-intersecting quad: (s0, opp_a, s1, opp_b).
+    */
+   const double s0[2] = { ndc[shared_a[0]][0], ndc[shared_a[0]][1] };
+   const double s1[2] = { ndc[shared_a[1]][0], ndc[shared_a[1]][1] };
+   const double quad[4][2] = {
+      { s0[0], s0[1] },
+      { ndc[opp_a][0], ndc[opp_a][1] },
+      { s1[0], s1[1] },
+      { ndc[opp_b][0], ndc[opp_b][1] },
+   };
+   bool quad_pos = false;
+   if (!pvr_vs_poly_covers_ndc_unit_square(quad, 4U, &quad_pos))
+      return false;
+   *pos_area_out = pos0;
+   return true;
+}
+
 static uint8_t pvr_volcanic_vs_analyze_fullscreen_cover(const nir_shader *nir)
 {
    if (!nir || nir->info.stage != MESA_SHADER_VERTEX)
@@ -6313,9 +6392,9 @@ static uint8_t pvr_volcanic_vs_analyze_fullscreen_cover(const nir_shader *nir)
    if (top_pos_stores != total_pos_stores || pos_written != 0xfU)
       return 0U;
 
-   double ndc[4][2];
-   bool valid[4] = { false, false, false, false };
-   for (uint32_t v = 0U; v < 4U; v++) {
+   double ndc[6][2];
+   bool valid[6] = { false, false, false, false, false, false };
+   for (uint32_t v = 0U; v < 6U; v++) {
       struct pvr_vs_eval_ctx ctx = { .vid = v, .count = 0U };
       float xyzw[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
       bool ok = true;
@@ -6370,6 +6449,13 @@ static uint8_t pvr_volcanic_vs_analyze_fullscreen_cover(const nir_shader *nir)
          cover |= pos_area ? PVR_VOLCANIC_FS_COVER_QUAD_POS_AREA
                            : PVR_VOLCANIC_FS_COVER_QUAD_NEG_AREA;
       }
+   }
+
+   if (valid[0] && valid[1] && valid[2] &&
+       valid[3] && valid[4] && valid[5] &&
+       pvr_vs_tri_list_quad_covers(ndc, &pos_area)) {
+      cover |= pos_area ? PVR_VOLCANIC_FS_COVER_QUAD_LIST_POS_AREA
+                        : PVR_VOLCANIC_FS_COVER_QUAD_LIST_NEG_AREA;
    }
    return cover;
 }
@@ -10623,6 +10709,8 @@ pvr_volcanic_get_clamp_pipeline(struct pvr_device *device,
       cp->graphics.fs_desc_set_dyn_sh_start[s] = sdata->common.desc_sets[s].dynamic_range.start;
       cp->graphics.fs_desc_set_dyn_sh_count[s] = sdata->common.desc_sets[s].dynamic_range.count;
    }
+   pvr_volcanic_fill_vs_non_ubo_bindings(cp->graphics.fs_non_ubo_bindings,
+                                         &sdata->common);
    cp->graphics.fs_push_const_start = sdata->common.push_consts.range.start;
    cp->graphics.fs_push_const_count = sdata->common.push_consts.range.count;
    cp->graphics.fs_ia_sampler = sdata->common.ia_sampler;
@@ -11403,6 +11491,9 @@ static VkResult pvr_volcanic_gpl_merge_library(
          memcpy(dst->graphics.fs_desc_set_in_memory,
                 src->graphics.fs_desc_set_in_memory,
                 sizeof(dst->graphics.fs_desc_set_in_memory));
+         memcpy(dst->graphics.fs_non_ubo_bindings,
+                src->graphics.fs_non_ubo_bindings,
+                sizeof(dst->graphics.fs_non_ubo_bindings));
          memcpy(dst->graphics.fs_desc_set_sh_start, src->graphics.fs_desc_set_sh_start,
                 sizeof(dst->graphics.fs_desc_set_sh_start));
          memcpy(dst->graphics.fs_desc_set_sh_count, src->graphics.fs_desc_set_sh_count,
@@ -11594,6 +11685,7 @@ struct pvr_volcanic_gpl_fs_cache_hdr {
    bool fs_sample_rate;
    bool fs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
    bool fs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
+   uint64_t fs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_sh_start[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t fs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
@@ -12403,6 +12495,9 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                   memcpy(pipeline->graphics.fs_desc_set_in_memory,
                          hdr->fs_desc_set_in_memory,
                          sizeof(hdr->fs_desc_set_in_memory));
+                  memcpy(pipeline->graphics.fs_non_ubo_bindings,
+                         hdr->fs_non_ubo_bindings,
+                         sizeof(hdr->fs_non_ubo_bindings));
                   memcpy(pipeline->graphics.fs_desc_set_sh_start, hdr->fs_desc_set_sh_start,
                          sizeof(hdr->fs_desc_set_sh_start));
                   memcpy(pipeline->graphics.fs_desc_set_sh_count, hdr->fs_desc_set_sh_count,
@@ -12828,6 +12923,8 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
       pipeline->graphics.fs_desc_set_dyn_sh_count[s] =
          sdata->common.desc_sets[s].dynamic_range.count;
    }
+   pvr_volcanic_fill_vs_non_ubo_bindings(pipeline->graphics.fs_non_ubo_bindings,
+                                         &sdata->common);
    pipeline->graphics.fs_push_const_start = sdata->common.push_consts.range.start;
    pipeline->graphics.fs_push_const_count = sdata->common.push_consts.range.count;
    pipeline->graphics.fs_ia_sampler = sdata->common.ia_sampler;
@@ -12914,6 +13011,8 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                 sizeof(hdr->fs_desc_set_used));
          memcpy(hdr->fs_desc_set_in_memory, pipeline->graphics.fs_desc_set_in_memory,
                 sizeof(hdr->fs_desc_set_in_memory));
+         memcpy(hdr->fs_non_ubo_bindings, pipeline->graphics.fs_non_ubo_bindings,
+                sizeof(hdr->fs_non_ubo_bindings));
          memcpy(hdr->fs_desc_set_sh_start, pipeline->graphics.fs_desc_set_sh_start,
                 sizeof(hdr->fs_desc_set_sh_start));
          memcpy(hdr->fs_desc_set_sh_count, pipeline->graphics.fs_desc_set_sh_count,
@@ -14550,6 +14649,8 @@ static VkResult pvr_volcanic_gpl_link_lto(
          pipeline->graphics.fs_desc_set_dyn_sh_count[s] =
             sdata->common.desc_sets[s].dynamic_range.count;
       }
+      pvr_volcanic_fill_vs_non_ubo_bindings(
+         pipeline->graphics.fs_non_ubo_bindings, &sdata->common);
       pipeline->graphics.fs_push_const_start = sdata->common.push_consts.range.start;
       pipeline->graphics.fs_push_const_count = sdata->common.push_consts.range.count;
       pipeline->graphics.fs_ia_sampler = sdata->common.ia_sampler;
@@ -15399,6 +15500,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      memcpy(pipeline->graphics.fs_desc_set_in_memory,
                             hdr->fs_desc_set_in_memory,
                             sizeof(hdr->fs_desc_set_in_memory));
+                     memcpy(pipeline->graphics.fs_non_ubo_bindings,
+                            hdr->fs_non_ubo_bindings,
+                            sizeof(hdr->fs_non_ubo_bindings));
                      memcpy(pipeline->graphics.fs_desc_set_sh_start, hdr->fs_desc_set_sh_start,
                             sizeof(hdr->fs_desc_set_sh_start));
                      memcpy(pipeline->graphics.fs_desc_set_sh_count, hdr->fs_desc_set_sh_count,
@@ -16166,6 +16270,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             pipeline->graphics.fs_desc_set_dyn_sh_count[s] =
                sdata->common.desc_sets[s].dynamic_range.count;
          }
+         pvr_volcanic_fill_vs_non_ubo_bindings(
+            pipeline->graphics.fs_non_ubo_bindings, &sdata->common);
          pipeline->graphics.fs_push_const_start =
             sdata->common.push_consts.range.start;
          pipeline->graphics.fs_push_const_count =
@@ -16437,6 +16543,9 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             memcpy(gfx_hdr.fs_desc_set_in_memory,
                    pipeline->graphics.fs_desc_set_in_memory,
                    sizeof(gfx_hdr.fs_desc_set_in_memory));
+            memcpy(gfx_hdr.fs_non_ubo_bindings,
+                   pipeline->graphics.fs_non_ubo_bindings,
+                   sizeof(gfx_hdr.fs_non_ubo_bindings));
             memcpy(gfx_hdr.fs_desc_set_sh_start, pipeline->graphics.fs_desc_set_sh_start,
                    sizeof(gfx_hdr.fs_desc_set_sh_start));
             memcpy(gfx_hdr.fs_desc_set_sh_count, pipeline->graphics.fs_desc_set_sh_count,
