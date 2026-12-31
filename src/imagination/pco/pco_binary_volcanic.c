@@ -19048,6 +19048,122 @@ static bool vld_block_span_op_safe(const pco_instr *in, bool *pred_live)
  *   - Failing lanes run the exact original per-access vemit_ld_block() path.
  */
 
+static bool vtry_emit_xnor_logical(struct vemit_ctx *vc, pco_instr *instr,
+                                   pco_instr **skip_to, bool *fatal)
+{
+   *fatal = false;
+   if (instr->op != PCO_OP_LOGICAL ||
+       !pco_ref_is_null(instr->src[0]) || !pco_ref_is_null(instr->src[2]) ||
+       pco_ref_has_mods_set(instr->src[1]) ||
+       pco_ref_has_mods_set(instr->src[3]) ||
+       (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) != 1U) ||
+       (pco_instr_has_end(instr) && pco_instr_get_end(instr)) ||
+       (pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) ||
+       (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) ||
+       !pco_ref_is_reg(instr->dest[0]) ||
+       pco_ref_get_reg_class(instr->dest[0]) != PCO_REG_CLASS_TEMP ||
+       pco_ref_get_chans(instr->dest[0]) != 1U)
+      return false;
+
+   enum pco_logiop op1 = pco_instr_get_logiop(instr);
+   uint32_t not_const;
+   if (op1 == PCO_LOGIOP_XNOR)
+      not_const = 0U;
+   else if (op1 == PCO_LOGIOP_XOR)
+      not_const = UINT32_MAX;
+   else
+      return false;
+
+   uint32_t cval = 0U;
+   pco_ref xnor_src;
+   if (vref_const_val(instr->src[3], &cval) && cval == not_const)
+      xnor_src = instr->src[1];
+   else if (vref_const_val(instr->src[1], &cval) && cval == not_const)
+      xnor_src = instr->src[3];
+   else
+      return false;
+
+   if (pco_ref_is_imm(xnor_src) &&
+       pco_volcanic_sc_lookup(pco_ref_get_imm(xnor_src)) < 0)
+      return false;
+
+   const pco_instr *prev = pco_prev_instr(instr);
+   if (prev && prev->parent_block == instr->parent_block &&
+       prev->op == PCO_OP_BR_SKIP_NEXT)
+      return false;
+
+   pco_instr *next = pco_next_instr(instr);
+   while (next && next->parent_block == instr->parent_block &&
+          pco_op_info[next->op].type == PCO_OP_TYPE_PSEUDO)
+      next = pco_next_instr(next);
+   if (!next || next->parent_block != instr->parent_block ||
+       next->op != PCO_OP_LOGICAL ||
+       !pco_ref_is_null(next->src[0]) || !pco_ref_is_null(next->src[2]) ||
+       pco_ref_has_mods_set(next->src[1]) ||
+       pco_ref_has_mods_set(next->src[3]) ||
+       (pco_instr_has_rpt(next) && pco_instr_get_rpt(next) != 1U) ||
+       (pco_instr_has_end(next) && pco_instr_get_end(next)) ||
+       (pco_instr_has_atom(next) && pco_instr_get_atom(next)) ||
+       (pco_instr_has_olchk(next) && pco_instr_get_olchk(next)) ||
+       !pco_ref_is_reg(next->dest[0]) ||
+       pco_ref_get_reg_class(next->dest[0]) != PCO_REG_CLASS_TEMP ||
+       pco_ref_get_chans(next->dest[0]) != 1U)
+      return false;
+
+   enum pco_volcanic_cc cc =
+      pco_instr_has_exec_cnd(instr)
+         ? vmap_exec_cnd(pco_instr_get_exec_cnd(instr))
+         : PCO_VOLCANIC_CC_EXEC_MASK;
+   enum pco_volcanic_cc ncc =
+      pco_instr_has_exec_cnd(next)
+         ? vmap_exec_cnd(pco_instr_get_exec_cnd(next))
+         : PCO_VOLCANIC_CC_EXEC_MASK;
+   if (ncc != cc && !(cc == PCO_VOLCANIC_CC_ALWAYS && ncc == PCO_VOLCANIC_CC_EXEC_MASK))
+      return false;
+
+   uint16_t lut = vmap_logiop_lut16(pco_instr_get_logiop(next));
+   if (!lut)
+      return false;
+
+   unsigned tmp_idx = pco_ref_get_reg_index(instr->dest[0]);
+   unsigned dst2_idx = pco_ref_get_reg_index(next->dest[0]);
+   bool match_s1 = pco_ref_is_reg(next->src[1]) &&
+                   pco_ref_get_reg_class(next->src[1]) == PCO_REG_CLASS_TEMP &&
+                   pco_ref_get_chans(next->src[1]) == 1U &&
+                   pco_ref_get_reg_index(next->src[1]) == tmp_idx;
+   bool match_s3 = pco_ref_is_reg(next->src[3]) &&
+                   pco_ref_get_reg_class(next->src[3]) == PCO_REG_CLASS_TEMP &&
+                   pco_ref_get_chans(next->src[3]) == 1U &&
+                   pco_ref_get_reg_index(next->src[3]) == tmp_idx;
+   if (match_s1 == match_s3)
+      return false;
+
+   if (dst2_idx != tmp_idx && !vreg_dead_after_instr(next, (uint16_t)tmp_idx))
+      return false;
+
+   pco_ref other_ref = match_s1 ? next->src[3] : next->src[1];
+   if (pco_ref_is_imm(other_ref) &&
+       pco_volcanic_sc_lookup(pco_ref_get_imm(other_ref)) < 0)
+      return false;
+
+   struct pco_volcanic_reg dst2, s0, s1;
+   if (!vmap_ref(vc, next->dest[0], &dst2) ||
+       !vmap_alu_ref_ex(vc, ncc, other_ref, false, &s0) ||
+       !vmap_alu_ref_ex(vc, ncc, xnor_src, false, &s1)) {
+      *fatal = true;
+      return false;
+   }
+
+   /* Invert s1 in the 4-bit truth table: index = (s1 << 1) | s0. */
+   lut = (uint16_t)(((lut & 0x3333U) << 2) | ((lut & 0xccccU) >> 2));
+   if (!vemit_bit_lut2(vc, ncc, lut, dst2, s0, s1)) {
+      *fatal = true;
+      return false;
+   }
+   *skip_to = next;
+   return true;
+}
+
 static bool vtry_emit_shr_and_bit(struct vemit_ctx *vc, pco_instr *instr,
                                   pco_instr **skip_to, bool *fatal)
 {
@@ -19930,6 +20046,18 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
                   continue;
                }
                if (tap_fatal) {
+                  ok = false;
+                  break;
+               }
+            }
+            if (instr->op == PCO_OP_LOGICAL) {
+               bool xl_fatal = false;
+               if (vtry_emit_xnor_logical(&vc, instr, &skip_to, &xl_fatal)) {
+                  if (skip_to)
+                     instr = skip_to;
+                  continue;
+               }
+               if (xl_fatal) {
                   ok = false;
                   break;
                }

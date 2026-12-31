@@ -1854,6 +1854,11 @@ bool pco_rogue_const_reg_val(unsigned idx, uint32_t *val_out);
 bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader);
 bool pco_bool(pco_shader *shader);
 bool pco_cf(pco_shader *shader);
+bool pco_peel_volcanic_bool_not(pco_instr **ssa_defs,
+                                unsigned num_ssa,
+                                pco_ref cond,
+                                pco_ref *out_ref,
+                                bool *out_inverted);
 bool pco_dce(pco_shader *shader);
 bool pco_post_ra_legalize(pco_shader *shader);
 bool pco_pre_ra_legalize(pco_shader *shader);

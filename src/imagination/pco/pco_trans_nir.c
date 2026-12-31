@@ -6438,9 +6438,19 @@ static void trans_if(trans_ctx *tctx,
    if (tctx->pco_ctx->dev_info &&
        tctx->pco_ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        list_is_singular(&cond->uses) && nir_def_is_alu(cond)) {
+      bool negated = false;
       nir_alu_instr *cmp = nir_def_as_alu(cond);
+      while (cmp->op == nir_op_inot && cmp->def.bit_size == 1 &&
+             cmp->def.num_components == 1 &&
+             cmp->src[0].src.ssa->bit_size == 1 &&
+             cmp->src[0].src.ssa->num_components == 1 &&
+             list_is_singular(&cmp->src[0].src.ssa->uses) &&
+             nir_def_is_alu(cmp->src[0].src.ssa)) {
+         negated = !negated;
+         cmp = nir_def_as_alu(cmp->src[0].src.ssa);
+      }
       nir_op inverted;
-      bool is_cond = false;
+      bool is_cond = negated;
       switch (cmp->op) {
       case nir_op_ieq: inverted = nir_op_ine; break;
       case nir_op_ine: inverted = nir_op_ieq; break;
@@ -6454,7 +6464,7 @@ static void trans_if(trans_ctx *tctx,
       case nir_op_fge:
          /* These have no exact inverse if a source is NaN. */
          inverted = cmp->op;
-         is_cond = true;
+         is_cond = !negated;
          break;
       default: inverted = nir_num_opcodes; break;
       }
