@@ -43,6 +43,9 @@
 #define PVR_VOLCANIC_GLOBAL_FREE_LIST_GROW_THRESHOLD 13U
 
 #define PVR_VOLCANIC_SUBALLOCATOR_SIZE (128U * 1024U)
+#define PVR_VOLCANIC_SUBALLOC_HOT_CACHE_BYTES (2ULL * 1024ULL * 1024ULL)
+#define PVR_VOLCANIC_SUBALLOC_COLD_CACHE_BYTES (512ULL * 1024ULL)
+#define PVR_VOLCANIC_SUBALLOC_CSB_CACHE_BYTES (256ULL * 1024ULL)
 #define PVR_VOLCANIC_COMPUTE_LOCAL_MEM_SPILL_SIZE (4U * 1024U * 1024U)
 
 static VkResult
@@ -1207,12 +1210,16 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.general_heap,
                             device,
                             PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   device->suballoc_general.max_cached_total_bytes =
+      PVR_VOLCANIC_SUBALLOC_HOT_CACHE_BYTES;
    pvr_bo_suballocator_init_flags(&device->suballoc_general_uncached,
                                   device->heaps.general_heap,
                                   device,
                                   PVR_VOLCANIC_SUBALLOCATOR_SIZE,
                                   PVR_BO_ALLOC_FLAG_CPU_MAPPED |
                                      PVR_BO_ALLOC_FLAG_GPU_UNCACHED);
+   device->suballoc_general_uncached.max_cached_total_bytes =
+      PVR_VOLCANIC_SUBALLOC_HOT_CACHE_BYTES;
    pvr_bo_suballocator_init_flags(&device->suballoc_tess_gpu,
                                   device->heaps.general_heap,
                                   device,
@@ -1236,18 +1243,26 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.pds_heap,
                             device,
                             PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   device->suballoc_pds.max_cached_total_bytes =
+      PVR_VOLCANIC_SUBALLOC_HOT_CACHE_BYTES;
    pvr_bo_suballocator_init(&device->suballoc_pds_indirect,
                             device->heaps.pds_indirect_heap,
                             device,
                             PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   device->suballoc_pds_indirect.max_cached_total_bytes =
+      PVR_VOLCANIC_SUBALLOC_COLD_CACHE_BYTES;
    pvr_bo_suballocator_init(&device->suballoc_texture_state,
                             device->heaps.texture_state_heap,
                             device,
                             PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   device->suballoc_texture_state.max_cached_total_bytes =
+      PVR_VOLCANIC_SUBALLOC_HOT_CACHE_BYTES;
    pvr_bo_suballocator_init(&device->suballoc_vdm_dce,
                             device->heaps.vdm_dce_heap,
                             device,
                             PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   device->suballoc_vdm_dce.max_cached_total_bytes =
+      PVR_VOLCANIC_SUBALLOC_HOT_CACHE_BYTES;
    list_inithead(&device->volcanic_deferred_bos);
    list_inithead(&device->volcanic_deferred_bo_batches);
    list_inithead(&device->volcanic_deferred_suballoc_bos);
@@ -1259,18 +1274,26 @@ VkResult PVR_PER_ARCH(create_device)(struct pvr_physical_device *pdevice,
                             device->heaps.transfer_frag_heap,
                             device,
                             PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   device->suballoc_transfer.max_cached_total_bytes =
+      PVR_VOLCANIC_SUBALLOC_COLD_CACHE_BYTES;
    pvr_bo_suballocator_init(&device->suballoc_usc,
                             device->heaps.usc_heap,
                             device,
                             PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   device->suballoc_usc.max_cached_total_bytes =
+      PVR_VOLCANIC_SUBALLOC_HOT_CACHE_BYTES;
    pvr_bo_suballocator_init(&device->suballoc_vis_test,
                             device->heaps.vis_test_heap,
                             device,
                             PVR_VOLCANIC_SUBALLOCATOR_SIZE);
+   device->suballoc_vis_test.max_cached_total_bytes =
+      PVR_VOLCANIC_SUBALLOC_COLD_CACHE_BYTES;
    pvr_bo_suballocator_init(&device->suballoc_csb,
                             device->heaps.general_heap,
                             device,
                             PVR_CMD_BUFFER_CSB_BO_SIZE);
+   device->suballoc_csb.max_cached_total_bytes =
+      PVR_VOLCANIC_SUBALLOC_CSB_CACHE_BYTES;
 
    p_atomic_inc(&instance->active_device_count);
 
