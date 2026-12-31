@@ -41,11 +41,13 @@
  * POS_AREA means 2x signed NDC area (x1-x0)*(y2-y0)-(y1-y0)*(x2-x0) > 0
  * (CW in Y-down framebuffer when vp.width * vp.height > 0).
  */
-#define PVR_VOLCANIC_FS_COVER_TRI_POS_AREA  (1U << 0)
-#define PVR_VOLCANIC_FS_COVER_TRI_NEG_AREA  (1U << 1)
-#define PVR_VOLCANIC_FS_COVER_QUAD_POS_AREA (1U << 2)
-#define PVR_VOLCANIC_FS_COVER_QUAD_NEG_AREA (1U << 3)
-#define PVR_VOLCANIC_FS_COVER_MASK          0x0fU
+#define PVR_VOLCANIC_FS_COVER_TRI_POS_AREA       (1U << 0)
+#define PVR_VOLCANIC_FS_COVER_TRI_NEG_AREA       (1U << 1)
+#define PVR_VOLCANIC_FS_COVER_QUAD_POS_AREA      (1U << 2)
+#define PVR_VOLCANIC_FS_COVER_QUAD_NEG_AREA      (1U << 3)
+#define PVR_VOLCANIC_FS_COVER_QUAD_LIST_POS_AREA (1U << 4)
+#define PVR_VOLCANIC_FS_COVER_QUAD_LIST_NEG_AREA (1U << 5)
+#define PVR_VOLCANIC_FS_COVER_MASK               0x3fU
 /* Bindings at or above this index fail closed to used+writable. */
 #define PVR_VOLCANIC_STORAGE_BINDING_BITS 64U
 /* Limit of the shared registers used by one vertex or fragment shader. */
@@ -479,6 +481,8 @@ struct pvr_volcanic_pipeline {
           * descriptor words. */
          bool fs_desc_set_used[PVR_MAX_DESCRIPTOR_SETS];
          bool fs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
+         /* Per-set FS non-UBO binding bits. Bit 63 also marks unknown usage. */
+         uint64_t fs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t fs_desc_set_sh_start[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t fs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t fs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
