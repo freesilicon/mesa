@@ -61276,6 +61276,148 @@ tw_find_mem_type(const VkPhysicalDeviceMemoryProperties *mp,
    abort();
 }
 
+struct twiddled_copy_image {
+   VkImage image;
+   VkDeviceMemory memory;
+};
+
+static struct twiddled_copy_image
+create_twiddled_copy_image(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                           VkDevice device,
+                           const VkPhysicalDeviceMemoryProperties *mem_props,
+                           VkFormat format, uint32_t width, uint32_t height)
+{
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkBindImageMemory);
+
+   struct twiddled_copy_image img = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = format,
+      .extent = { width, height, 1U },
+      .mipLevels = 1U,
+      .arrayLayers = 2U,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+   }, NULL, &img.image) == VK_SUCCESS);
+   VkMemoryRequirements reqs;
+   p_vkGetImageMemoryRequirements(device, img.image, &reqs);
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = reqs.size,
+      .memoryTypeIndex = tw_find_mem_type(mem_props, reqs.memoryTypeBits, 0U),
+   }, NULL, &img.memory) == VK_SUCCESS);
+   assert(p_vkBindImageMemory(device, img.image, img.memory, 0U) == VK_SUCCESS);
+   assert(pvr_image_from_handle(img.image)->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
+          !pvr_image_from_handle(img.image)->fbcdc.bound);
+   return img;
+}
+
+/* Copies between twiddled images: whole levels are copied linearly, regions
+ * with whole tiles use the fast pipelines, and the rest goes by element.
+ */
+static void
+test_twiddled_image_copies(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                           VkDevice device, VkCommandBuffer cb,
+                           const VkPhysicalDeviceMemoryProperties *mem_props)
+{
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdCopyImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkFreeMemory);
+
+   const struct {
+      VkFormat format;
+      uint32_t bytes;
+      int fast_idx; /* -1: no fast pipeline */
+   } formats[] = {
+      { VK_FORMAT_R8_UNORM, 1U, 2 },
+      { VK_FORMAT_R16_SFLOAT, 2U, 3 },
+      { VK_FORMAT_R8G8B8A8_UNORM, 4U, 0 },
+      { VK_FORMAT_R16G16B16A16_SFLOAT, 8U, -1 },
+   };
+   const struct {
+      uint32_t image_w, image_h;
+      VkOffset3D src, dst;
+      uint32_t w, h;
+      bool whole;
+      uint32_t dispatches; /* with a fast pipeline */
+   } cases[] = {
+      { 128U, 128U, { 0, 0, 0 }, { 0, 0, 0 }, 128U, 128U, true, 1U },
+      { 120U, 100U, { 0, 0, 0 }, { 0, 0, 0 }, 120U, 100U, true, 1U },
+      { 128U, 128U, { 8, 8, 0 }, { 16, 0, 0 }, 96U, 80U, false, 1U },
+      { 128U, 128U, { 0, 8, 0 }, { 8, 16, 0 }, 97U, 81U, false, 3U },
+      { 128U, 128U, { 0, 8, 0 }, { 8, 16, 0 }, 96U, 81U, false, 2U },
+      /* Mostly padding */
+      { 130U, 66U, { 0, 0, 0 }, { 0, 0, 0 }, 130U, 66U, false, 3U },
+      /* Not aligned, or too small to split */
+      { 128U, 128U, { 1, 0, 0 }, { 0, 0, 0 }, 96U, 80U, false, 0U },
+      { 128U, 128U, { 0, 0, 0 }, { 0, 1, 0 }, 96U, 80U, false, 0U },
+      { 128U, 128U, { 0, 0, 0 }, { 0, 0, 0 }, 33U, 33U, false, 0U },
+   };
+   struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+
+   for (unsigned f = 0U; f < ARRAY_SIZE(formats); f++) {
+      for (unsigned c = 0U; c < ARRAY_SIZE(cases); c++) {
+         struct twiddled_copy_image src = create_twiddled_copy_image(
+            p_vkGetDeviceProcAddr, device, mem_props, formats[f].format,
+            cases[c].image_w, cases[c].image_h);
+         struct twiddled_copy_image dst = create_twiddled_copy_image(
+            p_vkGetDeviceProcAddr, device, mem_props, formats[f].format,
+            cases[c].image_w, cases[c].image_h);
+         const bool fast =
+            !cases[c].whole && cases[c].dispatches && formats[f].fast_idx >= 0;
+
+         assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         }) == VK_SUCCESS);
+         p_vkCmdCopyImage(cb, src.image, VK_IMAGE_LAYOUT_GENERAL,
+                          dst.image, VK_IMAGE_LAYOUT_GENERAL, 1U,
+            &(VkImageCopy){
+               .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 2U },
+               .srcOffset = cases[c].src,
+               .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 2U },
+               .dstOffset = cases[c].dst,
+               .extent = { cases[c].w, cases[c].h, 1U },
+            });
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+         assert(list_is_singular(&cmd->sub_cmds));
+         const struct pvr_volcanic_sub_cmd *sub =
+            list_first_entry(&cmd->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+         assert(sub->type == PVR_SUB_CMD_TYPE_COMPUTE);
+         assert(sub->dispatch_count == (fast ? cases[c].dispatches : 1U));
+         if (fast) {
+            assert(cmd->device->volcanic.twiddle_fast_pipes[formats[f].fast_idx][2] !=
+                   VK_NULL_HANDLE);
+         }
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+         assert(sub->prof_xfer_w == cases[c].w && sub->prof_xfer_h == cases[c].h);
+         assert(sub->prof_geom_hash[0] ==
+                (cases[c].whole ? PVR_KICK_HASH_COPY_1D_128B :
+                 fast || formats[f].bytes >= 4U ? PVR_KICK_HASH_TWIDDLE_COPY :
+                                                  PVR_KICK_HASH_SUBDWORD_TWIDDLE));
+         const uint32_t texels = cases[c].whole ? 128U * 128U
+                                                : cases[c].w * cases[c].h;
+         assert(sub->prof_xfer_bytes == (uint64_t)texels * 2U * formats[f].bytes);
+#endif
+         p_vkDestroyImage(device, src.image, NULL);
+         p_vkFreeMemory(device, src.memory, NULL);
+         p_vkDestroyImage(device, dst.image, NULL);
+         p_vkFreeMemory(device, dst.memory, NULL);
+      }
+   }
+}
+
 static int
 run_twiddle_vec_and_copy3d_128b_child(void)
 {
@@ -61770,6 +61912,9 @@ run_twiddle_vec_and_copy3d_128b_child(void)
 #endif
    assert(pvr_volcanic_pipeline_from_handle(pvr_dev->volcanic.twiddle_subdword_pipe)
              ->compute.prof_hash == PVR_KICK_HASH_SUBDWORD_TWIDDLE);
+
+   if (!test_fbcdc_raw)
+      test_twiddled_image_copies(p_vkGetDeviceProcAddr, device, cb, &mem_props);
 
    /* 7. FBCDC raw I2I disambiguation (runs in FBCDC=1 child): non-POT uses USC
     *    (0xc091fb01), tiny (tw_tx/tw_ty < 8, e.g. 24x24 -> 32x32 phys) falls back
