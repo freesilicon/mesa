@@ -13,6 +13,7 @@ Changes touching driver paths (`src/imagination/`, `src/vulkan/`, `src/compiler/
 
 1. **Wave Manifest (`freesilicon.freepvr.wave-manifest.v1`):**
    - Referenced via a `Wave-Manifest: <repo-relative-path>` trailer in the PR body (no `..` traversal or absolute path), **or** committed under `docs/freepvr/waves/*.json` in the PR diff.
+   - To bind a manifest cleanly without a commit-hash fixed-point cycle, record the tested driver commit SHA as `target_sha`, commit the manifest only under `docs/freepvr/waves/`, and dispatch the prerelease from the resulting `HEAD`.
    - Must pass [`docs/freepvr/wave-manifest.schema.json`](wave-manifest.schema.json) validation (`validate-manifest`):
      - `1 <= len(hypotheses) <= 10`, unique `id`s, per-change `attribution`, and `independent: true`.
      - Explicit `rollback_path` (`previous_tag` or `revert_commit`, plus non-empty `steps`).

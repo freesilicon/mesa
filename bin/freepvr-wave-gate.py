@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -631,6 +632,76 @@ def _parse_queue_entries(entries: Any, field: str, *, exclude_id: str) -> list[d
     return parsed
 
 
+def _verify_target_sha_binding(
+    manifest_target: str,
+    expected_target_sha: str,
+    repo_root: Path | None,
+) -> str | None:
+    if manifest_target == expected_target_sha:
+        return None
+    if repo_root is None:
+        return (
+            f"manifest target_sha ({manifest_target}) does not match "
+            f"expected target SHA ({expected_target_sha})"
+        )
+
+    try:
+        anc_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "merge-base",
+                "--is-ancestor",
+                manifest_target,
+                expected_target_sha,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return f"failed to verify git ancestry for target_sha: {exc}"
+    if anc_proc.returncode != 0:
+        return (
+            f"manifest target_sha ({manifest_target}) is not an ancestor of "
+            f"expected target SHA ({expected_target_sha})"
+        )
+
+    try:
+        diff_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "diff",
+                "--no-renames",
+                "--name-only",
+                f"{manifest_target}..{expected_target_sha}",
+                "--",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        return f"failed to diff {manifest_target}..{expected_target_sha}: {exc}"
+    if diff_proc.returncode != 0:
+        return (
+            f"failed to diff {manifest_target}..{expected_target_sha}: "
+            f"{diff_proc.stderr.strip()}"
+        )
+
+    changed = [ln.strip() for ln in diff_proc.stdout.splitlines() if ln.strip()]
+    non_wave = [p for p in changed if not p.startswith("docs/freepvr/waves/")]
+    if non_wave:
+        return (
+            f"non-wave paths changed between manifest target_sha ({manifest_target}) "
+            f"and {expected_target_sha}: {', '.join(non_wave)}"
+        )
+    return None
+
+
 def admit_prerelease(
     *,
     manifest_path: Path,
@@ -678,19 +749,18 @@ def admit_prerelease(
                 "published_at_utc": now_iso,
             }
 
-        if expected_target_sha is not None and manifest["target_sha"] != expected_target_sha:
-            return {
-                "ok": False,
-                "status": "rejected",
-                "reason": "target_sha_mismatch",
-                "detail": (
-                    f"manifest target_sha ({manifest['target_sha']}) does not match "
-                    f"expected target SHA ({expected_target_sha})"
-                ),
-                "candidate_id": cand_id,
-                "wave_id": manifest["wave_id"],
-                "published_at_utc": now_iso,
-            }
+        if expected_target_sha is not None:
+            sha_err = _verify_target_sha_binding(manifest["target_sha"], expected_target_sha, repo_root)
+            if sha_err is not None:
+                return {
+                    "ok": False,
+                    "status": "rejected",
+                    "reason": "target_sha_mismatch",
+                    "detail": sha_err,
+                    "candidate_id": cand_id,
+                    "wave_id": manifest["wave_id"],
+                    "published_at_utc": now_iso,
+                }
 
         history = strict_load_object(history_path, context=f"history {history_path}")
         raw_releases = history.get("releases")

@@ -879,6 +879,8 @@ class FreePvrWaveGateTests(unittest.TestCase):
             self.assertIs(pub["concurrency"]["cancel-in-progress"], False)
             self.assertIn("workflow_dispatch", str(pub["if"]))
             self.assertIn("publish_prerelease", str(pub["if"]))
+            pub_checkout = next(s for s in pub["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+            self.assertEqual(pub_checkout["with"]["fetch-depth"], 0)
 
             self.assertIn("pr-wave-admission", jobs)
             pr_job = jobs["pr-wave-admission"]
@@ -906,6 +908,96 @@ class FreePvrWaveGateTests(unittest.TestCase):
             self.assertNotIn("if", prov_jobs["provenance-firewall"])
             prov_run = "\n".join(s.get("run", "") for s in prov_jobs["provenance-firewall"]["steps"])
             self.assertIn("bin/test_freepvr_wave_gate.py", prov_run)
+
+    # (g) Committed wave manifest target_sha ancestry binding (avoids SHA-1 fixed-point).
+    def test_g_git_target_sha_ancestry_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = tmp / "repo"
+            repo.mkdir()
+
+            def _git(*args: str) -> str:
+                proc = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return proc.stdout.strip()
+
+            _git("init")
+            _git("config", "user.name", "FreePVR CI Test")
+            _git("config", "user.email", "ci-test@freesilicon.invalid")
+
+            drv_file = repo / "src" / "imagination" / "vulkan" / "pvr_wave.c"
+            drv_file.parent.mkdir(parents=True, exist_ok=True)
+            drv_file.write_text("int wave_v1(void) { return 1; }\n", encoding="utf-8")
+            _git("add", "src/imagination/vulkan/pvr_wave.c")
+            _git("commit", "-m", "driver commit X")
+            sha_x = _git("rev-parse", "HEAD")
+
+            # Commit wave manifest referencing target_sha=X strictly under docs/freepvr/waves/.
+            manifest_rel = Path("docs/freepvr/waves/w1.json")
+            manifest = _valid_perf_manifest("wave-git-01")
+            manifest["target_sha"] = sha_x
+            _write_json(repo / manifest_rel, manifest)
+            _git("add", str(manifest_rel))
+            _git("commit", "-m", "add wave manifest for X")
+            sha_y = _git("rev-parse", "HEAD")
+
+            history_path = _write_json(tmp / "history.json", {"releases": [], "emergency_releases": []})
+            queue_path = _write_json(tmp / "queue.json", {"active": [], "ready": []})
+
+            # Positive: X -> Y (only docs/freepvr/waves/ changed) must be admitted.
+            adm_ok = wg.admit_prerelease(
+                manifest_path=manifest_rel,
+                history_path=history_path,
+                queue_path=queue_path,
+                candidate_id="git-ok",
+                now_utc="2026-12-31T15:00:00Z",
+                expected_target_sha=sha_y,
+                repo_root=repo,
+            )
+            self.assertTrue(adm_ok["ok"], adm_ok)
+
+            # Negative: modifying driver file after X (commit Y') must be rejected.
+            drv_file.write_text("int wave_v1(void) { return 2; }\n", encoding="utf-8")
+            _git("add", "src/imagination/vulkan/pvr_wave.c")
+            _git("commit", "-m", "unmeasured driver tweak Y'")
+            sha_y_prime = _git("rev-parse", "HEAD")
+
+            adm_drv_changed = wg.admit_prerelease(
+                manifest_path=manifest_rel,
+                history_path=history_path,
+                queue_path=queue_path,
+                candidate_id="git-bad-drv",
+                now_utc="2026-12-31T15:00:00Z",
+                expected_target_sha=sha_y_prime,
+                repo_root=repo,
+            )
+            self.assertFalse(adm_drv_changed["ok"])
+            self.assertEqual(adm_drv_changed["reason"], "target_sha_mismatch")
+
+            # Negative: unrelated / non-ancestor commit Z must be rejected.
+            _git("checkout", "--orphan", "unrelated")
+            _git("rm", "-rf", ".")
+            (repo / "README.md").write_text("unrelated branch\n", encoding="utf-8")
+            _git("add", "README.md")
+            _git("commit", "-m", "unrelated Z")
+            sha_z = _git("rev-parse", "HEAD")
+            _git("checkout", "-f", sha_y)
+
+            adm_non_anc = wg.admit_prerelease(
+                manifest_path=manifest_rel,
+                history_path=history_path,
+                queue_path=queue_path,
+                candidate_id="git-bad-anc",
+                now_utc="2026-12-31T15:00:00Z",
+                expected_target_sha=sha_z,
+                repo_root=repo,
+            )
+            self.assertFalse(adm_non_anc["ok"])
+            self.assertEqual(adm_non_anc["reason"], "target_sha_mismatch")
 
 
 if __name__ == "__main__":
