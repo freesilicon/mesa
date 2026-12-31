@@ -821,6 +821,15 @@ static void pvr_volcanic_finish_null_pages(struct pvr_device *device,
          unquiesced);
    }
    device->volcanic.cs_sh_load_pds_ready = 0U;
+   for (unsigned i = 0U;
+        i < ARRAY_SIZE(device->volcanic.cs_sh_load_preamble_pds);
+        i++) {
+      pvr_volcanic_release_suballoc_bo(
+         device,
+         &device->volcanic.cs_sh_load_preamble_pds[i].pvr_bo,
+         unquiesced);
+   }
+   device->volcanic.cs_sh_load_preamble_pds_ready = 0U;
    pvr_volcanic_release_suballoc_bo(device, &device->volcanic.sh_dma_pds_code.pvr_bo, unquiesced);
    pvr_volcanic_release_suballoc_bo(device, &device->pds_volcanic_doutu_code.pvr_bo, unquiesced);
    pvr_volcanic_release_bo(device, &device->compute_local_mem_spill_bo, unquiesced);

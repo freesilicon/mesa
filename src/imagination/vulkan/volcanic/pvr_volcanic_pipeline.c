@@ -40,6 +40,7 @@
 #include "util/mesa-blake3.h"
 #include "util/os_time.h"
 #include "util/ralloc.h"
+#include "util/u_debug.h"
 #include "vk_blend.h"
 #include "util/u_math.h"
 #include "vk_alloc.h"
@@ -6836,6 +6837,17 @@ pvr_volcanic_sample_tier2_temp_limit(const pco_data *unbatched,
    return limit;
 }
 
+static bool
+pvr_volcanic_preamble_debug_enabled(void)
+{
+   static const struct debug_control opts[] = {
+      { "preamble", 1U },
+      { NULL, 0U },
+   };
+   const char *env = getenv("PCO_DEBUG");
+   return env && (parse_debug_string(env, opts) & 1U);
+}
+
 static pco_shader *pvr_volcanic_compile_compute_ex(pco_ctx *ctx,
                                                   const struct pvr_device_info *dev_info,
                                                   nir_shader *nir,
@@ -6844,7 +6856,42 @@ static pco_shader *pvr_volcanic_compile_compute_ex(pco_ctx *ctx,
                                                   bool skip_sample_fallback,
                                                   void *mem_ctx)
 {
+   /* Reserve sh0..sh7 (sh4..sh7 = fixed WGID spill layout) before
+    * pco_postprocess_nir() runs pco_nir_opt_preamble(), because
+    * pvr_volcanic_setup_compute_data() has not run yet. Also leave
+    * pre-allocated synthetic compute preamble ranges (e.g. tess/GS
+    * gs_params_va ABI) untouched while keeping nir->info.internal = false
+    * so pco_nir_compute_instance_check() still runs.
+    */
+   uint32_t saved_prealloc_shareds = 0U;
+   bool restored_prealloc_guard = false;
+   if (unlikely(pvr_volcanic_preamble_debug_enabled()) && !nir->info.internal) {
+      const uint32_t pre_start = data.common.preamble.start;
+      const uint32_t pre_count = data.common.preamble.count;
+      if (pre_count > 0U && pre_start + pre_count >= data.common.shareds) {
+         saved_prealloc_shareds = data.common.shareds;
+         data.common.shareds = pre_start + pre_count + 1U;
+         restored_prealloc_guard = true;
+      } else {
+         const uint32_t cdm_csf =
+            dev_info ? PVR_GET_FEATURE_VALUE(dev_info, cdm_control_stream_format, 5U)
+                     : 5U;
+         const bool keep_wgid =
+            cdm_csf == 4U &&
+            (data.common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX].count > 0U ||
+             pvr_volcanic_nir_uses_intrinsic(
+                nir, nir_intrinsic_load_local_invocation_index));
+         if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_WORKGROUP_ID) ||
+             pvr_volcanic_nir_uses_intrinsic(nir, nir_intrinsic_load_workgroup_id) ||
+             keep_wgid) {
+            data.common.shareds = MAX2(data.common.shareds, 8U);
+            data.common.sys_vals[SYSTEM_VALUE_WORKGROUP_ID].count = 3U;
+         }
+      }
+   }
    pco_postprocess_nir(ctx, nir, &data);
+   if (restored_prealloc_guard && !data.common.uses.preamble)
+      data.common.shareds = saved_prealloc_shareds;
    pco_data post_data = data;
 
    pco_data batched_data = post_data;
