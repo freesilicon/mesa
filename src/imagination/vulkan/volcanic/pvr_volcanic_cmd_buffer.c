@@ -25167,13 +25167,15 @@ static void clear_partial_attachments(struct pvr_volcanic_cmd_buffer *cmd,
 
 /* Processing empty tiles does not activate untouched array layers. Bin a
  * triangle per layer with tag, depth and stencil writes disabled so that the
- * background program supplies the load-op clear, including all MRTs. Do this
- * once at pass begin, not when resuming a split render or rebuilding the PBE.
+ * background program and the ISP supply the load-op clears of all attachments.
+ * Do this once at pass begin, not when resuming a split render or rebuilding
+ * the PBE.
  */
 static void activate_clear_layers(struct pvr_volcanic_cmd_buffer *cmd,
                                   struct pvr_volcanic_sub_cmd *sub)
 {
-   if (cmd->status != VK_SUCCESS || sub->layers <= 1U || !sub->color_clear_mask)
+   if (cmd->status != VK_SUCCESS || sub->layers <= 1U ||
+       (!sub->color_clear_mask && !sub->depth_clear && !sub->stencil_clear))
       return;
 
    const VkClearRect rect = {

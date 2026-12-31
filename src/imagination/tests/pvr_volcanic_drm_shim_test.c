@@ -5518,6 +5518,237 @@ static void check_color_write_enable(
 static const uint32_t *uploaded_words(struct pvr_volcanic_cmd_buffer *cmd,
                                       pvr_dev_addr_t addr, unsigned count);
 
+/* Check that a command buffer has just these render passes, and return the
+ * last one.
+ */
+static struct pvr_volcanic_sub_cmd *
+check_layered_passes(VkCommandBuffer cb, unsigned pass_count,
+                     const uint32_t *layers, uint32_t draws)
+{
+   struct pvr_volcanic_sub_cmd *last = NULL;
+   unsigned n = 0U;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc,
+                        &pvr_volcanic_cmd_buffer_from_handle(cb)->sub_cmds, link) {
+      assert(sc->type == PVR_SUB_CMD_TYPE_GRAPHICS);
+      assert(n < pass_count);
+      assert(sc->layers == layers[n]);
+      assert(sc->draw_count == draws);
+      last = sc;
+      n++;
+   }
+   assert(n == pass_count);
+   return last;
+}
+
+/* Clears and blits of many small layers use one render pass per 256 layers. */
+static void
+check_layered_clear_blit(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
+                         VkDevice device,
+                         const VkCommandBufferAllocateInfo *cb_alloc)
+{
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkFreeCommandBuffers);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkCmdClearColorImage);
+   LOAD_DEV(vkCmdClearDepthStencilImage);
+   LOAD_DEV(vkCmdBlitImage);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkFreeMemory);
+
+   const struct pvr_device *dev = pvr_device_from_handle(device);
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                   VK_IMAGE_USAGE_SAMPLED_BIT;
+   const VkImageLayout gen = VK_IMAGE_LAYOUT_GENERAL;
+   const uint32_t ones[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb) == VK_SUCCESS);
+
+#define RECORD(...)                                                            \
+   do {                                                                        \
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);                    \
+      assert(p_vkBeginCommandBuffer(cb, &begin) == VK_SUCCESS);                \
+      __VA_ARGS__;                                                             \
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);                          \
+   } while (0)
+
+   struct transfer_test_image color[2], big;
+   for (unsigned i = 0U; i < 2U; i++) {
+      color[i] = make_test_image(p_vkGetDeviceProcAddr, device,
+                                 VK_FORMAT_R8G8B8A8_UNORM,
+                                 (VkExtent3D){ 64, 64, 1 }, 2, 300,
+                                 usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+   }
+   big = make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_R8G8B8A8_UNORM,
+                         (VkExtent3D){ 1024, 512, 1 }, 1, 3,
+                         usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+
+   /* Color clears: one pass per mip, with a triangle that visits each layer. */
+   const VkClearColorValue cv = { .float32 = { 0.25f, 0.5f, 0.75f, 1.0f } };
+   VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 1, 6 };
+   RECORD(p_vkCmdClearColorImage(cb, color[0].image, gen, &cv, 1, &rng));
+   struct pvr_volcanic_sub_cmd *sc =
+      check_layered_passes(cb, 2U, (const uint32_t[]){ 6, 6 }, 1U);
+   assert(sc->color_clear_mask == 1U && sc->color_store_mask == 1U);
+
+   rng = (VkImageSubresourceRange){ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                    VK_REMAINING_ARRAY_LAYERS };
+   RECORD(p_vkCmdClearColorImage(cb, color[0].image, gen, &cv, 1, &rng));
+   check_layered_passes(cb, 2U, (const uint32_t[]){ 256, 44 }, 1U);
+
+   /* Few or large layers are faster as separate renders. */
+   rng.layerCount = 2U;
+   RECORD(p_vkCmdClearColorImage(cb, color[0].image, gen, &cv, 1, &rng));
+   check_layered_passes(cb, 2U, ones, 0U);
+   rng.layerCount = 3U;
+   RECORD(p_vkCmdClearColorImage(cb, big.image, gen, &cv, 1, &rng));
+   check_layered_passes(cb, 3U, ones, 0U);
+
+   /* Depth/stencil clears, which keep an aspect that isn't cleared. */
+   static const struct {
+      VkFormat format;
+      VkImageAspectFlags aspects, clear;
+   } ds_cases[] = {
+      { VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_DEPTH_BIT },
+      { VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_DEPTH_BIT },
+      { VK_FORMAT_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT, VK_IMAGE_ASPECT_STENCIL_BIT },
+      { VK_FORMAT_D24_UNORM_S8_UINT,
+        VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+        VK_IMAGE_ASPECT_DEPTH_BIT },
+      { VK_FORMAT_D24_UNORM_S8_UINT,
+        VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+        VK_IMAGE_ASPECT_STENCIL_BIT },
+      { VK_FORMAT_D32_SFLOAT_S8_UINT,
+        VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+        VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT },
+   };
+   const VkClearDepthStencilValue dv = { 0.5f, 0x5a };
+   for (unsigned i = 0U; i < ARRAY_SIZE(ds_cases); i++) {
+      const VkImageAspectFlags aspects = ds_cases[i].aspects;
+      const bool clear_d = ds_cases[i].clear & VK_IMAGE_ASPECT_DEPTH_BIT;
+      const bool clear_s = ds_cases[i].clear & VK_IMAGE_ASPECT_STENCIL_BIT;
+      struct transfer_test_image ds =
+         make_test_image(p_vkGetDeviceProcAddr, device, ds_cases[i].format,
+                         (VkExtent3D){ 64, 64, 1 }, 1, 6,
+                         usage | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+      const VkImageSubresourceRange ds_rng = { ds_cases[i].clear, 0, 1, 2, 4 };
+      RECORD(p_vkCmdClearDepthStencilImage(cb, ds.image, gen, &dv, 1, &ds_rng));
+      sc = check_layered_passes(cb, 1U, (const uint32_t[]){ 4 }, 1U);
+      assert(sc->depth_clear == clear_d && sc->stencil_clear == clear_s);
+      assert(sc->depth_load == ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) && !clear_d));
+      assert(sc->stencil_load ==
+             ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) && !clear_s));
+      assert(!sc->any_draw_writes_depth && !sc->any_draw_writes_stencil);
+
+      /* The same goes for an application's layered pass without draws. */
+      const VkImageViewCreateInfo view_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = ds.image,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+         .format = ds_cases[i].format,
+         .subresourceRange = { aspects, 0, 1, 0, 6 },
+      };
+      VkImageView view;
+      assert(p_vkCreateImageView(device, &view_info, NULL, &view) == VK_SUCCESS);
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = view,
+         .imageLayout = gen,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue = { .depthStencil = dv },
+      };
+      const VkRenderingInfo ri = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { .extent = { 64, 64 } },
+         .layerCount = 6U,
+         .pDepthAttachment = (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? &att : NULL,
+         .pStencilAttachment = (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? &att : NULL,
+      };
+      RECORD(p_vkCmdBeginRendering(cb, &ri); p_vkCmdEndRendering(cb));
+      check_layered_passes(cb, 1U, (const uint32_t[]){ 6 }, 1U);
+
+      /* Partial depth blits preserve the rest of each layer through ZLS. */
+      if (aspects == VK_IMAGE_ASPECT_DEPTH_BIT) {
+         const VkImageBlit part = {
+            .srcSubresource = { aspects, 0, 0, 3 },
+            .srcOffsets = { { 0, 0, 0 }, { 32, 32, 1 } },
+            .dstSubresource = { aspects, 0, 3, 3 },
+            .dstOffsets = { { 8, 8, 0 }, { 40, 40, 1 } },
+         };
+         RECORD(p_vkCmdBlitImage(cb, ds.image, gen, ds.image, gen, 1, &part,
+                                 VK_FILTER_NEAREST));
+         sc = check_layered_passes(cb, 1U, (const uint32_t[]){ 3 }, 1U);
+         assert(sc->depth_load && sc->depth_store);
+      }
+      p_vkDestroyImageView(device, view, NULL);
+      p_vkDestroyImage(device, ds.image, NULL);
+      p_vkFreeMemory(device, ds.memory, NULL);
+   }
+
+   /* Blits: scaled and unscaled, from one array to another. */
+   VkImageBlit blit = {
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 290 },
+      .srcOffsets = { { 0, 0, 0 }, { 64, 64, 1 } },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 5, 290 },
+      .dstOffsets = { { 0, 0, 0 }, { 64, 64, 1 } },
+   };
+   RECORD(p_vkCmdBlitImage(cb, color[0].image, gen, color[1].image, gen, 1,
+                           &blit, VK_FILTER_NEAREST));
+   check_layered_passes(cb, 2U, (const uint32_t[]){ 256, 34 }, 1U);
+   bool found = false;
+   for (uint32_t i = 0U; i < dev->volcanic.blit_layered_pipe_count; i++) {
+      const struct pvr_volcanic_pipeline *pipe = pvr_volcanic_pipeline_from_handle(
+         dev->volcanic.blit_layered_pipes[i].pipe);
+      assert(pipe->graphics.vs_has_layer);
+      assert(pipe->graphics.vertex_pds_info.has_instance_id);
+      found |= dev->volcanic.blit_layered_pipes[i].fmt == VK_FORMAT_R8G8B8A8_UNORM;
+   }
+   assert(found);
+   const uint32_t pipe_count = dev->volcanic.blit_layered_pipe_count;
+
+   /* Mip generation reads and writes the same layers of different mips. */
+   blit.srcSubresource.baseArrayLayer = blit.dstSubresource.baseArrayLayer = 0U;
+   blit.srcSubresource.layerCount = blit.dstSubresource.layerCount = 6U;
+   blit.dstSubresource.mipLevel = 1U;
+   blit.dstOffsets[1] = (VkOffset3D){ 32, 32, 1 };
+   RECORD(p_vkCmdBlitImage(cb, color[0].image, gen, color[0].image, gen, 1,
+                           &blit, VK_FILTER_LINEAR));
+   check_layered_passes(cb, 1U, (const uint32_t[]){ 6 }, 1U);
+
+   /* Layers of one mip that are both read and written stay separate, */
+   blit.dstSubresource.mipLevel = 0U;
+   blit.srcOffsets[1] = blit.dstOffsets[1] = (VkOffset3D){ 32, 64, 1 };
+   blit.dstOffsets[0].x = 32;
+   blit.dstOffsets[1].x = 64;
+   RECORD(p_vkCmdBlitImage(cb, color[0].image, gen, color[0].image, gen, 1,
+                           &blit, VK_FILTER_NEAREST));
+   check_layered_passes(cb, 6U, ones, 1U);
+   /* and so do blits that have to load the rest of a color target. */
+   RECORD(p_vkCmdBlitImage(cb, color[0].image, gen, color[1].image, gen, 1,
+                           &blit, VK_FILTER_NEAREST));
+   check_layered_passes(cb, 6U, ones, 1U);
+   assert(dev->volcanic.blit_layered_pipe_count == pipe_count);
+#undef RECORD
+
+   for (unsigned i = 0U; i < 2U; i++) {
+      p_vkDestroyImage(device, color[i].image, NULL);
+      p_vkFreeMemory(device, color[i].memory, NULL);
+   }
+   p_vkDestroyImage(device, big.image, NULL);
+   p_vkFreeMemory(device, big.memory, NULL);
+   p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb);
+}
+
 static void check_async_gpu_transfer_and_pipelining(
    PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
    VkDevice device,
@@ -6409,6 +6640,7 @@ static void check_async_gpu_transfer_and_pipelining(
    clr_pvr->fbcdc.bound = clr_was_fbcdc;
    blit_pvr->fbcdc.bound = blit_was_fbcdc;
    assert(p_vkEndCommandBuffer(gpu_xfer_cb) == VK_SUCCESS);
+   check_layered_clear_blit(p_vkGetDeviceProcAddr, device, cb_alloc);
    struct pvr_volcanic_cmd_buffer *drv_gpu_xfer_cb =
       pvr_volcanic_cmd_buffer_from_handle(gpu_xfer_cb);
    unsigned gpu_gfx_cnt = 0;
