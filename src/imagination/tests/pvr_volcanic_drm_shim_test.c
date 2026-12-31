@@ -67183,7 +67183,11 @@ run_sh_cache_static_skip_child(void)
          find_fs_sh_cache_entry(cmd, p, t2->code_offset, t2->data_offset);
       assert(sc_d != NULL && sc_d->tmpl_static_gen == t2->static_gen);
       if (pc_count > 0U && pc_start < total_sh_dw) {
-         assert(memcmp(sc_d->words + pc_start, pc_d, sizeof(pc_d)) == 0);
+         const uint32_t expect_pc_dw =
+            MIN2(MIN2(pc_count, total_sh_dw - pc_start),
+                 (uint32_t)ARRAY_SIZE(pc_d));
+         assert(memcmp(sc_d->words + pc_start, pc_d,
+                       expect_pc_dw * sizeof(uint32_t)) == 0);
       }
       for (uint32_t d = 0U; d < total_sh_dw; d++) {
          bool is_var = (pc_count > 0U && d >= pc_start && d < pc_start + pc_count);
