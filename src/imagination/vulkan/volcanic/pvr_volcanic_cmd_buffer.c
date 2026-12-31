@@ -10529,6 +10529,14 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
          }
       }
 
+      if (!handled && gpu_base_ok &&
+          !src_img->fbcdc.bound && !dst_img->fbcdc.bound &&
+          src_img->vk.format == dst_img->vk.format &&
+          (src_img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+           src_img->vk.format == VK_FORMAT_D24_UNORM_S8_UINT)) {
+         handled = pvr_volcanic_try_gpu_packed_ds_i2i(cmd_buffer, src_img, dst_img, r);
+      }
+
       if (handled) {
          mark_image_copy_dst(cmd_buffer->current_sub_cmd, dst_img);
       } else {
