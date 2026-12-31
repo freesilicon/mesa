@@ -4995,24 +4995,44 @@ static void twiddle_fast_st128(nir_builder *b, nir_def *val,
 }
 
 /* Specialized branchless 2D twiddle fast paths (non-coherent 128-bit bursts):
- *   elem_idx=0 (4B):  4x4 tile (4x ld128 <-> 4x st128, row-pair streaming)
- *   elem_idx=1 (16B): 2x1 tile (2x ld128 <-> 2x st128, contiguous 32B pair)
+ *   TWIDDLE_FAST_4B:  4x4 tile (4x ld128 <-> 4x st128, row-pair streaming)
+ *   TWIDDLE_FAST_16B: 2x1 tile (2x ld128 <-> 2x st128, contiguous 32B pair)
+ *   TWIDDLE_FAST_1B and _2B: 8x8 and 8x4 tiles, only for dir 2. In Morton
+ *   order these are 64 contiguous bytes on both sides, so they are copied like
+ *   4x4 tiles of 4B elements.
  *   dir: 0 = linear->twiddled, 1 = twiddled->linear, 2 = twiddled->twiddled
  */
+enum twiddle_fast_elem {
+   TWIDDLE_FAST_4B,
+   TWIDDLE_FAST_16B,
+   TWIDDLE_FAST_1B,
+   TWIDDLE_FAST_2B,
+   TWIDDLE_FAST_COUNT,
+};
+
+static const struct {
+   uint8_t elem_shift;
+   uint8_t tile_w_shift;
+   uint8_t tile_h_shift;
+} twiddle_fast_elems[] = {
+   [TWIDDLE_FAST_4B] = { 2U, 2U, 2U },
+   [TWIDDLE_FAST_16B] = { 4U, 1U, 0U },
+   [TWIDDLE_FAST_1B] = { 0U, 3U, 3U },
+   [TWIDDLE_FAST_2B] = { 1U, 3U, 2U },
+};
+
 static nir_shader *build_twiddle_fast_copy_cs(unsigned elem_idx, unsigned dir)
 {
-   static const char *const names[2][3] = {
-      { "pvr_tw4b_l2t", "pvr_tw4b_t2l", "pvr_tw4b_t2t" },
-      { "pvr_tw16b_l2t", "pvr_tw16b_t2l", "pvr_tw16b_t2t" },
-   };
-   const unsigned elem_shift = (elem_idx == 0U) ? 2U : 4U;
-   const unsigned tile_w_sh = (elem_idx == 0U) ? 2U : 1U;
-   const unsigned tile_h_sh = (elem_idx == 0U) ? 2U : 0U;
+   static const char *const dirs[] = { "l2t", "t2l", "t2t" };
+   const unsigned elem_shift = twiddle_fast_elems[elem_idx].elem_shift;
+   const unsigned tile_w_sh = twiddle_fast_elems[elem_idx].tile_w_shift;
+   const unsigned tile_h_sh = twiddle_fast_elems[elem_idx].tile_h_shift;
    const bool src_tw = (dir == 1U || dir == 2U);
    const bool dst_tw = (dir == 0U || dir == 2U);
 
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
-                                                  "%s", names[elem_idx][dir]);
+                                                  "pvr_tw%ub_%s",
+                                                  1U << elem_shift, dirs[dir]);
    b.shader->info.workgroup_size[0] = 8;
    b.shader->info.workgroup_size[1] = 8;
    b.shader->info.workgroup_size[2] = 1;
@@ -5060,7 +5080,7 @@ static nir_shader *build_twiddle_fast_copy_cs(unsigned elem_idx, unsigned dir)
                                       nir_iadd(&b, dx0, x), nir_iadd(&b, dy0, y),
                                       elem_shift, dst_tw);
 
-      if (elem_idx == 0U) {
+      if (elem_idx != TWIDDLE_FAST_16B) {
          if (dir == 0U) {
             nir_def *s1 = nir_build_addr_iadd(&b, sa, nir_address_format_2x32bit_global, nir_var_mem_global, src_rp);
             nir_def *s2 = nir_build_addr_iadd(&b, s1, nir_address_format_2x32bit_global, nir_var_mem_global, src_rp);
@@ -5145,10 +5165,44 @@ static bool pvr_volcanic_twiddle_side_fast_ok(uint64_t va,
            15ULL) == 0ULL;
 }
 
+/* Copy a strip that has no whole tiles, one element at a time. */
+static void
+pvr_volcanic_dispatch_twiddle_tail(struct pvr_volcanic_cmd_buffer *cmd_buffer,
+                                   const struct twiddle_copy_constants *pc)
+{
+   struct pvr_device *device = cmd_buffer->device;
+   VkPipeline pipe = device->volcanic.twiddle_copy_pipe;
+   VkPipelineLayout layout = device->volcanic.twiddle_copy_pl;
+   const void *constants = pc;
+   uint32_t size = sizeof(*pc);
+
+   struct subdword_copy_constants subdword;
+   if (pc->elem_bytes < 4U) {
+      STATIC_ASSERT(offsetof(struct subdword_copy_constants, flags) ==
+                    offsetof(struct twiddle_copy_constants, elem_bytes));
+      memcpy(&subdword, pc, offsetof(struct subdword_copy_constants, flags));
+      subdword.flags = PVR_SUBDWORD_COPY_FLAG_SRC_TWIDDLED |
+                       PVR_SUBDWORD_COPY_FLAG_DST_TWIDDLED |
+                       (pc->elem_bytes == 2U ? PVR_SUBDWORD_COPY_FLAG_ELEM_2B : 0U);
+      pipe = device->volcanic.twiddle_subdword_pipe;
+      layout = device->volcanic.twiddle_subdword_pl;
+      constants = &subdword;
+      size = sizeof(subdword);
+   }
+
+   pvr_volcanic_dispatch_internal_compute(cmd_buffer, pipe, layout,
+                                          constants, size,
+                                          DIV_ROUND_UP(pc->width, 8U),
+                                          DIV_ROUND_UP(pc->height, 8U),
+                                          pc->layers);
+}
+
 static bool pvr_volcanic_ensure_twiddle_fast_copy(struct pvr_device *device,
                                                   unsigned elem_idx,
                                                   unsigned dir)
 {
+   STATIC_ASSERT(ARRAY_SIZE(device->volcanic.twiddle_fast_pipes) ==
+                 TWIDDLE_FAST_COUNT);
    if (!pvr_volcanic_ensure_gpu_comp_xfer(device))
       return false;
 
@@ -5203,18 +5257,20 @@ static bool pvr_volcanic_try_dispatch_twiddle_fast(
       return false;
 
    unsigned elem_idx;
-   uint32_t tile_w, tile_h;
-   if (elem_bytes == 4U) {
-      elem_idx = 0U;
-      tile_w = 4U;
-      tile_h = 4U;
-   } else if (elem_bytes == 16U) {
-      elem_idx = 1U;
-      tile_w = 2U;
-      tile_h = 1U;
-   } else {
+   if (elem_bytes == 4U)
+      elem_idx = TWIDDLE_FAST_4B;
+   else if (elem_bytes == 16U)
+      elem_idx = TWIDDLE_FAST_16B;
+   else if (!src_tw || !dst_tw)
       return false;
-   }
+   else if (elem_bytes == 1U)
+      elem_idx = TWIDDLE_FAST_1B;
+   else if (elem_bytes == 2U)
+      elem_idx = TWIDDLE_FAST_2B;
+   else
+      return false;
+   const uint32_t tile_w = 1U << twiddle_fast_elems[elem_idx].tile_w_shift;
+   const uint32_t tile_h = 1U << twiddle_fast_elems[elem_idx].tile_h_shift;
 
    const uint32_t w_aligned = w & ~(tile_w - 1U);
    const uint32_t h_aligned = h & ~(tile_h - 1U);
@@ -5231,7 +5287,9 @@ static bool pvr_volcanic_try_dispatch_twiddle_fast(
 
    const unsigned dir = (src_tw && dst_tw) ? 2U : (src_tw ? 1U : 0U);
    struct pvr_device *device = cmd_buffer->device;
-   if (!pvr_volcanic_ensure_twiddle_fast_copy(device, elem_idx, dir))
+   if (!pvr_volcanic_ensure_twiddle_fast_copy(device, elem_idx, dir) ||
+       (split_tail && elem_bytes < 4U &&
+        !pvr_volcanic_ensure_twiddle_subdword_copy(device)))
       return false;
 
    const uint32_t base_flags = (src_tw ? 1U : 0U) | (dst_tw ? 2U : 0U);
@@ -5272,14 +5330,7 @@ static bool pvr_volcanic_try_dispatch_twiddle_fast(
       tail_pc.height = h_aligned;
       tail_pc.src_x0 = src_x0 + w_aligned;
       tail_pc.dst_x0 = dst_x0 + w_aligned;
-      pvr_volcanic_dispatch_internal_compute(
-         cmd_buffer,
-         device->volcanic.twiddle_copy_pipe,
-         device->volcanic.twiddle_copy_pl,
-         &tail_pc, sizeof(tail_pc),
-         DIV_ROUND_UP(tail_pc.width, 8U),
-         DIV_ROUND_UP(tail_pc.height, 8U),
-         layers);
+      pvr_volcanic_dispatch_twiddle_tail(cmd_buffer, &tail_pc);
    }
    if (h > h_aligned) {
       struct twiddle_copy_constants tail_pc = pc;
@@ -5287,14 +5338,7 @@ static bool pvr_volcanic_try_dispatch_twiddle_fast(
       tail_pc.height = h - h_aligned;
       tail_pc.src_y0 = src_y0 + h_aligned;
       tail_pc.dst_y0 = dst_y0 + h_aligned;
-      pvr_volcanic_dispatch_internal_compute(
-         cmd_buffer,
-         device->volcanic.twiddle_copy_pipe,
-         device->volcanic.twiddle_copy_pl,
-         &tail_pc, sizeof(tail_pc),
-         DIV_ROUND_UP(tail_pc.width, 8U),
-         DIV_ROUND_UP(tail_pc.height, 8U),
-         layers);
+      pvr_volcanic_dispatch_twiddle_tail(cmd_buffer, &tail_pc);
    }
    return true;
 }
@@ -5568,6 +5612,47 @@ bool pvr_volcanic_try_gpu_twiddle_b2i(
    return true;
 }
 
+/* Whole mip levels with the same twiddled size have the same layout, so they can
+ * be copied without looking at texels. This includes the padding up to a power
+ * of two, which must not be so large that skipping it would be faster.
+ */
+static bool pvr_volcanic_try_copy_whole_twiddled(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_volcanic_twiddle_surface_info *s,
+   const struct pvr_volcanic_twiddle_surface_info *d,
+   uint32_t w, uint32_t h, uint32_t layers)
+{
+   const uint64_t size = (uint64_t)s->tw_w * s->tw_h * s->bytes;
+
+   if (!pvr_volcanic_gpu_transfer_enabled(cmd_buffer->device) ||
+       !s->twiddled || !d->twiddled ||
+       s->tw_w != d->tw_w || s->tw_h != d->tw_h ||
+       w != s->mip_blk_w || h != s->mip_blk_h ||
+       w != d->mip_blk_w || h != d->mip_blk_h ||
+       ((s->base_va | d->base_va | s->layer_pitch | d->layer_pitch) & 15U) ||
+       (layers - 1U) * s->layer_pitch + size > s->span_bytes ||
+       (layers - 1U) * d->layer_pitch + size > d->span_bytes ||
+       size * 2U > (uint64_t)w * h * s->bytes * 3U)
+      return false;
+
+   const bool contiguous =
+      layers == 1U || (s->layer_pitch == size && d->layer_pitch == size);
+   const uint32_t copies = contiguous ? 1U : layers;
+   const uint64_t copy_size = contiguous ? size * layers : size;
+   /* Small copies are not worth a dispatch each. */
+   if (copy_size < 16384U)
+      return false;
+
+   for (uint32_t i = 0U; i < copies; i++) {
+      if (pvr_volcanic_emit_gpu_linear_copy(cmd_buffer,
+                                            s->base_va + i * s->layer_pitch,
+                                            d->base_va + i * d->layer_pitch,
+                                            copy_size) != VK_SUCCESS)
+         return false;
+   }
+   return true;
+}
+
 /* For a BPTC destination this writes only the compressed blocks. The caller,
  * pvr_volcanic_try_gpu_bptc_i2i(), also decodes the sampled shadow.
  */
@@ -5612,6 +5697,38 @@ bool pvr_volcanic_try_gpu_twiddle_i2i(
        s.layer_pitch > UINT32_MAX || d.layer_pitch > UINT32_MAX)
       return false;
 
+   const bool overlap =
+      src_img->vma->bo == dst_img->vma->bo &&
+      pvr_volcanic_xfer_ranges_overlap(s.base_bo_offset, s.span_bytes,
+                                  d.base_bo_offset, d.span_bytes);
+
+   /* The shaders compute layer offsets with 32 bits. */
+   const bool offsets_fit =
+      (layers - 1U) * s.layer_pitch <= UINT32_MAX &&
+      (layers - 1U) * d.layer_pitch <= UINT32_MAX;
+
+   if (!overlap && sx == 0U && sy == 0U && dx == 0U && dy == 0U &&
+       pvr_volcanic_try_copy_whole_twiddled(cmd_buffer, &s, &d, w, h, layers)) {
+      /* The bytes are already accounted by emit_gpu_linear_copy(). */
+      pvr_volcanic_prof_xfer(cmd_buffer, r->extent.width, r->extent.height, 0U);
+      return true;
+   }
+
+   if (!overlap && offsets_fit &&
+       pvr_volcanic_try_dispatch_twiddle_fast(
+          cmd_buffer, s.base_va, d.base_va,
+          (uint32_t)s.row_pitch, (uint32_t)d.row_pitch,
+          (uint32_t)s.layer_pitch, (uint32_t)d.layer_pitch,
+          w, h, layers, sx, sy, dx, dy,
+          s.tw_w, s.tw_h, d.tw_w, d.tw_h,
+          s.bytes, s.twiddled, d.twiddled)) {
+      pvr_volcanic_prof_xfer(cmd_buffer,
+                             r->extent.width,
+                             r->extent.height,
+                             (uint64_t)w * h * layers * s.bytes);
+      return true;
+   }
+
    if (s.bytes < 4U) {
       return pvr_volcanic_dispatch_subdword_twiddle_copy(
          cmd_buffer,
@@ -5626,27 +5743,8 @@ bool pvr_volcanic_try_gpu_twiddle_i2i(
          s.twiddled, d.twiddled, s.bytes);
    }
 
-   if (src_img->vma->bo == dst_img->vma->bo &&
-       pvr_volcanic_xfer_ranges_overlap(s.base_bo_offset, s.span_bytes,
-                                   d.base_bo_offset, d.span_bytes))
+   if (overlap || !pvr_volcanic_ensure_gpu_comp_xfer(device))
       return false;
-
-   if (!pvr_volcanic_ensure_gpu_comp_xfer(device))
-      return false;
-
-   if (pvr_volcanic_try_dispatch_twiddle_fast(
-          cmd_buffer, s.base_va, d.base_va,
-          (uint32_t)s.row_pitch, (uint32_t)d.row_pitch,
-          (uint32_t)s.layer_pitch, (uint32_t)d.layer_pitch,
-          w, h, layers, sx, sy, dx, dy,
-          s.tw_w, s.tw_h, d.tw_w, d.tw_h,
-          s.bytes, s.twiddled, d.twiddled)) {
-      pvr_volcanic_prof_xfer(cmd_buffer,
-                             r->extent.width,
-                             r->extent.height,
-                             (uint64_t)w * h * layers * s.bytes);
-      return true;
-   }
 
    const bool vec2x2 = pvr_volcanic_twiddle_can_vec2x2(
       s.base_va, d.base_va,

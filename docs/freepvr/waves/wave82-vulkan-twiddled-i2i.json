@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave82-vulkan-twiddled-i2i",
+  "target_sha": "19e7a14010c66e87c9ae2b940340551ec937c9a1",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-subdword-t2t-64b-tiles",
+      "title": "Copy 1B/2B twiddled-to-twiddled regions in 64-byte Morton tiles instead of one element per invocation",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c:build_twiddle_fast_copy_cs,pvr_volcanic_try_dispatch_twiddle_fast,pvr_volcanic_dispatch_twiddle_tail",
+      "attribution": "Aligned 8x8 (1B) and 8x4 (2B) tiles are 64 contiguous bytes on both sides, so they use the 4x ld128/st128 body of the 4B pipeline; strips without whole tiles stay on the element pipeline. Regions that h2 does not take, on DXT-48-1536 (8/8 paired wins each): part_d16_1024x4 7.9295 -> 1.0689 ms (-86.5%, p95 -84.2%), part_r8_1024x4 5.5736 -> 0.4951 ms (-91.1%, p95 -89.3%), part_rg8_1024x2 4.0469 -> 0.9324 ms (-77.0%, p95 -63.8%), r8_1366x768x2 3.0537 -> 0.2659 ms (-91.3%, p95 -87.3%), d16_1920x1080x2 8.4280 -> 1.0621 ms (-87.4%, p95 -85.6%).",
+      "independent": true
+    },
+    {
+      "id": "h2-whole-level-linear-stream",
+      "title": "Stream whole mip levels with equal twiddled sizes through COPY_1D_128B",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c:pvr_volcanic_try_copy_whole_twiddled,pvr_volcanic_try_gpu_twiddle_i2i",
+      "attribution": "Equal twiddled sizes mean equal layouts, so no per-texel addressing is needed; skipped if more than a third is padding. 4B and wider formats, which h1 does not affect, on DXT-48-1536 in a run without other cases (8/8 paired wins each): full_rgba8_1024x4 1.5796 -> 1.2037 ms (-23.8%, p95 -20.2%), full_rgba16f_1024x2 1.2481 -> 0.9140 ms (-26.8%, p95 -20.9%), full_rgba16f_256x6 1.0676 -> 0.1960 ms (-81.6%, p95 -52.2%). Neutral within noise: full_rgba8_256x6 +1.0% (4/8) and full_rgba32f_512x4 -7.0%.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 19e7a14010c66e87c9ae2b940340551ec937c9a1 touching src/imagination/vulkan/pvr_device.h, src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c, and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "vkCmdCopyImage of a whole twiddled D16 1024x1024 array with 4 layers (full_d16_1024x4), as used for shadow map cascades",
+    "silicon_profile": "DXT-48-1536 (prime-core pinned, unrooted, 4 rounds x fwd+rev = 8 paired runs, warmup=8, reps=24, batch=8)",
+    "matched_frame_time_ms": {
+      "baseline_median": 8.4451,
+      "candidate_median": 0.5565,
+      "baseline_tail": 8.6754,
+      "candidate_tail": 1.1003,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "DXT-48-1536 prime-core pinned ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, warmup=8, reps=24, batch=8)",
+      "candidate": "DXT-48-1536 prime-core pinned ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, warmup=8, reps=24, batch=8)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
