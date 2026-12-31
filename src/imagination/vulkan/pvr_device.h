@@ -239,16 +239,26 @@ struct pvr_device {
       VkPipelineLayout fbcdc_b2i_pl;
       struct pvr_volcanic_xfer_pipeline fbcdc_b2i_pipes[16];
       uint32_t fbcdc_b2i_pipe_count;
+      struct pvr_volcanic_xfer_pipeline fbcdc_b2i_layered_pipes[16];
+      uint32_t fbcdc_b2i_layered_pipe_count;
       struct pvr_volcanic_xfer_pipeline fbcdc_extra_b2i_pipes[16];
       uint32_t fbcdc_extra_b2i_pipe_count;
+      struct pvr_volcanic_xfer_pipeline fbcdc_extra_b2i_layered_pipes[16];
+      uint32_t fbcdc_extra_b2i_layered_pipe_count;
       struct pvr_volcanic_xfer_pipeline
          fbcdc_int_b2i_pipes[PVR_VOLCANIC_FBCDC_INT_VIEW_COUNT];
       uint32_t fbcdc_int_b2i_pipe_count;
+      struct pvr_volcanic_xfer_pipeline
+         fbcdc_int_b2i_layered_pipes[PVR_VOLCANIC_FBCDC_INT_VIEW_COUNT];
+      uint32_t fbcdc_int_b2i_layered_pipe_count;
       VkPipelineLayout fbcdc_i2i_pl;
       VkShaderModule fbcdc_i2i_fs;
       struct pvr_volcanic_xfer_pipeline
          fbcdc_i2i_pipes[PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP];
       uint32_t fbcdc_i2i_pipe_count;
+      struct pvr_volcanic_xfer_pipeline
+         fbcdc_i2i_layered_pipes[PVR_VOLCANIC_FBCDC_I2I_PIPE_CAP];
+      uint32_t fbcdc_i2i_layered_pipe_count;
       VkPipelineLayout twiddle_copy_pl;
       VkShaderModule twiddle_copy_cs;
       VkPipeline twiddle_copy_pipe;

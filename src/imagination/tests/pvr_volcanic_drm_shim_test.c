@@ -6254,6 +6254,154 @@ static void check_async_gpu_transfer_and_pipelining(
    assert(arr_sc->type == PVR_SUB_CMD_TYPE_COMPUTE &&
           arr_sc->dispatch_count == 1U);
    assert(dev->volcanic.fbcdc_rgba8_i2b_array_pipe != VK_NULL_HANDLE);
+
+   /* Non-32x8 multi-layer RGBA8 FBCDC i2b uses batched generic wide-lane path. */
+   const VkBufferImageCopy arr_copy_w8 = {
+      .bufferOffset = 0,
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 4 },
+      .imageExtent = { 16, 8, 1 },
+   };
+   assert(p_vkResetCommandBuffer(arr_cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(arr_cb, &begin) == VK_SUCCESS);
+   p_vkCmdCopyImageToBuffer(arr_cb, arr_fbcdc_img.image, VK_IMAGE_LAYOUT_GENERAL,
+                            buf, 1, &arr_copy_w8);
+   assert(p_vkEndCommandBuffer(arr_cb) == VK_SUCCESS);
+   arr_sc = list_first_entry(
+      &pvr_volcanic_cmd_buffer_from_handle(arr_cb)->sub_cmds,
+      struct pvr_volcanic_sub_cmd, link);
+   assert(arr_sc->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+          arr_sc->dispatch_count == 1U);
+   assert(dev->volcanic.fbcdc_i2b_array_pipe != VK_NULL_HANDLE);
+
+   /* Multi-layer full-cover FBCDC b2i collapses into ONE layered render pass. */
+   assert(p_vkResetCommandBuffer(arr_cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(arr_cb, &begin) == VK_SUCCESS);
+   p_vkCmdCopyBufferToImage(arr_cb, buf, arr_fbcdc_img.image,
+                            VK_IMAGE_LAYOUT_GENERAL, 1, &arr_copy);
+   assert(p_vkEndCommandBuffer(arr_cb) == VK_SUCCESS);
+   unsigned b2i_gfx_cnt = 0U;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc,
+                        &pvr_volcanic_cmd_buffer_from_handle(arr_cb)->sub_cmds,
+                        link) {
+      if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+         b2i_gfx_cnt++;
+         assert(sc->layers == 4U);
+         assert(sc->draw_count == 1U);
+      }
+   }
+   assert(b2i_gfx_cnt == 1U);
+   assert(dev->volcanic.fbcdc_b2i_layered_pipe_count > 0U);
+   {
+      const struct pvr_volcanic_pipeline *b2i_arr_pipe =
+         pvr_volcanic_pipeline_from_handle(
+            dev->volcanic.fbcdc_b2i_layered_pipes[0].pipe);
+      assert(b2i_arr_pipe != NULL);
+      assert(b2i_arr_pipe->graphics.vs_has_layer);
+      assert(b2i_arr_pipe->graphics.vertex_pds_info.has_instance_id);
+      assert(!b2i_arr_pipe->graphics.vertex_pds_info.has_base_instance);
+   }
+
+   /* Multi-layer full-cover FBCDC i2i collapses into ONE layered render pass. */
+   struct transfer_test_image arr_fbcdc_dst =
+      make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_R8G8B8A8_UNORM,
+                      (VkExtent3D){ 32, 8, 1 }, 1, 4,
+                      xfer_usage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_SAMPLED_BIT);
+   struct pvr_image *arr_dst_pvr = pvr_image_from_handle(arr_fbcdc_dst.image);
+   const bool arr_dst_was_fbcdc = arr_dst_pvr->fbcdc.bound;
+   arr_dst_pvr->fbcdc.bound = true;
+   arr_dst_pvr->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+   arr_dst_pvr->fbcdc.encoded_addr = PVR_DEV_ADDR(UINT64_C(0x800040000000));
+   const VkImageCopy arr_i2i_copy = {
+      .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 4 },
+      .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 4 },
+      .extent = { 32, 8, 1 },
+   };
+   assert(p_vkResetCommandBuffer(arr_cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(arr_cb, &begin) == VK_SUCCESS);
+   p_vkCmdCopyImage(arr_cb, arr_fbcdc_img.image, VK_IMAGE_LAYOUT_GENERAL,
+                    arr_fbcdc_dst.image, VK_IMAGE_LAYOUT_GENERAL, 1,
+                    &arr_i2i_copy);
+   assert(p_vkEndCommandBuffer(arr_cb) == VK_SUCCESS);
+   unsigned i2i_gfx_cnt = 0U;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc,
+                        &pvr_volcanic_cmd_buffer_from_handle(arr_cb)->sub_cmds,
+                        link) {
+      if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+         i2i_gfx_cnt++;
+         assert(sc->layers == 4U);
+         assert(sc->draw_count == 1U);
+      }
+   }
+   assert(i2i_gfx_cnt == 1U);
+   assert(dev->volcanic.fbcdc_i2i_layered_pipe_count > 0U);
+   {
+      const struct pvr_volcanic_pipeline *i2i_arr_pipe =
+         pvr_volcanic_pipeline_from_handle(
+            dev->volcanic.fbcdc_i2i_layered_pipes[0].pipe);
+      assert(i2i_arr_pipe != NULL);
+      assert(i2i_arr_pipe->graphics.vs_has_layer);
+      assert(i2i_arr_pipe->graphics.vertex_pds_info.has_instance_id);
+      assert(!i2i_arr_pipe->graphics.vertex_pds_info.has_base_instance);
+   }
+   arr_dst_pvr->fbcdc.bound = arr_dst_was_fbcdc;
+   p_vkDestroyImage(device, arr_fbcdc_dst.image, NULL);
+   p_vkFreeMemory(device, arr_fbcdc_dst.memory, NULL);
+
+   /* Stencil FBCDC b2i drives all 8 bit-planes via firstInstance (no per-bit PC). */
+   struct transfer_test_image stn_fbcdc_img =
+      make_test_image(p_vkGetDeviceProcAddr, device, VK_FORMAT_S8_UINT,
+                      (VkExtent3D){ 32, 32, 1 }, 1, 1,
+                      xfer_usage | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_SAMPLED_BIT);
+   struct pvr_image *stn_pvr = pvr_image_from_handle(stn_fbcdc_img.image);
+   const bool stn_was_fbcdc = stn_pvr->fbcdc.bound;
+   stn_pvr->fbcdc.bound = true;
+   stn_pvr->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+   stn_pvr->fbcdc.encoded_addr = PVR_DEV_ADDR(UINT64_C(0x800050000000));
+   const VkBufferImageCopy stn_copy = {
+      .bufferOffset = 0,
+      .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 },
+      .imageExtent = { 32, 32, 1 },
+   };
+   assert(p_vkResetCommandBuffer(arr_cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(arr_cb, &begin) == VK_SUCCESS);
+   p_vkCmdCopyBufferToImage(arr_cb, buf, stn_fbcdc_img.image,
+                            VK_IMAGE_LAYOUT_GENERAL, 1, &stn_copy);
+   assert(p_vkEndCommandBuffer(arr_cb) == VK_SUCCESS);
+   unsigned stn_gfx_cnt = 0U;
+   list_for_each_entry (struct pvr_volcanic_sub_cmd, sc,
+                        &pvr_volcanic_cmd_buffer_from_handle(arr_cb)->sub_cmds,
+                        link) {
+      if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS) {
+         stn_gfx_cnt++;
+         assert(sc->layers == 1U);
+         assert(sc->draw_count == 8U);
+      }
+   }
+   assert(stn_gfx_cnt == 1U);
+   {
+      bool found_stn_pipe = false;
+      for (uint32_t pi = 0U; pi < dev->volcanic.fbcdc_extra_b2i_pipe_count; pi++) {
+         if (dev->volcanic.fbcdc_extra_b2i_pipes[pi].aspect ==
+             VK_IMAGE_ASPECT_STENCIL_BIT) {
+            const struct pvr_volcanic_pipeline *stn_pipe =
+               pvr_volcanic_pipeline_from_handle(
+                  dev->volcanic.fbcdc_extra_b2i_pipes[pi].pipe);
+            assert(stn_pipe != NULL);
+            assert(!stn_pipe->graphics.vs_has_layer);
+            assert(stn_pipe->graphics.vertex_pds_info.has_instance_id);
+            assert(!stn_pipe->graphics.vertex_pds_info.has_base_instance);
+            assert(stn_pipe->graphics.vs_f32_flat == 1U);
+            found_stn_pipe = true;
+         }
+      }
+      assert(found_stn_pipe);
+   }
+   stn_pvr->fbcdc.bound = stn_was_fbcdc;
+   p_vkDestroyImage(device, stn_fbcdc_img.image, NULL);
+   p_vkFreeMemory(device, stn_fbcdc_img.memory, NULL);
+
    arr_pvr->fbcdc.bound = arr_was_fbcdc;
    p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &arr_cb);
    p_vkDestroyImage(device, arr_fbcdc_img.image, NULL);
