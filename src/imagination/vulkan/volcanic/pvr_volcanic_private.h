@@ -264,6 +264,9 @@ struct pvr_volcanic_pipeline {
          uint32_t usc_shareds;
          uint32_t usc_base_shareds;
          uint32_t entry_offset;
+         uint32_t preamble_offset;
+         uint32_t preamble_temps;
+         bool has_preamble;
          bool has_workgroup_id;
          bool global_shmem;
          bool local_shmem;
@@ -438,6 +441,9 @@ struct pvr_volcanic_pipeline {
          uint32_t vs_const_pool_count;
          uint32_t vs_const_pool_sh_start;
          uint32_t vs_entry_offset;
+         uint32_t vs_preamble_offset;
+         uint32_t vs_preamble_temps;
+         bool vs_has_preamble;
          struct pvr_volcanic_vertex_pds_info vertex_pds_info;
          struct pvr_volcanic_vertex_span vertex_span;
 
@@ -449,6 +455,9 @@ struct pvr_volcanic_pipeline {
          uint32_t fs_const_pool_count;
          uint32_t fs_const_pool_sh_start;
          uint32_t fs_entry_offset;
+         uint32_t fs_preamble_offset;
+         uint32_t fs_preamble_temps;
+         bool fs_has_preamble;
          bool fs_uses_w;
          bool fs_uses_z;
          bool generate_prim_id;
@@ -1199,6 +1208,8 @@ struct pvr_volcanic_shmem_patch {
    uint32_t csb_kernel_dword_off;
    uint32_t sd_type;
    bool usc_common_shared;
+   bool has_preamble;
+   uint64_t preamble_doutu_src0;
 };
 
 #define PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE (2U * 1024U * 1024U)

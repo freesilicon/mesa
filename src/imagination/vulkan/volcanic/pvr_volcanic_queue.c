@@ -1537,9 +1537,10 @@ pvr_volcanic_clone_shmem_sub_cmd(struct pvr_device *device,
       const uint64_t chunks = patch->burst_count
          ? (uint64_t)patch->burst_count
          : DIV_ROUND_UP(patch->sh_dwords, MAX2(patch->doutd_chunk_limit, 1U));
-      const uint64_t pds_data_bytes = chunks * 16ULL;
+      const uint64_t pds_data_bytes = (chunks + patch->has_preamble) * 16ULL;
       const uint64_t pds_code_bytes =
-         ALIGN_POT((chunks + 1ULL) * sizeof(uint32_t), 16ULL);
+         ALIGN_POT((chunks + 1ULL + patch->has_preamble) * sizeof(uint32_t),
+                   16ULL);
       if (total_sh_bytes > UINT32_MAX - sh_bytes ||
           pds_data_bytes > UINT32_MAX - pds_code_bytes ||
           total_pds_bytes > UINT32_MAX - (pds_data_bytes + pds_code_bytes)) {
@@ -1616,9 +1617,11 @@ pvr_volcanic_clone_shmem_sub_cmd(struct pvr_device *device,
       const uint32_t chunks = patch->burst_count
          ? patch->burst_count
          : DIV_ROUND_UP(patch->sh_dwords, limit);
-      const uint64_t data_bytes = (uint64_t)chunks * 16ULL;
+      const uint64_t data_bytes = (uint64_t)(chunks + patch->has_preamble) * 16ULL;
       const uint64_t code_bytes =
-         ALIGN_POT(((uint64_t)chunks + 1ULL) * sizeof(uint32_t), 16ULL);
+         ALIGN_POT(((uint64_t)chunks + 1ULL + patch->has_preamble) *
+                      sizeof(uint32_t),
+                   16ULL);
       uint32_t *code_dw = (uint32_t *)(pds_base + pds_byte_off + data_bytes);
       memset(code_dw, 0, code_bytes);
 
@@ -1643,7 +1646,8 @@ pvr_volcanic_clone_shmem_sub_cmd(struct pvr_device *device,
             }
             const bool is_last = (chunk_idx + 1U == chunks);
             code_dw[chunk_idx] = pvr_volcanic_pack_pds_inst_doutd(
-               false, is_last, chunk_idx * 2U, chunk_idx * 4U + 2U);
+               false, is_last && !patch->has_preamble,
+               chunk_idx * 2U, chunk_idx * 4U + 2U);
          }
       } else {
          for (uint32_t off = 0U; off < patch->sh_dwords; off += limit, chunk_idx++) {
@@ -1665,8 +1669,20 @@ pvr_volcanic_clone_shmem_sub_cmd(struct pvr_device *device,
             pds_dw[chunk_idx * 4U + 2U] = doutd_src1;
             pds_dw[chunk_idx * 4U + 3U] = 0U;
             code_dw[chunk_idx] = pvr_volcanic_pack_pds_inst_doutd(
-               false, is_last, chunk_idx * 2U, chunk_idx * 4U + 2U);
+               false, is_last && !patch->has_preamble,
+               chunk_idx * 2U, chunk_idx * 4U + 2U);
          }
+      }
+      if (patch->has_preamble) {
+         pds_dw[chunk_idx * 4U + 0U] =
+            (uint32_t)(patch->preamble_doutu_src0 & 0xffffffffULL);
+         pds_dw[chunk_idx * 4U + 1U] =
+            (uint32_t)(patch->preamble_doutu_src0 >> 32);
+         pds_dw[chunk_idx * 4U + 2U] = 0U;
+         pds_dw[chunk_idx * 4U + 3U] = 0U;
+         code_dw[chunk_idx] = pvr_volcanic_pack_pds_inst_doutu(
+            false, true, chunk_idx * 2U, chunk_idx * 4U + 2U);
+         chunk_idx++;
       }
       code_dw[chunk_idx] = pvr_volcanic_pack_pds_inst_halt(false);
 
