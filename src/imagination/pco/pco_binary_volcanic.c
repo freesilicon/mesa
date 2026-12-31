@@ -96,10 +96,15 @@ bool pco_volcanic_sc_lookup_u8(uint32_t val, uint16_t *sc_idx_out, uint8_t *elem
 {
    if (val > 0xffU)
       return false;
-   for (unsigned i = 0; i < PCO_VOLCANIC_SC_COUNT; ++i) {
-      uint32_t v = pco_volcanic_sc_table[i];
-      for (unsigned e = 0; e < 4U; ++e) {
-         if (((v >> (e * 8U)) & 0xffU) == val) {
+   /* Search byte lane 0 first so callers avoid setting word 3 (src*_elem != 0),
+    * keeping INT packets 3 dwords instead of 4 dwords when a .b0 entry exists.
+    * Skip SC115 consistently with pco_volcanic_sc_lookup().
+    */
+   for (unsigned e = 0; e < 4U; ++e) {
+      for (unsigned i = 0; i < PCO_VOLCANIC_SC_COUNT; ++i) {
+         if (i == 115U)
+            continue;
+         if (((pco_volcanic_sc_table[i] >> (e * 8U)) & 0xffU) == val) {
             if (sc_idx_out)
                *sc_idx_out = (uint16_t)i;
             if (elem_out)
@@ -16207,22 +16212,27 @@ imadd64_unfolded:
          return false;
       if (bounded) {
          struct pco_volcanic_reg offset, limit;
+         const bool inplace_d1 = dwords == 1U && addr_off.bank == dst.bank &&
+                                 addr_off.index == dst.index;
          if (cc != PCO_VOLCANIC_CC_EXEC_MASK ||
              !vmap_ref(vc, instr->src[4], &offset) ||
              !vmap_ref(vc, instr->src[5], &limit) ||
              !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32,
-                                  PCO_TST_OP_MAIN_LESS, offset, false, false,
-                                  limit, false, false))
+                                  inplace_d1 ? PCO_TST_OP_MAIN_GEQUAL
+                                             : PCO_TST_OP_MAIN_LESS,
+                                  offset, false, false, limit, false, false))
             return false;
 
          /* RA may reuse the address register for the load result. If a dword
           * replaces its own offset, only zero the lanes which don't load. The
-          * others still need the offset. Otherwise preserve any overlapping
-          * inputs before zeroing the destination.
+          * others still need the offset. Invert the compare above so the zero
+          * FOP.FMOV uses cc=P0 (2-dw) instead of cc=!P0 (3-dw); DMA.LD stays
+          * 4-dw under !P0. Otherwise preserve any overlapping inputs before
+          * zeroing the destination.
           */
          enum pco_volcanic_cc zero_cc = cc;
-         if (dwords == 1U && addr_off.bank == dst.bank && addr_off.index == dst.index) {
-            zero_cc = PCO_VOLCANIC_CC_NOT_P0;
+         if (inplace_d1) {
+            zero_cc = PCO_VOLCANIC_CC_P0;
          } else if (addr_off.bank == dst.bank && addr_off.index >= dst.index &&
                     addr_off.index < dst.index + dwords) {
             struct pco_volcanic_reg saved;
@@ -16251,7 +16261,7 @@ imadd64_unfolded:
          /* DMA only writes in-bounds lanes. Its inline wait orders the
           * zero-fill before the load, and there is no write after the load.
           */
-         cc = PCO_VOLCANIC_CC_P0;
+         cc = inplace_d1 ? PCO_VOLCANIC_CC_NOT_P0 : PCO_VOLCANIC_CC_P0;
       }
       const bool bypass =
          pco_instr_get_mcu_cache_mode_ld(instr) == PCO_MCU_CACHE_MODE_LD_BYPASS;

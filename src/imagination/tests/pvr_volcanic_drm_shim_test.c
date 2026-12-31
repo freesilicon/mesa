@@ -50624,7 +50624,6 @@ static unsigned test_check_bounded_loads(const uint8_t *code, unsigned size, uns
          assert(pco_volcanic_decode_dma(words + pos, len, &dma, NULL));
          if (dma.op != PCO_VOLCANIC_DMA_LD)
             continue;
-         assert(dma.cc == PCO_VOLCANIC_CC_P0);
          assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM && dma.burst_bytes.index == 4);
          /* The base comes straight from the descriptor. */
          assert(dma.addr_base.bank == PCO_VOLCANIC_BANK_SH);
@@ -50635,7 +50634,8 @@ static unsigned test_check_bounded_loads(const uint8_t *code, unsigned size, uns
          assert(zero.dst0.bank == dma.dst.bank && zero.dst0.index == dma.dst.index);
          const bool same = dma.addr_off.bank == dma.dst.bank &&
                            dma.addr_off.index == dma.dst.index;
-         assert(zero.cc == (same ? PCO_VOLCANIC_CC_NOT_P0 : PCO_VOLCANIC_CC_EXEC_MASK));
+         assert(dma.cc == (same ? PCO_VOLCANIC_CC_NOT_P0 : PCO_VOLCANIC_CC_P0));
+         assert(zero.cc == (same ? PCO_VOLCANIC_CC_P0 : PCO_VOLCANIC_CC_EXEC_MASK));
          in_place += same;
       }
    }
