@@ -2167,23 +2167,9 @@ struct pvr_volcanic_last_vbo_pds {
    uint8_t pad;
 };
 
-struct pvr_volcanic_cmd_draw_caches {
+struct pvr_volcanic_cmd_gfx_caches {
    struct pvr_volcanic_vs_push_upload vs_push;
    struct pvr_volcanic_vs_push_upload fs_push;
-   struct {
-      struct pvr_bo *bo;
-      uint32_t valid_gen;
-   } recorded_bo_cache[PVR_VOLCANIC_RECORDED_BO_CACHE_SIZE];
-   uint32_t recorded_bo_cache_next;
-   struct {
-      const struct pvr_volcanic_pipeline *pipe;
-      uint32_t valid_gen;
-   } recorded_pipe_cache[PVR_VOLCANIC_RECORDED_PIPE_CACHE_SIZE];
-   uint32_t recorded_pipe_cache_next;
-   struct pvr_volcanic_tex_state_cache_entry
-      tex_state_cache[PVR_VOLCANIC_TEX_STATE_CACHE_SIZE];
-   struct pvr_volcanic_combined_cache combined_cache;
-   uint32_t tex_state_cache_next;
    struct pvr_volcanic_stage_sh_cache
       fs_sh_cache[PVR_VOLCANIC_STAGE_SH_CACHE_SIZE];
    struct pvr_volcanic_stage_sh_cache
@@ -2194,11 +2180,8 @@ struct pvr_volcanic_cmd_draw_caches {
       fs_desc_tmpl[PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE];
    struct pvr_volcanic_stage_desc_template
       vs_desc_tmpl[PVR_VOLCANIC_STAGE_TMPL_CACHE_SIZE];
-   struct pvr_volcanic_stage_desc_template *last_fs_desc_tmpl;
-   struct pvr_volcanic_stage_desc_template *last_vs_desc_tmpl;
    uint32_t fs_desc_tmpl_next;
    uint32_t vs_desc_tmpl_next;
-   uint64_t sh_tmpl_static_gen_next;
    struct pvr_volcanic_bgnd_load_pds_cache_entry
       bgnd_load_pds_cache[PVR_VOLCANIC_BGND_LOAD_PDS_CACHE_SIZE];
    uint32_t bgnd_load_pds_cache_next;
@@ -2215,13 +2198,42 @@ struct pvr_volcanic_cmd_draw_caches {
    struct pvr_volcanic_dce_non_indexed_draw_data last_non_indexed_draw;
    pvr_dev_addr_t last_non_indexed_draw_addr;
    uint32_t last_non_indexed_draw_valid_gen;
-   uint32_t cs_sh_tmpl_next;
-   struct pvr_volcanic_cs_sh_tmpl
-      cs_sh_tmpl[PVR_VOLCANIC_CS_SH_TMPL_CACHE_SIZE];
-   struct pvr_volcanic_cs_sh_tmpl *last_cs_sh_tmpl;
    struct pvr_volcanic_non_indexed_draw_cache_entry
       non_indexed_draw_cache[PVR_VOLCANIC_NON_IDX_CACHE_SIZE];
    uint32_t non_indexed_draw_cache_next;
+};
+
+struct pvr_volcanic_cmd_tex_caches {
+   struct pvr_volcanic_tex_state_cache_entry
+      tex_state_cache[PVR_VOLCANIC_TEX_STATE_CACHE_SIZE];
+   struct pvr_volcanic_combined_cache combined_cache;
+   uint32_t tex_state_cache_next;
+};
+
+struct pvr_volcanic_cmd_cs_caches {
+   uint32_t cs_sh_tmpl_next;
+   struct pvr_volcanic_cs_sh_tmpl
+      cs_sh_tmpl[PVR_VOLCANIC_CS_SH_TMPL_CACHE_SIZE];
+};
+
+struct pvr_volcanic_cmd_draw_caches {
+   struct pvr_volcanic_cmd_gfx_caches *gfx;
+   struct pvr_volcanic_cmd_tex_caches *tex;
+   struct pvr_volcanic_cmd_cs_caches *cs;
+   struct pvr_volcanic_stage_desc_template *last_fs_desc_tmpl;
+   struct pvr_volcanic_stage_desc_template *last_vs_desc_tmpl;
+   struct pvr_volcanic_cs_sh_tmpl *last_cs_sh_tmpl;
+   uint64_t sh_tmpl_static_gen_next;
+   struct {
+      struct pvr_bo *bo;
+      uint32_t valid_gen;
+   } recorded_bo_cache[PVR_VOLCANIC_RECORDED_BO_CACHE_SIZE];
+   uint32_t recorded_bo_cache_next;
+   struct {
+      const struct pvr_volcanic_pipeline *pipe;
+      uint32_t valid_gen;
+   } recorded_pipe_cache[PVR_VOLCANIC_RECORDED_PIPE_CACHE_SIZE];
+   uint32_t recorded_pipe_cache_next;
 };
 
 #define PVR_VOLCANIC_MAX_DOUTD_BURSTS 32U
