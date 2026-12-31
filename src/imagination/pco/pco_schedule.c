@@ -3359,6 +3359,29 @@ static bool schedule_volcanic_vs_ld_block_bases(pco_shader *shader)
                   batch_count++;
                   progress = true;
                }
+               /* vemit_batch_load() flushes before a 12B (3-dword) load,
+                * splitting [4u, 4u, 4u, 3u] into two waits, while a 12B load
+                * at the batch head chains all following 16B loads onto one
+                * wait (matching the existing cached-XYZ head contract).
+                */
+               if (batch_count >= 2U &&
+                   pco_ref_get_imm(span_lds[i]->src[1]) != 3U) {
+                  for (unsigned k = 1U; k < batch_count; ++k) {
+                     pco_instr *xyz = span_lds[i + k];
+                     if (pco_ref_get_imm(xyz->src[1]) == 3U &&
+                         pco_ref_is_ssa(xyz->src[3])) {
+                        list_del(&xyz->link);
+                        list_addtail(&xyz->link, &head->link);
+                        for (unsigned m = k; m > 0U; --m)
+                           span_lds[i + m] = span_lds[i + m - 1U];
+                        span_lds[i] = xyz;
+                        head = xyz;
+                        tail = span_lds[i + batch_count - 1U];
+                        progress = true;
+                        break;
+                     }
+                  }
+               }
                if (batch_count >= 2U) {
                   pco_builder kb =
                      pco_builder_create(func, pco_cursor_after_instr(tail));
