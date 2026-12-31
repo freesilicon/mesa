@@ -27236,6 +27236,256 @@ run_fsle_dxvk_gaps_child(void)
       for (unsigned i = 0U; i < ARRAY_SIZE(extra_mods); i++)
          p_vkDestroyShaderModule(device, extra_mods[i], NULL);
    }
+   /* Subresource-exact mipmap / array-layer aliasing and partial MRT elision. */
+   {
+      VkImage mip_img = VK_NULL_HANDLE, arr_img = VK_NULL_HANDLE;
+      VkDeviceMemory mip_mem = VK_NULL_HANDLE, arr_mem = VK_NULL_HANDLE;
+      VkImageView mip_v0 = VK_NULL_HANDLE, mip_v1 = VK_NULL_HANDLE, mip_vall = VK_NULL_HANDLE;
+      VkImageView arr_v0 = VK_NULL_HANDLE, arr_v1 = VK_NULL_HANDLE;
+      const VkImageCreateInfo mip_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = fmt,
+         .extent = { 64U, 64U, 1U },
+         .mipLevels = 2U, .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      };
+      const VkImageCreateInfo arr_ci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = fmt,
+         .extent = { 64U, 64U, 1U },
+         .mipLevels = 1U, .arrayLayers = 2U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      };
+      assert(p_vkCreateImage(device, &mip_ci, NULL, &mip_img) == VK_SUCCESS);
+      assert(p_vkCreateImage(device, &arr_ci, NULL, &arr_img) == VK_SUCCESS);
+      VkMemoryRequirements mr = { 0 };
+      uint32_t mt = UINT32_MAX;
+      p_vkGetImageMemoryRequirements(device, mip_img, &mr);
+      for (uint32_t i = 0U; i < mem_props.memoryTypeCount; i++)
+         if (mr.memoryTypeBits & (1U << i)) { mt = i; break; }
+      assert(mt != UINT32_MAX);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = mr.size, .memoryTypeIndex = mt,
+      }, NULL, &mip_mem) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, mip_img, mip_mem, 0U) == VK_SUCCESS);
+      p_vkGetImageMemoryRequirements(device, arr_img, &mr);
+      mt = UINT32_MAX;
+      for (uint32_t i = 0U; i < mem_props.memoryTypeCount; i++)
+         if (mr.memoryTypeBits & (1U << i)) { mt = i; break; }
+      assert(mt != UINT32_MAX);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = mr.size, .memoryTypeIndex = mt,
+      }, NULL, &arr_mem) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, arr_img, arr_mem, 0U) == VK_SUCCESS);
+
+      assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = mip_img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+      }, NULL, &mip_v0) == VK_SUCCESS);
+      assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = mip_img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 1U, 1U, 0U, 1U },
+      }, NULL, &mip_v1) == VK_SUCCESS);
+      assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = mip_img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 2U, 0U, 1U },
+      }, NULL, &mip_vall) == VK_SUCCESS);
+      assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = arr_img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+      }, NULL, &arr_v0) == VK_SUCCESS);
+      assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = arr_img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 1U, 1U },
+      }, NULL, &arr_v1) == VK_SUCCESS);
+
+      /* Descriptor sets sampling mip0, mip_all, arr0, views[0], views[1]. */
+      VkDescriptorSetLayout dsl_s = VK_NULL_HANDLE;
+      VkPipelineLayout pl_s = VK_NULL_HANDLE;
+      VkDescriptorPool dp_s = VK_NULL_HANDLE;
+      VkDescriptorSet ds_s[5] = { 0 };
+      const VkDescriptorSetLayoutBinding b_s = {
+         .binding = 0U, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = 1U, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      };
+      assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1U, .pBindings = &b_s,
+      }, NULL, &dsl_s) == VK_SUCCESS);
+      assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1U, .pSetLayouts = &dsl_s,
+      }, NULL, &pl_s) == VK_SUCCESS);
+      const VkDescriptorPoolSize ps_s = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5U };
+      assert(p_vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 5U, .poolSizeCount = 1U, .pPoolSizes = &ps_s,
+      }, NULL, &dp_s) == VK_SUCCESS);
+      VkDescriptorSetLayout dsls[5] = { dsl_s, dsl_s, dsl_s, dsl_s, dsl_s };
+      assert(p_vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dp_s, .descriptorSetCount = 5U, .pSetLayouts = dsls,
+      }, ds_s) == VK_SUCCESS);
+      VkImageView s_views[5] = { mip_v0, mip_vall, arr_v0, views[0], views[1] };
+      for (unsigned i = 0U; i < 5U; i++) {
+         const VkDescriptorImageInfo dii = {
+            .sampler = samp, .imageView = s_views[i],
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         };
+         p_vkUpdateDescriptorSets(device, 1U, &(VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = ds_s[i], .dstBinding = 0U, .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &dii,
+         }, 0U, NULL);
+      }
+
+      VkPipeline p_sub_tex = fsle_create_pipe(p_vkCreateGraphicsPipelines, device, pl_s, fmt, VK_SAMPLE_COUNT_1_BIT, vs_shift, fs_tex, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, false, false, false, false, false, 0xffffffffU, false, false, false, VK_LOGIC_OP_COPY, rgba, dyn_vp_sc, 2U, false);
+      const struct { const char *name; VkImageView att; uint32_t w; VkDescriptorSet ds; bool expect; } sub_cases[5] = {
+         { "mip_downsample_ok", mip_v1, 32U, ds_s[0], true },
+         { "mip_same_self", mip_v0, 64U, ds_s[0], false },
+         { "mip_full_chain_self", mip_v1, 32U, ds_s[1], false },
+         { "array_pingpong_ok", arr_v1, 64U, ds_s[2], true },
+         { "array_same_self", arr_v0, 64U, ds_s[2], false },
+      };
+      for (unsigned i = 0U; i < 5U; i++) {
+         const VkRect2D area_i = { { 0, 0 }, { sub_cases[i].w, sub_cases[i].w } };
+         const VkViewport vp_i = { 0.0f, 0.0f, (float)sub_cases[i].w, (float)sub_cases[i].w, 0.0f, 1.0f };
+         assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         }) == VK_SUCCESS);
+         const VkRenderingAttachmentInfo _catt = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = sub_cases[i].att,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = area_i, .layerCount = 1U,
+            .colorAttachmentCount = 1U, .pColorAttachments = &_catt,
+         });
+         struct pvr_volcanic_sub_cmd *_sub = drv_cb->current_sub_cmd;
+         assert(_sub != NULL && _sub->color_load_mask == 1U && _sub->pds_bgnd[0] != 0ULL);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_sub_tex);
+         p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_s, 0U, 1U, &sub_cases[i].ds, 0U, NULL);
+         p_vkCmdSetViewport(cb, 0U, 1U, &vp_i);
+         p_vkCmdSetScissor(cb, 0U, 1U, &area_i);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         const bool _elided = (_sub->color_load_mask == 0U && _sub->pds_bgnd[0] == 0ULL && _sub->pds_pr_bgnd[0] != 0ULL);
+         if (_elided != sub_cases[i].expect) {
+            fprintf(stderr, "FSLE_DXVK FAIL: %s got=%d want=%d\n", sub_cases[i].name, (int)_elided, (int)sub_cases[i].expect);
+            fails++;
+         }
+         p_vkCmdEndRendering(cb);
+      }
+
+      /* Partial MRT elision: RT0 opaque full-write, RT1 blended or unwritten. */
+      const VkFormat mrt_fmts[2] = { fmt, fmt };
+      const VkPipelineRenderingCreateInfo mrt_ri = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+         .colorAttachmentCount = 2U, .pColorAttachmentFormats = mrt_fmts,
+      };
+      const VkPipelineShaderStageCreateInfo mrt_stages[2] = {
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_shift, .pName = "main" },
+         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_tex, .pName = "main" },
+      };
+      const VkPipelineColorBlendAttachmentState mrt_cba_unwritten[2] = {
+         { .blendEnable = VK_FALSE, .colorWriteMask = rgba },
+         { .blendEnable = VK_FALSE, .colorWriteMask = rgba },
+      };
+      const VkPipelineColorBlendAttachmentState mrt_cba_rt1_blend[2] = {
+         { .blendEnable = VK_FALSE, .colorWriteMask = rgba },
+         { .blendEnable = VK_TRUE, .srcColorBlendFactor = VK_BLEND_FACTOR_ONE, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE, .colorBlendOp = VK_BLEND_OP_ADD, .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .alphaBlendOp = VK_BLEND_OP_ADD, .colorWriteMask = rgba },
+      };
+      const VkPipelineVertexInputStateCreateInfo mrt_vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+      const VkPipelineInputAssemblyStateCreateInfo mrt_ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+      const VkPipelineViewportStateCreateInfo mrt_vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1U, .scissorCount = 1U };
+      const VkPipelineRasterizationStateCreateInfo mrt_rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f };
+      const VkPipelineMultisampleStateCreateInfo mrt_ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+      const VkPipelineDynamicStateCreateInfo mrt_dyn = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2U, .pDynamicStates = dyn_vp_sc };
+      const VkPipelineColorBlendStateCreateInfo mrt_cb0 = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 2U, .pAttachments = mrt_cba_unwritten };
+      const VkPipelineColorBlendStateCreateInfo mrt_cb1 = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 2U, .pAttachments = mrt_cba_rt1_blend };
+      VkPipeline p_mrt0 = VK_NULL_HANDLE, p_mrt1 = VK_NULL_HANDLE;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &mrt_ri,
+         .stageCount = 2U, .pStages = mrt_stages, .pVertexInputState = &mrt_vi,
+         .pInputAssemblyState = &mrt_ia, .pViewportState = &mrt_vp, .pRasterizationState = &mrt_rs,
+         .pMultisampleState = &mrt_ms, .pColorBlendState = &mrt_cb0, .pDynamicState = &mrt_dyn, .layout = pl_s,
+      }, NULL, &p_mrt0) == VK_SUCCESS);
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &mrt_ri,
+         .stageCount = 2U, .pStages = mrt_stages, .pVertexInputState = &mrt_vi,
+         .pInputAssemblyState = &mrt_ia, .pViewportState = &mrt_vp, .pRasterizationState = &mrt_rs,
+         .pMultisampleState = &mrt_ms, .pColorBlendState = &mrt_cb1, .pDynamicState = &mrt_dyn, .layout = pl_s,
+      }, NULL, &p_mrt1) == VK_SUCCESS);
+
+      const struct { const char *name; VkPipeline pipe; VkDescriptorSet ds; uint32_t want_mask; } mrt_cases[3] = {
+         { "mrt_partial_sample_rt1_ok", p_mrt0, ds_s[4], 0x2U },
+         { "mrt_partial_rt1_blend_ok", p_mrt1, ds_s[4], 0x2U },
+         { "mrt_partial_sample_rt0_neg", p_mrt0, ds_s[3], 0x3U },
+      };
+      for (unsigned i = 0U; i < 3U; i++) {
+         assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         }) == VK_SUCCESS);
+         const VkRenderingAttachmentInfo _catts[2] = {
+            { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = views[0], .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE },
+            { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = views[1], .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE },
+         };
+         p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = full_area, .layerCount = 1U,
+            .colorAttachmentCount = 2U, .pColorAttachments = _catts,
+         });
+         struct pvr_volcanic_sub_cmd *_sub = drv_cb->current_sub_cmd;
+         assert(_sub != NULL && _sub->color_load_mask == 0x3U && _sub->pds_bgnd[0] != 0ULL);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, mrt_cases[i].pipe);
+         p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_s, 0U, 1U, &mrt_cases[i].ds, 0U, NULL);
+         p_vkCmdSetViewport(cb, 0U, 1U, &full_vp);
+         p_vkCmdSetScissor(cb, 0U, 1U, &full_area);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         if (_sub->color_load_mask != mrt_cases[i].want_mask || _sub->pds_bgnd[0] == 0ULL) {
+            fprintf(stderr, "FSLE_DXVK FAIL: %s got_mask=0x%x want=0x%x bgnd=%llu\n",
+                    mrt_cases[i].name, _sub->color_load_mask, mrt_cases[i].want_mask,
+                    (unsigned long long)_sub->pds_bgnd[0]);
+            fails++;
+         }
+         p_vkCmdEndRendering(cb);
+      }
+
+      p_vkDestroyPipeline(device, p_mrt0, NULL);
+      p_vkDestroyPipeline(device, p_mrt1, NULL);
+      p_vkDestroyPipeline(device, p_sub_tex, NULL);
+      p_vkDestroyDescriptorPool(device, dp_s, NULL);
+      p_vkDestroyPipelineLayout(device, pl_s, NULL);
+      p_vkDestroyDescriptorSetLayout(device, dsl_s, NULL);
+      p_vkDestroyImageView(device, mip_v0, NULL);
+      p_vkDestroyImageView(device, mip_v1, NULL);
+      p_vkDestroyImageView(device, mip_vall, NULL);
+      p_vkDestroyImageView(device, arr_v0, NULL);
+      p_vkDestroyImageView(device, arr_v1, NULL);
+      p_vkDestroyImage(device, mip_img, NULL);
+      p_vkDestroyImage(device, arr_img, NULL);
+      p_vkFreeMemory(device, mip_mem, NULL);
+      p_vkFreeMemory(device, arr_mem, NULL);
+   }
    DXVK_FSLE_CASE("desc_mut_disj_ok", p_mut, pl_mut, ds_mut_ok, 3U, true);
    DXVK_FSLE_CASE("desc_mut_self", p_mut, pl_mut, ds_mut_self, 3U, false);
    DXVK_FSLE_CASE("desc_mut_storage_img", p_mut, pl_mut, ds_mut_simg, 3U, false);

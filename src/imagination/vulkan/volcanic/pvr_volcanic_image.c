@@ -568,3 +568,87 @@ void PVR_PER_ARCH(DestroySampler)(VkDevice _device,
 
    vk_sampler_destroy(&device->vk, pAllocator, &sampler->vk);
 }
+
+bool
+pvr_volcanic_image_view_byte_range(const struct pvr_image *image,
+                                   const struct pvr_image_view *iview,
+                                   bool single_subresource,
+                                   uint64_t *addr_out,
+                                   uint64_t *size_out)
+{
+   if (!image || !iview || !image->dev_addr.addr || !image->total_size ||
+       image->fbcdc.bound || image->has_bptc_shadow)
+      return false;
+
+   if (image->plane_count != 1U ||
+       vk_format_get_plane_count(image->vk.format) != 1U ||
+       image->vk.image_type == VK_IMAGE_TYPE_3D ||
+       iview->vk.view_type == VK_IMAGE_VIEW_TYPE_3D ||
+       image->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
+      return false;
+
+   const struct pvr_image_plane *plane = &image->planes[0];
+   if (!plane->layer_size ||
+       image->vk.mip_levels == 0U ||
+       image->vk.mip_levels > ARRAY_SIZE(plane->mip_levels) ||
+       image->vk.mip_levels > 15U)
+      return false;
+
+   const uint32_t base_mip = iview->vk.base_mip_level;
+   const uint32_t level_count =
+      single_subresource ? 1U : iview->vk.level_count;
+   const uint32_t base_layer = iview->vk.base_array_layer;
+   const uint32_t layer_count =
+      single_subresource ? 1U : iview->vk.layer_count;
+
+   if (level_count == 0U || base_mip >= image->vk.mip_levels ||
+       level_count > image->vk.mip_levels - base_mip ||
+       base_mip + level_count > 15U ||
+       layer_count == 0U || base_layer >= image->vk.array_layers ||
+       layer_count > image->vk.array_layers - base_layer)
+      return false;
+
+   uint64_t sub_off = 0U;
+   uint64_t sub_sz = 0U;
+   if (layer_count == 1U) {
+      uint64_t min_off = UINT64_MAX;
+      uint64_t max_end = 0U;
+      for (uint32_t m = base_mip; m < base_mip + level_count; m++) {
+         const struct pvr_mip_level *mip = &plane->mip_levels[m];
+         if (mip->size == 0U || mip->offset > UINT64_MAX - mip->size)
+            return false;
+         const uint64_t end = mip->offset + mip->size;
+         if (end > plane->layer_size)
+            return false;
+         min_off = MIN2(min_off, mip->offset);
+         max_end = MAX2(max_end, end);
+      }
+      if (max_end <= min_off)
+         return false;
+      const uint64_t layer_off = (uint64_t)base_layer * plane->layer_size;
+      if (plane->offset > UINT64_MAX - layer_off ||
+          plane->offset + layer_off > UINT64_MAX - min_off)
+         return false;
+      sub_off = plane->offset + layer_off + min_off;
+      sub_sz = max_end - min_off;
+   } else if (level_count == image->vk.mip_levels) {
+      if ((uint64_t)layer_count > UINT64_MAX / plane->layer_size)
+         return false;
+      const uint64_t layer_off = (uint64_t)base_layer * plane->layer_size;
+      if (plane->offset > UINT64_MAX - layer_off)
+         return false;
+      sub_off = plane->offset + layer_off;
+      sub_sz = (uint64_t)layer_count * plane->layer_size;
+   } else {
+      return false;
+   }
+
+   if (sub_sz == 0U || sub_off > image->total_size ||
+       sub_sz > image->total_size - sub_off ||
+       image->dev_addr.addr > UINT64_MAX - sub_off)
+      return false;
+
+   *addr_out = image->dev_addr.addr + sub_off;
+   *size_out = sub_sz;
+   return true;
+}

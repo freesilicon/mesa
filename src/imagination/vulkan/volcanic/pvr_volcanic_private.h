@@ -3479,4 +3479,10 @@ pvr_volcanic_alloc_mrt_layout(const struct pvr_device_info *dev_info,
 void pvr_volcanic_cmd_buffer_build_submit_bo_cache(
    struct pvr_volcanic_cmd_buffer *cmd_buffer);
 
+bool pvr_volcanic_image_view_byte_range(const struct pvr_image *image,
+                                        const struct pvr_image_view *iview,
+                                        bool single_subresource,
+                                        uint64_t *addr_out,
+                                        uint64_t *size_out);
+
 #endif /* PVR_VOLCANIC_PRIVATE_H */
