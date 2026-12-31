@@ -36931,6 +36931,190 @@ run_tess_prefix_order_child(const char *bvnc)
          memset(&ovf_pdescs[0], 0, sizeof(ovf_pdescs[0]));
          disj_sub_g->gfx_read_unknown = false;
 
+         /* Case H: per-guard (not queue-wide) tess overflow blocking.
+          * H1: When only a later deferred guard conflicts, earlier disjoint
+          *     guards stay deferred until QueueWaitIdle.
+          * H2: Non-head already-signaled non-overflowed guards are reaped
+          *     opportunistically behind a pending guard.
+          * H3: Reaching PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER (8) evicts only
+          *     the oldest guard(s) instead of draining all 8.
+          */
+         {
+            const uint32_t n_h = 9U;
+            VkImage h_img[9];
+            VkDeviceMemory h_mem[9];
+            VkImageView h_iv[9];
+            VkFramebuffer h_fb[9];
+            VkCommandBuffer h_cb[9];
+            struct pvr_volcanic_tess_draw_cmd *h_dc[9];
+            struct pvr_volcanic_tess_patch_desc *h_pd[9];
+            struct pvr_volcanic_sub_cmd *h_sub[9];
+            for (uint32_t k = 0U; k < n_h; k++) {
+               assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                  .imageType = VK_IMAGE_TYPE_2D,
+                  .format = VK_FORMAT_R8G8B8A8_UNORM,
+                  .extent = { 64U, 24U, 1U },
+                  .mipLevels = 1U, .arrayLayers = 1U,
+                  .samples = VK_SAMPLE_COUNT_1_BIT,
+                  .tiling = VK_IMAGE_TILING_OPTIMAL,
+                  .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                  .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+               }, NULL, &h_img[k]) == VK_SUCCESS);
+               VkMemoryRequirements h_mr = { 0 };
+               p_vkGetImageMemoryRequirements(device, h_img[k], &h_mr);
+               uint32_t h_mt = 0U;
+               while (h_mt < mem_props.memoryTypeCount &&
+                      !(h_mr.memoryTypeBits & (1U << h_mt)))
+                  h_mt++;
+               assert(h_mt < mem_props.memoryTypeCount);
+               assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+                  .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                  .allocationSize = h_mr.size, .memoryTypeIndex = h_mt,
+               }, NULL, &h_mem[k]) == VK_SUCCESS);
+               assert(p_vkBindImageMemory(device, h_img[k], h_mem[k], 0U) == VK_SUCCESS);
+               assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                  .image = h_img[k], .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                  .format = VK_FORMAT_R8G8B8A8_UNORM,
+                  .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+               }, NULL, &h_iv[k]) == VK_SUCCESS);
+               assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+                  .renderPass = rp, .attachmentCount = 1U, .pAttachments = &h_iv[k],
+                  .width = 64U, .height = 24U, .layers = 1U,
+               }, NULL, &h_fb[k]) == VK_SUCCESS);
+               assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                  .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                  .commandBufferCount = 1U,
+               }, &h_cb[k]) == VK_SUCCESS);
+               assert(p_vkBeginCommandBuffer(h_cb[k], &(VkCommandBufferBeginInfo){
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+               }) == VK_SUCCESS);
+               p_vkCmdBeginRenderPass(h_cb[k], &(VkRenderPassBeginInfo){
+                  .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                  .renderPass = rp, .framebuffer = h_fb[k],
+                  .renderArea = { { 0, 0 }, { 64U, 24U } },
+                  .clearValueCount = 1U, .pClearValues = &clear,
+               }, VK_SUBPASS_CONTENTS_INLINE);
+               p_vkCmdBindPipeline(h_cb[k], VK_PIPELINE_BIND_POINT_GRAPHICS, p_a);
+               p_vkCmdPushConstants(h_cb[k], pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
+               p_vkCmdBindVertexBuffers(h_cb[k], 0U, 1U, &vb, &vb_off);
+               p_vkCmdDraw(h_cb[k], 6U, 300U, 0U, 0U);
+               p_vkCmdEndRenderPass(h_cb[k]);
+               assert(p_vkEndCommandBuffer(h_cb[k]) == VK_SUCCESS);
+
+               struct pvr_volcanic_cmd_buffer *h_drv =
+                  pvr_volcanic_cmd_buffer_from_handle(h_cb[k]);
+               h_sub[k] = NULL;
+               list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &h_drv->sub_cmds, link) {
+                  if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+                     h_sub[k] = sc;
+               }
+               assert(h_sub[k] != NULL && h_sub[k]->gs_pre_compute_sub_cmd != NULL);
+               assert(h_sub[k]->gs_pre_compute_sub_cmd->tess_resets.size >=
+                      sizeof(struct pvr_volcanic_tess_reset));
+               const struct pvr_volcanic_tess_reset *h_rr =
+                  h_sub[k]->gs_pre_compute_sub_cmd->tess_resets.data;
+               h_dc[k] = h_rr[0].draw_cmd_map;
+               assert(h_dc[k] != NULL);
+               h_pd[k] = (struct pvr_volcanic_tess_patch_desc *)(h_dc[k] + 1);
+               h_dc[k]->overflow = 0U;
+               memset(&h_pd[k][0], 0, sizeof(h_pd[k][0]));
+            }
+
+            /* H1: Guard 0 (h_cb[0], ovf=1) stays deferred when cb_disj reads
+             * only Guard 1 (h_cb[1], ovf=0 and ovf=1).
+             */
+            disj_sub_g->gfx_read_unknown = false;
+            disj_sub_g->gfx_read_count = 1U;
+            disj_sub_g->gfx_read_addrs[0] = h_sub[1]->frag_writes_addrs[0];
+            disj_sub_g->gfx_read_ends[0] = h_sub[1]->frag_writes_ends[0];
+            for (unsigned ovf1 = 0U; ovf1 < 2U; ovf1++) {
+               h_dc[0]->overflow = 1U;
+               h_pd[0][0] = (struct pvr_volcanic_tess_patch_desc){
+                  .vtx_count = 4U, .idx_count = 6U,
+               };
+               h_dc[1]->overflow = ovf1;
+               if (ovf1) {
+                  h_pd[1][0] = (struct pvr_volcanic_tess_patch_desc){
+                     .vtx_count = 4U, .idx_count = 6U,
+                  };
+               }
+               VkCommandBuffer h1_cbs[3] = { h_cb[0], h_cb[1], cb_disj };
+               g_tess_ovf_cdm_spy.compute_calls = 0U;
+               g_tess_ovf_cdm_spy.render_calls = 0U;
+               assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                  .commandBufferCount = 3U, .pCommandBuffers = h1_cbs,
+               }, VK_NULL_HANDLE) == VK_SUCCESS);
+               assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+               assert(g_tess_ovf_cdm_spy.render_calls == (ovf1 ? 4U : 3U));
+               assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+               assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+               assert(g_tess_ovf_cdm_spy.render_calls == (ovf1 ? 5U : 4U));
+               h_dc[0]->overflow = 0U;
+               h_dc[1]->overflow = 0U;
+               memset(&h_pd[0][0], 0, sizeof(h_pd[0][0]));
+               memset(&h_pd[1][0], 0, sizeof(h_pd[1][0]));
+            }
+            disj_sub_g->gfx_read_count = 0U;
+
+            /* H2: Non-head ready non-overflowed guard (h_cb[1]) is reaped
+             * behind pending guard (h_cb[0], ovf=1) when cb_disj runs.
+             */
+            h_dc[0]->overflow = 1U;
+            h_pd[0][0] = (struct pvr_volcanic_tess_patch_desc){
+               .vtx_count = 4U, .idx_count = 6U,
+            };
+            h_dc[1]->overflow = 0U;
+            VkCommandBuffer h2_cbs[3] = { h_cb[0], h_cb[1], cb_disj };
+            g_tess_ovf_cdm_spy.compute_calls = 0U;
+            g_tess_ovf_cdm_spy.render_calls = 0U;
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = 3U, .pCommandBuffers = h2_cbs,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+            assert(g_tess_ovf_cdm_spy.render_calls == 3U);
+            assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+            assert(g_tess_ovf_cdm_spy.render_calls == 4U);
+            h_dc[0]->overflow = 0U;
+            memset(&h_pd[0][0], 0, sizeof(h_pd[0][0]));
+
+            /* H3: At MAX_DEFER (8), submitting a 9th disjoint ovf=1 guard
+             * evicts only the oldest guard (8 remain), not all 8.
+             */
+            for (uint32_t k = 0U; k < n_h; k++) {
+               h_dc[k]->overflow = 1U;
+               h_pd[k][0] = (struct pvr_volcanic_tess_patch_desc){
+                  .vtx_count = 4U, .idx_count = 6U,
+               };
+            }
+            g_tess_ovf_cdm_spy.compute_calls = 0U;
+            g_tess_ovf_cdm_spy.render_calls = 0U;
+            assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = n_h, .pCommandBuffers = h_cb,
+            }, VK_NULL_HANDLE) == VK_SUCCESS);
+            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 8);
+            assert(g_tess_ovf_cdm_spy.render_calls == 10U);
+            assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+            assert(g_tess_ovf_cdm_spy.render_calls == 18U);
+            for (uint32_t k = 0U; k < n_h; k++) {
+               h_dc[k]->overflow = 0U;
+               memset(&h_pd[k][0], 0, sizeof(h_pd[k][0]));
+               p_vkFreeCommandBuffers(device, cp, 1U, &h_cb[k]);
+               p_vkDestroyFramebuffer(device, h_fb[k], NULL);
+               p_vkDestroyImageView(device, h_iv[k], NULL);
+               p_vkDestroyImage(device, h_img[k], NULL);
+               p_vkFreeMemory(device, h_mem[k], NULL);
+            }
+         }
+
          p_vkFreeCommandBuffers(device, cp, 1U, &cb_disj);
          p_vkDestroyFramebuffer(device, fb2, NULL);
          p_vkDestroyImageView(device, iv2, NULL);
