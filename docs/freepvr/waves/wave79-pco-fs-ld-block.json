@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave79-pco-fs-ld-block",
+  "target_sha": "f9869f2efa2d0c03b2c150d115cf34cb0358b551",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-fs-ld-block-loop-sched",
+      "title": "Schedule fragment ld.block spans inside loops only",
+      "change_ref": "src/imagination/pco/pco_schedule.c:schedule_volcanic_vs_ld_block_bases",
+      "attribution": "Extends VS ld.block base coalescing to MESA_SHADER_FRAGMENT blocks inside loops while leaving straight-line FS untouched to avoid straight-line regressions.",
+      "independent": true
+    },
+    {
+      "id": "h2-fs-12b-guarded-batch",
+      "title": "Batch consecutive 12-byte DMA.LD loads inside guarded unguarded-fast-path spans",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_batch_load,vemit_can_batch_load",
+      "attribution": "Allows MESA_SHADER_FRAGMENT and 12-byte DMA.LD loads to remain in the active batch when vc->ld_block_unguarded is active, eliminating two 0x0800 wait bits in gta_d16be1d9 (0B/0T delta, locked 1286 MHz min 8/8 wins) and collapsing 4->1 waits in w3_c6dad1f2 loop L1.",
+      "independent": true
+    },
+    {
+      "id": "h3-brlt-guarded-span-prespan-offset",
+      "title": "Enable guarded ld.block spans in CTRL.BRLT loops and preserve pre-span in-place offsets",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vbrlt_is_tracked_instr,vresolve_block_offset,vtry_emit_ld_block_guarded_span",
+      "attribution": "Permits guarded spans inside CTRL.BRLT loops while excluding guard blocks and tracked branch/counter instructions, and passes span_first to vresolve_block_offset() so pre-span in-place iadd32 defs retain their live register.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert the wave79 driver commits targeting src/imagination/pco/pco_binary_volcanic.c, src/imagination/pco/pco_schedule.c, and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host compiler/regression tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader gta_d16be1d9 (guarded 12B DMA.LD wait serialization; byte-identical across post-revert build and locked 1286 MHz run)",
+    "silicon_profile": "CXTP-48-1536 locked 1286 MHz",
+    "matched_frame_time_ms": {
+      "baseline_median": 6.1488,
+      "candidate_median": 6.0903,
+      "baseline_tail": 6.1932,
+      "candidate_tail": 6.2090,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "locked 1286 MHz ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "candidate": "locked 1286 MHz ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
