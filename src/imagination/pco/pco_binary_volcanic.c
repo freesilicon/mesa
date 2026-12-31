@@ -17862,8 +17862,12 @@ static bool vcompact_binary(struct vemit_ctx *vc)
    if (!num_old)
       return true;
 
-   /* One-word CTRL.BR is only verified on CSF5 (DXT) silicon so far. */
-   const bool short_branches = vemit_cdm_csf(vc) >= 5U;
+   /* Disable one-word CTRL.BR shortening: shifting downstream packets on DXT
+    * (CSF5) regressed real-game fragment shaders (e.g. doom_81e5fa29 +6.0..7.1%,
+    * w3_da53153c +1.6..1.7%, 8/8 paired ABBA). Keep FOP default-word drops and
+    * operand swaps, which preserve those wins without shifting branch targets.
+    */
+   const bool short_branches = false;
    struct vcompact_pkt *pkts = ralloc_array(vc->mem_ctx, struct vcompact_pkt, num_old);
    uint32_t *new_dword = ralloc_array(vc->mem_ctx, uint32_t, num_old + 1U);
    if (!pkts || !new_dword)
@@ -17925,7 +17929,9 @@ static bool vcompact_binary(struct vemit_ctx *vc)
                                        &c, NULL))
             return false;
          const uint32_t rel = new_dword[pkt->target] - new_dword[pkt->old_dword];
-         if (pkt->can_relax && pkt->len > 1U && (int32_t)rel > 0) {
+         if (pkt->can_relax && pkt->len > 1U &&
+             c.op == PCO_VOLCANIC_CTRL_BR && c.bcc == 2U &&
+             (int32_t)rel > 0 && (rel - 1U) <= 127U) {
             /* Dropping this branch's own second word moves the target closer. */
             c.imm = rel - 1U;
             c.min_words = 1U;

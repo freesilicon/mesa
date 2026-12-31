@@ -8131,7 +8131,7 @@ static void test_volcanic_wait_scoreboard_edges(pco_ctx *ctx)
       expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 1);
       if (consumer == 0) {
          EXPECT_PACKET(&stream, ctrl, ctrl);
-         assert(ctrl.op == PCO_VOLCANIC_CTRL_BR && ctrl.fence_wait == 2 && ctrl.imm == 1);
+         assert(ctrl.op == PCO_VOLCANIC_CTRL_BR && ctrl.fence_wait == 2 && ctrl.imm == 2);
          expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_NOP, 0);
       } else if (consumer == 1) {
          expect_volcanic_ctrl(&stream, PCO_VOLCANIC_CTRL_MUTEX, 2);
@@ -22544,7 +22544,7 @@ int main(void)
    test_volcanic_bool_not_folds(volcanic_ctx);
    test_volcanic_local_shmem_vec3_addr(volcanic_ctx);
    test_volcanic_i0i1_fop_wf(volcanic_ctx);
-   test_volcanic_compact_binary(volcanic_ctx, true);
+   test_volcanic_compact_binary(volcanic_ctx, false);
    {
       /* CSF4 parts keep two-word branches. */
       struct pvr_device_info csf4_info = { 0 };

@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave80-pco-disable-short-br",
+  "target_sha": "cbaf8a97f6468fd8adcb77856454044788eb8560",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-disable-dxt-short-br",
+      "title": "Disable 1-word forward CTRL.BR shortening on DXT (CSF5) while keeping FOP compaction",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vcompact_binary",
+      "attribution": "Three-way ablation against 94fce1b3 on DXT-48-1536 proved 1-word forward CTRL.BR shortening caused doom_81e5fa29 +6.03..+7.12% (8/8 paired ABBA recovery) and w3_da53153c +1.64..+1.71% (8/8 recovery) while FOP default-word drops and operand swaps keep the doom_18fc461d win (4.0586 -> 4.0575 ms vs 4.1100 ms when fully reverted).",
+      "independent": true
+    },
+    {
+      "id": "h2-harden-short-br-guard",
+      "title": "Explicitly guard dormant 1-word CTRL.BR relaxation by op, ALLINST bcc, and 127-dword range",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vcompact_binary",
+      "attribution": "Prevents relying solely on 1-word encoder success when ctrl_imm_map also places immediate bits 16..26 in word 0; explicitly requires CTRL.BR, bcc == 2 (ALLINST), rel > 0, and rel - 1 <= 127.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit cbaf8a97f6468fd8adcb77856454044788eb8560 touching src/imagination/pco/pco_binary_volcanic.c and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader doom_81e5fa29 (instruction/branch-target fetch alignment regression from 1-word forward CTRL.BR shortening; w3_da53153c also recovers -1.71% med / -2.26% p95, 8/8)",
+    "silicon_profile": "DXT-48-1536 (CSF5, unrooted, 4 rounds x fwd+rev = 8 paired runs, 48 reps)",
+    "matched_frame_time_ms": {
+      "baseline_median": 3.7291,
+      "candidate_median": 3.5043,
+      "baseline_tail": 3.8424,
+      "candidate_tail": 3.5722,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
