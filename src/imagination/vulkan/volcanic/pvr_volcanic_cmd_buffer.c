@@ -15922,6 +15922,49 @@ pvr_volcanic_compute_last_vbo_safe_range(
    *ignore_first_instance_out = ignore_fi;
 }
 
+static inline bool
+pvr_volcanic_ppp_dynamic_dirty(const struct vk_dynamic_graphics_state *dyn,
+                               bool check_cwe)
+{
+   /* Only dynamic states that feed TA_STATE_*, DCE scissor/depth-bias, or
+    * speculative tess replay tracking invalidate ppp_base_hit. Unrelated
+    * updates (blend constants, depth bounds, vertex strides, etc.) stay on
+    * the fast PDS-delta/no-op path.
+    */
+   STATIC_ASSERT(MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES < 64);
+   STATIC_ASSERT(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE < 64);
+   static const uint64_t ppp_mask =
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_VP_VIEWPORT_COUNT) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_VP_VIEWPORTS) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_VP_SCISSOR_COUNT) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_VP_SCISSORS) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_RS_DEPTH_CLIP_ENABLE) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_RS_POLYGON_MODE) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_RS_CULL_MODE) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_RS_FRONT_FACE) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_RS_LINE_WIDTH) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_FACTORS) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_DS_DEPTH_TEST_ENABLE) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_DS_DEPTH_WRITE_ENABLE) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_DS_DEPTH_COMPARE_OP) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_DS_STENCIL_TEST_ENABLE) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_DS_STENCIL_OP) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_DS_STENCIL_COMPARE_MASK) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_DS_STENCIL_WRITE_MASK) |
+      BITFIELD64_BIT(MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+   const uint64_t mask =
+      check_cwe ? (ppp_mask | BITFIELD64_BIT(MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES))
+                : ppp_mask;
+   const uint64_t dirty_lo = (uint64_t)dyn->dirty[0];
+   const uint64_t dirty_hi = (uint64_t)dyn->dirty[1] << 32;
+   return ((dirty_lo | dirty_hi) & mask) != 0ULL;
+}
+
 static void pvr_volcanic_emit_dce_draw_common(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
@@ -16290,7 +16333,8 @@ static void pvr_volcanic_emit_dce_draw_common(
       sub_cmd->last_ppp_cache_valid &&
       pipe != NULL &&
       sub_cmd->last_ppp_pipe == pipe &&
-      !vk_dynamic_graphics_state_any_dirty(dyn) &&
+      !pvr_volcanic_ppp_dynamic_dirty(
+         dyn, sub_cmd->spec_load_replay_mode != PVR_VOLCANIC_SPEC_LOAD_BLOCKED) &&
       sub_cmd->last_ppp_fb_w == fb_w &&
       sub_cmd->last_ppp_fb_h == fb_h &&
       sub_cmd->last_ppp_gs_viewport == eff_gs_vp &&
