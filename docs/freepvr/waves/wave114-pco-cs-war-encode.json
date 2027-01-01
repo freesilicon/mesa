@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave114-pco-cs-war-encode",
+  "wave_kind": "performance",
+  "target_sha": "38a291965dd14109e368490dbd699687009fa7a9",
+  "hypotheses": [
+    {
+      "id": "h1-cs-smp-war-pin",
+      "title": "Enable build_volcanic_smp_war_edges() soft WAR-avoidance on MESA_SHADER_COMPUTE",
+      "change_ref": "src/imagination/pco/pco_ra.c:pco_ra_func",
+      "attribution": "Extends the existing soft WAR-avoidance register-selection pass (build_volcanic_smp_war_edges) to MESA_SHADER_COMPUTE while keeping the !prefs.nodes guard for global_shmem DMA quad alignment and the existing occupancy-bucket ceiling. Cuts D0 descheduled waits on default:2b206baa -10 (-16 B, bkt 80->80), uab:2b206baa -4 (bkt 80->80), uab:468365d4 -2 (-8 B, bkt 80->80), uab:CXTP:03d3b3b0 -1 (bkt 40->40), uab:CXTP:f93ab172 -1 (bkt 40->40), game:2b206baa -2 (CXTP & DXT, ig -2, bkt 80->80), game:CXTP:468365d4 -1 (sz +0, bkt 72->72), game:CXTP:f93ab172 -1 (bkt 32->32), game:CXTP:light_16 -1 (occ 7->7), and game:taa -1 (CXTP & DXT, sz +0, occ 7->7) with zero bucket, occupancy, or spill regressions. Removing !prefs.nodes was measured and rejected due to +728 B / +4 D0 regression on game:DXT:03d3b3b0.",
+      "independent": true
+    },
+    {
+      "id": "h2-fop-int-bit-compact-swaps",
+      "title": "Generalize commutative (src0, src1) compact-encoding swaps in vemit_fop(), vemit_int(), and vemit_bit()",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_fop,vemit_int,vemit_bit",
+      "attribution": "Extends vemit_fop() (src0, src1) compact swap to scalar F16_LO/F16_HI and mixed F16/F32 FMUL/FMAD (swapping src0_fmt/src1_fmt together, preserving orig_len >= 3U && swap_len >= 2U). Adds commutative 32-bit ADD/MUL/MAD (src0, src1) compact swap in vemit_int() (non-SH, no modifiers/pred/sat/carry/movc, orig_len >= 3U && swap_len >= 2U). Generalizes vemit_bit() 2-input LUT (src0, src1) compact swap from 8 hardcoded LUTs to all 16 2-input truth tables via (b.lut & 0x000fU) * 0x1111U == b.lut. Strictly shrinks 30/778 FS corpus shaders on both CXTP-48-1536 (70.3.2448.1042) and DXT-48-1536 (71.2.2448.1212): final -160 B (2043492->2043332), all -368 B (4757296->4756928), T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0, worst_final=0, worst_all=0.",
+      "independent": true
+    },
+    {
+      "id": "h3-defer-wait-br-next-stop",
+      "title": "Add PCO_OP_BR_NEXT to vemit_ld_batch_has_alu_window() stop list",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_ld_batch_has_alu_window",
+      "attribution": "Fixes W200 audit P2 gap where PCO_OP_BR_NEXT (lacking has_target_cf_node=True) fell through default and counted toward the 4-op defer-wait threshold even though vemit_pco_instr() emits CTRL.BR consuming fence_wait and calling vemit_wf_split_wait(). Covered by test_volcanic_w114_cs_war_enc_swap_and_br_next() alongside compute smp_war_pin, mixed F16/F32 FMAD 3dw->2dw swap, and general 2-input BIT LUT 0xaaaa->0xcccc compaction.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 114 PCO commit 38a291965dd14109e368490dbd699687009fa7a9 touching src/imagination/pco/{pco_binary_volcanic.c,pco_ra.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Compute pure-WAR D0 descheduled texture-fetch drains across batched SMP coordinate/descriptor registers and 3-4 dword FOP/INT/BIT operand encodings placing >=64/16 register indices into Word 2/3. Host measurements: default:2b206baa d0 -10 (-16 B), uab:2b206baa d0 -4, uab:468365d4 d0 -2 (-8 B), game:2b206baa d0 -2 (ig -2), game:CXTP:light_16 d0 -1, game:taa d0 -1 (CXTP & DXT); 778-FS corpus (CXTP & DXT, RBA=1): 30/778 changed, final -160 B (2043492->2043332), all -368 B, T=+0, occ_up=0, bkt_up=0, spill_up=0, worst_final=0, worst_all=0, bad=0. Note: naive !high_reg_pressure gating on CS schedule_volcanic_samples() was not applied because 2b206baa (T=76), taa (T=64), light_16 (T=63), and 468365d4 (T=70/73) all exceed threshold 52U.",
+    "silicon_profile": "Dual-phone silicon proof of W114 PCO ARM64 build (cand_final.so sha256 67de3673c628e64f8f7a75b5b152eefdf5839eb31a0a8a1d0ed7296193488293) vs W200 baseline (sha256 32a85b7480ba5752ac49d887412bce2698024a2ff73e8d6b4047a9d252c082b1). CXTP-48-1536 (0x70244810, 1286 MHz locked, HWR 17663->17663): probe_w106_oob_txf 360/0 PASS; probe_w105_tail_vec 43778/0 PASS; probe_w104_ldbounded 130210/0 PASS; probe_w94_g0 0/24 x2 PASS; probe_w92_g0 0/160 x2 PASS; smoke FBCDC=0 & 1 PASS (verify_pixels=1, failures=0, rc=0); fmt 1432 cases / 43 formats / DIFF_BYTES=0 (32468864 B); fsgap 6/6 diff=0.000; probe_w84 306/306 PASS (HASH 98/98 DIFF=0); comp 4/4 diff=0.000 written=100.0; gpu ok=True wedged=False degraded=False. CXTP 8-round ABBA (4 rounds x fwd+rev, p95 of 8 run medians): light_16 14.3626->14.2024 ms (-1.12%, p95 14.5455->14.3852 ms, 8/8 wins), ao3_half 1.1885->1.1609 ms (-2.33%, p95 1.2349->1.2309 ms, 8/8 wins), taa 2.9973->3.0373 ms (+1.33%, p95 3.0803->3.1054 ms, 4/8 wins), bench_ssbo_rba 1.4532->1.4534 ms (+0.01%, p95 1.4765->1.4842 ms, 4/8 wins), bench_ubo_on_ssbo 1.8540->1.8559 ms (+0.11%, p95 1.8733->1.8919 ms, 4/8 wins). DXT-48-1536 (0x71244812, unrooted): probe_w106_oob_txf 360/0 PASS; probe_w105_tail_vec 43778/0 PASS; probe_w104_ldbounded 130210/0 PASS; probe_w94_g0 0/24 x2 PASS; probe_w92_g0 0/160 x2 PASS; smoke FBCDC=0 & 1 PASS (verify_pixels=1, failures=0, rc=0); fmt 1432 cases / 43 formats / DIFF_BYTES=0 (32468864 B); fsgap 6/6 diff=0.000; probe_w84 306/306 PASS (HASH 98/98 DIFF=0); comp 4/4 diff=0.000 written=100.0; gpu ok=True wedged=False degraded=False. DXT 8-round ABBA (4 rounds x fwd+rev, p95 of 8 run medians): light_16 26.1455->25.7613 ms (-1.47%, p95 27.3116->26.6755 ms, 6/8 wins), ao3_half 6.7732->6.1643 ms (-8.99%, p95 7.0175->7.0112 ms, 5/8 wins), taa 10.9521->10.8811 ms (-0.65%, p95 11.2083->11.3021 ms, 6/8 wins), bench_ssbo_rba 2.0578->2.0433 ms (-0.70%, p95 2.0813->2.0917 ms, 3/8 wins), bench_ubo_on_ssbo 3.8040->3.8067 ms (+0.07%, p95 3.8775->3.8424 ms, 3/8 wins). Host MALLOC_PERTURB_=10 pvr_volcanic_compiler_test: PASS (including volcanic_w114_cs_war_enc_swap_and_br_next).",
+    "matched_frame_time_ms": {
+      "baseline_median": 14.3626,
+      "candidate_median": 14.2024,
+      "baseline_tail": 14.5455,
+      "candidate_tail": 14.3852,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "0x70244810 (1286 MHz locked) / 0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run)",
+      "candidate": "0x70244810 (1286 MHz locked) / 0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
