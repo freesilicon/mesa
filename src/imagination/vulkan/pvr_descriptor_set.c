@@ -339,6 +339,7 @@ VkResult pvr_CreateDescriptorSetLayout(
               binding->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
               binding->descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
               binding->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+              binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER ||
               binding->descriptorType == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)) {
             const uint32_t add =
                MIN2(binding->descriptorCount, PVR_VOLCANIC_SAMPLED_SLOT_ELEMS);

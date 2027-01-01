@@ -14899,8 +14899,10 @@ pvr_volcanic_fs_desc_may_alias_color(
             uint64_t addr = 0U, size = 0U;
             if (!pvr_volcanic_sampled_slot_range(set, binding, e, &addr, &size))
                return true;
-            if (size == 0U)
+            if (!addr && !size)
                continue;
+            if (!addr || !size)
+               return true;
             u_foreach_bit (c, color_load_mask) {
                const struct pvr_image_view *iv = cmd->color_views[c];
                if (!iv)
@@ -14993,37 +14995,55 @@ pvr_volcanic_try_elide_fullscreen_color_load(
        sub_cmd->samples != VK_SAMPLE_COUNT_1_BIT ||
        sub_cmd->layers != 1U ||
        sub_cmd->next_view != NULL ||
-       sub_cmd->view_index != 0U)
+       sub_cmd->view_index != 0U) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_SUB_CMD);
       return false;
+   }
 
    /* Only color_load_mask is elided; depth/stencil attachments keep their own
     * load/store state. Depth/stencil tests with VK_COMPARE_OP_ALWAYS never
-    * discard fragments, so color is still unconditionally overwritten.
+    * discard fragments, and absent depth/stencil attachments skip their test.
     */
-   if ((depth_test_enable && depth_cmp_vk != VK_COMPARE_OP_ALWAYS) ||
-       (stencil_enable &&
-        (stencil_front_cmp_vk != VK_COMPARE_OP_ALWAYS ||
-         (stencil_two_sided && stencil_back_cmp_vk != VK_COMPARE_OP_ALWAYS))))
+   const bool eff_depth_test =
+      depth_test_enable && sub_cmd->has_depth_buffer;
+   const bool eff_stencil_test =
+      stencil_enable && sub_cmd->has_stencil_buffer;
+   if (eff_depth_test && depth_cmp_vk != VK_COMPARE_OP_ALWAYS) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_DS_CMP);
       return false;
+   }
 
-   /* vs_fullscreen_cover already proves VARYING_BIT_PSIZ is not written; do not
-    * reject vs_has_psiz here because GPL pre-rast libs and dynamic-topology
-    * pipelines reserve a dead PSIZ slot whenever gl_PerVertex declares it.
+   /* Point size has no effect on filled triangles, so vs_has_psiz is allowed
+    * here even when gl_PerVertex declares or writes gl_PointSize.
     */
    if (!pipe || pipe->graphics.is_tess || pipe->graphics.has_gs ||
-       pipe->graphics.has_xfb || !pipe->graphics.vs_fullscreen_cover ||
-       pipe->graphics.vs_has_viewport ||
-       pipe->graphics.vs_has_layer || pipe->graphics.vs_clip_cull_planes != 0U ||
-       pipe->graphics.vs_writes_memory)
+       pipe->graphics.has_xfb) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_NO_PIPE_STAGE);
       return false;
+   }
+   if (!pipe->graphics.vs_fullscreen_cover) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_VS_NO_COVER);
+      return false;
+   }
+   if (pipe->graphics.vs_has_viewport ||
+       pipe->graphics.vs_has_layer || pipe->graphics.vs_clip_cull_planes != 0U ||
+       pipe->graphics.vs_writes_memory) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_VS_STATE);
+      return false;
+   }
 
    if (pipe->graphics.fs_has_discard_or_mask ||
        pipe->graphics.fs_uses_discard ||
        pipe->graphics.alpha_to_coverage ||
        pipe->graphics.fs_uses_depth_feedback ||
-       pipe->graphics.fs_cb_dyn_unsafe ||
-       (pipe->graphics.sample_mask & 1U) == 0U)
+       (pipe->graphics.sample_mask & 1U) == 0U) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_FS_DISCARD);
       return false;
+   }
+   if (pipe->graphics.fs_cb_dyn_unsafe) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_FS_CB_DYN);
+      return false;
+   }
 
    /* fs_uncond_color_mask already proves per-attachment opaque overwrite
     * (blendEnable == false, full format colorWriteMask, logicOp COPY, and
@@ -15036,20 +15056,26 @@ pvr_volcanic_try_elide_fullscreen_color_load(
       : pipe->graphics.color_write_enables;
    const uint32_t elided_mask =
       load_mask & pipe->graphics.fs_uncond_color_mask & raw_cwe;
-   if (!elided_mask)
+   if (!elided_mask) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_FS_UNCOND_MASK);
       return false;
+   }
 
    if (rasterizer_discard || has_indirect || indexed || !draw_data ||
        draw_data_size < sizeof(struct pvr_volcanic_dce_non_indexed_draw_data) ||
        polygon_mode != VK_POLYGON_MODE_FILL || primitive_restart ||
        cull_mode == VK_CULL_MODE_FRONT_AND_BACK ||
-       effective_vp_count != 1U)
+       effective_vp_count != 1U) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_DRAW_STATE);
       return false;
+   }
 
    const struct pvr_volcanic_dce_non_indexed_draw_data *dr = draw_data;
    if (dr->instance_count != 1U || dr->first_instance != 0U ||
-       dr->first_vertex != 0U)
+       dr->first_vertex != 0U) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_DRAW_INST_FIRST);
       return false;
+   }
 
    const uint8_t cover = pipe->graphics.vs_fullscreen_cover;
    bool ndc_pos_area = false;
@@ -15061,25 +15087,42 @@ pvr_volcanic_try_elide_fullscreen_color_load(
          ndc_pos_area = true;
       else if (cover & PVR_VOLCANIC_FS_COVER_TRI_NEG_AREA)
          ndc_pos_area = false;
-      else
+      else {
+         PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_TOPO_VCNT);
          return false;
+      }
    } else if (dr->vertex_count == 4U &&
               topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) {
       if (cover & PVR_VOLCANIC_FS_COVER_QUAD_POS_AREA)
          ndc_pos_area = true;
       else if (cover & PVR_VOLCANIC_FS_COVER_QUAD_NEG_AREA)
          ndc_pos_area = false;
-      else
+      else {
+         PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_TOPO_VCNT);
          return false;
+      }
+   } else if (dr->vertex_count == 4U &&
+              topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
+      if (cover & PVR_VOLCANIC_FS_COVER_QUAD_FAN_POS_AREA)
+         ndc_pos_area = true;
+      else if (cover & PVR_VOLCANIC_FS_COVER_QUAD_FAN_NEG_AREA)
+         ndc_pos_area = false;
+      else {
+         PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_TOPO_VCNT);
+         return false;
+      }
    } else if (dr->vertex_count == 6U &&
               topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
       if (cover & PVR_VOLCANIC_FS_COVER_QUAD_LIST_POS_AREA)
          ndc_pos_area = true;
       else if (cover & PVR_VOLCANIC_FS_COVER_QUAD_LIST_NEG_AREA)
          ndc_pos_area = false;
-      else
+      else {
+         PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_TOPO_VCNT);
          return false;
+      }
    } else {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_TOPO_VCNT);
       return false;
    }
 
@@ -15088,17 +15131,33 @@ pvr_volcanic_try_elide_fullscreen_color_load(
        !isfinite(vp.minDepth) || !isfinite(vp.maxDepth) ||
        vp.width == 0.0f || vp.height == 0.0f ||
        vp.minDepth < 0.0f || vp.minDepth > 1.0f ||
-       vp.maxDepth < 0.0f || vp.maxDepth > 1.0f)
+       vp.maxDepth < 0.0f || vp.maxDepth > 1.0f) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_VP_BOUNDS);
       return false;
+   }
 
    const bool vp_flip = (vp.width < 0.0f) != (vp.height < 0.0f);
    const bool is_cw = ndc_pos_area ? !vp_flip : vp_flip;
    const bool is_front =
       (front_face == VK_FRONT_FACE_CLOCKWISE) ? is_cw : !is_cw;
-   if ((cull_mode & VK_CULL_MODE_FRONT_BIT) && is_front)
+   if ((cull_mode & VK_CULL_MODE_FRONT_BIT) && is_front) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_CULL_FACING);
       return false;
-   if ((cull_mode & VK_CULL_MODE_BACK_BIT) && !is_front)
+   }
+   if ((cull_mode & VK_CULL_MODE_BACK_BIT) && !is_front) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_CULL_FACING);
       return false;
+   }
+
+   if (eff_stencil_test) {
+      const VkCompareOp active_st_cmp =
+         (stencil_two_sided && !is_front) ? stencil_back_cmp_vk
+                                          : stencil_front_cmp_vk;
+      if (active_st_cmp != VK_COMPARE_OP_ALWAYS) {
+         PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_DS_CMP);
+         return false;
+      }
+   }
 
    if (fb_w == 0U || fb_h == 0U ||
        sub_cmd->render_area.offset.x != 0 ||
@@ -15106,13 +15165,17 @@ pvr_volcanic_try_elide_fullscreen_color_load(
        sub_cmd->render_area.extent.width != fb_w ||
        sub_cmd->render_area.extent.height != fb_h ||
        area.offset.x != 0 || area.offset.y != 0 ||
-       area.extent.width != fb_w || area.extent.height != fb_h)
+       area.extent.width != fb_w || area.extent.height != fb_h) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_AREA_EXTENT);
       return false;
+   }
 
    u_foreach_bit (c, elided_mask) {
       const struct pvr_image_view *iv = cmd->color_views[c];
-      if (!iv || iv->vk.extent.width != fb_w || iv->vk.extent.height != fb_h)
+      if (!iv || iv->vk.extent.width != fb_w || iv->vk.extent.height != fb_h) {
+         PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_AREA_EXTENT);
          return false;
+      }
    }
 
    const float vp_x0 = MIN2(vp.x, vp.x + vp.width);
@@ -15120,25 +15183,34 @@ pvr_volcanic_try_elide_fullscreen_color_load(
    const float vp_y0 = MIN2(vp.y, vp.y + vp.height);
    const float vp_y1 = MAX2(vp.y, vp.y + vp.height);
    if (vp_x0 > 0.0f || vp_x1 < (float)fb_w ||
-       vp_y0 > 0.0f || vp_y1 < (float)fb_h)
+       vp_y0 > 0.0f || vp_y1 < (float)fb_h) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_VP_BOUNDS);
       return false;
+   }
 
    if (sc.offset.x > 0 || sc.offset.y > 0 ||
        (int64_t)sc.offset.x + (int64_t)sc.extent.width < (int64_t)fb_w ||
-       (int64_t)sc.offset.y + (int64_t)sc.extent.height < (int64_t)fb_h)
+       (int64_t)sc.offset.y + (int64_t)sc.extent.height < (int64_t)fb_h) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_SCISSOR);
       return false;
+   }
 
-   if (pvr_volcanic_fs_desc_may_alias_color(cmd, pipe, elided_mask))
+   if (pvr_volcanic_fs_desc_may_alias_color(cmd, pipe, elided_mask)) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_DESC_ALIAS);
       return false;
+   }
 
    /* Keep pds_pr_bgnd intact so SPM partial-render reload still works. */
    const uint32_t clear_mask = sub_cmd->color_clear_mask;
-   if (elided_mask & clear_mask)
+   if (elided_mask & clear_mask) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_CLEAR_INTERACT);
       return false;
+   }
    const uint32_t remaining_mask = load_mask & ~elided_mask;
    if (remaining_mask == 0U && clear_mask == 0U) {
       sub_cmd->color_load_mask = 0U;
       memset(sub_cmd->pds_bgnd, 0, sizeof(sub_cmd->pds_bgnd));
+      PVR_DIAG_FSLOAD_HIT_ADD();
       return true;
    }
 
@@ -15157,8 +15229,10 @@ pvr_volcanic_try_elide_fullscreen_color_load(
          max_clear_pout = MAX2(max_clear_pout, mrt.rts[c].pout_or_tb + wc);
       }
       if (sub_cmd->pout_dwords > ARRAY_SIZE(sub_cmd->usc_clear_register) ||
-          max_clear_pout > ARRAY_SIZE(sub_cmd->usc_clear_register))
+          max_clear_pout > ARRAY_SIZE(sub_cmd->usc_clear_register)) {
+         PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_CLEAR_INTERACT);
          return false;
+      }
       u_foreach_bit (c, clear_mask) {
          uint32_t packed[4] = { 0 };
          pvr_volcanic_pack_clear_color(sub_cmd->color_formats[c],
@@ -15172,17 +15246,21 @@ pvr_volcanic_try_elide_fullscreen_color_load(
       memset(sub_cmd->pds_bgnd, 0, sizeof(sub_cmd->pds_bgnd));
       if ((clear_mask & ~pipe->graphics.fs_color_write_mask) != 0U)
          sub_cmd->needs_bgnd_color_clear = true;
+      PVR_DIAG_FSLOAD_HIT_ADD();
       return true;
    }
 
    uint64_t new_pds_bgnd[3] = { 0 };
    pvr_volcanic_emit_bgnd_load_object(cmd, sub_cmd, &mrt,
                                       clear_mask, remaining_mask, false, new_pds_bgnd);
-   if (cmd->status != VK_SUCCESS || new_pds_bgnd[0] == 0ULL)
+   if (cmd->status != VK_SUCCESS || new_pds_bgnd[0] == 0ULL) {
+      PVR_DIAG_FSLOAD_REJ_ADD(PVR_DIAG_FSLOAD_REJ_CLEAR_INTERACT);
       return false;
+   }
 
    sub_cmd->color_load_mask = remaining_mask;
    memcpy(sub_cmd->pds_bgnd, new_pds_bgnd, sizeof(new_pds_bgnd));
+   PVR_DIAG_FSLOAD_HIT_ADD();
    return true;
 }
 
