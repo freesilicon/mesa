@@ -13,6 +13,7 @@
 #include "pco.h"
 #include "pco_builder.h"
 #include "pco_internal.h"
+#include "pco_volcanic_isa.h"
 #include "util/bitset.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
@@ -2051,6 +2052,16 @@ static bool volcanic_elim_redundant_mbyps(pco_shader *shader)
                uint32_t dk = 0U, dv = 0U, sk = 0U, sv = 0U;
                if (mbyp_val_key(instr->dest[0], &dk, &dv) && dk == 1U &&
                    mbyp_val_key(instr->src[0], &sk, &sv)) {
+                  if (sk == 5U || sk == 7U) {
+                     uint32_t val = 0U;
+                     bool ok = (sk == 5U) ? pco_rogue_const_reg_val(sv, &val)
+                                          : (sv < PCO_VOLCANIC_SC_COUNT &&
+                                             (val = pco_volcanic_sc_table[sv], true));
+                     if (ok) {
+                        sk = 6U;
+                        sv = val;
+                     }
+                  }
                   uint64_t sid = mbyp_val_get(tab, &cnt, CAP, &next_id, sk, sv);
                   uint64_t did = mbyp_val_get(tab, &cnt, CAP, &next_id, dk, dv);
                   if (sid == did) {
@@ -2080,6 +2091,228 @@ static bool volcanic_elim_redundant_mbyps(pco_shader *shader)
  * \param[in,out] shader PCO shader.
  * \return True if the pass made progress.
  */
+static bool volcanic_temp_dest_clobbers(const pco_instr *instr, unsigned idx)
+{
+   unsigned extra = 1U;
+   switch (instr->op) {
+   case PCO_OP_LD:
+   case PCO_OP_LD_BOUNDED:
+   case PCO_OP_LD_BUFFER:
+   case PCO_OP_LD_BLOCK:
+   case PCO_OP_LD_REGBL:
+      if (instr->num_srcs < 2U || !pco_ref_is_imm(instr->src[1]))
+         return true;
+      extra = MAX2(pco_ref_get_imm(instr->src[1]), 1U);
+      break;
+   case PCO_OP_LD_LOCAL:
+      if (instr->num_srcs < 2U || !pco_ref_is_imm(instr->src[1]))
+         return true;
+      extra = MAX2(DIV_ROUND_UP(pco_ref_get_imm(instr->src[1]), 32U), 1U);
+      break;
+   case PCO_OP_FITR:
+      if (instr->num_srcs < 3U || !pco_ref_is_imm(instr->src[2]))
+         return true;
+      extra = MAX2(pco_ref_get_imm(instr->src[2]), 1U);
+      break;
+   case PCO_OP_FITRP:
+      if (instr->num_srcs < 4U || !pco_ref_is_imm(instr->src[3]))
+         return true;
+      extra = MAX2(pco_ref_get_imm(instr->src[3]), 1U);
+      break;
+   case PCO_OP_SMP:
+      if (instr->num_srcs > 5U && pco_ref_is_imm(instr->src[5])) {
+         unsigned chans = pco_ref_get_imm(instr->src[5]);
+         extra = (chans >= 1U && chans <= 4U) ? chans : 4U;
+      } else {
+         extra = 4U;
+      }
+      break;
+   default:
+      break;
+   }
+
+   unsigned rpt = pco_instr_has_rpt(instr) ? MAX2(pco_instr_get_rpt(instr), 1U) : 1U;
+   for (unsigned d = 0U; d < instr->num_dests; ++d) {
+      pco_ref dst = instr->dest[d];
+      if (pco_ref_is_null(dst))
+         continue;
+      if (pco_ref_is_idx_reg(dst))
+         return true;
+      if (!pco_ref_is_reg(dst) ||
+          pco_ref_get_reg_class(dst) != PCO_REG_CLASS_TEMP)
+         continue;
+      unsigned chans = MAX2(pco_ref_get_chans(dst), 1U);
+      unsigned dwords = chans * DIV_ROUND_UP(pco_ref_get_bits(dst), 32U);
+      unsigned span = MAX2(dwords, extra) * rpt;
+      if (idx >= dst.val && idx < dst.val + span)
+         return true;
+   }
+   return false;
+}
+
+static bool volcanic_no_pending_async_write_clobber(const pco_instr *def,
+                                                    unsigned idx)
+{
+   unsigned waited_drc_mask = 0U;
+   for (const pco_instr *scan = pco_prev_instr((pco_instr *)def);
+        scan && scan->parent_block == def->parent_block;
+        scan = pco_prev_instr((pco_instr *)scan)) {
+      if (scan->op == PCO_OP_WDF && scan->num_srcs >= 1U &&
+          pco_ref_is_drc(scan->src[0])) {
+         waited_drc_mask |= (1U << pco_ref_get_drc(scan->src[0]));
+         continue;
+      }
+
+      unsigned drc = ~0U;
+      if (volcanic_instr_is_async_drc_writer(scan, &drc) &&
+          volcanic_temp_dest_clobbers(scan, idx)) {
+         if (drc == ~0U || !(waited_drc_mask & (1U << drc)))
+            return false;
+      }
+   }
+   return true;
+}
+
+static bool volcanic_can_copyprop_into(const pco_instr *use, unsigned old_idx)
+{
+   if (volcanic_instr_is_cf_or_side_effect(use) || use->op == PCO_OP_WDF ||
+       pco_op_info[use->op].type == PCO_OP_TYPE_PSEUDO)
+      return false;
+   if ((pco_instr_has_rpt(use) && pco_instr_get_rpt(use) != 1U) ||
+       (pco_instr_has_olchk(use) && pco_instr_get_olchk(use)) ||
+       (pco_instr_has_end(use) && pco_instr_get_end(use)) ||
+       (pco_instr_has_atom(use) && pco_instr_get_atom(use)) ||
+       !pco_instr_has_default_exec(use))
+      return false;
+   for (unsigned s = 0U; s < use->num_srcs; ++s) {
+      pco_ref r = use->src[s];
+      if (!volcanic_ref_touches_temp(r, old_idx))
+         continue;
+      if (pco_ref_is_idx_reg(r) || pco_ref_get_chans(r) != 1U ||
+          pco_ref_get_bits(r) != 32U || r.elem != 0U)
+         return false;
+   }
+   for (unsigned d = 0U; d < use->num_dests; ++d) {
+      if (!pco_ref_is_null(use->dest[d]) &&
+          pco_ref_is_idx_reg(use->dest[d]))
+         return false;
+   }
+   return true;
+}
+
+/**
+ * \brief Propagates local plain 32-bit TEMP->TEMP mbyp copies whose dest dies.
+ */
+static bool volcanic_copyprop_dead_mbyps(pco_shader *shader)
+{
+   /* Fast-link GPL stages communicate raw outputs/inputs through reserved
+    * TEMP ABI registers that are live across fall-through shader boundaries
+    * and invisible to single-shader liveness.
+    */
+   if (shader->data.volcanic.omit_ctrl_end ||
+       (shader->stage == MESA_SHADER_VERTEX && shader->data.vs.gpl_prolog) ||
+       (shader->stage == MESA_SHADER_FRAGMENT &&
+        (shader->data.fs.gpl_defer_epilogue ||
+         shader->data.fs.gpl_epilogue ||
+         shader->data.fs.gpl_dual_src_output.count)))
+      return false;
+
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      void *mem_ctx = ralloc_context(NULL);
+      struct mbyp_cfg cfg = { .mem_ctx = mem_ctx };
+      if (!mbyp_compute_liveness(&cfg, func)) {
+         ralloc_free(mem_ctx);
+         continue;
+      }
+
+      for (unsigned bi = 0U; bi < cfg.num_blocks; ++bi) {
+         struct mbyp_block_info *info = &cfg.blocks[bi];
+         pco_block *block = info->block;
+
+         pco_foreach_instr_in_block_safe (mbyp, block) {
+            if (mbyp->op != PCO_OP_MBYP || mbyp->num_dests != 1U ||
+                mbyp->num_srcs != 1U || !pco_instr_has_default_exec(mbyp) ||
+                (pco_instr_has_rpt(mbyp) && pco_instr_get_rpt(mbyp) != 1U) ||
+                (pco_instr_has_olchk(mbyp) && pco_instr_get_olchk(mbyp)) ||
+                (pco_instr_has_end(mbyp) && pco_instr_get_end(mbyp)) ||
+                (pco_instr_has_atom(mbyp) && pco_instr_get_atom(mbyp)))
+               continue;
+
+            unsigned dst_idx = 0U, src_idx = 0U;
+            if (!volcanic_is_plain_temp32(mbyp->dest[0], &dst_idx) ||
+                !volcanic_is_plain_temp32(mbyp->src[0], &src_idx) ||
+                dst_idx == src_idx ||
+                dst_idx >= cfg.num_temps || src_idx >= cfg.num_temps)
+               continue;
+
+            if (!volcanic_no_pending_async_write_clobber(mbyp, src_idx) ||
+                !volcanic_no_pending_async_write_clobber(mbyp, dst_idx))
+               continue;
+
+            bool ok = true;
+            bool dst_killed = false;
+            pco_instr *scan = pco_next_instr(mbyp);
+            while (scan && scan->parent_block == block) {
+               if (scan->op == PCO_OP_WDF) {
+                  scan = pco_next_instr(scan);
+                  continue;
+               }
+               if (volcanic_instr_reads_temp(scan, dst_idx)) {
+                  if (!volcanic_can_copyprop_into(scan, dst_idx)) {
+                     ok = false;
+                     break;
+                  }
+               }
+               if (volcanic_temp_dest_clobbers(scan, dst_idx)) {
+                  unsigned d_only = 0U;
+                  if (scan->num_dests == 1U &&
+                      pco_instr_has_default_exec(scan) &&
+                      !volcanic_instr_is_async_drc_writer(scan, NULL) &&
+                      (!pco_instr_has_rpt(scan) || pco_instr_get_rpt(scan) == 1U) &&
+                      volcanic_is_plain_temp32(scan->dest[0], &d_only) &&
+                      d_only == dst_idx) {
+                     dst_killed = true;
+                     break;
+                  }
+                  ok = false;
+                  break;
+               }
+               if (volcanic_temp_dest_clobbers(scan, src_idx) ||
+                   volcanic_instr_is_cf_or_side_effect(scan)) {
+                  ok = false;
+                  break;
+               }
+               scan = pco_next_instr(scan);
+            }
+            if (!ok)
+               continue;
+            if (!dst_killed && BITSET_TEST(info->live_out, dst_idx))
+               continue;
+
+            scan = pco_next_instr(mbyp);
+            while (scan && scan->parent_block == block) {
+               if (scan->op != PCO_OP_WDF) {
+                  pco_foreach_instr_src (psrc, scan) {
+                     if (volcanic_ref_touches_temp(*psrc, dst_idx))
+                        psrc->val = src_idx;
+                  }
+                  if (volcanic_temp_dest_clobbers(scan, dst_idx))
+                     break;
+               }
+               scan = pco_next_instr(scan);
+            }
+            pco_instr_delete(mbyp);
+            progress = true;
+         }
+      }
+      ralloc_free(mem_ctx);
+   }
+
+   return progress;
+}
+
 bool pco_post_ra_legalize(pco_shader *shader)
 {
    assert(!shader->is_grouped);
@@ -2105,6 +2338,10 @@ bool pco_post_ra_legalize(pco_shader *shader)
    if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
       progress |= volcanic_fold_post_ra_mbyps(shader);
       progress |= volcanic_elim_redundant_mbyps(shader);
+      if (volcanic_copyprop_dead_mbyps(shader)) {
+         progress = true;
+         volcanic_elim_redundant_mbyps(shader);
+      }
    }
 
    shader->is_legalized = true;
