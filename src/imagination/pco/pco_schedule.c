@@ -335,9 +335,14 @@ static bool pco_instr_blocks_ld_merge(const pco_instr *instr)
    case PCO_OP_IDF:
    case PCO_OP_ATOMIC:
    case PCO_OP_IADD32_ATOMIC:
+   case PCO_OP_XCHG_ATOMIC:
+   case PCO_OP_MIN_ATOMIC:
+   case PCO_OP_MAX_ATOMIC:
    case PCO_OP_LOGICAL_ATOMIC:
    case PCO_OP_CMPXCHG_ATOMIC:
+   case PCO_OP_OP_ATOMIC_OFFSET:
    case PCO_OP_ATOMIC_LOCAL:
+   case PCO_OP_FENCE:
    case PCO_OP_BR:
    case PCO_OP_BR_SKIP_NEXT:
    case PCO_OP_CNDST:
@@ -349,6 +354,23 @@ static bool pco_instr_blocks_ld_merge(const pco_instr *instr)
    default:
       return false;
    }
+}
+
+static bool pco_instr_writes_sh_pair(const pco_instr *instr, pco_ref ref)
+{
+   if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_SHARED)
+      return false;
+   unsigned ref_chans = MAX2(pco_ref_get_chans(ref), 2U);
+   unsigned rpt = pco_instr_has_rpt(instr) ? pco_instr_get_rpt(instr) : 1U;
+   pco_foreach_instr_dest (pdest, instr) {
+      if (!pco_ref_is_reg(*pdest) ||
+          pco_ref_get_reg_class(*pdest) != PCO_REG_CLASS_SHARED)
+         continue;
+      unsigned dst_chans = MAX2(pco_ref_get_chans(*pdest), rpt);
+      if (ref.val < pdest->val + dst_chans && pdest->val < ref.val + ref_chans)
+         return true;
+   }
+   return false;
 }
 
 static bool is_small_coalesceable_ld_buffer(const pco_instr *instr)
@@ -433,7 +455,8 @@ static bool coalesce_small_ld_buffer(pco_shader *shader)
                for (pco_instr *l1 = pco_next_instr(l0);
                     l1 && l1->parent_block == block;
                     l1 = pco_next_instr(l1)) {
-                  if (pco_instr_blocks_ld_merge(l1))
+                  if (pco_instr_blocks_ld_merge(l1) ||
+                      pco_instr_writes_sh_pair(l1, l0->src[2]))
                      break;
                   if (!is_small_coalesceable_ld_buffer(l1))
                      continue;
