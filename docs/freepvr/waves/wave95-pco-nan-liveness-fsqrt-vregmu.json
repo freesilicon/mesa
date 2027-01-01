@@ -1,0 +1,81 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave95-pco-nan-liveness-fsqrt-vregmu",
+  "target_sha": "0539983522f82ea99d1856bbd11f3b1417ae19ef",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-pack-u8888-multiuse-guard",
+      "title": "Guard multi-use vec2/3/4 in R8G8B8A8_UNORM pack_pco NaN-guard drop",
+      "change_ref": "src/imagination/pco/pco_nir.c:volcanic_vec_all_uses_are_u8888_pack",
+      "attribution": "Fixes #644 P1 where nir_src_rewrite() mutated vec2/3/4 inputs in place without checking that every use of the vector is pack_pco(PIPE_FORMAT_R8G8B8A8_UNORM). Because nir_opt_cse runs immediately prior, a shared vec2/3/4 feeding FP16/FP32 MRT, SSBO/image store, or math could silently lose its +0.0f NaN guard. Requires all uses to be non-if pack_pco(R8G8B8A8_UNORM). Zero binary delta on 778-FS corpus (0/778 changed). Device gate remains strictly 0x71244812 pending 0x70244810 silicon Gate-0 probe (deferred to Wave 96).",
+      "independent": true
+    },
+    {
+      "id": "h1-fsat-affine-nan-guard-folds",
+      "title": "Generalize fsat affine NaN-guard folds using exact FP32 arithmetic",
+      "change_ref": "src/imagination/pco/pco_nir.c:fold_volcanic_fsat_nan_guards",
+      "attribution": "Replaces surviving bcsel(fneu(a, a), #tf, expr) NaN guards around fmul(fadd(fsat(a), #d), #e) when f32((1.0f + d) * e) == tf and around ffma(fsat(a), #b, #c) when f32(fmaf(1.0f, b, c)) == tf (finite non-negative-zero fallback) with explicit fmax(fmin(a, 1.0f), 0.0f) preserving NaN and Inf so NaN evaluates to the a=1.0f constant without a predicate compare. Isolated 778-FS delta vs 1b6f0e17: 2/778 changed, 2093556->2093472 B (-84 B), temps +0, d0 +0, nop +0, bkt_up=0, spill_up=0, bad=0.",
+      "independent": true
+    },
+    {
+      "id": "h2-mbyp-liveness-64b-idx-loop",
+      "title": "Fix 64-bit scalar spans, idx_reg fail-closed check, and non-BLOCK loop exits in mbyp liveness",
+      "change_ref": "src/imagination/pco/pco_legalize.c:mbyp_compute_liveness",
+      "attribution": "Fixes #644 P2 liveness defects: uses volcanic_ref_dwords() (chans * DIV_ROUND_UP(bits, 32U)) in volcanic_ref_touches_temp(), mbyp_bitset_add_temp_ref(), and mbyp_compute_liveness() so 64-bit scalar reads protect high words; fails closed when any instruction references an idx_reg; adds mbyp_add_list_exit_succ() to connect non-BLOCK loop tails (nested IF/LOOP) to lp_exit; and collects blocks recursively via mbyp_collect_blocks(). Zero binary delta on 778-FS corpus.",
+      "independent": true
+    },
+    {
+      "id": "h3-fsqrt-post-ra-mbyp-fold",
+      "title": "Fold PCO_OP_FSQRT into trailing post-RA mbyp destinations",
+      "change_ref": "src/imagination/pco/pco_legalize.c:volcanic_instr_is_safe_sync_def_for_mbyp_fold",
+      "attribution": "Adds PCO_OP_FSQRT alongside FRCP/FRSQ/FEXP/FLOG in volcanic_instr_is_safe_sync_def_for_mbyp_fold() (emitted identically on Volcanic without trig modifier restrictions). Isolated 778-FS corpus delta vs 1b6f0e17: 53/778 changed, 2093556->2091400 B (-2156 B, all variants 4900028->4896016 B, -4012 B), worst -8 B, temps +0, d0 +0, nop +0, bkt_up=0, bkt_dn=0, spill_up=0, bad=0. Rejected with 0 B delta on corpus: MOV/MOVS1 in fold, FLOGCN/FSIN/FCOS in fold, and pco_nir_opt_volcanic_int on FS/VS.",
+      "independent": true
+    },
+    {
+      "id": "h4-vreg-mbyp-multiuse-copyprop",
+      "title": "Forward multi-use same-block mbyp %ssa, $vreg copies in pco_opt_vreg_mbyps",
+      "change_ref": "src/imagination/pco/pco_opt.c:pco_opt_vreg_mbyps",
+      "attribution": "Extends pco_opt_vreg_mbyps() to forward multi-use same-block scalar mbyp %ssa, $vreg copies when every use is safe (skipping COMP, BCMP to preserve compound-break pred_exec chaining, phi, non-scalar, rpt > 1, non-default exec_cnd, olchk), bit widths match, and no intervening instruction clobbers the source vreg span. Isolated 778-FS delta vs 1b6f0e17: 19/778 changed, 2093556->2093484 B (-72 B; -64 B combined with BCMP skip), temps +0, d0 +0, nop +0, bkt_up=0, spill_up=0, bad=0 (doom_d7f26d55 -20 B).",
+      "independent": true
+    },
+    {
+      "id": "h5-cf-node-sentinel-bounds",
+      "title": "Stop pco_next_cf_node/pco_prev_cf_node at parent list sentinels",
+      "change_ref": "src/imagination/pco/pco_internal.h:pco_next_cf_node",
+      "attribution": "Fixes SIGSEGV in pvr_volcanic_compiler_test under MALLOC_PERTURB_=10 when a loop or if body ends with a nested CF node: walks up enclosing CF nodes in a loop and checks parent_cf_node != pco_cf_node_tail(parent_list) / pco_cf_node_head(parent_list) before advancing via pco_cf_node_next()/pco_cf_node_prev(). Zero binary delta on 778-FS corpus vs fe15bf46 (final 2091252 B, all variants 4895656 B, bad=0).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commits 0539983522f82ea99d1856bbd11f3b1417ae19ef and fe15bf46c787d76bf8dbddb22819c8def808bd6f touching src/imagination/pco/{pco_internal.h,pco_legalize.c,pco_nir.c,pco_opt.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader code size, redundant post-RA fsqrt->mbyp moves, and same-block multi-use vreg copies across 70/778 shaders (final variant: 2093556->2091252 B, -2304 B, temps 18625->18625 (+0), d0 4415->4415 (+0), nop 4418->4418 (+0), bkt_up=0, bkt_dn=0, spill_up=0, bad=0; all variants: 4900028->4895656 B, -4372 B, bkt_up=0, spill_up=0, bad=0)",
+    "silicon_profile": "DXT-48-1536 (0x71244812, unrooted, 8 interleaved ABBA paired runs = 4 rounds x fwd+rev, 15 reps/run; real p95 over per-run medians). All 9 tested jobs max_diff=0.000: doom_d7f26d55 7.3059->7.3026 ms (-0.05%, p95 8.3217->7.8770 ms, 7/8 wins), doom_81e5fa29 3.5410->3.4733 ms (-1.91%, p95 3.6393->3.7033 ms, 4/8 wins), w3_cf8ff3c4 0.4974->0.4957 ms (-0.34%, p95 0.5062->0.5098 ms, 3/8 wins), doom_18fc461d 4.0493->4.0498 ms (+0.01%, p95 4.0913->4.0791 ms, 3/8 wins), w3_da53153c 4.0822->4.0952 ms (+0.32%, p95 4.1761->4.2724 ms, 3/8 wins), w3_73086c0d 0.5486->0.5512 ms (+0.47%, p95 0.7119->0.7272 ms, 4/8 wins), gta_697e3785 0.3985->0.4017 ms (+0.79%, p95 0.4131->0.4161 ms, 3/8 wins), w3_36fb854d 0.4486->0.4524 ms (+0.84%, p95 0.4835->0.4810 ms, 3/8 wins), w3_c6dad1f2 12.3240->12.5791 ms (+2.07%, p95 13.4893->13.7743 ms, 4/8 wins). Note: 0x70244810 pack NaN-guard widening and post-#644 FFRC ABBA deferred to Wave 96 while CXTP device was held by another workload.",
+    "matched_frame_time_ms": {
+      "baseline_median": 7.3059,
+      "candidate_median": 7.3026,
+      "baseline_tail": 8.3217,
+      "candidate_tail": 7.8770,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
