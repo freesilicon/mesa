@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave110-pco-cs-ldbatch-preamble",
+  "wave_kind": "performance",
+  "target_sha": "496be72c34b67518cc9ea013d98fbc5f9df918e4",
+  "hypotheses": [
+    {
+      "id": "h1-cs-ld-buffer-12b-batching",
+      "title": "Batch separated independent compute ld.buffer ops and allow consecutive 12B DMA.LD batching on compute",
+      "change_ref": "src/imagination/pco/pco_schedule.c:is_pure_ld_buf_span_op,schedule_volcanic_cs_ld_buffer_batches;src/imagination/pco/pco_binary_volcanic.c:vemit_batch_load",
+      "attribution": "Pairs nearby independent compute PCO_OP_LD_BUFFER ops sharing the same immutable SH buffer base across pure SSA ALU (skipping already-contiguous bursts owned by keep_dma_load_offsets()), emits pco_keep_dma_offset() for RA safety, and allows consecutive 12B (3-dword) DMA.LD loads to remain in the active batch on compute when batch_xyz && dma_ld_batch. On DXT ao3_half, collapses serialized DMA.LD waits 38 -> 20 (-47%) while keeping T=29 -> 32 (occ=15, zero occupancy drop, sh=151->151, sp=0->0, sz=9724->10192 +468 B). Live 8-round ABBA on mustang (DXT-48-1536): ao3_half med 2.8312 -> 2.5529 ms (-9.83%, p95 7.8625 -> 6.3886 ms, 8/8 wins).",
+      "independent": true
+    },
+    {
+      "id": "h2-cs-ld-block-clustering-low-pressure",
+      "title": "Extend schedule_volcanic_vs_ld_block_bases() to low-pressure compute shaders (!high_reg_pressure)",
+      "change_ref": "src/imagination/pco/pco_schedule.c:schedule_volcanic_vs_ld_block_bases,pco_schedule",
+      "attribution": "Enables existing ld.block base hoisting/clustering on MESA_SHADER_COMPUTE only when !shader->data.volcanic.high_reg_pressure. Initial unbounded prototype regressed high-pressure 468365d4 (light_16, hrp=1) on mustang (+4.43%, +1220 B, 1/8 wins) and was rejected; adding !high_reg_pressure keeps 468365d4 completely unchanged (+0 B/+0 T/+0 sh, kodiak +0.19%, mustang +0.17%) while delivering bench_ssbo_rba gains on both phones: kodiak (CXTP-48-1536) 0.8289 -> 0.7919 ms (-4.46%, p95 0.8515 -> 0.8072 ms, 8/8 wins), mustang (DXT-48-1536) 2.3441 -> 2.2085 ms (-5.79%, p95 2.9747 -> 2.2368 ms, 8/8 wins).",
+      "independent": true
+    },
+    {
+      "id": "h3-occ-bucket-preamble-dedup-and-cleanup",
+      "title": "Unify volcanic_occ_bucket(), fix gfx SH collision & O(N^2) preamble leaf scan, and clean up audit P2s",
+      "change_ref": "src/imagination/pco/pco_schedule.c:volcanic_occ_bucket;src/imagination/pco/pco_nir_preamble.c:estimate_volcanic_gfx_sh_usage,clone_tex_dag_to_preamble,count_tex_dag_ops;src/imagination/pco/pco_binary_volcanic.c:vemit_ld_block",
+      "attribution": "Unifies volcanic_occ_bucket() with pco_volcanic_compute_occ_bucket() (480 / ALIGN_POT(temps, 8), floored at 32) so scheduler and encoder agree on exact 8-reg occupancy boundaries. Replaces 64-bit hash-folded seen_* bitmasks in estimate_volcanic_gfx_sh_usage() with exact hash_table_u64 key dedup, replaces O(N^2) nir_foreach_instr scans in clone_tex_dag_to_preamble() with O(1) const_to_def/tex_to_def hash tables, adds nir_preamble_class_general guards (W192 audit P2-P3), and removes the redundant vreg_overlap(avail, 1, dst, dwords) check in vemit_ld_block() (W192 audit P2-P1). Adds test_volcanic_w110_sched_and_preamble().",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 110 PCO commit 496be72c34b67518cc9ea013d98fbc5f9df918e4 touching src/imagination/pco/{pco_binary_volcanic.c,pco_nir_preamble.c,pco_schedule.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination/compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Compute DMA.LD serialization in ao3_half (DXT dma_w 38 -> 20, -47%, T 29 -> 32 occ=15, sz 9724 -> 10192 +468 B) and low-pressure compute ld.block clustering in bench_ssbo_rba (CXTP & DXT). High-pressure compute targets 468365d4 (light_16), 2b206baa (taa), 03d3b3b0, d83cb1b8, f93ab172, doom_vel are +0 B/+0 T/+0 sh on both CXTP & DXT. 778-FS corpus (DXT 71.2.2448.1212 and CXTP 70.3.2448.1042, RBA=1): 0/778 changed, final_delta=+0 (2043492->2043492), all_delta=+0, temps_delta=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0, worst_final=+0, worst_all=+0 on both DXT and CXTP.",
+    "silicon_profile": "Dual-phone silicon proof of W110 PCO ARM64 build (cand_final.so sha256 d5b2f6fa2ceac1aef35dc8d805daccc3e2557f3dbc101242650eedc2fa9c16e2, merged on top of W193 eab46a33) vs W192 baseline (sha256 d914407da9d35a2f0c00ff1a08ce5258d1a86c36e9a6e2666f9ca93ee6acaff9). Kodiak CXTP-48-1536 (0x70244810): probe_w106_oob_txf total_checks=360 total_fails=0 PASS; probe_w105_tail_vec checks=43778 fails=0 PASS; probe_w104_ldbounded checks=130210 fails=0 PASS; probe_w94_g0 0/24 x2 PASS; probe_w92_g0 GATE0_BAD=0/160 x2 PASS; smoke FBCDC=0 & 1 PASS (verify_pixels=1, failures=0, rc=0); fmt 1432 cases / 43 formats / guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0); fsgap 6/6 diff=0.000 max=0.000; probe_w84 306/306 PASS (HASH 98/98 DIFF=0); comp 4/4 diff=0.000 written=100.0; gpu ok=True wedged=False degraded=False. Kodiak 8-round ABBA (4 rounds x fwd+rev, p95 over 8 run medians): bench_ssbo_rba 0.8289 -> 0.7919 ms (-4.46%, p95 0.8515 -> 0.8072 ms, 8/8 wins), bench_ubo_on_ssbo 1.2121 -> 1.2135 ms (+0.12%, p95 1.2308 -> 1.2275 ms, 3/8 wins), ao3_half 1.0173 -> 1.0082 ms (-0.90%, p95 1.0994 -> 1.0978 ms, 6/8 wins), light_16 12.3998 -> 12.4229 ms (+0.19%, 3/8 wins), taa 2.6085 -> 2.6160 ms (+0.29%, 5/8 wins). Mustang DXT-48-1536 (0x71244812): probe_w106_oob_txf 360/0 PASS; probe_w105_tail_vec 43778/0 PASS; probe_w104_ldbounded 130210/0 PASS; probe_w94_g0 0/24 x2 PASS; probe_w92_g0 0/160 x2 PASS; smoke FBCDC=0 & 1 PASS (verify_pixels=1, failures=0, rc=0); fmt 1432 cases / 43 formats / DIFF_BYTES=0; fsgap 6/6 diff=0.000; probe_w84 306/306 PASS (HASH 98/98 DIFF=0); comp 4/4 diff=0.000 written=100.0; gpu ok=True wedged=False degraded=False. Mustang 8-round ABBA (4 rounds x fwd+rev, p95 over 8 run medians): ao3_half 2.8312 -> 2.5529 ms (-9.83%, p95 7.8625 -> 6.3886 ms, 8/8 wins), bench_ssbo_rba 2.3441 -> 2.2085 ms (-5.79%, p95 2.9747 -> 2.2368 ms, 8/8 wins), bench_ubo_on_ssbo 3.9066 -> 3.8720 ms (-0.89%, p95 5.0622 -> 4.0651 ms, 5/8 wins), light_16 27.5301 -> 27.5760 ms (+0.17%, 2/8 wins), taa 4.4444 -> 4.2701 ms (-3.92%, 3/8 wins). Host MALLOC_PERTURB_=10 meson test: 40/40 OK (0 fail, 0 skip, 0 timeout). docker top slot501-host: 0 orphans.",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.8289,
+      "candidate_median": 0.7919,
+      "baseline_tail": 0.8515,
+      "candidate_tail": 0.8072,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "0x70244810/0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run; sysfs thermal_zone unreadable without root)",
+      "candidate": "0x70244810/0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run; sysfs thermal_zone unreadable without root)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
