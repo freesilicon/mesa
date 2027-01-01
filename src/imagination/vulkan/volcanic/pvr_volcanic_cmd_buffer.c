@@ -17902,6 +17902,13 @@ static void pvr_volcanic_emit_dce_draw_common(
    uint32_t emit_ppp_count = 0U;
    pvr_dev_addr_t ppp_addr = PVR_DEV_ADDR_INVALID;
    bool emit_scissor = false;
+   bool emit_user_sc = false;
+   bool emit_vp_sc = false;
+   bool emit_sm = false;
+   bool emit_db = false;
+   bool emit_sc_commit = false;
+   bool emit_db_commit = false;
+   bool sc_valid_prev = false;
    uint32_t effective_vp_count = vp_count;
    uint64_t sc_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
    uint64_t vp_rects[PVR_VOLCANIC_MAX_VIEWPORTS];
@@ -18039,16 +18046,20 @@ static void pvr_volcanic_emit_dce_draw_common(
                        : (pipe ? pipe->graphics.stencil_back.reference : 0U);
       }
 
+      const bool cull_all_tris =
+         cull_mode == VK_CULL_MODE_FRONT_AND_BACK &&
+         pvr_volcanic_is_polygon_topology(topology);
       const bool draw_reads_depth =
-         (depth_test_enable && depth_cmp_vk != VK_COMPARE_OP_ALWAYS &&
-          depth_cmp_vk != VK_COMPARE_OP_NEVER) ||
-         (!rasterizer_discard && pipe && pipe->graphics.fs_uses_depth_feedback);
+         depth_test_enable && depth_cmp_vk != VK_COMPARE_OP_ALWAYS &&
+         depth_cmp_vk != VK_COMPARE_OP_NEVER;
       const bool draw_writes_depth = depth_write_flag;
       const bool draw_reads_stencil =
          stencil_enable &&
-         ((st_front.compareOp != VK_COMPARE_OP_ALWAYS &&
+         ((st_front.compareMask != 0U &&
+           st_front.compareOp != VK_COMPARE_OP_ALWAYS &&
            st_front.compareOp != VK_COMPARE_OP_NEVER) ||
-          (two_sided && st_back.compareOp != VK_COMPARE_OP_ALWAYS &&
+          (two_sided && st_back.compareMask != 0U &&
+           st_back.compareOp != VK_COMPARE_OP_ALWAYS &&
            st_back.compareOp != VK_COMPARE_OP_NEVER));
       const bool draw_writes_stencil =
          stencil_enable &&
@@ -18060,15 +18071,17 @@ static void pvr_volcanic_emit_dce_draw_common(
            (st_back.failOp != VK_STENCIL_OP_KEEP ||
             st_back.passOp != VK_STENCIL_OP_KEEP ||
             st_back.depthFailOp != VK_STENCIL_OP_KEEP)));
-      if (draw_reads_depth)
-         sub_cmd->any_draw_reads_depth = true;
-      if (draw_writes_depth)
-         sub_cmd->any_draw_writes_depth = true;
-      if (draw_reads_stencil)
-         sub_cmd->any_draw_reads_stencil = true;
-      if (draw_writes_stencil)
-         sub_cmd->any_draw_writes_stencil = true;
-      if (!rasterizer_discard) {
+      if (!cull_all_tris) {
+         if (draw_reads_depth)
+            sub_cmd->any_draw_reads_depth = true;
+         if (draw_writes_depth)
+            sub_cmd->any_draw_writes_depth = true;
+         if (draw_reads_stencil)
+            sub_cmd->any_draw_reads_stencil = true;
+         if (draw_writes_stencil)
+            sub_cmd->any_draw_writes_stencil = true;
+      }
+      if (!rasterizer_discard && !cull_all_tris) {
          if (!pipe) {
             sub_cmd->color_written_mask = 0xffU;
          } else if (has_fs_pds) {
@@ -18416,9 +18429,6 @@ static void pvr_volcanic_emit_dce_draw_common(
          vps[0] = vp;
       }
       effective_vp_count = vp_count;
-      const bool cull_all_tris =
-         cull_mode == VK_CULL_MODE_FRONT_AND_BACK &&
-         pvr_volcanic_is_polygon_topology(topology);
 
       const VkRect2D area =
          (cmd_buffer->in_render_pass || cmd_buffer->expand_queue)
@@ -18653,21 +18663,29 @@ static void pvr_volcanic_emit_dce_draw_common(
       }
 
       rect_bytes = effective_vp_count * sizeof(uint64_t);
-      emit_scissor = !bisect_ppp_only && !bisect_true_no_scissor;
-      if (emit_scissor && sub_cmd->last_dce_sc_valid &&
-          sub_cmd->last_sc_vp_count == effective_vp_count &&
-          sub_cmd->last_sample_mask == cur_sample_mask &&
-          sub_cmd->last_db_enable == depth_bias_enable &&
-          (!depth_bias_enable ||
-           (sub_cmd->last_db_const == db_const &&
-            sub_cmd->last_db_slope == db_slope &&
-            sub_cmd->last_db_clamp == db_clamp)) &&
-          (effective_vp_count == 1U
-              ? sub_cmd->last_sc_rects[0] == sc_rects[0] &&
-                sub_cmd->last_vp_rects[0] == vp_rects[0]
-              : memcmp(sub_cmd->last_sc_rects, sc_rects, rect_bytes) == 0 &&
-                memcmp(sub_cmd->last_vp_rects, vp_rects, rect_bytes) == 0)) {
-         emit_scissor = false;
+      if (!bisect_ppp_only && !bisect_true_no_scissor) {
+         sc_valid_prev = sub_cmd->last_dce_sc_valid &&
+                         sub_cmd->last_sc_vp_count == effective_vp_count;
+         emit_user_sc =
+            !sc_valid_prev ||
+            (effective_vp_count == 1U
+                ? sub_cmd->last_sc_rects[0] != sc_rects[0]
+                : memcmp(sub_cmd->last_sc_rects, sc_rects, rect_bytes) != 0);
+         emit_vp_sc =
+            !sc_valid_prev ||
+            (effective_vp_count == 1U
+                ? sub_cmd->last_vp_rects[0] != vp_rects[0]
+                : memcmp(sub_cmd->last_vp_rects, vp_rects, rect_bytes) != 0);
+         emit_sm = !sc_valid_prev || sub_cmd->last_sample_mask != cur_sample_mask;
+         emit_db =
+            depth_bias_enable &&
+            (!sc_valid_prev || !sub_cmd->last_db_enable ||
+             sub_cmd->last_db_const != db_const ||
+             sub_cmd->last_db_slope != db_slope ||
+             sub_cmd->last_db_clamp != db_clamp);
+         emit_sc_commit = emit_user_sc || emit_vp_sc;
+         emit_db_commit = !sc_valid_prev || emit_sm || emit_db;
+         emit_scissor = emit_sc_commit || emit_db_commit;
       }
    }
 
@@ -19607,7 +19625,11 @@ vbo_pds_done:;
    const bool emit_draw =
       !(bisect_ppp_only || bisect_scissor_ppp || bisect_shader_no_draw);
    const uint32_t total_qws =
-      (emit_scissor ? (2U + 2U * effective_vp_count + 1U + (depth_bias_enable ? 2U : 0U) + 1U) : 0U) +
+      (emit_user_sc ? (1U + effective_vp_count) : 0U) +
+      (emit_vp_sc ? (1U + effective_vp_count) : 0U) +
+      (emit_sm ? 1U : 0U) +
+      (emit_db ? 2U : 0U) +
+      (emit_scissor ? 1U : 0U) +
       (emit_ppp ? 1U : 0U) +
       (emit_shader ? 3U : 0U) + (emit_vs_sh ? 3U : 0U) +
       (emit_draw ? draw_qw_count : 0U);
@@ -19617,28 +19639,36 @@ vbo_pds_done:;
    if (dst) {
       uint32_t q = 0U;
       if (emit_scissor) {
-         dst[q++] = pvr_volcanic_pack_dce_scissor_hdr(
-            effective_vp_count, VOLCANIC_DCE_SCISSOR_TABLE_USER);
-         for (uint32_t v = 0U; v < effective_vp_count; v++)
-            dst[q++] = sc_rects[v];
-         dst[q++] = pvr_volcanic_pack_dce_scissor_hdr(
-            effective_vp_count, VOLCANIC_DCE_SCISSOR_TABLE_VIEWPORT_CLIP);
-         for (uint32_t v = 0U; v < effective_vp_count; v++)
-            dst[q++] = vp_rects[v];
-         dst[q++] = pvr_volcanic_pack_dce_sample_mask(cur_sample_mask);
-         if (depth_bias_enable) {
+         if (emit_user_sc) {
+            dst[q++] = pvr_volcanic_pack_dce_scissor_hdr(
+               effective_vp_count, VOLCANIC_DCE_SCISSOR_TABLE_USER);
+            for (uint32_t v = 0U; v < effective_vp_count; v++)
+               dst[q++] = sc_rects[v];
+            memcpy(sub_cmd->last_sc_rects, sc_rects, rect_bytes);
+         }
+         if (emit_vp_sc) {
+            dst[q++] = pvr_volcanic_pack_dce_scissor_hdr(
+               effective_vp_count, VOLCANIC_DCE_SCISSOR_TABLE_VIEWPORT_CLIP);
+            for (uint32_t v = 0U; v < effective_vp_count; v++)
+               dst[q++] = vp_rects[v];
+            memcpy(sub_cmd->last_vp_rects, vp_rects, rect_bytes);
+         }
+         if (emit_sm) {
+            dst[q++] = pvr_volcanic_pack_dce_sample_mask(cur_sample_mask);
+            sub_cmd->last_sample_mask = cur_sample_mask;
+         }
+         if (emit_db) {
             pvr_volcanic_pack_dce_depth_bias(db_const, db_slope, db_clamp, &dst[q]);
             q += 2U;
+            sub_cmd->last_db_enable = true;
+            sub_cmd->last_db_const = db_const;
+            sub_cmd->last_db_slope = db_slope;
+            sub_cmd->last_db_clamp = db_clamp;
+         } else if (!sc_valid_prev) {
+            sub_cmd->last_db_enable = false;
          }
          sub_cmd->last_dce_sc_valid = true;
          sub_cmd->last_sc_vp_count = effective_vp_count;
-         memcpy(sub_cmd->last_sc_rects, sc_rects, rect_bytes);
-         memcpy(sub_cmd->last_vp_rects, vp_rects, rect_bytes);
-         sub_cmd->last_sample_mask = cur_sample_mask;
-         sub_cmd->last_db_enable = depth_bias_enable;
-         sub_cmd->last_db_const = db_const;
-         sub_cmd->last_db_slope = db_slope;
-         sub_cmd->last_db_clamp = db_clamp;
       }
       /* Emit VS secondary (0x0480) before SCISSOR_DBIAS_EMIT / PPP_UPDATE /
        * VERTEX, matching shipping Volcanic DCE packet ordering. */
@@ -19656,7 +19686,7 @@ vbo_pds_done:;
       }
       if (emit_scissor) {
          dst[q++] = pvr_volcanic_pack_dce_scissor_dbias_emit(
-            effective_vp_count, true, true);
+            effective_vp_count, emit_db_commit, emit_sc_commit);
          sub_cmd->scissor_emit_count += effective_vp_count;
       }
       if (emit_ppp) {
