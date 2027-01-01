@@ -1,0 +1,67 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave94-pco-pack-fneu-move-elim",
+  "target_sha": "0b6f85142f89e191fa75edfc6a65bea7f3c79d26",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-pack-u8888-nan-guard-elim",
+      "title": "Drop redundant bcsel(fneu(a, a), +0.0f, a) NaN guards feeding pack_pco(PIPE_FORMAT_R8G8B8A8_UNORM) on 0x71244812",
+      "change_ref": "src/imagination/pco/pco_nir.c:pco_postprocess_nir",
+      "attribution": "Post-#641 audit across 778 FS shaders found 706 surviving bcsel(fneu(a, a), ...) sites, of which 307 across 30 shaders feed vec2/3/4 -> pack_pco(PIPE_FORMAT_R8G8B8A8_UNORM) with fallback +0.0f (304 feed PIPE_FORMAT_R16G16B16A16_FLOAT, which preserves NaN and stays untouched). Gate-0 fragment probe on DXT-48-1536 (0x71244812) across 24 FP32 bit patterns (qNaN, qNaN+payload, -qNaN, -qNaN+payload, sNaN, -sNaN, +/-inf, negative, +/-subnormal, +/-0.0, unit range, FLT_MAX) confirmed pck.scale.u8888 outputs 0x00 identically to +0.0f (0/24 mismatches on both default and SignedZeroInfNanPreserve 32). Gated strictly to device_id 0x71244812. Isolated 778-FS corpus delta vs aa3d69bb: 30/778 changed, 2100876->2093724 B (-7152 B, worst -40 B; w3_1e3b11e0 -548 B, w3_b17f51a1 -508 B, w3_3b9e1be2 -496 B, w3_1f7d7ba0 -488 B, w3_4348d995 -464 B, w3_e52c636d -460 B, w3_3f4d5965 -448 B, w3_ee82af7b -444 B), bkt_up=0, spill_up=0, bad=0.",
+      "independent": true
+    },
+    {
+      "id": "h1-fsat-const-nan-guard-folds",
+      "title": "Fold surviving NaN-guard selects around fmul(fsat(a), #b) and ffma(fsat(a), 0.6f, 0.4f) using exact FP32 literals",
+      "change_ref": "src/imagination/pco/pco_nir_algebraic.py:opt_volcanic_minmax",
+      "attribution": "Adds two exact NaN-and-signed-zero folds in opt_volcanic_minmax replacing fsat(a) with fmax(preserve_nan_inf)(fmin(preserve_nan_inf)(a, 1.0), 0.0) when the NaN fallback equals the constant expression at a=1.0, using an f32() helper so double-precision nir_search matches exact FP32 0.6f/0.4f constants. Isolated FS delta: -16 B (incl. w3_c6dad1f2), bkt_up=0, spill_up=0, bad=0.",
+      "independent": true
+    },
+    {
+      "id": "h2-post-ra-canon-const-and-copyprop",
+      "title": "Canonicalize CONST/VOLCANIC_CONST imm32 keys and propagate local dead TEMP->TEMP mbyp copies",
+      "change_ref": "src/imagination/pco/pco_legalize.c:volcanic_copyprop_dead_mbyps",
+      "attribution": "In volcanic_elim_redundant_mbyps(), canonicalizing PCO_REG_CLASS_CONST and PCO_REG_CLASS_VOLCANIC_CONST to imm32 keys removes 3/778 FS shaders (-20 B, worst -4 B; gta_236277be -8 B, w3_a5bcebac -8 B, w3_c6dad1f2 -4 B). Adding volcanic_copyprop_dead_mbyps() forwards local plain 32-bit TEMP->TEMP mbyp copies whose destination dies (killed in-block or dead on exit), using full burst/64-bit/idx_reg dest-clobber checks (FITRP src[3], LD_LOCAL bits, SMP src[5]) and skipping fast-link GPL stages whose ABI TEMP outputs/inputs are live across shader boundaries (omit_ctrl_end, gpl_prolog, gpl_defer_epilogue, gpl_epilogue, gpl_dual_src_output). Isolated 778-FS delta: 14/778 changed, 2100876->2100732 B (-144 B, temps +0, d0 +0, nop +0, worst -4 B; w3_fa6d833f -24 B, doom_c85e8af8 -20 B, w3_df93e90d -20 B). Rejected with 0 B delta on corpus: widening volcanic_fold_post_ra_mbyps steps 32->256 and PCO_OP_MOV in pco_opt_vreg_mbyps.",
+      "independent": true
+    },
+    {
+      "id": "h3-widen-ffrc-gate-0x70244810",
+      "title": "Widen single-use FFRC gate (#634) to 0x70244810 after 18/18 bit-exact Gate-0 probe",
+      "change_ref": "src/imagination/pco/pco_ir.c:pco_process_ir",
+      "attribution": "On CXTP-48-1536 (0x70244810), the 18-input FFRC Gate-0 probe verified ffrc:1 (w=0x8482a6df) matches ffract_ref bit-exactly (18/18) with sentinel=OK, rc=0, and HWR +0 (16407->16407). Widens the #634 single-use fflr+fadd -> FFRC gate to include 0x70244810 alongside 0x71244812. Zero binary delta on 0x71244812.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 0b6f85142f89e191fa75edfc6a65bea7f3c79d26 touching src/imagination/pco/{pco_ir.c,pco_legalize.c,pco_nir.c,pco_nir_algebraic.py} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader code size and predicate compares across 43/778 shaders (final variant: 2100876->2093556 B, -7320 B, temps 18575->18625 (+50), d0 3702->3711 (+9), nop 3393->3397 (+4), bkt_up=0, bkt_dn=0, spill_up=0, bad=0, worst -4 B; all variants: 5170148->5154760 B, -15388 B, bkt_up=0 in Volcanic buckets, spill_up=0, bad=0)",
+    "silicon_profile": "DXT-48-1536 (0x71244812, unrooted, 8 interleaved ABBA paired runs = 4 rounds x fwd+rev, 15 reps/run; real p95 over per-run medians). All 9 tested jobs diff=0.000: w3_73086c0d 0.6059->0.5481 ms (-9.55%, p95 0.6932->0.6385 ms, 8/8 wins), w3_36fb854d 0.4570->0.4511 ms (-1.29%, 5/8 wins), w3_367038d0 6.7422->6.7106 ms (-0.47%, 5/8 wins), doom_18fc461d 4.0577->4.0405 ms (-0.42%, 6/8 wins), w3_c6dad1f2 12.3015->12.2579 ms (-0.35%, 4/8 wins), w3_af00d4e5 4.2772->4.2629 ms (-0.33%, 7/8 wins), w3_cf8ff3c4 0.4884->0.4914 ms (+0.60%, 3/8 wins), w3_da53153c 4.0197->4.0832 ms (+1.58%, 3/8 wins), gta_697e3785 0.3952->0.4063 ms (+2.81%, 4/8 wins).",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.6059,
+      "candidate_median": 0.5481,
+      "baseline_tail": 0.6932,
+      "candidate_tail": 0.6385,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
