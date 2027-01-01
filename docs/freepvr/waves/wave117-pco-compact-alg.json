@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave117-pco-compact-alg",
+  "wave_kind": "performance",
+  "target_sha": "88589ee1bcff4ecd1a17dd046c16ebff7233d5a3",
+  "hypotheses": [
+    {
+      "id": "h1-smp-2dw-elision",
+      "title": "Elide trailing default Word 2 (0x000c0100U) on ISA_SMP packets (3U -> 2U)",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:pco_volcanic_encode_smp",
+      "attribution": "Lowers pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_SMP, w, 3U, out) to min_words=2U so ISA_SMP packets whose W2 equals the hardware default (0x000c0100U: EXEC_MASK, sb_mode=3, no offsets or mode flags) emit 2 dwords instead of 3. On the 778-FS corpus (DXT-48-1536 & CXTP-48-1536, RBA=1): shrinks 673/778 FS shaders (combined with h2/h3: final -11916 B [2039392->2027476], all -25220 B, T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0, wf=+0, wa=+0; doom_18fc461d -64 B, w3_af00d4e5/w3_da53153c -4 B). Isolated delta vs h2+h3 alone: ~-11124 B final / ~-23316 B all.",
+      "independent": true
+    },
+    {
+      "id": "h2-vcompact-int-s8neg-fmovc-flr",
+      "title": "Compact U8->S8-negated SC byte constants in vcompact_int() and guard FMOVC has_nz_sc against flr",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:pco_volcanic_sc_lookup_s8_neg_b0,vcompact_int_try_s8_neg,vcompact_int,vcompact_fop",
+      "attribution": "Adds pco_volcanic_sc_lookup_s8_neg_b0() and vcompact_int_try_s8_neg() to rewrite U8 SC byte-lane 1..3 constants (e.g. 80 -> -SC[31].b0, 20 -> -SC[54].b0) into negated S8 byte-lane 0 SC (moving Word 3 into Word 2 on INT.ADD, and on INT.MUL/MAD via commutative (src0, src2) swap respecting USC_INT_TEMP_WITH_SRC2_TEMP). Fixes latent P2 in vcompact_fop() FMOVC has_nz_sc by rejecting operands with src*_flr set (floor(0.5f) == +0.0f). Shrinks 468365d4 -4 B, 2b206baa -4 B, d83cb1b8 -4 B, f93ab172 -4 B, and light_16 -4 B on both DXT-48-1536 and CXTP-48-1536. Note: 2-input odd-LUT BIT_LUT16 src2=SC[36] compaction was bisected and rejected after failing TESS-1..7c pixel verification on 0x71244812.",
+      "independent": true
+    },
+    {
+      "id": "h3-nir-clamp-bitfield-select",
+      "title": "Fold nested 3-op clamps, fsat/fmax non-neg outer fmax, and enable bitfield_select on all Volcanic stages",
+      "change_ref": "src/imagination/pco/pco_nir_algebraic.py:opt_volcanic_minmax;src/imagination/pco/pco_nir.c:fold_volcanic_nested_clamps",
+      "attribution": "Extends non-negative fmax(fmin(..., #b), 0.0) elision to fsat(a) and fmax(a, #c(const_finite_nonneg)), folds bcsel(fneu(a, a), 0.0, fmin(fsat(a), #b)) -> fmin(fsat(a), b), moves (a & b) | (~a & c) -> bitfield_select(a, b, c) into opt_volcanic_minmax for all Volcanic stages, and adds fold_volcanic_nested_clamps() for single-use 3-op fmin(fmax(fmin(x, a), b), c) / fmax(fmin(fmax(x, a), b), c) preserving NaN/Inf semantics and excluding -0.0. Adds -32 B final / -64 B all on the 778-FS corpus (T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0). Carry-over W200 P2 evaluation: naive !high_reg_pressure (52U) gating for CS schedule_volcanic_samples() regresses taa/2b206baa/light_16, and post-RA occupancy-bucket fallback gating is already enforced by pvr_volcanic_compile_sample_gated_ex(), so pco_schedule.c is intentionally unchanged.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 117 PCO commit 88589ee1bcff4ecd1a17dd046c16ebff7233d5a3 touching src/imagination/pco/pco_binary_volcanic.c, src/imagination/pco/pco_nir.c, src/imagination/pco/pco_nir_algebraic.py, and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Redundant Word 2 (0x000c0100U) on 6107/12009 ISA_SMP packets, Word 3 U8 SC byte-lane 1..3 constants in INT.ADD/MUL/MAD, redundant 3-op nested clamps, and stage-restricted bitfield_select lowering. Host measurements vs W206 (ca764d9e): 778-FS corpus (DXT-48-1536 & CXTP-48-1536, RBA=1): changed=673/778, final -11916 B (2039392->2027476), all -25220 B, T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0, wf=+0, wa=+0. Hot shaders: doom_18fc461d -64 B, 468365d4/2b206baa/d83cb1b8/f93ab172/light_16/w3_af00d4e5/w3_da53153c -4 B (both DXT & CXTP).",
+    "silicon_profile": "Dual-phone silicon proof of W117 PCO ARM64 build (cand_final_and.so sha256 033ca663920ad61c710115de7c23fd5c2a3ddf4c4b66bd40cf4119a2499c65f5) vs W206 baseline (sha256 92ed8a5764356c7889b9327c591e6e174506fd0041887a665bf606ccaa18f393). CXTP-48-1536 (0x70244810, locked 1286 MHz, prime core pinned, HWR_START=17663 HWR_END=17663, VOTES_RESTORED=1286000000 1286000000): probe_w106_oob_txf 360/0 PASS; probe_w105_tail_vec 43778/0 PASS; probe_w104_ldbounded 130210/0 PASS; probe_w94_g0 0/24 x2 PASS; probe_w92_g0 0/160 x2 PASS; smoke FBCDC=0 & 1 PASS; fmt 1432 cases / 43 formats / DIFF_BYTES=0 (32468864 B); fsgap 6/6 diff=0.000 max=0.000; probe_w84 306/306 PASS (HASH 98/98 DIFF=0); comp 4/4 self=0.000 cross=0.000 max=0.000 written=100.0; gpu ok=True wedged=False degraded=False. DXT-48-1536 (0x71244812, unrooted, prime core pinned): identical 100% PASS across all probes (oob_txf 360/0, tail_vec 43778/0, ldbounded 130210/0, w94 0/24 x2, w92 0/160 x2, smoke FBCDC=0 & 1 PASS, fmt 1432 cases / 43 formats / DIFF_BYTES=0, fsgap 6/6 diff=0.000 max=0.000, w84 306/306 HASH 98/98 DIFF=0, comp 4/4 self=0.000 cross=0.000 max=0.000, gpu ok=True wedged=False degraded=False). 8-round ABBA (4 rounds x fwd+rev, p95 of 8 run medians): DXT-48-1536 unrooted light_16 25.8087->25.5058 ms (-1.17%, p95 26.0881->26.0316 ms [-0.22%], 4/8 wins), ao3_half 6.8357->6.6403 ms (-2.86%, p95 7.4180->7.3032 ms [-1.55%], 5/8 wins), taa 8.7721->8.8189 ms (+0.53%, p95 11.0825->10.6467 ms [-3.93%], 6/8 wins), bench_ubo_on_ssbo 3.8448->3.8946 ms (+1.30%, p95 4.0196->4.1360 ms, 3/8 wins), bench_ssbo_rba 2.0661->2.0636 ms (-0.13%, p95 2.1226->2.0744 ms, 4/8 wins). CXTP-48-1536 1286 MHz locked taa 2.9831->3.0044 ms (+0.72%, p95 3.1620->3.0706 ms [-2.89%], 5/8 wins), light_16 14.3743->14.3986 ms (+0.17%, p95 14.8651->14.5100 ms [-2.39%], 4/8 wins), ao3_half 1.1471->1.1574 ms (+0.89%, p95 1.2619->1.3023 ms [+3.21%], 5/8 wins), bench_ubo_on_ssbo 1.8542->1.8803 ms (+1.41%, p95 1.9078->1.9480 ms, 2/8 wins), bench_ssbo_rba 1.4674->1.4715 ms (+0.28%, p95 1.4863->1.5125 ms, 2/8 wins). Merged W207 (281b8880) ARM64 build (cand_merged_and.so sha256 a63f7ffd41751371db22946300bae03145f81c8883a0da47ae3cf4fe8e00ccde): 4/4 smoke FBCDC=0 & 1 PASS (failures=0) on both 0x71244812 and 0x70244810.",
+    "matched_frame_time_ms": {
+      "baseline_median": 25.8087,
+      "candidate_median": 25.5058,
+      "baseline_tail": 26.0881,
+      "candidate_tail": 26.0316,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "0x71244812 unrooted & 0x70244810 locked 1286 MHz interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, prime core pinned)",
+      "candidate": "0x71244812 unrooted & 0x70244810 locked 1286 MHz interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, prime core pinned)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
