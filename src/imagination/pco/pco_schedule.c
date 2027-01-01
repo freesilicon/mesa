@@ -1069,7 +1069,8 @@ static bool is_volcanic_ssa_fop(const pco_instr *instr, const pco_block *block)
    if (!instr || instr->parent_block != block)
       return false;
    if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
-       instr->op != PCO_OP_FMAD && instr->op != PCO_OP_FFLR)
+       instr->op != PCO_OP_FMAD && instr->op != PCO_OP_FFLR &&
+       !(instr->op == PCO_OP_MOVI32 && pco_ref_is_imm(instr->src[0])))
       return false;
    if (instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]) ||
        pco_ref_get_bits(instr->dest[0]) != 32 ||
@@ -1133,6 +1134,34 @@ static bool schedule_volcanic_ssa_fop_waves(pco_shader *shader)
                   max_width = MAX2(max_width, wave_counts[d]);
                }
 
+               /* Keep immediate materializations right before their earliest
+                * consumer wave inside the run instead of hoisting them to
+                * wave 0, and bound wave width over FOP ops only.
+                */
+               for (unsigned i = 0; i < count; ++i) {
+                  if (run[i]->op != PCO_OP_MOVI32)
+                     continue;
+                  unsigned earliest = max_wave + 1U;
+                  for (unsigned j = i + 1; j < count; ++j) {
+                     pco_foreach_instr_src_ssa (psrc, run[j]) {
+                        if (psrc->val == run[i]->dest[0].val) {
+                           earliest = MIN2(earliest, wave[j]);
+                           break;
+                        }
+                     }
+                  }
+                  if (earliest <= max_wave) {
+                     wave_counts[wave[i]]--;
+                     wave[i] = earliest;
+                     wave_counts[earliest]++;
+                  }
+               }
+               max_width = 0;
+               for (unsigned i = 0; i < count; ++i) {
+                  if (run[i]->op != PCO_OP_MOVI32)
+                     max_width = MAX2(max_width, wave_counts[wave[i]]);
+               }
+
                /* Only reorder when there are multiple waves, bounded live
                 * width (<= 4 channels/rows to avoid temp pressure inflation),
                 * and wave order actually differs from original order.
@@ -1151,7 +1180,13 @@ static bool schedule_volcanic_ssa_fop_waves(pco_shader *shader)
                      list_del(&run[i]->link);
                   for (unsigned w = 0; w <= max_wave; ++w) {
                      for (unsigned i = 0; i < count; ++i) {
-                        if (wave[i] == w) {
+                        if (wave[i] == w && run[i]->op == PCO_OP_MOVI32) {
+                           list_add(&run[i]->link, anchor);
+                           anchor = &run[i]->link;
+                        }
+                     }
+                     for (unsigned i = 0; i < count; ++i) {
+                        if (wave[i] == w && run[i]->op != PCO_OP_MOVI32) {
                            list_add(&run[i]->link, anchor);
                            anchor = &run[i]->link;
                         }
