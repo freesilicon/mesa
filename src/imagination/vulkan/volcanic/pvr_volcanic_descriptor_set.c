@@ -148,6 +148,17 @@ pvr_volcanic_get_mutable_type(
 }
 
 static inline bool
+pvr_volcanic_bytes_nonzero(const void *ptr, size_t len)
+{
+   const uint8_t *p = (const uint8_t *)ptr;
+   for (size_t i = 0; i < len; i++) {
+      if (p[i])
+         return true;
+   }
+   return false;
+}
+
+static inline bool
 pvr_volcanic_copy_changed(void *dst, const void *src, size_t len)
 {
    if (!len || memcmp(dst, src, len) == 0)
@@ -302,6 +313,14 @@ static bool pvr_volcanic_write_sampler(
       }
    }
 
+   const bool use_shadow_dst =
+      set->pool_mapping != NULL && dst &&
+      binding->stride >= offset + sizeof(*desc) &&
+      binding->type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+      desc != NULL;
+   bool dst_changed = false;
+   bool dst_nonzero = false;
+
    if (dst && binding->stride >= offset + sizeof(*desc)) {
       if (zero_mutable && binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
          if (offset)
@@ -317,40 +336,58 @@ static bool pvr_volcanic_write_sampler(
          final_desc = *desc;
       if (desc_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
          final_desc.meta[COMBINED_VIEW_FORMAT] = format;
-      changed |= pvr_volcanic_copy_changed(dst + offset, &final_desc,
-                                           sizeof(final_desc));
+      dst_changed = pvr_volcanic_copy_changed(dst + offset, &final_desc,
+                                              sizeof(final_desc));
+      if (use_shadow_dst && !dst_changed)
+         dst_nonzero = pvr_volcanic_bytes_nonzero(&final_desc, sizeof(final_desc));
+      changed |= dst_changed;
    }
 
    if (tex_dst && desc_type == VK_DESCRIPTOR_TYPE_SAMPLER) {
-      /* The view isn't known until the sample instruction. Keep both runs
-       * contiguous so every pairing only needs a slot offset, even across
-       * descriptor sets. Typed and format-independent entries repeat.
-       */
-      struct pvr_volcanic_sampler_states states = { 0 };
-      assert(binding->tex_state_stride >= sizeof(states));
-      if (zero_mutable && binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
-          binding->tex_state_stride > sizeof(states)) {
-         changed |= pvr_volcanic_zero_changed(
-            tex_dst + sizeof(states),
-            binding->tex_state_stride - sizeof(states));
-      }
-      if (desc) {
-         for (unsigned i = 0; i < ARRAY_SIZE(states.normal); i++) {
-            const uint32_t index = pvr_volcanic_border_index(sampler, i);
-            states.normal[i][0] = desc->words[0];
-            states.gather[i][0] = desc->gather_words[0];
-            states.normal[i][1] = pvr_volcanic_pack_tex_sampler_word1(index);
-            states.gather[i][1] = states.normal[i][1];
+      if (use_shadow_dst && !dst_changed && dst_nonzero) {
+         /* Cached shadow descriptor matches a non-zero entry already mirrored
+          * to tex_state_bo; avoid stalling on uncached WC read-backs.
+          */
+      } else {
+         /* The view isn't known until the sample instruction. Keep both runs
+          * contiguous so every pairing only needs a slot offset, even across
+          * descriptor sets. Typed and format-independent entries repeat.
+          */
+         struct pvr_volcanic_sampler_states states = { 0 };
+         assert(binding->tex_state_stride >= sizeof(states));
+         if (zero_mutable && binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+             binding->tex_state_stride > sizeof(states)) {
+            changed |= pvr_volcanic_zero_changed(
+               tex_dst + sizeof(states),
+               binding->tex_state_stride - sizeof(states));
          }
+         if (desc) {
+            for (unsigned i = 0; i < ARRAY_SIZE(states.normal); i++) {
+               const uint32_t index = pvr_volcanic_border_index(sampler, i);
+               states.normal[i][0] = desc->words[0];
+               states.gather[i][0] = desc->gather_words[0];
+               states.normal[i][1] = pvr_volcanic_pack_tex_sampler_word1(index);
+               states.gather[i][1] = states.normal[i][1];
+            }
+         }
+         if (use_shadow_dst && dst_changed)
+            memcpy(tex_dst, &states, sizeof(states));
+         else
+            changed |= pvr_volcanic_copy_changed(tex_dst, &states,
+                                                 sizeof(states));
       }
-      changed |= pvr_volcanic_copy_changed(tex_dst, &states, sizeof(states));
    } else if (tex_dst && binding->tex_state_stride >= offset + sizeof(desc->words)) {
-      if (desc)
+      if (use_shadow_dst && !dst_changed && dst_nonzero) {
+         /* Already mirrored in WC tex_state_bo; skip read-back. */
+      } else if (use_shadow_dst && dst_changed) {
+         memcpy(tex_dst + offset, desc->words, sizeof(desc->words));
+      } else if (desc) {
          changed |= pvr_volcanic_copy_changed(tex_dst + offset, desc->words,
                                               sizeof(desc->words));
-      else
+      } else {
          changed |= pvr_volcanic_zero_changed(tex_dst + offset,
                                               sizeof(desc->words));
+      }
    }
 
    if (zero_mutable && binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
@@ -611,7 +648,7 @@ static bool pvr_volcanic_set_storage_pck_info_side(
    return changed;
 }
 
-static void pvr_volcanic_set_storage_pck_info(
+static bool pvr_volcanic_set_storage_pck_info(
    struct pvr_device *device,
    struct pvr_descriptor_set *set,
    const struct pvr_descriptor_set_layout_binding *binding,
@@ -622,20 +659,25 @@ static void pvr_volcanic_set_storage_pck_info(
 {
    if (desc_type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
        binding->offset == ~0U || !device)
-      return;
+      return false;
 
    /* In-memory sets keep hardware TEXSTATE in set->mapping and expose
     * formatless pack metadata through meta[PCO_IMAGE_META_PCK_INFO].
     * Write it directly so large bindless arrays never allocate a shadow copy.
     */
+   bool changed = false;
    uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
    if (dst && binding->stride >= sizeof(struct pvr_image_descriptor)) {
       struct pvr_image_descriptor *img_desc =
          (struct pvr_image_descriptor *)dst;
-      img_desc->meta[PCO_IMAGE_META_PCK_INFO] = pck_info;
+      if (img_desc->meta[PCO_IMAGE_META_PCK_INFO] != pck_info) {
+         img_desc->meta[PCO_IMAGE_META_PCK_INFO] = pck_info;
+         changed = true;
+      }
    }
-   pvr_volcanic_set_storage_pck_info_side(device, set, binding, elem, pck_info,
-                                          image_size, desc_type);
+   changed |= pvr_volcanic_set_storage_pck_info_side(
+      device, set, binding, elem, pck_info, image_size, desc_type);
+   return changed;
 }
 
 static bool pvr_volcanic_tracks_fbcdc_storage(
@@ -826,6 +868,10 @@ static bool pvr_volcanic_write_image(
    }
 
    uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
+   const bool use_shadow_img =
+      set->pool_mapping != NULL && dst &&
+      binding->stride >= sizeof(state) && !is_mutable && iview != NULL;
+   bool img_dst_changed = false;
    if (dst) {
       if (binding->stride >= sizeof(state)) {
          struct pvr_image_descriptor desc = { 0 };
@@ -865,7 +911,8 @@ static bool pvr_volcanic_write_image(
          if (desc_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && device)
             desc.meta[PCO_IMAGE_META_PCK_INFO] = pck_info;
 
-         changed |= pvr_volcanic_copy_changed(dst, &desc, sizeof(desc));
+         img_dst_changed = pvr_volcanic_copy_changed(dst, &desc, sizeof(desc));
+         changed |= img_dst_changed;
          if (is_mutable && binding->stride > sizeof(desc)) {
             changed |= pvr_volcanic_zero_changed(dst + sizeof(desc),
                                                  binding->stride - sizeof(desc));
@@ -895,7 +942,12 @@ static bool pvr_volcanic_write_image(
 
    uint8_t *tex_dst = pvr_volcanic_tex_state_dst(set, binding, elem);
    if (tex_dst && binding->tex_state_stride >= sizeof(state)) {
-      if (iview) {
+      if (use_shadow_img) {
+         if (img_dst_changed)
+            memcpy(tex_dst, &state, sizeof(state));
+         else if (!pvr_volcanic_bytes_nonzero(&state, sizeof(state)))
+            changed |= pvr_volcanic_copy_changed(tex_dst, &state, sizeof(state));
+      } else if (iview) {
          changed |= pvr_volcanic_copy_changed(tex_dst, &state, sizeof(state));
       } else if ((desc_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
                   desc_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) &&
@@ -929,10 +981,15 @@ static bool pvr_volcanic_write_buffer_view(
    bool changed = false;
    VK_FROM_HANDLE(pvr_buffer_view, bview, view);
    uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
+   const bool use_shadow_bv =
+      set->pool_mapping != NULL && dst &&
+      binding->stride >= sizeof(bview->image_state) && !is_mutable && bview != NULL;
+   bool bv_dst_changed = false;
    if (dst && binding->stride >= sizeof(bview->image_state)) {
       if (bview) {
-         changed |= pvr_volcanic_copy_changed(dst, &bview->image_state,
-                                              sizeof(bview->image_state));
+         bv_dst_changed = pvr_volcanic_copy_changed(dst, &bview->image_state,
+                                                    sizeof(bview->image_state));
+         changed |= bv_dst_changed;
       } else {
          changed |= pvr_volcanic_zero_changed(dst, sizeof(bview->image_state));
       }
@@ -945,7 +1002,16 @@ static bool pvr_volcanic_write_buffer_view(
 
    uint8_t *tex_dst = pvr_volcanic_tex_state_dst(set, binding, elem);
    if (tex_dst && binding->tex_state_stride >= sizeof(bview->image_state)) {
-      if (bview) {
+      if (use_shadow_bv) {
+         struct pvr_image_descriptor tex_state = { 0 };
+         memcpy(tex_state.words, bview->image_state.words,
+                sizeof(tex_state.words));
+         if (bv_dst_changed)
+            memcpy(tex_dst, &tex_state, sizeof(tex_state));
+         else if (!pvr_volcanic_bytes_nonzero(&tex_state, sizeof(tex_state)))
+            changed |= pvr_volcanic_copy_changed(tex_dst, &tex_state,
+                                                 sizeof(tex_state));
+      } else if (bview) {
          struct pvr_image_descriptor tex_state = { 0 };
          memcpy(tex_state.words, bview->image_state.words,
                 sizeof(tex_state.words));
@@ -1002,15 +1068,21 @@ static bool pvr_volcanic_write_combined(
    struct pvr_image_descriptor state = { 0 };
    const bool in_shadow =
       iview && pvr_volcanic_sampled_image_state(set, binding, iview, &state);
+   const bool use_shadow_img =
+      set->pool_mapping != NULL && dst &&
+      binding->stride >= img_sz + smp_sz && !is_mutable && iview != NULL;
+   bool img_dst_changed = false;
    if (dst) {
       if (binding->stride < img_sz + smp_sz) {
          if (binding->stride > 0U)
             changed |= pvr_volcanic_zero_changed(dst, binding->stride);
       } else {
-         if (iview)
-            changed |= pvr_volcanic_copy_changed(dst, &state, img_sz);
-         else
+         if (iview) {
+            img_dst_changed = pvr_volcanic_copy_changed(dst, &state, img_sz);
+            changed |= img_dst_changed;
+         } else {
             changed |= pvr_volcanic_zero_changed(dst, img_sz);
+         }
          if (is_mutable && binding->stride > img_sz + smp_sz) {
             changed |= pvr_volcanic_zero_changed(
                dst + img_sz + smp_sz,
@@ -1022,13 +1094,19 @@ static bool pvr_volcanic_write_combined(
    uint8_t *tex_dst = pvr_volcanic_tex_state_dst(set, binding, elem);
    if (tex_dst &&
        binding->tex_state_stride >= img_sz + sizeof(sampler->descriptor.words)) {
-      if (iview)
+      if (use_shadow_img) {
+         if (img_dst_changed)
+            memcpy(tex_dst, &state, img_sz);
+         else if (!pvr_volcanic_bytes_nonzero(&state, img_sz))
+            changed |= pvr_volcanic_copy_changed(tex_dst, &state, img_sz);
+      } else if (iview) {
          changed |= pvr_volcanic_copy_changed(tex_dst, &state, img_sz);
-      else if (device && device->null_state.zero_bo)
+      } else if (device && device->null_state.zero_bo) {
          changed |= pvr_volcanic_copy_changed(
             tex_dst, &device->null_state.null_image, img_sz);
-      else
+      } else {
          changed |= pvr_volcanic_zero_changed(tex_dst, img_sz);
+      }
       const size_t used_tex = img_sz + sizeof(sampler->descriptor.words);
       if (is_mutable && binding->tex_state_stride > used_tex) {
          changed |= pvr_volcanic_zero_changed(
@@ -1269,7 +1347,6 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
 
       if (!src || !dst || !src->layout || !dst->layout)
          continue;
-      dst->update_gen++;
       if (copy->srcBinding >= src->layout->binding_count ||
           copy->dstBinding >= dst->layout->binding_count)
          continue;
@@ -1280,16 +1357,18 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
          &dst->layout->bindings[copy->dstBinding];
 
       struct pvr_volcanic_publish_run run = { .set = dst };
+      bool copy_changed = false;
       uint32_t si = copy->srcArrayElement, di = copy->dstArrayElement;
       for (unsigned j = 0; j < copy->descriptorCount; j++, si++, di++) {
          if (!pvr_volcanic_descriptor_element(src, &sb, &si) ||
              !pvr_volcanic_descriptor_element(dst, &db, &di))
             break;
          if (sb->dynamic_buffer_idx != ~0U && db->dynamic_buffer_idx != ~0U) {
-            dst->dynamic_buffers[db->dynamic_buffer_idx + di] =
-               src->dynamic_buffers[sb->dynamic_buffer_idx + si];
+            copy_changed |= pvr_volcanic_copy_changed(
+               &dst->dynamic_buffers[db->dynamic_buffer_idx + di],
+               &src->dynamic_buffers[sb->dynamic_buffer_idx + si],
+               sizeof(dst->dynamic_buffers[0]));
          } else {
-            wrote_gpu_mem = true;
             const bool src_mutable = sb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
             const bool dst_mutable = db->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
             const VkDescriptorType src_type =
@@ -1298,12 +1377,16 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
             const VkDescriptorType dst_type = dst_mutable ? src_type : db->type;
             const bool src_unset =
                src_mutable && src_type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+            bool elem_changed = false;
+            bool elem_wrote_gpu = false;
 
             uint8_t *src_ptr = pvr_volcanic_desc_dst(src, sb, si);
             uint8_t *dst_ptr = pvr_volcanic_desc_dst(dst, db, di);
             if (src_unset) {
-               if (dst_ptr && db->stride)
-                  memset(dst_ptr, 0, db->stride);
+               if (dst_ptr && db->stride) {
+                  elem_changed |= pvr_volcanic_zero_changed(dst_ptr, db->stride);
+                  elem_wrote_gpu |= elem_changed;
+               }
             } else if (src_ptr && dst_ptr) {
                size_t size = 0;
                if (src_type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
@@ -1316,17 +1399,35 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                if (db->immutable_samplers)
                   size = db->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
                             ? sizeof(struct pvr_image_descriptor) : 0;
-               if (dst_mutable && db->stride)
-                  memset(dst_ptr, 0, db->stride);
-               if (size)
-                  memcpy(dst_ptr, src_ptr, size);
+               if (dst_mutable && db->stride) {
+                  if (size) {
+                     elem_changed |= pvr_volcanic_copy_changed(dst_ptr, src_ptr, size);
+                     if (db->stride > size)
+                        elem_changed |= pvr_volcanic_zero_changed(
+                           dst_ptr + size, db->stride - size);
+                  } else {
+                     elem_changed |= pvr_volcanic_zero_changed(dst_ptr, db->stride);
+                  }
+               } else if (size) {
+                  elem_changed |= pvr_volcanic_copy_changed(dst_ptr, src_ptr, size);
+               }
+               elem_wrote_gpu |= elem_changed;
             }
 
+            const bool use_shadow_copy =
+               dst->pool_mapping != NULL && dst_ptr && !dst_mutable &&
+               !src_mutable && !db->immutable_samplers &&
+               sb->stride == db->stride &&
+               sb->tex_state_stride == db->tex_state_stride;
             uint8_t *src_tex_ptr = pvr_volcanic_tex_state_dst(src, sb, si);
             uint8_t *dst_tex_ptr = pvr_volcanic_tex_state_dst(dst, db, di);
             if (src_unset) {
-               if (dst_tex_ptr && db->tex_state_stride)
-                  memset(dst_tex_ptr, 0, db->tex_state_stride);
+               if (dst_tex_ptr && db->tex_state_stride) {
+                  bool tc = pvr_volcanic_zero_changed(dst_tex_ptr,
+                                                      db->tex_state_stride);
+                  elem_changed |= tc;
+                  elem_wrote_gpu |= tc;
+               }
             } else if (dst_tex_ptr && db->tex_state_stride) {
                size_t tex_size = 0;
                if (src_tex_ptr &&
@@ -1342,10 +1443,33 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                if (db->immutable_samplers)
                   tex_size = db->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
                                 ? sizeof(struct pvr_image_descriptor) : 0;
-               if (dst_mutable)
-                  memset(dst_tex_ptr, 0, db->tex_state_stride);
-               if (tex_size)
-                  memcpy(dst_tex_ptr, src_tex_ptr, tex_size);
+               if (use_shadow_copy) {
+                  if (elem_changed && tex_size) {
+                     memcpy(dst_tex_ptr, src_tex_ptr, tex_size);
+                     elem_wrote_gpu = true;
+                  }
+               } else if (dst_mutable) {
+                  if (tex_size) {
+                     bool tc = pvr_volcanic_copy_changed(dst_tex_ptr, src_tex_ptr,
+                                                         tex_size);
+                     if (db->tex_state_stride > tex_size)
+                        tc |= pvr_volcanic_zero_changed(
+                           dst_tex_ptr + tex_size,
+                           db->tex_state_stride - tex_size);
+                     elem_changed |= tc;
+                     elem_wrote_gpu |= tc;
+                  } else {
+                     bool tc = pvr_volcanic_zero_changed(dst_tex_ptr,
+                                                         db->tex_state_stride);
+                     elem_changed |= tc;
+                     elem_wrote_gpu |= tc;
+                  }
+               } else if (tex_size) {
+                  bool tc = pvr_volcanic_copy_changed(dst_tex_ptr, src_tex_ptr,
+                                                      tex_size);
+                  elem_changed |= tc;
+                  elem_wrote_gpu |= tc;
+               }
             }
 
             if (db->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
@@ -1354,8 +1478,11 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                   (const void *)src_ptr;
                const VkFormat format = combined && sb->stride >= sizeof(*combined)
                   ? combined->sampler.meta[COMBINED_VIEW_FORMAT] : VK_FORMAT_UNDEFINED;
-               pvr_volcanic_write_sampler(dst, db, di, db->immutable_samplers[di],
-                                          format, db->type, false);
+               bool sc = pvr_volcanic_write_sampler(dst, db, di,
+                                                    db->immutable_samplers[di],
+                                                    format, db->type, false);
+               elem_changed |= sc;
+               elem_wrote_gpu |= sc;
             }
             if (dst_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
                 dst_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
@@ -1379,7 +1506,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                } else if (!src_unset) {
                   addr = 1U;
                }
-               pvr_volcanic_set_sampled_range(device, dst, db, di, addr, size);
+               elem_changed |= pvr_volcanic_set_sampled_range(
+                  device, dst, db, di, addr, size);
             }
             if (dst_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
                uint32_t pck_info = PVR_PCK_FORMAT_INVALID;
@@ -1399,27 +1527,40 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                         image_size = src->storage_image_sizes[src_slot];
                   }
                }
-               pvr_volcanic_set_storage_pck_info(device, dst, db, di, pck_info,
-                                                 image_size, dst_type);
+               bool pck_changed = pvr_volcanic_set_storage_pck_info(
+                  device, dst, db, di, pck_info, image_size, dst_type);
+               elem_changed |= pck_changed;
+               elem_wrote_gpu |= pck_changed;
             }
             if (dst_mutable)
-               pvr_volcanic_set_mutable_type(dst, db, di, src_type);
+               elem_changed |= pvr_volcanic_set_mutable_type(dst, db, di, src_type);
             if ((sb->flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) &&
                 !(db->flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) &&
                 (src_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
                  src_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
-                 src_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE))
+                 src_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) &&
+                !dst->has_unknown_fbcdc_refs) {
                dst->has_unknown_fbcdc_refs = true;
+               elem_changed = true;
+            }
             const uint32_t src_ref_slot = pvr_volcanic_fbcdc_slot(sb, si);
-            pvr_volcanic_set_fbcdc_storage_ref(
+            elem_changed |= pvr_volcanic_set_fbcdc_storage_ref(
                device, dst, db, di,
                (!src_unset && src_ref_slot < src->fbcdc_storage_ref_count)
                   ? src->fbcdc_storage_refs[src_ref_slot]
                   : 0U);
-            pvr_volcanic_publish_run_add(&run, db, di);
+            if (elem_changed) {
+               copy_changed = true;
+               if (elem_wrote_gpu) {
+                  wrote_gpu_mem = true;
+                  pvr_volcanic_publish_run_add(&run, db, di);
+               }
+            }
          }
       }
       pvr_volcanic_publish_run_flush(&run);
+      if (copy_changed)
+         dst->update_gen++;
    }
 
    if (wrote_gpu_mem)
