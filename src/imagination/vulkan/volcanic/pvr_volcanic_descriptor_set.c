@@ -409,7 +409,7 @@ static bool pvr_volcanic_write_sampler_at(
    if (tex_dst && desc_type == VK_DESCRIPTOR_TYPE_SAMPLER) {
       if (use_shadow_dst && !dst_changed && dst_nonzero) {
          /* Cached shadow descriptor matches a non-zero entry already mirrored
-          * to tex_state_bo; avoid stalling on uncached WC read-backs.
+          * to tex_state_bo; skip redundant tex_state_bo read-backs/compares.
           */
       } else {
          /* The view isn't known until the sample instruction. Keep both runs
@@ -441,7 +441,7 @@ static bool pvr_volcanic_write_sampler_at(
       }
    } else if (tex_dst && binding->tex_state_stride >= offset + sizeof(desc->words)) {
       if (use_shadow_dst && !dst_changed && dst_nonzero) {
-         /* Already mirrored in WC tex_state_bo; skip read-back. */
+         /* Already mirrored in tex_state_bo; skip redundant read-back/compare. */
       } else if (use_shadow_dst && dst_changed) {
          memcpy(tex_dst + offset, desc->words, sizeof(desc->words));
       } else if (desc) {
@@ -1445,26 +1445,14 @@ bool pvr_volcanic_write_descriptor_set(struct pvr_device *device,
    return pvr_volcanic_write_descriptor_set_ex(device, set, write, NULL);
 }
 
-void PVR_PER_ARCH(UpdateDescriptorSets)(
-   VkDevice _device,
+static __attribute__((noinline)) void
+pvr_volcanic_update_descriptor_sets_slow(
+   struct pvr_device *device,
    uint32_t descriptorWriteCount,
    const VkWriteDescriptorSet *pDescriptorWrites,
    uint32_t descriptorCopyCount,
    const VkCopyDescriptorSet *pDescriptorCopies)
 {
-   VK_FROM_HANDLE(pvr_device, device, _device);
-   if (likely(descriptorWriteCount == 1U && descriptorCopyCount == 0U)) {
-      const VkWriteDescriptorSet *write = &pDescriptorWrites[0];
-      VK_FROM_HANDLE(pvr_descriptor_set, set, write->dstSet);
-      bool needs_immediate = false;
-      if (pvr_volcanic_write_descriptor_set_ex(device, set, write,
-                                               &needs_immediate) &&
-          write->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
-          write->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
-         pvr_volcanic_desc_write_barrier(device, needs_immediate);
-      }
-      return;
-   }
    struct pvr_volcanic_publish_run run = { 0 };
    struct pvr_descriptor_set *last_dirty_set = NULL;
    bool wrote_gpu_mem = false;
@@ -1730,6 +1718,33 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
    if (wrote_gpu_mem)
       pvr_volcanic_desc_write_barrier(device,
                                       pvr_volcanic_publish_run_immediate(&run));
+}
+
+void PVR_PER_ARCH(UpdateDescriptorSets)(
+   VkDevice _device,
+   uint32_t descriptorWriteCount,
+   const VkWriteDescriptorSet *pDescriptorWrites,
+   uint32_t descriptorCopyCount,
+   const VkCopyDescriptorSet *pDescriptorCopies)
+{
+   VK_FROM_HANDLE(pvr_device, device, _device);
+   if (likely(descriptorWriteCount == 1U && descriptorCopyCount == 0U)) {
+      const VkWriteDescriptorSet *write = &pDescriptorWrites[0];
+      VK_FROM_HANDLE(pvr_descriptor_set, set, write->dstSet);
+      bool needs_immediate = false;
+      if (pvr_volcanic_write_descriptor_set_ex(device, set, write,
+                                               &needs_immediate) &&
+          write->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
+          write->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+         pvr_volcanic_desc_write_barrier(device, needs_immediate);
+      }
+      return;
+   }
+   pvr_volcanic_update_descriptor_sets_slow(device,
+                                            descriptorWriteCount,
+                                            pDescriptorWrites,
+                                            descriptorCopyCount,
+                                            pDescriptorCopies);
 }
 
 bool pvr_volcanic_update_descriptor_set_with_template(
