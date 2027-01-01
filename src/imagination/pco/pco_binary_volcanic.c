@@ -3339,6 +3339,7 @@ static bool vemit_ld_batch_has_alu_window(const struct vemit_ctx *vc)
       case PCO_OP_UDOT8:
       case PCO_OP_WOP:
       case PCO_OP_BR:
+      case PCO_OP_BR_NEXT:
       case PCO_OP_BR_SKIP_NEXT:
       case PCO_OP_CNDST:
       case PCO_OP_CNDEF:
@@ -4892,8 +4893,8 @@ static bool vemit_fop(struct vemit_ctx *vc, struct pco_volcanic_fop f)
     */
    if ((f.op == PCO_VOLCANIC_FOP_FMUL || f.op == PCO_VOLCANIC_FOP_FMAD) &&
        f.dst0_fmt == PCO_VOLCANIC_FOP_FMT_F32 &&
-       f.src0_fmt == PCO_VOLCANIC_FOP_FMT_F32 &&
-       f.src1_fmt == PCO_VOLCANIC_FOP_FMT_F32 &&
+       f.src0_fmt != PCO_VOLCANIC_FOP_FMT_F16X2 &&
+       f.src1_fmt != PCO_VOLCANIC_FOP_FMT_F16X2 &&
        (f.op == PCO_VOLCANIC_FOP_FMUL || f.src2_fmt == PCO_VOLCANIC_FOP_FMT_F32) &&
        !f.src0_abs && !f.src0_flr && f.src1_mod == 0U) {
       struct pco_volcanic_fop probe = f;
@@ -4903,9 +4904,12 @@ static bool vemit_fop(struct vemit_ctx *vc, struct pco_volcanic_fop f)
       unsigned orig_len = pco_volcanic_encode_fop(&probe, probe_w);
       if (orig_len >= 3U) {
          SWAP(probe.src0, probe.src1);
+         SWAP(probe.src0_fmt, probe.src1_fmt);
          unsigned swap_len = pco_volcanic_encode_fop(&probe, probe_w);
-         if (swap_len >= 2U && swap_len < orig_len)
+         if (swap_len >= 2U && swap_len < orig_len) {
             SWAP(f.src0, f.src1);
+            SWAP(f.src0_fmt, f.src1_fmt);
+         }
       }
    }
    /* Single-BB i0/i1 F32 FOP destination promotion (ONLY i0/i1, assert < 2U). */
@@ -5095,6 +5099,36 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
          return false;
       i.src1 = tmp;
    }
+   if (i.op == PCO_VOLCANIC_INT_TEST_NONE &&
+       i.alu_mode == PCO_VOLCANIC_INT_MODE_ALU &&
+       (i.res_fmt == PCO_VOLCANIC_INT_ALU_ADD ||
+        i.res_fmt == PCO_VOLCANIC_INT_ALU_MUL ||
+        i.res_fmt == PCO_VOLCANIC_INT_ALU_MAD) &&
+       (i.dst_fmt == PCO_VOLCANIC_INT_FMT_U32 ||
+        i.dst_fmt == PCO_VOLCANIC_INT_FMT_S32) &&
+       i.src0_fmt == i.src1_fmt &&
+       (i.src0_fmt == PCO_VOLCANIC_INT_FMT_U32 ||
+        i.src0_fmt == PCO_VOLCANIC_INT_FMT_S32) &&
+       i.dest_mask && !i.pred_out_en && !i.sat && !i.carry_sel &&
+       i.movc == 0U && i.sub_mode == 0U &&
+       !i.src0_neg && !i.src1_neg && !i.src0_abs && !i.src1_abs &&
+       i.src0_elem == 0U && i.src1_elem == 0U &&
+       !(i.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+         i.src0.bank == PCO_VOLCANIC_BANK_SH) &&
+       i.src0.bank != PCO_VOLCANIC_BANK_SH &&
+       i.src1.bank != PCO_VOLCANIC_BANK_SH) {
+      struct pco_volcanic_int probe = i;
+      probe.sf = PCO_VOLCANIC_SF_NONE;
+      probe.fence_wait = 0U;
+      uint32_t probe_w[4];
+      unsigned orig_len = pco_volcanic_encode_int(&probe, probe_w);
+      if (orig_len >= 3U) {
+         SWAP(probe.src0, probe.src1);
+         unsigned swap_len = pco_volcanic_encode_int(&probe, probe_w);
+         if (swap_len >= 2U && swap_len < orig_len)
+            SWAP(i.src0, i.src1);
+      }
+   }
    bool prod = vemit_reg_needs_wf(i.dst0) || i.pred_out_en ||
                i.dst1.bank == PCO_VOLCANIC_BANK_BIT_PRED_DST ||
                vemit_reg_needs_wf(i.dst1);
@@ -5225,19 +5259,16 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
       }
       if (b.src0.bank != PCO_VOLCANIC_BANK_SH &&
           b.src1.bank != PCO_VOLCANIC_BANK_SH &&
-          (b.lut == 0x8888U || b.lut == 0xeeeeU || b.lut == 0x6666U ||
-           b.lut == 0x1111U || b.lut == 0x7777U || b.lut == 0x9999U ||
-           b.lut == 0x2222U || b.lut == 0x4444U)) {
+          (b.lut & 0x000fU) * 0x1111U == b.lut) {
          struct pco_volcanic_bit probe = b;
          probe.sf = PCO_VOLCANIC_SF_0;
          probe.fence_wait = 0U;
          uint32_t probe_w[4];
          unsigned orig_len = pco_volcanic_encode_bit(&probe, probe_w);
          SWAP(probe.src0, probe.src1);
-         if (probe.lut == 0x2222U)
-            probe.lut = 0x4444U;
-         else if (probe.lut == 0x4444U)
-            probe.lut = 0x2222U;
+         probe.lut = (uint16_t)(((probe.lut & 0x2222U) << 1) |
+                                ((probe.lut & 0x4444U) >> 1) |
+                                (probe.lut & 0x9999U));
          unsigned swap_len = pco_volcanic_encode_bit(&probe, probe_w);
          if (orig_len && swap_len && swap_len < orig_len) {
             SWAP(b.src0, b.src1);

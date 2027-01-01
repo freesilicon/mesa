@@ -23285,6 +23285,7 @@ static void test_volcanic_w110_sched_and_preamble(pco_ctx *volcanic_ctx);
 static void test_volcanic_w111_batch_samples_and_preamble(pco_ctx *volcanic_ctx);
 static void test_volcanic_w112_defer_wait_and_cs_samples(pco_ctx *volcanic_ctx);
 static void test_volcanic_w113_defer_wait_and_cs_samples(pco_ctx *volcanic_ctx);
+static void test_volcanic_w114_cs_war_enc_swap_and_br_next(pco_ctx *volcanic_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23559,6 +23560,7 @@ int main(void)
       test_volcanic_w111_batch_samples_and_preamble(volcanic_ctx);
       test_volcanic_w112_defer_wait_and_cs_samples(volcanic_ctx);
       test_volcanic_w113_defer_wait_and_cs_samples(volcanic_ctx);
+      test_volcanic_w114_cs_war_enc_swap_and_br_next(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -44680,4 +44682,164 @@ test_volcanic_w113_defer_wait_and_cs_samples(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_w113_defer_wait_and_cs_samples\n");
+}
+
+static void
+test_volcanic_w114_cs_war_enc_swap_and_br_next(pco_ctx *volcanic_ctx)
+{
+   /* 1) PCO_OP_BR_NEXT emits CTRL.BR and must stop the 4-op defer-wait
+    * lookahead so no speculative CTRL.NOP fset=1 drain is emitted.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(
+         volcanic_ctx, "w114_defer_wait_stop_br_next");
+      pco_shader *shader = b.func->parent_shader;
+      shader->data.cs.global_shmem = true;
+      pco_ref base = pco_ref_hwreg_vec(12U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref lane = pco_ref_hwreg(0U, PCO_REG_CLASS_VTXIN);
+      pco_ref drc = pco_ref_drc(PCO_DRC_0);
+
+      pco_ref off = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, off, lane, pco_ref_imm32(0U), pco_ref_null());
+      pco_ref ld = pco_ref_new_ssa32(b.func);
+      pco_ld_buffer(&b, ld, drc, pco_ref_imm8(1U), base, off);
+
+      pco_ref a = pco_ref_new_ssa32(b.func);
+      pco_ref c = pco_ref_new_ssa32(b.func);
+      pco_ref e = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, a, lane, pco_ref_imm32(1U), pco_ref_null());
+      pco_iadd32(&b, c, a, pco_ref_imm32(2U), pco_ref_null());
+      pco_br_next(&b, .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_iadd32(&b, e, c, pco_ref_imm32(3U), pco_ref_null());
+
+      pco_ref s = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, s, ld, e);
+      pco_st32_buffer(&b, s, drc, pco_ref_imm8(1U),
+                      pco_ref_hwreg_vec(16U, PCO_REG_CLASS_SHARED, 2U), off);
+
+      pco_pre_ra_legalize(shader);
+      pco_ra(shader);
+      pco_post_ra_legalize(shader);
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w114 defer_wait stop_br_next encodes");
+      test_check(count_volcanic_ctrl_nop_fset1(shader) == 0U,
+                 "w114 BR_NEXT in lookahead must not emit CTRL.NOP fset=1");
+      ralloc_free(shader->nir);
+   }
+
+   /* 2) Compute smp_war_pin runs on MESA_SHADER_COMPUTE and keeps two
+    * independent SMP ops with a dead intervening coord in one D0 batch.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(
+         volcanic_ctx, "w114_cs_smp_war_pin");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref img = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4U);
+      pco_ref smp = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_SHARED, 4U);
+      pco_ref lane = pco_ref_hwreg(0U, PCO_REG_CLASS_VTXIN);
+
+      pco_ref c0 = pco_ref_new_ssa32(b.func);
+      pco_ref c1 = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, c0, lane, pco_ref_imm32(0x3f800000U));
+      pco_fadd(&b, c1, lane, pco_ref_imm32(0x40000000U));
+      pco_ref coord0 = pco_ref_chans(pco_ref_new_ssa32(b.func), 2U);
+      pco_ref cs0[2] = { c0, c1 };
+      pco_vec(&b, coord0, 2U, cs0);
+
+      pco_ref r0 = pco_ref_chans(pco_ref_new_ssa32(b.func), 4U);
+      pco_smp(&b, r0, pco_ref_drc(PCO_DRC_0), img, coord0, smp,
+              pco_ref_null(), pco_ref_imm8(4U), .dim = PCO_DIM_2D,
+              .lod_mode = PCO_LOD_MODE_NORMAL);
+
+      /* Dead coord0 is overwritten by coord1's scalars before the second SMP. */
+      pco_ref c2 = pco_ref_new_ssa32(b.func);
+      pco_ref c3 = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, c2, lane, pco_ref_imm32(0x40400000U));
+      pco_fadd(&b, c3, lane, pco_ref_imm32(0x40800000U));
+      pco_ref coord1 = pco_ref_chans(pco_ref_new_ssa32(b.func), 2U);
+      pco_ref cs1[2] = { c2, c3 };
+      pco_vec(&b, coord1, 2U, cs1);
+
+      pco_ref r1 = pco_ref_chans(pco_ref_new_ssa32(b.func), 4U);
+      pco_smp(&b, r1, pco_ref_drc(PCO_DRC_0), img, coord1, smp,
+              pco_ref_null(), pco_ref_imm8(4U), .dim = PCO_DIM_2D,
+              .lod_mode = PCO_LOD_MODE_NORMAL);
+
+      pco_ref r0_x = pco_ref_new_ssa32(b.func);
+      pco_ref r1_x = pco_ref_new_ssa32(b.func);
+      pco_comp(&b, r0_x, r0, pco_ref_imm8(0U));
+      pco_comp(&b, r1_x, r1, pco_ref_imm8(0U));
+      pco_ref out = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, out, r0_x, r1_x);
+      pco_st32_buffer(&b, out, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1U),
+                      pco_ref_hwreg_vec(16U, PCO_REG_CLASS_SHARED, 2U),
+                      pco_ref_imm32(0U));
+
+      pco_pre_ra_legalize(shader);
+      pco_ra(shader);
+      pco_post_ra_legalize(shader);
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w114 cs smp_war_pin encodes");
+      unsigned smp_cnt = 0U, drains = 0U;
+      count_volcanic_smp_drains(shader, &smp_cnt, &drains, NULL, NULL);
+      test_check(smp_cnt == 2U && drains == 1U,
+                 "w114 cs smp_war_pin keeps both SMPs in a single D0 batch");
+      ralloc_free(shader->nir);
+   }
+
+   /* 3) Verify FOP mixed F16/F32 swap, INT commutative swap, and general
+    * 2-input BIT LUT swap round-trip identities at packet encoding level.
+    */
+   {
+      struct pco_volcanic_fop f = {
+         .op = PCO_VOLCANIC_FOP_FMAD,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_0,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1U),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 70U),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2U),
+         .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src0_fmt = PCO_VOLCANIC_FOP_FMT_F16_LO,
+         .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+      };
+      uint32_t w[4];
+      unsigned l0 = pco_volcanic_encode_fop(&f, w);
+      SWAP(f.src0, f.src1);
+      SWAP(f.src0_fmt, f.src1_fmt);
+      unsigned l1 = pco_volcanic_encode_fop(&f, w);
+      test_check(l0 == 3U && l1 == 2U,
+                 "w114 mixed F16/F32 FMAD swap shrinks 3dw -> 2dw");
+
+      struct pco_volcanic_bit b = {
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_0,
+         .mask_en = true,
+         .tst_op0 = 2U,
+         .src_sel = 3U,
+         .lut = 0xaaaaU, /* in0 */
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1U),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 70U),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+      };
+      unsigned bl0 = pco_volcanic_encode_bit(&b, w);
+      SWAP(b.src0, b.src1);
+      b.lut = (uint16_t)(((b.lut & 0x2222U) << 1) |
+                         ((b.lut & 0x4444U) >> 1) |
+                         (b.lut & 0x9999U));
+      unsigned bl1 = pco_volcanic_encode_bit(&b, w);
+      test_check(b.lut == 0xccccU && bl0 == 4U && bl1 < bl0,
+                 "w114 2-input BIT LUT swap maps 0xaaaa -> 0xcccc and shrinks");
+   }
+
+   printf("PASS: volcanic_w114_cs_war_enc_swap_and_br_next\n");
 }

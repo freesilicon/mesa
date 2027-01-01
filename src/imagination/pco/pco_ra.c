@@ -4810,7 +4810,8 @@ static bool pco_ra_func(pco_func *func, pco_ra_ctx *ctx)
    unsigned war_peak_pending_6 = 0U;
    if (volcanic && !shader->data.volcanic.disable_smp_war_pin &&
        (shader->stage == MESA_SHADER_FRAGMENT ||
-        shader->stage == MESA_SHADER_VERTEX)) {
+        shader->stage == MESA_SHADER_VERTEX ||
+        shader->stage == MESA_SHADER_COMPUTE)) {
       war_neighbors =
          rzalloc_array_size(ra_regs, sizeof(*war_neighbors), num_vars);
       for (unsigned v = 0U; v < num_vars; ++v)
