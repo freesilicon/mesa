@@ -22005,7 +22005,34 @@ pvr_volcanic_diag_set_ind_reason(enum pvr_diag_ind_reason *out,
       *out = reason;
 }
 
-#define PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS 16U
+static bool
+pvr_volcanic_tess_hw_indirect_per_patch_bytes(
+   const struct pvr_volcanic_pipeline *pipe,
+   uint32_t max_vtx,
+   uint32_t max_idx,
+   uint64_t *bytes_out)
+{
+   const uint32_t tes_stride_bytes =
+      MAX2(pipe->graphics.tess_tes_out_dwords, 1U) * 4U;
+   uint64_t coord_bytes = 0ULL;
+   uint64_t idx_bytes = 0ULL;
+   uint64_t tes_bytes = 0ULL;
+   uint64_t sum = 0ULL;
+   if (__builtin_mul_overflow((uint64_t)max_vtx, 16ULL, &coord_bytes) ||
+       __builtin_mul_overflow(pipe->graphics.tess_point_mode
+                                 ? 0ULL
+                                 : (uint64_t)max_idx,
+                              4ULL, &idx_bytes) ||
+       __builtin_mul_overflow(pipe->graphics.tess_eval_vs
+                                 ? 0ULL
+                                 : (uint64_t)max_vtx,
+                              (uint64_t)tes_stride_bytes, &tes_bytes) ||
+       __builtin_add_overflow(coord_bytes, idx_bytes, &sum) ||
+       __builtin_add_overflow(sum, tes_bytes, &sum))
+      return false;
+   *bytes_out = sum;
+   return true;
+}
 
 static uint32_t
 pvr_volcanic_tess_hw_indirect_max_patches(const struct pvr_volcanic_cmd_buffer *cmd,
@@ -22053,10 +22080,12 @@ pvr_volcanic_tess_hw_indirect_max_patches(const struct pvr_volcanic_cmd_buffer *
     * cacheable GPU scratch BO to avoid CPU readback.
     */
    if (!allow_single_patch_over_bo_cap) {
-      const uint64_t per_patch_bytes =
-         (uint64_t)max_vtx * 16ULL +
-         (uint64_t)max_idx * 4ULL +
-         (pipe->graphics.tess_eval_vs ? 0ULL : (uint64_t)max_vtx * tes_stride_bytes);
+      uint64_t per_patch_bytes = 0ULL;
+      if (!pvr_volcanic_tess_hw_indirect_per_patch_bytes(pipe, max_vtx, max_idx,
+                                                         &per_patch_bytes)) {
+         pvr_volcanic_diag_set_ind_reason(rsn_out, PVR_DIAG_IND_TESS_OVF);
+         return 0U;
+      }
       const uint64_t bo_cap = per_patch_bytes
          ? (PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE / per_patch_bytes)
          : UINT64_MAX;
@@ -22122,6 +22151,23 @@ pvr_volcanic_tess_hw_indirect_chunk_plan(const struct pvr_volcanic_cmd_buffer *c
       chunks = (uint64_t)batch_insts * chunks_per_inst;
    }
    if (chunks == 0ULL || chunks > PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS)
+      return 0U;
+   uint32_t max_vtx = 0U, max_idx = 0U;
+   pvr_volcanic_tess_max_per_patch_level(pipe->graphics.tess_domain,
+                                         pipe->graphics.tess_spacing,
+                                         pipe->graphics.tess_point_mode,
+                                         pipe->graphics.tess_max_level,
+                                         &max_vtx, &max_idx);
+   uint64_t per_patch_bytes = 0ULL;
+   if (!pvr_volcanic_tess_hw_indirect_per_patch_bytes(pipe, max_vtx, max_idx,
+                                                      &per_patch_bytes) ||
+       per_patch_bytes == 0ULL)
+      return 0U;
+   uint64_t max_chunk_bytes = 0ULL;
+   if (__builtin_mul_overflow((uint64_t)max_patches, per_patch_bytes,
+                              &max_chunk_bytes) ||
+       max_chunk_bytes == 0ULL ||
+       chunks > PVR_VOLCANIC_TESS_HW_IND_MAX_DRAW_BYTES / max_chunk_bytes)
       return 0U;
    if (max_patches_out)
       *max_patches_out = max_patches;
@@ -25683,6 +25729,22 @@ pvr_volcanic_sub_cmd_collect_tess_draw_cmds(
       }
    }
    return count;
+}
+
+bool
+pvr_volcanic_sub_cmd_has_tess_overflow(
+   const struct pvr_volcanic_sub_cmd *sub_cmd)
+{
+   if (!sub_cmd)
+      return false;
+   util_dynarray_foreach (&sub_cmd->indirect_draws,
+                          const struct pvr_volcanic_indirect_draw,
+                          draw) {
+      if (draw->op == PVR_VOLCANIC_DRAW_TESS && draw->spec_hw_ind &&
+          draw->tess_draw_cmd_map && draw->tess_draw_cmd_map->overflow != 0U)
+         return true;
+   }
+   return false;
 }
 
 VkResult pvr_volcanic_expand_indirect_draws(

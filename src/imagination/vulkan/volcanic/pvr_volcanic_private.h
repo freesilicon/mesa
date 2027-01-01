@@ -1239,6 +1239,9 @@ struct pvr_volcanic_shmem_patch {
 #define PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE (2U * 1024U * 1024U)
 #define PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE (24ULL * 1024ULL * 1024ULL)
 #define PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES (96ULL * 1024ULL * 1024ULL)
+#define PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS 12U
+#define PVR_VOLCANIC_TESS_HW_IND_MAX_DRAW_BYTES (160ULL * 1024ULL * 1024ULL)
+#define PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER 8U
 #define PVR_VOLCANIC_GS_SCRATCH_SUBALLOCATOR_SIZE (4U * 1024U * 1024U)
 #define PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_BO_SIZE (16ULL * 1024ULL * 1024ULL)
 #define PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_TOTAL_BYTES (16ULL * 1024ULL * 1024ULL)
@@ -2856,6 +2859,8 @@ uint32_t pvr_volcanic_sub_cmd_collect_tess_draw_cmds(
    const struct pvr_volcanic_sub_cmd *sub_cmd,
    struct pvr_volcanic_tess_draw_cmd **out,
    uint32_t max_out);
+bool pvr_volcanic_sub_cmd_has_tess_overflow(
+   const struct pvr_volcanic_sub_cmd *sub_cmd);
 VkResult pvr_volcanic_expand_indirect_draws(
    struct pvr_volcanic_cmd_buffer *work,
    const struct pvr_volcanic_cmd_buffer *recorded,
