@@ -4675,14 +4675,6 @@ dynamic_barrier_can_defer_local_read(const struct pvr_volcanic_cmd_buffer *cmd,
        !(info->dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT))
       return false;
 
-   struct pvr_volcanic_mrt_layout mrt;
-   pvr_volcanic_alloc_mrt_layout(&cmd->device->pdevice->dev_info,
-                                 sub->color_formats,
-                                 PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS,
-                                 &mrt);
-   if (mrt.num_tile_buffers > 0U)
-      return false;
-
    bool any_color = false;
    for (uint32_t c = 0U; c < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; c++) {
       if (sub->color_formats[c] != VK_FORMAT_UNDEFINED) {
@@ -14323,7 +14315,6 @@ pvr_volcanic_try_elide_fullscreen_color_load(
    bool has_indirect,
    const void *draw_data,
    size_t draw_data_size,
-   bool sc_inactive,
    uint32_t effective_vp_count,
    VkViewport vp,
    VkRect2D sc,
@@ -14472,10 +14463,9 @@ pvr_volcanic_try_elide_fullscreen_color_load(
        vp_y0 > 0.0f || vp_y1 < (float)fb_h)
       return false;
 
-   if (!sc_inactive &&
-       (sc.offset.x > 0 || sc.offset.y > 0 ||
-        (int64_t)sc.offset.x + (int64_t)sc.extent.width < (int64_t)fb_w ||
-        (int64_t)sc.offset.y + (int64_t)sc.extent.height < (int64_t)fb_h))
+   if (sc.offset.x > 0 || sc.offset.y > 0 ||
+       (int64_t)sc.offset.x + (int64_t)sc.extent.width < (int64_t)fb_w ||
+       (int64_t)sc.offset.y + (int64_t)sc.extent.height < (int64_t)fb_h)
       return false;
 
    if (pvr_volcanic_fs_desc_may_alias_color(cmd, pipe, elided_mask))
@@ -16895,12 +16885,18 @@ static void pvr_volcanic_emit_dce_draw_common(
                          .maxDepth = 1.0f };
    }
 
+   const bool subpass_has_ds =
+      cmd_buffer->in_dynamic_rendering || !cmd_buffer->render_pass ||
+      cmd_buffer->subpass_idx >= cmd_buffer->render_pass->subpass_count ||
+      cmd_buffer->render_pass->subpasses[cmd_buffer->subpass_idx]
+            .depth_stencil_attachment != VK_ATTACHMENT_UNUSED;
    const bool has_ds_attachment =
-      (cmd_buffer->draw.framebuffer &&
-       cmd_buffer->draw.framebuffer->has_depth_stencil) ||
-      (cmd_buffer->render_sub_cmd &&
-       (cmd_buffer->render_sub_cmd->has_depth_buffer ||
-        cmd_buffer->render_sub_cmd->has_stencil_buffer));
+      subpass_has_ds &&
+      ((cmd_buffer->draw.framebuffer &&
+        cmd_buffer->draw.framebuffer->has_depth_stencil) ||
+       (cmd_buffer->render_sub_cmd &&
+        (cmd_buffer->render_sub_cmd->has_depth_buffer ||
+         cmd_buffer->render_sub_cmd->has_stencil_buffer)));
    const bool rasterizer_discard = pvr_volcanic_rasterizer_discard(cmd_buffer);
    const bool depth_clamp_enable =
       (pvr_volcanic_pipe_is_dyn(pipe, MESA_VK_DYNAMIC_RS_DEPTH_CLAMP_ENABLE) &&
@@ -17746,7 +17742,7 @@ static void pvr_volcanic_emit_dce_draw_common(
             depth_test_enable, depth_cmp_vk, stencil_enable,
             st_front.compareOp, two_sided, st_back.compareOp,
             indexed, hw_indirect != NULL,
-            draw_data, draw_data_size, sc_inactive, effective_vp_count,
+            draw_data, draw_data_size, effective_vp_count,
             vps[0], sc_count > 0U ? scs[0] : sc, area, fb_w, fb_h);
       }
       if (pipe && pipe->graphics.vs_has_viewport && effective_vp_count > 1U)

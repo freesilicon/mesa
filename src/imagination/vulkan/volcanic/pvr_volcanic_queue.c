@@ -8503,7 +8503,7 @@ pvr_volcanic_queue_resolve_tess_guards_for_submit(
     * exposing the producer queue; fail closed and drain `other`.
     */
    if (has_wait_semaphores)
-      return pvr_volcanic_queue_resolve_tess_guards_ex(other, true, true, false);
+      return pvr_volcanic_queue_resolve_tess_guards_ex(other, true, false, false);
 
    struct list_head to_replay;
    struct list_head to_free;
