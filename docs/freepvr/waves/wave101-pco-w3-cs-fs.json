@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave101-pco-w3-cs-fs",
+  "wave_kind": "performance",
+  "target_sha": "ca8d77c12a3eedcb1f0bbde23bf3f9dc73691908",
+  "hypotheses": [
+    {
+      "id": "h1-unaligned-smp-wrt-tap-pair",
+      "title": "Allow unaligned (align=1) dead TEMP pairs for PCO_OP_SMP_WRT tap_addr",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:emit_smp_wrt",
+      "attribution": "Relaxes vemit_get_temp_pair_align(vc, 2U, &tap_addr) to align=1U after proving on both 0x70244810 and 0x71244812 silicon (FBCDC=0 and 1, failures=0, HWR +0) that TAP+DMA.ST accept odd TEMP address pairs. Drops 03d3b3b0 (70.3.2448.1042) from 22648 B / 34 T to 22520 B / 32 T (-128 B, -2 T, entering the <=32 T occupancy bucket) by reusing the odd dead hole r19..20 below ra_temps=31. 778-FS corpus: 0/778 changed, bkt_up=0, spill_up=0.",
+      "independent": true
+    },
+    {
+      "id": "h2-live-temps-zero-guard-and-fold-tighten",
+      "title": "Set live_temps_mask bit even when live_temps==0 and clear dead tmp_idx on post-RA mbyp fold",
+      "change_ref": "src/imagination/pco/pco_legalize.c:volcanic_mark_temp_live",
+      "attribution": "Fixes the Wave 101 audit P2 where volcanic_mark_temp_live() returned early when !instr->live_temps while unconditional mask copiers read live_temps_mask directly; now sets the bit unconditionally for reg < 128U and only bumps live_temps when non-zero. Also clears proven-dead tmp_idx from intervening m->live_temps_mask inside volcanic_fold_post_ra_mbyps().",
+      "independent": true
+    },
+    {
+      "id": "h3-cs-imgstore-regression-tests",
+      "title": "Expand CS imageStore regression tests across RGBA16F/RGBA8/RG16/formatless, post-RA passes, and D0/D1 fence wait",
+      "change_ref": "src/imagination/tests/pvr_volcanic_compiler_test.c:test_volcanic_w101_cs_imgstore_and_live_temps",
+      "attribution": "Adds full-pipeline CS imageStore tests for RGBA16F (exact #653 constant pattern), RGBA8, RG16, formatless distinct-channel (21 packs) and splat (18 packs) checking split i==0 write_data reuse and compute MOV(PCK) D0/D1 fence_set, all three post-RA live_temps_mask passes (including live_temps==0), and compute pck.prog + smp.wrt odd dead pair r1..2 reuse with D0/D1 fence wait before TAP.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 101 PCO commit d7c2aa30 touching src/imagination/pco/{pco_binary_volcanic.c,pco_legalize.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "03d3b3b0 (70.3.2448.1042) drops from 22648 B / 34 T to 22520 B / 32 T (-128 B, -2 T, into <=32 T occupancy bucket; d0 95->97, sp 0->0, mbyp 452->452). 03d3b3b0 (71.2.2448.1212) remains 22712 B / 30 T; d83cb1b8 and f93ab172 remain 30 T on both architectures; 468365d4 remains 63 T on both. 778-FS corpus vs W100: 0/778 changed (final_delta=+0 B, all_delta=+0 B, bkt_up=0, spill_up=0, bad=0).",
+    "silicon_profile": "Dual-device verification on Wave 101 ARM64 build (sha256 c718d87a6eef77d61bbab1d7edf42a9a7e3733c5df07f28836b081cf12e21234) vs Wave 100 baseline (sha256 c2dcfe3163558c6e306367aef4a0e484f53e7c9f4ef3098be9cadbc5efa7468b), plus dedicated odd-tap_addr probe (FBCDC=0/1 PASS, failures=0 on both 0x70244810 and 0x71244812) and merged W175+W101 ARM64 build (sha256 7ba29f7a037b1d16c2d2a847dedef1fd22c0ff6a22d947d833f449a1e3fc390a; smoke FBCDC=0/1 PASS, failures=0 on both 0x70244810 and 0x71244812, HWR +0 on 0x70244810). 0x70244810 (locked 1286 MHz, HWR 16407->16407 +0): probe_w94_g0 0/24 x2, smoke FBCDC=0/1 PASS (failures=0), fmt 1432/43 guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0), 8-round ABBA (max_diff=0.000) w3_36fb854d 0.2089->0.2086 ms (-0.19%, p95 0.2101->0.2113 ms, 3/8 wins), w3_c6dad1f2 10.2616->10.3101 ms (+0.47%, p95 11.5121->11.5369 ms, 4/8 wins). 0x71244812 (8 interleaved ABBA runs = 4 rounds x fwd+rev, 15 reps/run; real p95 over per-run medians): probe_w94_g0 0/24 x2, probe_w92_g0 GATE0_BAD=0/160 x2, smoke FBCDC=0/1 PASS (failures=0), fmt 1432/43 guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0), probe_w84 306/306 PASS (HASH 98/98 DIFF=0), fsgap 6/6 diff=0.000, comp 4/4 cross=0.000 max=0.000 written=100.0 (ao3_half 2.5099->2.3370 ms -6.89%, taa 4.1086->3.9811 ms -3.10%, doom_velocity 0.2660->0.2632 ms -1.05%, light_16 26.0664->26.6491 ms +2.24%). 9/9 ABBA (max_diff=0.000): w3_36fb854d 0.4614->0.4594 ms (-0.43%, p95 0.4809->0.4867 ms, 4/8 wins), w3_cf8ff3c4 0.4915->0.4903 ms (-0.24%, p95 0.5106->0.5046 ms, 3/8 wins), doom_d7f26d55 7.2031->7.2108 ms (+0.11%, p95 7.8257->8.4880 ms, 4/8 wins), w3_da53153c 4.0869->4.1037 ms (+0.41%, p95 4.1266->4.2074 ms, 3/8 wins), doom_18fc461d 4.0084->4.0388 ms (+0.76%, p95 4.0557->4.1627 ms, 4/8 wins), w3_73086c0d 0.5650->0.5724 ms (+1.32%, p95 0.6969->0.7131 ms, 3/8 wins), doom_81e5fa29 3.4469->3.4925 ms (+1.32%, p95 3.6482->3.7230 ms, 3/8 wins), w3_c6dad1f2 11.5846->11.8943 ms (+2.67%, p95 12.5274->13.2929 ms, 2/8 wins), gta_697e3785 0.3888->0.3999 ms (+2.84%, p95 0.4110->0.4227 ms, 3/8 wins). Host MALLOC_PERTURB_=10 meson test on merged W175+W101: 40/40 OK (0 fail, 0 skip, 0 timeout).",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.2089,
+      "candidate_median": 0.2086,
+      "baseline_tail": 0.2101,
+      "candidate_tail": 0.2113,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted 0x71244812 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); 0x70244810 locked 1286 MHz",
+      "candidate": "unrooted 0x71244812 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); 0x70244810 locked 1286 MHz",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
