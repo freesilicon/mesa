@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave100-vulkan-xfer-coalesce",
+  "target_sha": "d825d4615308adc4a9d1aa2426722fab9432a6fe",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-b2i-i2b-region-coalesce",
+      "title": "Coalesce consecutive contiguous non-overlapping regions in CmdCopyBufferToImage2() and CmdCopyImageToBuffer2()",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_cmd_copy_buffer_image",
+      "attribution": "Merges consecutive contiguous VkBufferImageCopy2 regions in CmdCopyBufferToImage2() and CmdCopyImageToBuffer2() for contiguous array layers (linear and twiddled, 4/8/16B), contiguous Y-strips (linear and twiddled, single layer, block-aligned), and contiguous X-strips (linear, single block-row/layer, block-aligned). Guards offsets, pitches, and spans with __builtin_add_overflow/__builtin_mul_overflow, checks full merged-range non-overlap when sharing a BO, fails closed on pNext, flushes pending regions before ineligible/split entries or loop exit, and collapses tightly packed linear strips to COPY_1D_128B. Verified by drm-shim test 3d (45/45 imagination suite PASS) and on DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=40, real p95 of 8 run medians): b2i_x_lin 0.9435 -> 0.5836 ms (-38.15%, p95 1.0040 -> 0.7133 ms, 1.62x), i2b_y_lin 1.0436 -> 0.7198 ms (-31.02%, p95 1.0737 -> 0.7979 ms, 1.45x), b2i_y_lin 0.9247 -> 0.7047 ms (-23.79%, p95 1.0368 -> 0.8399 ms, 1.31x), b2i_y_tw 0.8120 -> 0.7076 ms (-12.86%, p95 0.8770 -> 0.8052 ms, 1.15x), b2i_l_lin 0.7424 -> 0.6708 ms (-9.64%, p95 0.7833 -> 0.7449 ms, 1.11x), b2i_ctrl 0.6967 -> 0.7263 ms (+4.26%, control). Byte-exact parity across all 8/8 cases.",
+      "independent": true
+    },
+    {
+      "id": "h2-cmdcopyimage2-region-coalesce",
+      "title": "Coalesce consecutive contiguous non-overlapping linear regions in CmdCopyImage2()",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:CmdCopyImage2",
+      "attribution": "Merges consecutive contiguous VkImageCopy2 regions on linear images across array layers (2D/1D), Z-slices (3D), Y-strips, and X-strips with overflow-safe bounds checks, pNext fail-closed guards, and full merged-range non-overlap validation on same-BO copies. Verified by drm-shim test 3d (45/45 imagination suite PASS) and on DXT-48-1536 (FBCDC=0, 8 paired runs, real p95 of 8 run medians): ci_y_lin 1.0327 -> 0.7220 ms (-30.09%, p95 1.0885 -> 0.7765 ms, 1.43x), ci_l_lin 0.7730 -> 0.7294 ms (-5.64%, p95 0.8499 -> 0.7987 ms, 1.06x). Byte-exact output parity.",
+      "independent": true
+    },
+    {
+      "id": "h3-copybuffer2-overlap-overflow-and-tess-floors",
+      "title": "Add overflow guards to CmdCopyBuffer2() initial overlap test and align HW-indirect tess chunk floors to 64B allocator rounding",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_tess_hw_indirect_chunk_plan",
+      "attribution": "Mirrors __builtin_add_overflow onto the initial per-region overlap test in CmdCopyBuffer2() and accounts for 64B floor/alignment rounding from pvr_volcanic_alloc_tess_{uncached,gpu}() (coord, optional tes_vbo/ibo, and ALIGN_POT(MAX2(prefix_blocks * 16, 64), 64) guarded by prefix_blocks <= 65536U) inside pvr_volcanic_tess_hw_indirect_chunk_plan(). Verified with host imagination suite 45/45 PASS, Android ARM64 LL-NDK build, fmt 1432 cases byte-exact (32468864 B, guard-bytes-changed 0), fsgap 6/6 diff=0.000 max=0.000, probe_w84 98/98 DIFF=0, w95_fbcdc_probe 0/1 PASS on DXT-48-1536 and CXTP-48-1536. Smoke FBCDC=0/1 on both profiles exhibits 1 pre-existing CS imageStore RGBA16F mismatch identical on base (7e326c5d) and candidate with zero new regressions.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit d825d4615308adc4a9d1aa2426722fab9432a6fe touching src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Multi-region image transfer dispatch overhead in CmdCopyBufferToImage2 (b2i_x_lin, 32x 16x1 strips x 32 = 64 KiB)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=40, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.9435,
+      "candidate_median": 0.5836,
+      "baseline_tail": 1.0040,
+      "candidate_tail": 0.7133,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 28.3 C / skin 31.73 C / max_soc 55.0 C, post battery 28.3 C / skin 34.11 C / max_soc 55.0 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 28.3 C / skin 31.73 C / max_soc 55.0 C, post battery 28.3 C / skin 34.11 C / max_soc 55.0 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
