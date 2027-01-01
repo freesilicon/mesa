@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave96-vulkan-tess-cap",
+  "target_sha": "d82d9abda37500c1e1ab2c5ef3a912dd998b6af9",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-tess-hw-ind-bytes-and-chunk-cap",
+      "title": "Add 160 MiB per-draw HW-indirect tessellation byte cap and lower chunk cap from 16 to 12",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_tess_hw_indirect_per_patch_bytes,pvr_volcanic_tess_hw_indirect_max_patches,pvr_volcanic_tess_hw_indirect_chunk_plan",
+      "attribution": "Introduces PVR_VOLCANIC_TESS_HW_IND_MAX_DRAW_BYTES (160 MiB) and lowers PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS from 16U to 12U, sharing an overflow-safe pvr_volcanic_tess_hw_indirect_per_patch_bytes() helper across max_patches and chunk_plan with zero-division and uint64 overflow checks. Caps worst-case per-draw HW-indirect tessellation scratch from 384 MiB (16 x 24 MiB) down to 144-160 MiB while keeping moderate-level draws on the HW-indirect path. Verified by host drm-shim chunk/byte cap boundary tests (45/45 imagination suite OK), byte-exact 5/5 output dumps, fmt 1432 cases (0 diff bytes), fsgap 6/6 (diff=0.000), probe_w84 98/98 (DIFF=0), and smoke FBCDC=0/1 on both DXT-48-1536 (0x71244812) and CXTP-48-1536 (0x70244810).",
+      "independent": true
+    },
+    {
+      "id": "h2-tess-ovf-guard-defer-cap-8",
+      "title": "Lower PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER from 32 to 8",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_queue_resolve_tess_guards_for_submit",
+      "attribution": "Lowers PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER from 32U to 8U to avoid pinning 4x more recorded BO manifests and tessellation scratch buffers concurrently before conflict-blocking telemetry reveals an unblockable CDM-ready predicate. Updates drm-shim Case H3 to assert eviction-at-8 and multi-eviction (33 submitted -> 25 evicted, 8 retained) and zeroes the full patch_desc array in Case H setup to prevent stale suballocated bytes in drm-shim. On DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians): h3_iand_clamp_16 improved 10.3956 -> 10.0529 ms (-3.30%, p95 12.4464 -> 10.4092 ms, 7/8 wins), h1_xqueue_tess_disj_16 6.4863 -> 3.7507 ms (-42.18%, bimodal), h2_tess_ts_disj_16 53.9731 -> 53.9585 ms (-0.03%), h2_tess_uab_disj_16 15.8032 -> 15.9641 ms (+1.02%).",
+      "independent": true
+    },
+    {
+      "id": "h3-spec-tess-oom-overflow-unlimited",
+      "title": "Replace tmp[64] cap in speculative tessellation OOM fallback with zero-alloc overflow scan",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_sub_cmd_has_tess_overflow;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_submit_speculative_tess",
+      "attribution": "Replaces the fixed struct pvr_volcanic_tess_draw_cmd *tmp[64] stack array in pvr_volcanic_submit_speculative_tess()'s OOM fallback with pvr_volcanic_sub_cmd_has_tess_overflow(), scanning all indirect_draws entries with zero allocation so draws at index >= 64 are never silently skipped on overflow. Verified by a new 73-draw drm-shim OOM-fallback test injecting allocation failure on the guard draw_cmds array with only draw #72 overflowing (asserts tripped=1, guards=0, speculative + replay render_calls=2).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit d82d9abda37500c1e1ab2c5ef3a912dd998b6af9 touching src/imagination/vulkan/volcanic/pvr_volcanic_{cmd_buffer,private,queue}.{c,h} and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Tessellation overflow guard retention and multi-chunk HW-indirect scratch overhead (h3_iand_clamp_16)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 10.3956,
+      "candidate_median": 10.0529,
+      "baseline_tail": 12.4464,
+      "candidate_tail": 10.4092,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 28.8 C / skin 32.38 C / max_soc 55.0 C, post battery 30.1 C / skin 36.47 C / max_soc 55.0 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 28.8 C / skin 32.38 C / max_soc 55.0 C, post battery 30.1 C / skin 36.47 C / max_soc 55.0 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
