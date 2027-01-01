@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave91-vulkan-pixout-gpl-localread-defer",
+  "target_sha": "4638dc3398359d3a4650251dcba2a91596e3db68",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-gpl-onchip-ia-epilog",
+      "title": "Hash and route on-chip input-attachment union slots in GPL FS epilogues",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c:pvr_volcanic_gpl_merge_lib,pvr_volcanic_gpl_get_fs_epilogue",
+      "attribution": "Fixes GPL fast-link correctness for on-chip input-attachment merged subpasses by copying has_onchip_ia, union_color_count, union_color_formats, color_to_union_slot, ia_formats, and input_to_union_slot in pvr_volcanic_gpl_merge_lib(), hashing them in the GPL FS epilogue cache key (matching the monolithic pipeline hash), and allocating/indexing epilogue MRT slots through union_color_formats and color_to_union_slot. Verified by host drm-shim tests confirming distinct cache entries for plain, union-1, and union-3 slot-2 merged subpasses and preserved pipeline metadata.",
+      "independent": true
+    },
+    {
+      "id": "h2-dyn-rendering-local-read-pixout",
+      "title": "Wire VK_KHR_dynamic_rendering_local_read color inputs to on-chip PIXOUT and defer BY_REGION splits",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c:pvr_volcanic_init_color_attachments;src/imagination/vulkan/volcanic/pvr_volcanic_private.h:dyn_local_read_split_pending;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:dynamic_barrier_can_defer_local_read,dyn_local_read_pipe_ok,CmdPipelineBarrier2,ensure_draw_sub_cmd,pvr_volcanic_split_render",
+      "attribution": "Parses VkRenderingInputAttachmentIndexInfo in pvr_volcanic_init_color_attachments() for single-pass dynamic rendering when the MRT layout fits on-chip without tile buffers (marking consumers translucent with zero opaque mask so HSR never culls earlier producers), and defers BY_REGION COLOR_ATTACHMENT_WRITE -> INPUT_ATTACHMENT_READ splits until a non-onchip-IA or mismatched draw runs. On DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians): h2_dyn_local_read_16 15.0565 -> 6.9169 ms (-54.1%, p95 17.2071 -> 12.5843 ms, 8/8 wins) with host-side byte-exact parity (h2_dyn_lr_out.bin: 4194304/4194304 bytes, 0 differing). Host drm-shim tests verify positive on-chip wiring, tile-buffer overflow guard (3x RGBA32F stays off-chip), and deferred vs flushed BY_REGION split behavior.",
+      "independent": true
+    },
+    {
+      "id": "h3-defer-continuation-broadening",
+      "title": "Broaden deferred-render continuation across non-serial indirect draws, pre-timestamps, and fused FBCDC recompress",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:can_defer_indirect_draws,note_fused_fbcdc_recompress_end,can_continue_deferred_legacy_render,can_defer_legacy_render_end,can_continue_deferred_render,can_defer_render_end,defer_render_end,CmdEndRenderPass2",
+      "attribution": "Allows deferring render-pass end across non-serial CPU-replay indirect_draws (when !spec_tess_hw_ind && !serial_indirect && !gs_pre_compute_sub_cmd && !has_xfb_writes), across pre_timestamp_ops (keeping post_timestamp_ops, query_ops, and vis_test_base blocked), and across has_fused_fbcdc_recompress when renderArea does not grow and color0 is not LOAD_OP_CLEAR (propagating note_fused_fbcdc_recompress_end() immediately on defer). On DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians): h3_ind_defer_16 22.2582 -> 3.0382 ms (-86.4%, p95 23.0162 -> 3.2412 ms, 8/8 wins) and h3_prets_defer_16 2.1877 -> 1.8812 ms (-14.0%, p95 2.2201 -> 1.9279 ms, 7/8 wins), both with host-side byte-exact parity (h3_ind_defer.bin and h3_prets_defer.bin: 4194304/4194304 bytes each, 0 differing) and valid monotonic pre-timestamp readback. Host drm-shim tests cover positive continuations and negative guards for serial_indirect, post_timestamp_ops, color0 CLEAR, and growing renderArea.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 4638dc3398359d3a4650251dcba2a91596e3db68 touching src/imagination/vulkan/volcanic/pvr_volcanic_private.h, src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c, src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c, and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "DRAM round-trip and render-pass split overhead on dynamic-rendering local-read passes (h2_dyn_local_read_16)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 15.0565,
+      "candidate_median": 6.9169,
+      "baseline_tail": 17.2071,
+      "candidate_tail": 12.5843,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, battery 33.2 C / skin 37.24 C post)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, battery 33.2 C / skin 37.24 C post)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
