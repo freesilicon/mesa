@@ -3133,7 +3133,8 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
       queue->volcanic_geom_overlap_allowed &&
       !queue->volcanic_wait_sync_is_frag_only &&
       !lanes_open && !queue->volcanic_compute_sync &&
-      __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_RELAXED) == 0ULL;
+      __atomic_load_n(&queue->volcanic_completed_seq, __ATOMIC_ACQUIRE) >=
+         __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_RELAXED);
    bool overlap_frag =
       sub_cmd->is_gs_pre_compute &&
       !effective_geom_wait_frag &&
@@ -5137,6 +5138,7 @@ pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(
    if (sub_cmd->has_xfb_writes)
       return false;
 
+   bool saw_app_compute = false;
    const struct list_head *link = sub_cmd->link.next;
    while (true) {
       while (link == &cmd_buffer->sub_cmds) {
@@ -5159,7 +5161,8 @@ pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(
           next->pre_timestamp_ops.size == 0U &&
           next->post_timestamp_ops.size == 0U &&
           next->query_ops.size == 0U &&
-          next->wait_lanes == 0U) {
+          !(next->wait_lanes & PVR_VOLCANIC_LANE_GFX) &&
+          !(saw_app_compute && (next->wait_lanes & PVR_VOLCANIC_LANE_COMPUTE))) {
          link = link->next;
          continue;
       }
@@ -5174,6 +5177,7 @@ pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(
       /* The pre-pass waits for these dispatches. */
       if (!pvr_volcanic_sub_cmd_is_app_compute(next) || next->wait_lanes)
          return false;
+      saw_app_compute = true;
       link = link->next;
    }
 }
@@ -5194,6 +5198,7 @@ pvr_volcanic_sub_cmd_is_submit_tail(
        sub_cmd->post_timestamp_ops.size != 0U || sub_cmd->query_ops.size != 0U)
       return false;
 
+   bool saw_app_compute = false;
    const struct list_head *link = sub_cmd->link.next;
    while (true) {
       while (link == &cmd_buffer->sub_cmds) {
@@ -5216,7 +5221,20 @@ pvr_volcanic_sub_cmd_is_submit_tail(
           next->indirect_draws.size == 0U &&
           next->pre_timestamp_ops.size == 0U &&
           next->post_timestamp_ops.size == 0U &&
-          next->query_ops.size == 0U) {
+          next->query_ops.size == 0U &&
+          !(next->wait_lanes & PVR_VOLCANIC_LANE_GFX) &&
+          !(saw_app_compute && (next->wait_lanes & PVR_VOLCANIC_LANE_COMPUTE))) {
+         link = link->next;
+         continue;
+      }
+      /* Overlapping app compute keeps volcanic_geom_wait_sync intact so the
+       * next submit's gs_pre_compute can wait on (geom_wait_sync, compute_sync)
+       * instead of falling back to the prior fragment fence.
+       */
+      if (next->type == PVR_SUB_CMD_TYPE_COMPUTE &&
+          pvr_volcanic_sub_cmd_is_app_compute(next) &&
+          !next->wait_lanes) {
+         saw_app_compute = true;
          link = link->next;
          continue;
       }
@@ -5294,6 +5312,7 @@ pvr_volcanic_sub_cmd_can_elide_frag_signal(
          const struct pvr_volcanic_render_ctx *render_ctx =
             (const struct pvr_volcanic_render_ctx *)queue->gfx_ctx;
          if (submit->signal_count != 0U ||
+             queue->volcanic_saw_gs_pre_compute ||
              !render_ctx || !render_ctx->ws_ctx ||
              !render_ctx->ws_ctx->export_timeline_frag)
             return false;
@@ -9102,6 +9121,9 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
           * fragment writes, keep the lanes open so submit_compute_sub_cmd_opts
           * waits on (geom_wait_sync, compute_sync) and overlaps prior frag.
           */
+         if (sub_cmd->is_gs_pre_compute &&
+             (queue->volcanic_compute_sync || queue->volcanic_gfx_sync))
+            pvr_volcanic_queue_reap_completed_compute_sync(device, queue);
          if (sub_cmd->is_gs_pre_compute &&
              sub_cmd->link.next != &cmd_buffer->sub_cmds) {
             const struct pvr_volcanic_sub_cmd *render =
