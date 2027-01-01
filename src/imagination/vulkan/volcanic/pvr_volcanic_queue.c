@@ -2901,7 +2901,7 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
        !(pvr_volcanic_sub_cmd_can_overlap_gfx(sub_cmd) &&
          sub_cmd->barrier_dispatch_count == sub_cmd->dispatch_count));
 
-   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+   if (unlikely(PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))) {
       const enum pvr_volcanic_cdm_bisect_mode bisect =
          device->volcanic.cdm_bisect;
       fprintf(stderr,
@@ -5394,19 +5394,19 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    const bool use_direct_kmd =
       device->ws->features.volcanic_direct_kmd_info &&
       !PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM);
-   if (!use_direct_kmd)
+   if (unlikely(!use_direct_kmd))
       memset(&submit_info, 0, sizeof(submit_info));
    struct vk_sync *signal_sync_geom = NULL;
    struct vk_sync *signal_sync_frag = NULL;
    VkResult result;
 
-   if (!rt_dataset || !rt_dataset->ws_rt_dataset ||
-       !sub_cmd->dce_resident_desc_map || !sub_cmd->dce_handle_map) {
+   if (unlikely(!rt_dataset || !rt_dataset->ws_rt_dataset ||
+                !sub_cmd->dce_resident_desc_map || !sub_cmd->dce_handle_map)) {
       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
    }
 
-   if (sub_cmd->writes_external_bo || sub_cmd->writes_imported_bo ||
-       sub_cmd->has_xfb_writes)
+   if (unlikely(sub_cmd->writes_external_bo || sub_cmd->writes_imported_bo ||
+                sub_cmd->has_xfb_writes))
       pvr_volcanic_queue_join_lanes_reason(device, queue, PVR_VOLCANIC_LANE_ALL,
                                            PVR_DA_BLK_GFX_EXT_WRITE,
                                            0ULL, 0ULL, 0ULL, 0ULL);
@@ -5561,13 +5561,11 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    /* Opt-in G4-A.2 bisect: skip background object on draws>0 passes
     * (strictly NO-OP when unset). isp_bgobjvals is built here since
     * sub_cmd carries no isp_bgobjvals field. */
-   {
-      const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(device);
-      if (g4a2_bisect && strcmp(g4a2_bisect, "no_bgnd") == 0 && has_draws) {
-         frag_info.isp_bgobjvals = 0U;
-         memset(frag_info.pds_bgnd, 0, sizeof(frag_info.pds_bgnd));
-         memset(frag_info.pds_pr_bgnd, 0, sizeof(frag_info.pds_pr_bgnd));
-      }
+   if (unlikely(g4a2_bisect_sc) &&
+       strcmp(g4a2_bisect_sc, "no_bgnd") == 0 && has_draws) {
+      frag_info.isp_bgobjvals = 0U;
+      memset(frag_info.pds_bgnd, 0, sizeof(frag_info.pds_bgnd));
+      memset(frag_info.pds_pr_bgnd, 0, sizeof(frag_info.pds_pr_bgnd));
    }
 
    submit_info.rt_dataset = rt_dataset->ws_rt_dataset;
@@ -5632,10 +5630,10 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
    struct pvr_volcanic_kmd_frag_stream_info pr_frag_info;
    const struct pvr_volcanic_kmd_frag_stream_info *pr_frag_ptr = &frag_info;
-   if (sub_cmd->pr_isp_zlsctl != 0ULL &&
-       sub_cmd->zls_ds_addr.addr != 0ULL &&
-       (sub_cmd->zls_has_depth || sub_cmd->zls_has_stencil) &&
-       sub_cmd->pr_isp_zlsctl != sub_cmd->isp_zlsctl) {
+   if (unlikely(sub_cmd->pr_isp_zlsctl != 0ULL &&
+                sub_cmd->zls_ds_addr.addr != 0ULL &&
+                (sub_cmd->zls_has_depth || sub_cmd->zls_has_stencil) &&
+                sub_cmd->pr_isp_zlsctl != sub_cmd->isp_zlsctl)) {
       pr_frag_info = frag_info;
       pr_frag_info.isp_zlsctl = sub_cmd->pr_isp_zlsctl;
       pr_frag_info.isp_bgobjdepth = pvr_volcanic_encode_bgobjdepth(
@@ -5706,7 +5704,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          sizeof(submit_info.fragment_pr.fw_stream));
    }
 
-   if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+   if (unlikely(PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM))) {
       const uint64_t *rdesc =
          (const uint64_t *)sub_cmd->dce_resident_desc_map;
       const uint64_t *handles =
@@ -5923,7 +5921,7 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
    VkResult exp_res = VK_SUCCESS;
    VkResult ext_wait_res = VK_SUCCESS;
    bool slot_done = false;
-   if (sub_cmd->writes_external_bo) {
+   if (unlikely(sub_cmd->writes_external_bo)) {
       exp_res =
          vk_sync_export_sync_file(&device->vk, signal_sync_frag, &slot_fd);
       if (exp_res != VK_SUCCESS) {
@@ -8986,9 +8984,10 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                        vk)->has_fbcdc_shadow_copies;
    }
    const uint32_t other_queues = ~BITFIELD_BIT(queue - device->queues);
+   bool cached_needs_moves =
+      fbcdc_table && pvr_volcanic_fbcdc_storage_needs_moves(device, submit);
    for (bool idle_queues = has_fbcdc_shadow;; idle_queues = true) {
-      if (idle_queues ||
-          pvr_volcanic_fbcdc_storage_needs_moves(device, submit)) {
+      if (idle_queues || cached_needs_moves) {
          simple_mtx_lock(&fbcdc_table->storage_submit_mtx);
          shadow_submit_mtx_locked = true;
          const bool needs_moves =
@@ -9017,6 +9016,7 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
       /* Start over, to take the locks in the right order. */
       simple_mtx_unlock(&queue->volcanic_tess_submit_mtx);
       submit_mtx_locked = false;
+      cached_needs_moves = true;
    }
 
    result = pvr_volcanic_retire_queue_bo_batches(device, queue, false, NULL);
@@ -9334,7 +9334,9 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                         sub_cmd->color_clear_mask != 0U ||
                         sub_cmd->depth_clear || sub_cmd->stencil_clear)) {
                bool kicked = false;
-               pvr_volcanic_queue_reap_completed_compute_sync(device, queue);
+               if (unlikely(queue->volcanic_compute_sync ||
+                            queue->volcanic_gfx_sync))
+                  pvr_volcanic_queue_reap_completed_compute_sync(device, queue);
                const bool allow_elide_frag_signal =
                   pvr_volcanic_sub_cmd_can_elide_frag_signal(device,
                                                              queue,

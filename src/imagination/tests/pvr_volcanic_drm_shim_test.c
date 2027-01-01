@@ -80797,15 +80797,24 @@ run_wave107_ta_cpu_fast_child(void)
    VkPhysicalDevice pdev = VK_NULL_HANDLE;
    assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) == VK_SUCCESS);
 
+   VkPhysicalDeviceCustomBorderColorFeaturesEXT border_f = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+      .customBorderColors = VK_TRUE,
+      .customBorderColorWithoutFormat = VK_TRUE,
+   };
    VkPhysicalDeviceVulkan13Features f13 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &border_f,
       .dynamicRendering = VK_TRUE,
    };
+   const char *dev_exts[] = { VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME };
    float qprio = 1.0f;
    VkDevice device = VK_NULL_HANDLE;
    assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &f13,
+      .enabledExtensionCount = ARRAY_SIZE(dev_exts),
+      .ppEnabledExtensionNames = dev_exts,
       .queueCreateInfoCount = 1U,
       .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
          .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -81450,6 +81459,142 @@ run_wave107_ta_cpu_fast_child(void)
       p_vkDestroyDSL(device, dsl, NULL);
       p_vkDestroySampler(device, smp, NULL);
       p_vkDestroyIV(device, iv_b, NULL);
+
+      /* Wave 112: custom border-color VK_DESCRIPTOR_TYPE_SAMPLER destroy +
+       * recycle with differing vk.format must not alias stale bank entries
+       * when use_shadow_dst is enabled.
+       */
+      VkSamplerCustomBorderColorCreateInfoEXT cb_info = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+         .customBorderColor.float32 = { 0.25f, 0.5f, 0.75f, 1.0f },
+         .format = VK_FORMAT_UNDEFINED,
+      };
+      VkSampler smp_a = VK_NULL_HANDLE, smp_b = VK_NULL_HANDLE;
+      assert(p_vkCreateSampler(device, &(VkSamplerCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .pNext = &cb_info,
+         .magFilter = VK_FILTER_NEAREST,
+         .minFilter = VK_FILTER_NEAREST,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+         .borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+      }, NULL, &smp_a) == VK_SUCCESS);
+      const uint32_t idx_a =
+         pvr_sampler_from_handle(smp_a)->border_color_table_index;
+      assert(idx_a > VK_BORDER_COLOR_INT_OPAQUE_WHITE);
+
+      VkDescriptorSetLayoutBinding s_binds[2] = {
+         { .binding = 0U, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+           .descriptorCount = 1U, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+         { .binding = 1U, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+           .descriptorCount = 1U, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+      };
+      VkDescriptorSetLayout s_dsl = VK_NULL_HANDLE;
+      assert(p_vkCreateDSL(device, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 2U, .pBindings = s_binds,
+      }, NULL, &s_dsl) == VK_SUCCESS);
+      VkDescriptorPool s_dp = VK_NULL_HANDLE;
+      assert(p_vkCreateDP(device, &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1U, .poolSizeCount = 1U,
+         .pPoolSizes = &(VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_SAMPLER, 2U },
+      }, NULL, &s_dp) == VK_SUCCESS);
+      VkDescriptorSet s_ds = VK_NULL_HANDLE;
+      assert(p_vkAllocDS(device, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = s_dp, .descriptorSetCount = 1U,
+         .pSetLayouts = &s_dsl,
+      }, &s_ds) == VK_SUCCESS);
+      struct pvr_descriptor_set *s_set = pvr_descriptor_set_from_handle(s_ds);
+      const struct pvr_descriptor_set_layout_binding *sb0 =
+         &s_set->layout->bindings[0];
+      const struct pvr_descriptor_set_layout_binding *sb1 =
+         &s_set->layout->bindings[1];
+
+      /* Write both adjacent bindings in one call to exercise cross-binding run coalescing. */
+      VkDescriptorImageInfo si_a = { smp_a, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+      VkWriteDescriptorSet sw_ab[2] = {
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+           .dstSet = s_ds, .dstBinding = 0U, .dstArrayElement = 0U,
+           .descriptorCount = 1U, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+           .pImageInfo = &si_a },
+         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+           .dstSet = s_ds, .dstBinding = 1U, .dstArrayElement = 0U,
+           .descriptorCount = 1U, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+           .pImageInfo = &si_a },
+      };
+      p_vkUpdateDS(device, 2U, sw_ab, 0U, NULL);
+      if (s_set->pool_mapping && s_set->mapping) {
+         assert(memcmp((const uint8_t *)s_set->pool_mapping + sb0->offset,
+                       (const uint8_t *)s_set->mapping + sb0->offset,
+                       sb0->stride) == 0);
+         assert(memcmp((const uint8_t *)s_set->pool_mapping + sb1->offset,
+                       (const uint8_t *)s_set->mapping + sb1->offset,
+                       sb1->stride) == 0);
+      }
+      struct pvr_volcanic_sampler_states st_a = { 0 };
+      if (s_set->tex_state_mapping) {
+         memcpy(&st_a,
+                (const uint8_t *)s_set->tex_state_mapping + sb0->tex_state_offset,
+                sizeof(st_a));
+         /* Formatless custom border sampler uses offset bank entries for banks 1..3. */
+         assert(st_a.normal[1][1] != st_a.normal[0][1]);
+      }
+
+      /* Destroy smp_a and create smp_b with explicit format reusing idx_a. */
+      p_vkDestroySampler(device, smp_a, NULL);
+      cb_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+      assert(p_vkCreateSampler(device, &(VkSamplerCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .pNext = &cb_info,
+         .magFilter = VK_FILTER_NEAREST,
+         .minFilter = VK_FILTER_NEAREST,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+         .borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+      }, NULL, &smp_b) == VK_SUCCESS);
+      const uint32_t idx_b =
+         pvr_sampler_from_handle(smp_b)->border_color_table_index;
+      assert(idx_b == idx_a);
+
+      VkDescriptorImageInfo si_b = { smp_b, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+      const uint32_t s_gen0 = s_set->update_gen;
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = s_ds, .dstBinding = 0U, .dstArrayElement = 0U,
+         .descriptorCount = 1U, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+         .pImageInfo = &si_b,
+      }, 0U, NULL);
+      assert(s_set->update_gen == s_gen0 + 1U);
+      if (s_set->tex_state_mapping) {
+         struct pvr_volcanic_sampler_states st_b = { 0 };
+         memcpy(&st_b,
+                (const uint8_t *)s_set->tex_state_mapping + sb0->tex_state_offset,
+                sizeof(st_b));
+         /* Formatted custom border sampler uses the same index across all 4 banks. */
+         for (unsigned b = 1U; b < ARRAY_SIZE(st_b.normal); b++) {
+            assert(st_b.normal[b][1] == st_b.normal[0][1]);
+            assert(st_b.gather[b][1] == st_b.normal[0][1]);
+         }
+      }
+
+      /* Repeat write of smp_b must be a shadow-deduplicated no-op. */
+      const uint32_t s_gen1 = s_set->update_gen;
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = s_ds, .dstBinding = 0U, .dstArrayElement = 0U,
+         .descriptorCount = 1U, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+         .pImageInfo = &si_b,
+      }, 0U, NULL);
+      assert(s_set->update_gen == s_gen1);
+
+      p_vkDestroyDP(device, s_dp, NULL);
+      p_vkDestroyDSL(device, s_dsl, NULL);
+      p_vkDestroySampler(device, smp_b, NULL);
    }
 
    p_vkDestroyPipeline(device, pipe, NULL);
