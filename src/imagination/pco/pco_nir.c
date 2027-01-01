@@ -10550,9 +10550,16 @@ fold_volcanic_nested_clamps_instr(nir_builder *b, nir_instr *instr, void *unused
          return false;
    }
 
+   unsigned orig_ctrl = outer->fp_math_ctrl | mid->fp_math_ctrl | inner->fp_math_ctrl;
+   if (orig_ctrl & (nir_fp_exact | nir_fp_no_transform))
+      return false;
+   if ((av == 0.0f || bv == 0.0f || c == 0.0f) &&
+       ((orig_ctrl & nir_fp_preserve_signed_zero) ||
+        oc == 0 || mb == 0 || ia == 0))
+      return false;
+
    nir_alu_src *x = &inner->src[1 - ia];
-   unsigned ctrl = outer->fp_math_ctrl | mid->fp_math_ctrl | inner->fp_math_ctrl |
-                   nir_fp_preserve_nan | nir_fp_preserve_inf;
+   unsigned ctrl = orig_ctrl | nir_fp_preserve_nan | nir_fp_preserve_inf;
    b->cursor = nir_before_instr(instr);
    nir_def *xd = nir_channel(b, x->src.ssa, x->swizzle[0]);
    nir_def *cd = nir_imm_float(b, c);

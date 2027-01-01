@@ -115,11 +115,6 @@ opt_volcanic_packed.append((
    ('iand', a, 31),
 ))
 
-opt_volcanic_packed.append((
-   ('ior@32', ('iand', a, b), ('iand', ('inot', a), 'c')),
-   ('bitfield_select', a, b, 'c'),
-))
-
 # Select the unsigned difference once, rather than selecting each result
 # of a multiply-add with the same conditional factor.
 opt_volcanic_int = [(
@@ -204,6 +199,19 @@ opt_volcanic_minmax.extend([
     ('fmin(preserve_nan_inf)', ('fsat', a), b)),
    (('ior@32', ('iand', a, b), ('iand', ('inot', a), 'c')),
     ('bitfield_select', a, b, 'c')),
+   (('fmax@32', ('fsat', a), 0.0), ('fsat', a)),
+   (('fmin@32', ('fsat', a), 1.0), ('fsat', a)),
+   # Finite non-zero constant bounds in false arm: NaN makes flt/fge false and
+   # selects #b, matching Volcanic FMOVC fmin/fmax(NaN, #b) == #b; non-zero #b
+   # avoids signed-zero tie-breaking ambiguity.
+   (('bcsel@32', ('flt', a, '#b(const_finite_nonzero)'), a, b),
+    ('fmin(preserve_nan_inf)', a, b)),
+   (('bcsel@32', ('flt', '#b(const_finite_nonzero)', a), a, b),
+    ('fmax(preserve_nan_inf)', a, b)),
+   (('bcsel@32', ('fge', a, '#b(const_finite_nonzero)'), a, b),
+    ('fmax(preserve_nan_inf)', a, b)),
+   (('bcsel@32', ('fge', '#b(const_finite_nonzero)', a), a, b),
+    ('fmin(preserve_nan_inf)', a, b)),
 ])
 
 # Share the workgroup and lane bases across accesses with different constant
@@ -321,6 +329,21 @@ const_finite(const nir_search_state *state, const nir_alu_instr *instr,
          return false;
       float f = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
       if (!isfinite(f))
+         return false;
+   }
+   return true;
+}
+
+static bool
+const_finite_nonzero(const nir_search_state *state, const nir_alu_instr *instr,
+                     unsigned src, unsigned num_components,
+                     const uint8_t *swizzle)
+{
+   for (unsigned i = 0; i < num_components; i++) {
+      if (!nir_src_is_const(instr->src[src].src))
+         return false;
+      float f = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
+      if (!isfinite(f) || f == 0.0f)
          return false;
    }
    return true;
