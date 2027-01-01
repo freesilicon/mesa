@@ -1,0 +1,46 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave90-pco-occ32-tier2",
+  "target_sha": "78dffc46fb00a2c87f6be9e466a4468628146f0c",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-tier2-occ32-and-temp-vi-retry",
+      "title": "Lower Tier 2 SSA-only sample-batching occupancy cliff floor from 40 to 32 temps with 1-dword size guard and add combined TEMP+VI cliff target",
+      "change_ref": "src/imagination/pco/pco_data.h:pco_volcanic_next_occ_cliff_limit",
+      "attribution": "Lowering pco_volcanic_next_occ_cliff_limit() from <=40 to <=32 temps and lowering pvr_volcanic_sample_tier2_temp_limit() from >=40 to >=32 (with a 1-dword size guard ssa_only <= batched + 4B when temp_limit == 32U) promotes 7/778 FS corpus shaders from occupancy bucket 12 to 15 (+25% resident tasks/half), reducing total FS code size 2130560->2130488 (-72B) with bkt_up=0, spill_up=0, bad=0, and VS 0/778 changed. Outer occ_retry stays at >=40 temps because forcing outer retries to 32 regressed gta_704fa8c5 (+2.13%, 0/24 wins across 4 alignments) and gta_117202c6 (+1.60%); outer occ_retry also gains combined TEMP+VI cliff targeting (strict bucket improvement required), reserved_temps short-circuit, VS likely_miss guard, and *fs_data sync. FS TIF UBO-SH cliff trimming (128/160/256) was dropped as neutral/regressing (w3_cf8ff3c4 +0.47%, gta_9824182c +1.28%). On DXT-48-1536 silicon, gta_91361f9b (35->32 temps, -52B, d0 13->14) improved 0.7262->0.6972 ms (-4.00%, p95 0.7660->0.7272 ms / -5.06%, paired -4.80%, 7/8 wins on final build; and 0.7285->0.7075 ms / -2.88%, p95 -2.73%, paired -3.48%, 23/24 wins across 4 code alignments: p0 -4.57%, p1 -4.08%, p2 -2.80%, p3 -1.60%). w3_367038d0 improved 6.7523->6.6260 ms (-1.87%, p95 -2.69%, paired -1.81%, 6/8 wins), gta_45d9ae26 improved 0.4925->0.4906 ms (-0.39%, p95 -1.66%, 4/8 wins; -0.24% / 13/24 on 4-align), and untouched controls gta_704fa8c5 (-0.31%, 6/8) and gta_117202c6 (+0.50%, 4/8) stayed in noise.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 78dffc46fb00a2c87f6be9e466a4468628146f0c touching src/imagination/pco/pco_data.h, src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c, and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader gta_91361f9b (35->32 temps, occupancy bucket 12->15 / +25%, -52B, d0 13->14)",
+    "silicon_profile": "DXT-48-1536 (CSF5, unrooted, 8 interleaved ABBA paired runs = 4 rounds x fwd+rev on final build; real p95 over run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.7262,
+      "candidate_median": 0.6972,
+      "baseline_tail": 0.766,
+      "candidate_tail": 0.7272,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

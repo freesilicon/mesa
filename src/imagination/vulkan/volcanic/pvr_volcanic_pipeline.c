@@ -6997,7 +6997,7 @@ pvr_volcanic_accept_sample_schedule_tight(const pco_data *baseline,
 }
 
 /* Derive a Tier 2 (SSA-only) sample-batching temp_limit when unbatched fits
- * inside a tighter >=40-temp occupancy bucket than batched. Check both the
+ * inside a tighter >=32-temp occupancy bucket than batched. Check both the
  * temps-only bucket and the combined temps+vtxins bucket so a shader that sits
  * in the same temps bucket (e.g. T=64 vs T=61) but crosses a temps+vtxins
  * cliff (e.g. 64+1=65 -> 72 vs 61+1=62 -> 64) still receives a tight limit.
@@ -7009,7 +7009,7 @@ pvr_volcanic_sample_tier2_temp_limit(const pco_data *unbatched,
    unsigned limit = 0U;
    const unsigned tgt =
       pco_volcanic_next_occ_cliff_limit(batched->common.temps);
-   if (tgt >= 40U && unbatched->common.temps <= tgt)
+   if (tgt >= 32U && unbatched->common.temps <= tgt)
       limit = tgt;
 
    const unsigned base_total =
@@ -7021,7 +7021,7 @@ pvr_volcanic_sample_tier2_temp_limit(const pco_data *unbatched,
       const unsigned tv_ceil = ALIGN_POT(MAX2(base_total, 1U), 8U);
       if (tv_ceil > batched->common.vtxins) {
          const unsigned tv_tgt = tv_ceil - batched->common.vtxins;
-         if (tv_tgt >= 40U && unbatched->common.temps <= tv_tgt)
+         if (tv_tgt >= 32U && unbatched->common.temps <= tv_tgt)
             limit = limit ? MIN2(limit, tv_tgt) : tv_tgt;
       }
    }
@@ -7152,8 +7152,13 @@ static pco_shader *pvr_volcanic_compile_compute_ex(pco_ctx *ctx,
       pvr_volcanic_compile_compute_pass(ctx, dev_info, nir, ssa_data,
                                         layout, mem_ctx);
    if (ssa_only) {
+      const bool size_ok =
+         ssa_data.volcanic.temp_limit != 32U ||
+         pco_shader_binary_size(ssa_only) <=
+            pco_shader_binary_size(shader) + 4U;
       if (pco_shader_encode_status(ssa_only) == PCO_ENCODE_STATUS_OK &&
           pco_shader_data(ssa_only)->volcanic.sample_schedule_applied &&
+          size_ok &&
           pvr_volcanic_accept_sample_schedule_tight(pco_shader_data(unbatched),
                                                     pco_shader_data(ssa_only))) {
          ralloc_free(shader);
@@ -10062,8 +10067,13 @@ pvr_volcanic_compile_sample_gated_ex(pco_ctx *ctx,
    pco_shader *ssa_only =
       pvr_volcanic_compile_smp_war_gated(ctx, nir, &ssa_data, mem_ctx);
    if (ssa_only) {
+      const bool size_ok =
+         ssa_data.volcanic.temp_limit != 32U ||
+         pco_shader_binary_size(ssa_only) <=
+            pco_shader_binary_size(shader) + 4U;
       if (pco_shader_encode_status(ssa_only) == PCO_ENCODE_STATUS_OK &&
           pco_shader_data(ssa_only)->volcanic.sample_schedule_applied &&
+          size_ok &&
           pvr_volcanic_accept_sample_schedule_tight(pco_shader_data(unbatched),
                                                     pco_shader_data(ssa_only))) {
          ralloc_free(shader);
@@ -10308,20 +10318,32 @@ pvr_volcanic_compile_fragment_with_retry(
    }
 
    const pco_data *sdata = pco_shader_data(shader);
-   const unsigned tgt = pco_volcanic_next_occ_cliff_limit(sdata->common.temps);
-   if (tgt < 40U || sdata->common.spilled_temps != 0U)
+   const unsigned base_total = sdata->common.temps + sdata->common.vtxins;
+   const unsigned tgt_t = pco_volcanic_next_occ_cliff_limit(sdata->common.temps);
+   const unsigned tv_lim = pco_volcanic_next_occ_cliff_limit(base_total);
+   const unsigned tgt_tv =
+      (tv_lim > sdata->common.vtxins) ? (tv_lim - sdata->common.vtxins) : 0U;
+   unsigned tgt = 0U;
+   bool need_strict_total = false;
+   if (tgt_tv >= 40U && tgt_tv < sdata->common.temps &&
+       (tgt_t < 40U || tgt_tv > tgt_t)) {
+      tgt = tgt_tv;
+      need_strict_total = true;
+   } else if (tgt_t >= 40U) {
+      tgt = tgt_t;
+   }
+   if (tgt < 40U || tgt <= sdata->volcanic.reserved_temps ||
+       sdata->common.spilled_temps != 0U)
       return shader;
 
    /* When the baseline misses the occupancy cliff by >= 7 registers and the
-    * linear SSA live-range pressure is far beyond `tgt` (peak live defs > 3x
-    * or mean live components >= 2x), retrying rarely fits and burns tens of
-    * milliseconds per shader.
+    * linear SSA live-range pressure is far beyond `tgt`, retrying rarely fits
+    * and burns compile time.
     */
    if (sdata->common.temps > tgt + 6U &&
        pvr_volcanic_occ_retry_likely_miss(*fs_nir_inout, tgt))
       return shader;
 
-   const unsigned base_total = sdata->common.temps + sdata->common.vtxins;
    const unsigned base_shareds = sdata->common.shareds;
 
    nir_shader *pre_pp_nir =
@@ -10355,13 +10377,17 @@ pvr_volcanic_compile_fragment_with_retry(
          if (pco_shader_encode_status(retry_shader) == PCO_ENCODE_STATUS_OK) {
             const pco_data *rdata = pco_shader_data(retry_shader);
             const unsigned retry_total = rdata->common.temps + rdata->common.vtxins;
+            const unsigned base_bkt = pco_volcanic_compute_occ_bucket(base_total);
+            const unsigned retry_bkt = pco_volcanic_compute_occ_bucket(retry_total);
+            const bool occ_ok = need_strict_total ? (retry_bkt > base_bkt)
+                                                  : (retry_bkt >= base_bkt);
             if (rdata->common.temps <= tgt &&
                 rdata->common.spilled_temps == 0U &&
                 !rdata->common.scratch &&
-                pco_volcanic_compute_occ_bucket(retry_total) >=
-                   pco_volcanic_compute_occ_bucket(base_total)) {
+                occ_ok) {
                ralloc_free(shader);
                *fs_nir_inout = pre_pp_nir;
+               *fs_data = retry_data;
                return retry_shader;
             }
          }
@@ -10479,11 +10505,28 @@ pvr_volcanic_compile_vertex_with_retry(
    }
 
    const pco_data *sdata = pco_shader_data(shader);
-   const unsigned tgt = pco_volcanic_next_occ_cliff_limit(sdata->common.temps);
-   if (tgt < 40U || sdata->common.spilled_temps != 0U)
+   const unsigned base_total = sdata->common.temps + sdata->common.vtxins;
+   const unsigned tgt_t = pco_volcanic_next_occ_cliff_limit(sdata->common.temps);
+   const unsigned tv_lim = pco_volcanic_next_occ_cliff_limit(base_total);
+   const unsigned tgt_tv =
+      (tv_lim > sdata->common.vtxins) ? (tv_lim - sdata->common.vtxins) : 0U;
+   unsigned tgt = 0U;
+   bool need_strict_total = false;
+   if (tgt_tv >= 40U && tgt_tv < sdata->common.temps &&
+       (tgt_t < 40U || tgt_tv > tgt_t)) {
+      tgt = tgt_tv;
+      need_strict_total = true;
+   } else if (tgt_t >= 40U) {
+      tgt = tgt_t;
+   }
+   if (tgt < 40U || tgt <= sdata->volcanic.reserved_temps ||
+       sdata->common.spilled_temps != 0U)
       return shader;
 
-   const unsigned base_total = sdata->common.temps + sdata->common.vtxins;
+   if (sdata->common.temps > tgt + 6U &&
+       pvr_volcanic_occ_retry_likely_miss(*vs_nir_inout, tgt))
+      return shader;
+
    const unsigned base_shareds = sdata->common.shareds;
 
    nir_shader *pre_pp_nir =
@@ -10517,11 +10560,14 @@ pvr_volcanic_compile_vertex_with_retry(
          if (pco_shader_encode_status(retry_shader) == PCO_ENCODE_STATUS_OK) {
             const pco_data *rdata = pco_shader_data(retry_shader);
             const unsigned retry_total = rdata->common.temps + rdata->common.vtxins;
+            const unsigned base_bkt = pco_volcanic_compute_occ_bucket(base_total);
+            const unsigned retry_bkt = pco_volcanic_compute_occ_bucket(retry_total);
+            const bool occ_ok = need_strict_total ? (retry_bkt > base_bkt)
+                                                  : (retry_bkt >= base_bkt);
             if (rdata->common.temps <= tgt &&
                 rdata->common.spilled_temps == 0U &&
                 !rdata->common.scratch &&
-                pco_volcanic_compute_occ_bucket(retry_total) >=
-                   pco_volcanic_compute_occ_bucket(base_total)) {
+                occ_ok) {
                ralloc_free(shader);
                *vs_nir_inout = pre_pp_nir;
                *vs_data_inout = retry_data;
