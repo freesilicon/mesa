@@ -1237,7 +1237,7 @@ static nir_def *volcanic_pack_formatless(nir_builder *b,
          if (!(packs[p].sizes & size) || packs[p].common != common)
             continue;
 
-         nir_def *src = packs[p].split
+         nir_def *src = (packs[p].split && (i > 0U || size == 8U))
                            ? nir_channels(b, write_data, 0b0011 << (2U * i))
                            : write_data;
          nir_def *packed = nir_pck_prog_pco(b,

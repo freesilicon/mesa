@@ -1837,6 +1837,17 @@ static bool mbyp_compute_liveness(struct mbyp_cfg *cfg, pco_func *func)
    return true;
 }
 
+static bool volcanic_temp_dest_clobbers(const pco_instr *instr, unsigned idx);
+
+static void volcanic_mark_temp_live(pco_instr *instr, unsigned reg)
+{
+   if (!instr->live_temps)
+      return;
+   if (reg < 128U)
+      instr->live_temps_mask[reg >> 6] |= 1ULL << (reg & 63U);
+   instr->live_temps = MAX2(instr->live_temps, reg + 1U);
+}
+
 static bool volcanic_fold_post_ra_mbyps(pco_shader *shader)
 {
    bool progress = false;
@@ -1905,6 +1916,11 @@ static bool volcanic_fold_post_ra_mbyps(pco_shader *shader)
                          volcanic_instr_can_fold_into_mbyp(def, mbyp,
                                                            dst_idx, tmp_idx)) {
                         def->dest[0] = pco_ref_reset_mods(mbyp->dest[0]);
+                        for (pco_instr *m = pco_next_instr(def);
+                             m && m->parent_block == block && m != mbyp;
+                             m = pco_next_instr(m)) {
+                           volcanic_mark_temp_live(m, dst_idx);
+                        }
                         pco_instr_delete(mbyp);
                         /* Skipping liveness update for the deleted mbyp keeps
                          * `live` exact (dst stays live across [def, mbyp), tmp
@@ -2132,6 +2148,21 @@ static bool volcanic_elim_redundant_mbyps(pco_shader *shader)
                   uint64_t sid = mbyp_val_get(tab, &cnt, CAP, &next_id, sk, sv);
                   uint64_t did = mbyp_val_get(tab, &cnt, CAP, &next_id, dk, dv);
                   if (sid == did) {
+                     /* Deleting a redundant write extends dv's live range back
+                      * to its previous definition (or block entry) so the
+                      * encoder cannot pick dv as a scratch/TAP temp in between.
+                      */
+                     pco_instr *m = (instr->link.prev != &block->instrs)
+                                       ? list_entry(instr->link.prev, pco_instr, link)
+                                       : NULL;
+                     while (m) {
+                        volcanic_mark_temp_live(m, dv);
+                        if (volcanic_temp_dest_clobbers(m, dv))
+                           break;
+                        m = (m->link.prev != &block->instrs)
+                               ? list_entry(m->link.prev, pco_instr, link)
+                               : NULL;
+                     }
                      pco_instr_delete(instr);
                      progress = true;
                      continue;
@@ -2358,17 +2389,28 @@ static bool volcanic_copyprop_dead_mbyps(pco_shader *shader)
             if (!dst_killed && BITSET_TEST(info->live_out, dst_idx))
                continue;
 
+            pco_instr *last_rewritten = NULL;
             scan = pco_next_instr(mbyp);
             while (scan && scan->parent_block == block) {
                if (scan->op != PCO_OP_WDF) {
                   pco_foreach_instr_src (psrc, scan) {
-                     if (volcanic_ref_touches_temp(*psrc, dst_idx))
+                     if (volcanic_ref_touches_temp(*psrc, dst_idx)) {
                         psrc->val = src_idx;
+                        last_rewritten = scan;
+                     }
                   }
                   if (volcanic_temp_dest_clobbers(scan, dst_idx))
                      break;
                }
                scan = pco_next_instr(scan);
+            }
+            if (last_rewritten) {
+               for (pco_instr *m = mbyp; m && m->parent_block == block;
+                    m = pco_next_instr(m)) {
+                  volcanic_mark_temp_live(m, src_idx);
+                  if (m == last_rewritten)
+                     break;
+               }
             }
             pco_instr_delete(mbyp);
             progress = true;

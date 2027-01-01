@@ -1,0 +1,67 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave100-pco-imgstore-cs",
+  "target_sha": "30f2785d2d9392abbbe6961f774189f3189950a5",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-post-ra-live-temps-mask-fix",
+      "title": "Update live_temps_mask and live_temps when post-RA mbyp passes extend register live ranges",
+      "change_ref": "src/imagination/pco/pco_legalize.c:volcanic_mark_temp_live",
+      "attribution": "Fixes the P0 CS imageStore RGBA16F regression exposed by #653 (got=3e00 c000 0000 4400 exp=3e00 c000 3400 4400 on both 0x70244810 and 0x71244812, FBCDC=0 and 1). volcanic_elim_redundant_mbyps() deleted a duplicate mbyp r7, vsc70 (0.25f) without marking r7 live across an intervening smp.wrt, allowing TAP + u16_lo to allocate r6..7 and overwrite r7 before pck.prog. Mirrors the exact live_temps_mask/live_temps extension in volcanic_fold_post_ra_mbyps() and volcanic_copyprop_dead_mbyps().",
+      "independent": true
+    },
+    {
+      "id": "h2-reuse-write-data-split-pack",
+      "title": "Reuse 4-channel write_data directly for i==0 split packs in volcanic_pack_formatless() when size != 8",
+      "change_ref": "src/imagination/pco/pco_nir_tex.c:volcanic_pack_formatless",
+      "attribution": "For size=2 and size=4, non-split formatless packs already hold the 4-channel write_data vector live across F16F16/U1616/S1616, and the Volcanic pck.prog emitter clamps count = MIN2(vpck_fmt_chan_count(fmt), src_chans). Passing write_data directly eliminates redundant vec2 copies and temp pairs: 03d3b3b0 CXTP -1204 B / T 38->34 (-4) / mbyp 513->452 (-61); DXT -456 B / T 32->30 (-2) / d0 90->81 (-9) / mbyp 508->479 (-29); d83cb1b8 -76/-84 B / d0 28->24 (-4) / mbyp -27 (T 24->30, <=32 bucket); f93ab172 -104/-244 B / DXT T 31->30 / d0 24->21 (-3) / mbyp -20/-21.",
+      "independent": true
+    },
+    {
+      "id": "h3-iterate-fwd-prop-absneg-fold",
+      "title": "Iterate Volcanic pco_opt_fwd_prop() up to 4x before pco_opt_lower_mods() to fold fabs->fneg->fadd into .abs.neg",
+      "change_ref": "src/imagination/pco/pco_opt.c:pco_opt",
+      "attribution": "Previously pco_opt_fwd_prop() ran once before pco_opt_lower_mods() converted remaining mov .abs ops into mbyp, leaving chained fabs->fneg->fadd as mbyp .abs + fadd .neg. Running up to 4 fixed-point iterations folds them into fadd .abs.neg: 468365d4 CXTP -236 B / mbyp -30 and DXT -320 B / mbyp -30; 778-FS corpus (DXT and CXTP identical) 75/778 changed, final -2820 B (2091212->2088392), all variants -6784 B (4895560->4888776), temps -2, d0 -1, nop -1, bkt_up=0, spill_up=0, worst final +4 B (doom_3c7a2ad1 final 1552 B/40 T -> 1492 B/39 T via one extra RA retry).",
+      "independent": true
+    },
+    {
+      "id": "h4-w99-audit-hardening",
+      "title": "Set dedicated=true on compute mov_wf D0/D1 fences and guard narrow_pck_prog comp0 rewrites against olchk/end",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_mov_convert_ex",
+      "attribution": "Addresses both Wave 100 deep-audit follow-ups for #653: marks vc->wf[idx].dedicated = true on compute mov_wf D0/D1 tracking so non-conflicting ALU ops cannot batch onto the counter under wf_batch_limit && !wf_tail_enabled, and requires !olchk && !end (plus matching comp0/no-mods/default_exec checks) on rewritten PCO_OP_COMP users in pco_volcanic_opt_narrow_pck_prog().",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 100 PCO commit 30f2785d2d9392abbbe6961f774189f3189950a5 touching src/imagination/pco/{pco_binary_volcanic.c,pco_legalize.c,pco_nir_tex.c,pco_opt.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Wave 100 PCO fixes the P0 post-RA live_temps_mask staleness regression in CS imageStore RGBA16F (0x70244810 and 0x71244812) while cutting formatless image-store vec2 bloat (03d3b3b0 CXTP -1204 B / T 38->34 / mbyp -61; DXT -456 B / T 32->30 / d0 90->81 / mbyp -29; d83cb1b8 -76/-84 B / d0 28->24; f93ab172 -104/-244 B / DXT T 31->30 / d0 24->21) and folding fabs->fneg->fadd into .abs.neg (468365d4 -236/-320 B / mbyp -30; 778-FS corpus 75/778 changed, final -2820 B, all variants -6784 B, temps -2, d0 -1, nop -1, bkt_up=0, spill_up=0, worst final +4 B; doom_3c7a2ad1 final 1552 B/40 T -> 1492 B/39 T with one extra RA retry).",
+    "silicon_profile": "Dual-device verification on final ARM64 build (sha256 c2dcfe3163558c6e306367aef4a0e484f53e7c9f4ef3098be9cadbc5efa7468b) vs Wave 99 baseline (sha256 b928f3d3be91a7ae1b67f98d8044418112be4cca7b423ca91a2c9986281a989b). CXTP-48-1536 (0x70244810, locked 1286 MHz, HWR 16407->16407 +0): probe_w94_g0 0/24 x2, smoke FBCDC=0 and FBCDC=1 PASS (verify_pixels=1, failures=0), fmt 1432/43 guard-bytes-changed 0 (host fmt_bin 32468864 B, DIFF_BYTES=0), 8-round locked ABBA w3_c6dad1f2 10.1672->10.2364 ms (+0.68%, p95 10.9840->10.4945 ms, 2/8 wins, max_diff=0.000) and w3_36fb854d 0.2087->0.2092 ms (+0.19%, p95 0.2104->0.2103 ms, 3/8 wins, max_diff=0.000). DXT-48-1536 (0x71244812, unrooted, 8 interleaved ABBA paired runs = 4 rounds x fwd+rev, 15 reps/run; real p95 over per-run medians): probe_w94_g0 0/24 x2, probe_w92_g0 GATE0_BAD=0/160 x2, smoke FBCDC=0 and FBCDC=1 PASS (verify_pixels=1, failures=0), fmt 1432/43 guard-bytes-changed 0 (host fmt_bin 32468864 B, DIFF_BYTES=0), probe_w84 306/306 PASS (HASH 98/98 DIFF=0), fsgap 6/6 diff=0.000, comp 4/4 cross=0.000 max=0.000 written=100.0 (light_16 28.2942->26.0917 ms -7.78%, taa 4.5232->4.3901 ms -2.94%, doom_velocity 0.2292->0.2233 ms -2.57%, ao3_half 7.6439->7.6457 ms +0.02%). 9/9 ABBA jobs max_diff=0.000: doom_d7f26d55 7.3826->7.2441 ms (-1.88%, p95 7.7694->7.6827 ms, 5/8 wins), w3_cf8ff3c4 0.5004->0.4946 ms (-1.16%, p95 0.5663->0.5244 ms, 5/8 wins), w3_36fb854d 0.4551->0.4536 ms (-0.32%, p95 0.4882->0.4775 ms, 4/8 wins), w3_da53153c 4.1052->4.0938 ms (-0.28%, p95 4.1537->4.1371 ms, 4/8 wins), doom_18fc461d 4.0489->4.0410 ms (-0.20%, p95 4.0842->4.0745 ms, 6/8 wins), w3_73086c0d 0.5493->0.5540 ms (+0.86%, p95 0.6474->0.6460 ms, 4/8 wins), doom_81e5fa29 3.4315->3.4672 ms (+1.04%, p95 3.6079->3.6479 ms, 3/8 wins), gta_697e3785 0.3912->0.4067 ms (+3.96%, p95 0.4151->0.4227 ms, 2/8 wins), w3_c6dad1f2 11.8392->12.6767 ms (+7.07%, p95 13.9200->13.7682 ms, 3/8 wins). Host meson test: 40/40 OK (MALLOC_PERTURB_=10).",
+    "matched_frame_time_ms": {
+      "baseline_median": 7.3826,
+      "candidate_median": 7.2441,
+      "baseline_tail": 7.7694,
+      "candidate_tail": 7.6827,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); CXTP-48-1536 locked 1286 MHz",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); CXTP-48-1536 locked 1286 MHz",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

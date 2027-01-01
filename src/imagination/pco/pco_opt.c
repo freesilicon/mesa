@@ -1607,7 +1607,17 @@ bool pco_opt(pco_shader *shader)
 
    PCO_PASS(progress, shader, pco_opt_prep_mods, &ctx);
    PCO_PASS(progress, shader, pco_opt_back_prop);
-   PCO_PASS(progress, shader, pco_opt_fwd_prop);
+   if (volcanic) {
+      for (unsigned iter = 0U; iter < 4U; iter++) {
+         bool fwd_progress = false;
+         PCO_PASS(fwd_progress, shader, pco_opt_fwd_prop);
+         progress |= fwd_progress;
+         if (!fwd_progress)
+            break;
+      }
+   } else {
+      PCO_PASS(progress, shader, pco_opt_fwd_prop);
+   }
    /* TODO: Track whether there are any comp instructions referencing hw
     * registers resulting from the previous passes, and only run
     * pco_opt_prop_hw_comps if this is the case.
@@ -2433,7 +2443,9 @@ bool pco_volcanic_opt_narrow_pck_prog(pco_shader *shader)
              !pco_ref_has_mods_set(instr->src[0]) &&
              pco_ref_is_imm(instr->src[1]) &&
              pco_ref_get_imm(instr->src[1]) == 0 &&
-             pco_instr_has_default_exec(instr)) {
+             pco_instr_has_default_exec(instr) &&
+             (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr)) &&
+             (!pco_instr_has_end(instr) || !pco_instr_get_end(instr))) {
             info[instr->src[0].val].comp0_uses++;
             continue;
          }
@@ -2461,7 +2473,13 @@ bool pco_volcanic_opt_narrow_pck_prog(pco_shader *shader)
             if (instr->op != PCO_OP_COMP || instr->num_dests != 1 ||
                 !pco_ref_is_ssa(instr->dest[0]) ||
                 !pco_ref_is_ssa(instr->src[0]) ||
-                instr->src[0].val >= func->next_ssa)
+                instr->src[0].val >= func->next_ssa ||
+                pco_ref_has_mods_set(instr->src[0]) ||
+                !pco_ref_is_imm(instr->src[1]) ||
+                pco_ref_get_imm(instr->src[1]) != 0 ||
+                !pco_instr_has_default_exec(instr) ||
+                (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) ||
+                (pco_instr_has_end(instr) && pco_instr_get_end(instr)))
                continue;
 
             unsigned v = instr->src[0].val;
