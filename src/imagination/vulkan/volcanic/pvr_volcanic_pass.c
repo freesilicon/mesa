@@ -990,19 +990,6 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
                }
 
                if (ia_ok) {
-                  VkFormat union_fmts[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS] = { 0 };
-                  for (uint32_t u = 0U; u < cand_union_count; u++)
-                     union_fmts[u] = pass->attachments[cand_union_atts[u]].format;
-                  struct pvr_volcanic_mrt_layout mrt;
-                  pvr_volcanic_alloc_mrt_layout(&device->pdevice->dev_info,
-                                                union_fmts,
-                                                cand_union_count,
-                                                &mrt);
-                  if (mrt.num_tile_buffers > 0U)
-                     ia_ok = false;
-               }
-
-               if (ia_ok) {
                   const VkPipelineStageFlags2 tile_stages =
                      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
                      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
