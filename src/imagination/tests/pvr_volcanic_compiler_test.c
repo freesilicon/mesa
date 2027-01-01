@@ -2667,7 +2667,9 @@ static void test_volcanic_cross_block_load_merge_gate(pco_ctx *ctx)
 
    /* Next occupancy-cliff target covers all cliff bands and skips flat bands. */
    test_check(pco_volcanic_next_occ_cliff_limit(0U) == 0U &&
-                 pco_volcanic_next_occ_cliff_limit(40U) == 0U &&
+                 pco_volcanic_next_occ_cliff_limit(32U) == 0U &&
+                 pco_volcanic_next_occ_cliff_limit(33U) == 32U &&
+                 pco_volcanic_next_occ_cliff_limit(40U) == 32U &&
                  pco_volcanic_next_occ_cliff_limit(41U) == 40U &&
                  pco_volcanic_next_occ_cliff_limit(48U) == 40U &&
                  pco_volcanic_next_occ_cliff_limit(49U) == 48U &&

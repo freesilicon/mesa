@@ -478,7 +478,7 @@ static inline unsigned pco_volcanic_compute_occ_bucket(unsigned temps)
 static inline unsigned pco_volcanic_next_occ_cliff_limit(unsigned temps)
 {
    const unsigned aligned = ALIGN_POT(MAX2(temps, 1U), 8U);
-   if (aligned <= 40U || aligned > 128U)
+   if (aligned <= 32U || aligned > 128U)
       return 0U;
    const unsigned prev = aligned - 8U;
    if (pco_volcanic_compute_occ_bucket(prev) >
