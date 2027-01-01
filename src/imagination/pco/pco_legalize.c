@@ -1841,10 +1841,10 @@ static bool volcanic_temp_dest_clobbers(const pco_instr *instr, unsigned idx);
 
 static void volcanic_mark_temp_live(pco_instr *instr, unsigned reg)
 {
-   if (!instr->live_temps)
-      return;
    if (reg < 128U)
       instr->live_temps_mask[reg >> 6] |= 1ULL << (reg & 63U);
+   if (!instr->live_temps)
+      return;
    instr->live_temps = MAX2(instr->live_temps, reg + 1U);
 }
 
@@ -1920,6 +1920,9 @@ static bool volcanic_fold_post_ra_mbyps(pco_shader *shader)
                              m && m->parent_block == block && m != mbyp;
                              m = pco_next_instr(m)) {
                            volcanic_mark_temp_live(m, dst_idx);
+                           if (m->live_temps && tmp_idx < 128U)
+                              m->live_temps_mask[tmp_idx >> 6] &=
+                                 ~(1ULL << (tmp_idx & 63U));
                         }
                         pco_instr_delete(mbyp);
                         /* Skipping liveness update for the deleted mbyp keeps
