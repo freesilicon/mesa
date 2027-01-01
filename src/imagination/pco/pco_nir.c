@@ -2787,6 +2787,7 @@ static bool volcanic_bounded_ubo(nir_intrinsic_instr *intr,
            stage == MESA_SHADER_COMPUTE) &&
           !binding->is_inline_ubo &&
           binding->buffer_offset_is_zero &&
+          !(nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE)) &&
           (binding->is_ubo ||
            (stage == MESA_SHADER_COMPUTE && nir_intrinsic_can_reorder(intr)));
 }
@@ -2800,7 +2801,8 @@ static bool volcanic_block_ssbo(nir_intrinsic_instr *intr,
        nir_intrinsic_offset_shift(intr) != 0 || !nir_intrinsic_can_reorder(intr))
       return false;
 
-   return volcanic_load_binding(intr, common) != NULL;
+   const pco_binding_data *binding = volcanic_load_binding(intr, common);
+   return binding && !binding->is_inline_ubo && binding->buffer_offset_is_zero;
 }
 
 /* offset = (base << shift) + a constant, or only a constant. */
@@ -2850,12 +2852,65 @@ struct volcanic_dword_load {
    nir_intrinsic_instr *intr;
    struct volcanic_offset block; /* Offset of the 16-byte block. */
    unsigned dword;
+   unsigned epoch;
+   bool may_alias_write;
    bool local_use;
 };
+
+static bool volcanic_instr_may_write_buffer(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_call)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_load_ssbo_block_pco:
+   case nir_intrinsic_load_ssbo_bounded_pco:
+   case nir_intrinsic_get_ubo_size:
+   case nir_intrinsic_get_ssbo_size:
+   case nir_intrinsic_load_vulkan_descriptor:
+   case nir_intrinsic_load_push_constant:
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_barycentric_at_offset:
+   case nir_intrinsic_load_barycentric_at_sample:
+   case nir_intrinsic_load_frag_coord:
+   case nir_intrinsic_load_front_face:
+   case nir_intrinsic_load_global_invocation_id:
+   case nir_intrinsic_load_local_invocation_id:
+   case nir_intrinsic_load_local_invocation_index:
+   case nir_intrinsic_load_workgroup_id:
+   case nir_intrinsic_load_num_workgroups:
+   case nir_intrinsic_load_subgroup_invocation:
+   case nir_intrinsic_load_instance_id:
+   case nir_intrinsic_load_vertex_id:
+   case nir_intrinsic_load_shared:
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_load_reg:
+   case nir_intrinsic_store_reg:
+   case nir_intrinsic_load_scratch:
+   case nir_intrinsic_store_scratch:
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+      return false;
+   default:
+      return !(nir_intrinsic_infos[intr->intrinsic].flags &
+               NIR_INTRINSIC_CAN_ELIMINATE);
+   }
+}
 
 static bool volcanic_same_block(const struct volcanic_dword_load *a,
                                 const struct volcanic_dword_load *b)
 {
+   if ((a->may_alias_write || b->may_alias_write) && a->epoch != b->epoch)
+      return false;
    return a->intr->src[0].ssa == b->intr->src[0].ssa &&
           nir_scalar_equal(a->block.base, b->block.base) &&
           a->block.shift == b->block.shift && a->block.constant == b->block.constant;
@@ -2889,7 +2944,12 @@ static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *c
       bool impl_progress = false;
       nir_foreach_block (block, impl) {
          util_dynarray_clear(&loads);
+         unsigned write_epoch = 0;
          nir_foreach_instr (instr, block) {
+            if (volcanic_instr_may_write_buffer(instr)) {
+               write_epoch++;
+               continue;
+            }
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -2902,8 +2962,18 @@ static bool volcanic_merge_block_loads(nir_shader *nir, const pco_common_data *c
             if (local_only && !local_use && !has_cross_block && !has_mixed_cross_block)
                continue;
 
+            const pco_binding_data *binding =
+               intr->intrinsic == nir_intrinsic_load_ubo
+                  ? volcanic_load_binding(intr, common)
+                  : NULL;
+            const bool may_alias_write =
+               binding && !binding->is_ubo &&
+               !(nir_intrinsic_access(intr) & ACCESS_NON_WRITEABLE);
+
             struct volcanic_dword_load load = {
                .intr = intr,
+               .epoch = write_epoch,
+               .may_alias_write = may_alias_write,
                .local_use = local_use,
             };
             nir_def *desc = nir_scalar_resolved(intr->src[0].ssa, 0).def;
@@ -3107,7 +3177,7 @@ static bool lower_volcanic_bounded_ssbo_load(nir_builder *b,
        nir_intrinsic_offset_shift(intr) != 0)
       return false;
 
-   if (common && common->robust_buffer_access) {
+   if (common && (common->robust_buffer_access || common->robust_ssbo_access)) {
       const pco_binding_data *binding = volcanic_load_binding(intr, common);
       if (!binding || binding->is_inline_ubo || !binding->buffer_offset_is_zero)
          return false;
@@ -4510,16 +4580,21 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NIR_PASS(_, nir, nir_lower_io_to_scalar,
                      nir_var_mem_ubo | nir_var_mem_ssbo,
                      robustness_filter, &data->common);
-            if (!volcanic_tight_ubo_budget(ctx, nir) &&
-                pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data)) {
-               const bool local_only = !data->volcanic.merge_cross_block_loads;
-               const bool split_xblock = data->volcanic.split_cross_block_loads;
+            NIR_PASS(_, nir, nir_opt_cse);
+            {
+               const bool xblock_ok =
+                  !volcanic_tight_ubo_budget(ctx, nir) &&
+                  pco_nir_is_volcanic_multi_slot_barrier(ctx, nir, data);
+               const bool local_only =
+                  !xblock_ok || !data->volcanic.merge_cross_block_loads;
+               const bool split_xblock =
+                  xblock_ok && data->volcanic.split_cross_block_loads;
                bool has_cross_block = false;
                bool has_mixed_cross_block = false;
                NIR_PASS(_, nir, volcanic_merge_block_loads, &data->common,
                         local_only, split_xblock,
-                        local_only ? &has_cross_block : NULL,
-                        local_only ? &has_mixed_cross_block : NULL);
+                        (xblock_ok && local_only) ? &has_cross_block : NULL,
+                        (xblock_ok && local_only) ? &has_mixed_cross_block : NULL);
                if (has_cross_block)
                   data->volcanic.has_cross_block_loads = true;
                if (has_mixed_cross_block)

@@ -68,20 +68,27 @@ static void test_ubo(pco_ctx *ctx, unsigned offset, bool variable,
    pco_lower_nir(ctx, b.shader, &data);
 
    unsigned bounded = 0;
+   unsigned bounded_dwords = 0;
    nir_foreach_block (block, nir_shader_get_entrypoint(b.shader)) {
       nir_foreach_instr (instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-         if (load->intrinsic != nir_intrinsic_load_ssbo_bounded_pco)
+         if (load->intrinsic != nir_intrinsic_load_ssbo_bounded_pco &&
+             load->intrinsic != nir_intrinsic_load_ssbo_block_pco)
             continue;
-         assert(load->def.num_components == 1);
-         assert(load->src[1].ssa == load->src[2].ssa);
+         if (load->intrinsic == nir_intrinsic_load_ssbo_bounded_pco) {
+            assert(load->def.num_components == 1);
+            assert(load->src[1].ssa == load->src[2].ssa);
+         } else {
+            assert(load->def.num_components >= 2 && load->def.num_components <= 4);
+         }
          assert(!(nir_intrinsic_access(load) & ACCESS_CAN_SPECULATE));
          bounded++;
+         bounded_dwords += load->def.num_components;
       }
    }
-   assert(bounded == 4);
+   assert(bounded_dwords == 4);
 
    pco_postprocess_nir(ctx, b.shader, &data);
    data.cs.workgroup_size[0] = 16;
@@ -98,13 +105,15 @@ static void test_ubo(pco_ctx *ctx, unsigned offset, bool variable,
    unsigned checked = 0;
    pco_foreach_func_in_shader (func, sh) {
       pco_foreach_instr_in_func (instr, func) {
-         if (instr->op != PCO_OP_LD_BOUNDED)
+         if (instr->op != PCO_OP_LD_BOUNDED && instr->op != PCO_OP_LD_BLOCK)
             continue;
-         /* Dword UBOs use the same byte offset for the check and DMA,
-          * even after constant rematerialization. Zero-fill must not kill it.
-          */
-         assert(pco_refs_are_equal(instr->src[3], instr->src[4], true));
-         assert(!pco_refs_are_equal(instr->src[3], instr->dest[0], true));
+         if (instr->op == PCO_OP_LD_BOUNDED) {
+            /* Dword UBOs use the same byte offset for the check and DMA,
+             * even after constant rematerialization. Zero-fill must not kill it.
+             */
+            assert(pco_refs_are_equal(instr->src[3], instr->src[4], true));
+            assert(!pco_refs_are_equal(instr->src[3], instr->dest[0], true));
+         }
          checked++;
       }
    }
@@ -970,12 +979,12 @@ void test_volcanic_robust_ubo(pco_ctx *ctx);
 void test_volcanic_robust_ubo(pco_ctx *ctx)
 {
    test_volcanic_slot_neg_and_logical_imm_cache(ctx);
-   test_ubo(ctx, 0, false, 0, 4);
-   test_ubo(ctx, 0, false, 2, 2);
+   test_ubo(ctx, 0, false, 0, 1);
+   test_ubo(ctx, 0, false, 2, 1);
    test_ubo(ctx, 0, false, 4, 0);
    test_ubo(ctx, 0, true, 4, 4);
    test_ubo(ctx, UINT32_MAX - 3, false, 4, 4);
-   test_ubo(ctx, 1020, false, 4, 4);
+   test_ubo(ctx, 1020, false, 4, 2);
    test_volcanic_texel_and_null_guards(ctx, true);
    test_volcanic_texel_and_null_guards(ctx, false);
    test_volcanic_shared_image_desc(ctx, false);

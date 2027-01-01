@@ -15363,12 +15363,10 @@ static void test_volcanic_block_loads(pco_ctx *ctx)
 
       const uint32_t *words = pco_shader_binary_data(shader);
       const unsigned count = pco_shader_binary_size(shader) / sizeof(*words);
-      unsigned blocks = 0, dwords = 0, join = 0, waits = 0, limms = 0;
-      bool block = false;
+      unsigned blocks = 0, dwords = 0, conds = 0;
       for (unsigned pos = 0, len; pos < count; pos += len) {
          struct pco_volcanic_dma dma;
          struct pco_volcanic_cond cond;
-         struct pco_volcanic_ctrl ctrl;
          len = pco_volcanic_packet_len(words + pos, count - pos);
          assert(len);
          if (pco_volcanic_decode_dma(words + pos, len, &dma, NULL)) {
@@ -15376,43 +15374,19 @@ static void test_volcanic_block_loads(pco_ctx *ctx)
             assert(dma.cc == PCO_VOLCANIC_CC_P0 ||
                    (!cases[i].dwords && dma.cc == PCO_VOLCANIC_CC_NOT_P0));
             const bool is_dyn = dma.burst_bytes.bank == PCO_VOLCANIC_BANK_TEMP;
-            block = !is_dyn && dma.burst_bytes.index != 4;
-            blocks += block;
-            dwords += is_dyn || (!block && !is_dyn);
-            if (block) {
-               assert(dma.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
-                      dma.burst_bytes.index == 4 * cases[i].dwords);
-            } else if (is_dyn) {
-               assert(cases[i].dwords && pos < join);
-            } else {
-               assert(!cases[i].dwords);
-            }
+            const bool is_block_imm = !is_dyn && dma.burst_bytes.index != 4;
+            blocks += is_block_imm;
+            dwords += is_dyn || (!is_block_imm && !is_dyn);
+            assert(!is_block_imm);
+            assert(is_dyn == (cases[i].dwords != 0));
          } else if (pco_volcanic_decode_cond(words + pos, len, &cond, NULL)) {
-            /* The dynamic-burst path ends right before the mask is restored. */
-            if (block)
-               assert(cond.op == PCO_VOLCANIC_COND_CNDST && cond.cc2 == 3);
-            if (cond.op == PCO_VOLCANIC_COND_CNDEND) {
-               assert(pos == join);
-               waits = 0;
-               limms = 1;
-            }
-         } else if (pco_volcanic_decode_ctrl(words + pos, len, &ctrl, NULL)) {
-            if (ctrl.op == PCO_VOLCANIC_CTRL_BR) {
-               assert(block && ctrl.bcc == 2 && ctrl.fence_wait);
-               join = pos + ctrl.imm;
-               block = false;
-            }
-            waits += ctrl.fence_wait != 0;
-            /* A LIMM is lost if it runs before the mask is restored. */
-            if (ctrl.op == PCO_VOLCANIC_CTRL_LIMM && limms == 1 && pos > join) {
-               assert(waits);
-               limms = 2;
-            }
+            if (cond.op == PCO_VOLCANIC_COND_CNDST && cond.cc2 == 3)
+               conds++;
          }
       }
-      assert(blocks == (cases[i].dwords != 0));
+      assert(blocks == 0U);
       assert(dwords == (cases[i].dwords ? 1U : (unsigned)util_bitcount(cases[i].mask)));
-      assert(!cases[i].dwords || limms == 2);
+      assert(!cases[i].dwords || conds == 0U);
       ralloc_free(b.shader);
    }
 }
@@ -15503,7 +15477,7 @@ static void test_volcanic_ssbo_block_loads(pco_ctx *ctx, bool is_volatile)
     * descriptor load when conditional bounds guards wrap volatile accesses.
     */
    assert((has_preamble && is_volatile) ? descs >= 1 : descs == 1);
-   assert(blocks == (is_volatile ? 0 : 2));
+   assert(blocks == 0U);
    assert(dwords == (is_volatile ? 8 : 2));
    ralloc_free(b.shader);
 }
@@ -15593,8 +15567,8 @@ static void test_volcanic_graphics_codegen_perf(pco_ctx *ctx)
       pco_encode_ir(ctx, shader);
       struct volcanic_gfx_stats st;
       validate_and_measure_volcanic_gfx(shader, &st, "gfx static UBO");
-      /* The whole block, and one dynamic-burst load for lanes where it ends early. */
-      assert(st.dma_ld_ops == (promote ? 0 : 2));
+      /* One branchless dynamic-burst load handles full and partial blocks. */
+      assert(st.dma_ld_ops == (promote ? 0 : 1));
       ralloc_free(b.shader);
    }
 
@@ -23286,6 +23260,7 @@ static void test_volcanic_w101_cs_imgstore_and_live_temps(pco_ctx *dxt_ctx);
 static void test_volcanic_w102_tap_cross64_and_scalar_lod0(pco_ctx *dxt_ctx);
 static void test_volcanic_w103_ldblock_and_sh_cse(pco_ctx *dxt_ctx);
 static void test_volcanic_w104_rba_ld_bounded_and_w180_fixes(pco_ctx *dxt_ctx);
+static void test_volcanic_w105_rba_block_merge_and_audit_fixes(pco_ctx *dxt_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23551,6 +23526,7 @@ int main(void)
       test_volcanic_w102_tap_cross64_and_scalar_lod0(volcanic_ctx);
       test_volcanic_w103_ldblock_and_sh_cse(volcanic_ctx);
       test_volcanic_w104_rba_ld_bounded_and_w180_fixes(volcanic_ctx);
+      test_volcanic_w105_rba_block_merge_and_audit_fixes(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -25736,9 +25712,9 @@ int main(void)
                           bounded_loads == 2U,
                        "multi-slot barrier merges only same-block scalar loads");
          } else {
-            test_check(block_loads == 0U && !saw_block_0 && !saw_block_16 &&
-                          bounded_loads == 4U,
-                       "non-barrier compute does not merge block loads");
+            test_check(block_loads == 1U && saw_block_0 && !saw_block_16 &&
+                          bounded_loads == 2U,
+                       "non-barrier compute merges only same-block scalar loads");
          }
          ralloc_free(cb.shader);
       }
@@ -25910,9 +25886,9 @@ int main(void)
                        "partial UBO block promotion op counts match");
             pco_process_ir(volcanic_ctx, sh);
             pco_encode_ir(volcanic_ctx, sh);
-            /* vemit_ld_block emits 1 fast-path burst + 1 dynamic-burst fallback. */
+            /* Branchless vemit_ld_block emits 1 dynamic-burst DMA.LD. */
             unsigned expect_dma = cases[ci].expect_bounded +
-                                  (cases[ci].expect_block ? 2U : 0U);
+                                  (cases[ci].expect_block ? 1U : 0U);
             test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK &&
                           pco_shader_data(sh)->volcanic.dma_loads == expect_dma,
                        "partial UBO block promotion encode OK and dma_loads exact");
@@ -30118,14 +30094,14 @@ int main(void)
                      assert(pco_volcanic_decode_dma(words + off, count - off, &d, NULL));
                      if (d.op == PCO_VOLCANIC_DMA_LD) {
                         dma_lds++;
-                        if (saw_br && d.burst_bytes.bank == PCO_VOLCANIC_BANK_TEMP)
+                        if (d.burst_bytes.bank == PCO_VOLCANIC_BANK_TEMP)
                            dyn_lds++;
                      }
                   }
                   off += len;
                }
-               test_check(dma_lds == 2U && dyn_lds == 1U,
-                          "9a emits 1 full + 1 dynamic-burst fallback DMA.LD");
+               test_check(dma_lds == 1U && dyn_lds == 1U,
+                          "9a emits 1 branchless dynamic-burst DMA.LD");
                test_check(limm_12 == 0U,
                           "9a emits 0 LIMM 0xc across all modes");
                ralloc_free(nir.shader);
@@ -34392,8 +34368,7 @@ test_volcanic_ld_block_slot_const(pco_ctx *volcanic_ctx)
          struct pco_volcanic_fop fop;
          len = pco_volcanic_packet_len(words + pos, count - pos);
          assert(len);
-         if (pco_volcanic_decode_cond(words + pos, len, &cond, NULL) &&
-             cond.op == PCO_VOLCANIC_COND_CNDEND) {
+         if (pco_volcanic_decode_dma(words + pos, len, &(struct pco_volcanic_dma){0}, NULL)) {
             after_cndend = true;
          } else if (after_cndend &&
                     pco_volcanic_decode_int(words + pos, len, &alu, NULL) &&
@@ -34406,7 +34381,7 @@ test_volcanic_ld_block_slot_const(pco_ctx *volcanic_ctx)
          }
       }
       test_check(post_cndend_cmps == 1U && post_cndend_sels == 1U,
-                 "ld_block_slot_const leaves p0_valid invalidated after CNDEND");
+                 "ld_block_slot_const leaves p0_valid invalidated after LD_BLOCK");
       ralloc_free(nir.shader);
    }
 
@@ -34471,7 +34446,7 @@ test_volcanic_ld_block_dyn_burst(pco_ctx *volcanic_ctx)
       const unsigned count = pco_shader_binary_size(s) / sizeof(*words);
       unsigned dma_total = 0U, dma_fast = 0U, dma_dyn = 0U;
       unsigned diamond_limms = 0U, diamond_zero_fmovs = 0U;
-      bool in_diamond = false;
+      bool in_diamond = true;
       bool dyn_waited = false;
       uint8_t avail_wf = 0U;
       struct pco_volcanic_reg avail_reg = pco_vreg_none();
@@ -34541,8 +34516,8 @@ test_volcanic_ld_block_dyn_burst(pco_ctx *volcanic_ctx)
          }
       }
 
-      test_check(dma_total == 2U && dma_fast == 1U && dma_dyn == 1U,
-                 "ld_block_dyn_burst emits 1 IMM fast-path + 1 TEMP fallback DMA.LD");
+      test_check(dma_total == 1U && dma_fast == 0U && dma_dyn == 1U,
+                 "ld_block_dyn_burst emits 1 branchless TEMP DMA.LD");
       test_check(dyn_ld.cc == PCO_VOLCANIC_CC_P0,
                  "ld_block_dyn_burst fallback DMA.LD predicated on p0");
       test_check(diamond_zero_fmovs == cases[c].dwords,
@@ -34675,10 +34650,10 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
       unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
       count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
                                 &dma_em, &dma_p0, &gt, &lt);
-      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 3U,
-                 "const span emits 1 CNDST(P0_TRUE)/CNDEF and 3 slow diamonds");
-      test_check(dma_em == 3U && dma_p0 == 6U,
-                 "const span emits 3 unpredicated fast DMAs + 6 slow DMAs");
+      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 0U,
+                 "const span emits 1 CNDST(P0_TRUE)/CNDEF and branchless slow loads");
+      test_check(dma_em == 3U && dma_p0 == 3U,
+                 "const span emits 3 unpredicated fast DMAs + 3 branchless slow DMAs");
       test_check(gt == 2U,
                  "const span emits 1 GREATER max_off guard + 1 dwords=3 GREATER clamp");
       test_check(count_volcanic_limm_imm(s, 0x40U) >= 1U,
@@ -34728,9 +34703,9 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
       unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
       count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
                                 &dma_em, &dma_p0, &gt, &lt);
-      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 2U,
-                 "dyn in-place span emits 1 CNDST(P0_TRUE)/CNDEF and 2 slow diamonds");
-      test_check(dma_em == 2U && dma_p0 == 4U && gt == 1U,
+      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 0U,
+                 "dyn in-place span emits 1 CNDST(P0_TRUE)/CNDEF and branchless slow loads");
+      test_check(dma_em == 2U && dma_p0 == 2U && gt == 1U,
                  "dyn in-place span emits LEQUAL+GREATER overflow-free guard");
       ralloc_free(nir.shader);
    }
@@ -34777,8 +34752,9 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
       unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
       count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
                                 &dma_em, &dma_p0, &gt, &lt);
-      test_check(cndst_t == 0U && cndef == 0U && cndst_f == 2U && dma_em == 0U,
-                 "negative span case must emit 2 separate LD_BLOCK diamonds");
+      test_check(cndst_t == 0U && cndef == 0U && cndst_f == 0U && dma_em == 0U &&
+                    dma_p0 == 2U,
+                 "negative span case must emit 2 separate branchless LD_BLOCKs");
       ralloc_free(nir.shader);
    }
 
@@ -34823,10 +34799,10 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
       unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
       count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
                                 &dma_em, &dma_p0, &gt, &lt);
-      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 2U,
+      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 0U,
                  "last-ld key clobber still emits 1 guarded span diamond");
-      test_check(dma_em == 2U && dma_p0 == 4U && gt == 1U,
-                 "last-ld key clobber emits 2 fast DMAs + 4 slow DMAs");
+      test_check(dma_em == 2U && dma_p0 == 2U && gt == 1U,
+                 "last-ld key clobber emits 2 fast DMAs + 2 branchless slow DMAs");
       ralloc_free(nir.shader);
    }
 
@@ -34871,9 +34847,9 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
       unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
       count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
                                 &dma_em, &dma_p0, &gt, &lt);
-      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 2U,
-                 "multi-base span emits 1 CNDST(P0_TRUE)/CNDEF and 2 slow diamonds");
-      test_check(dma_em == 2U && dma_p0 == 4U && gt == 2U,
+      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 0U,
+                 "multi-base span emits 1 CNDST(P0_TRUE)/CNDEF and branchless slow loads");
+      test_check(dma_em == 2U && dma_p0 == 2U && gt == 2U,
                  "multi-base span emits max.u32 GT + LEQUAL/GT overflow-free guard");
       ralloc_free(nir.shader);
    }
@@ -34920,8 +34896,9 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
       unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
       count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
                                 &dma_em, &dma_p0, &gt, &lt);
-      test_check(cndst_t == 0U && cndef == 0U && cndst_f == 2U && dma_em == 0U,
-                 "clobbered second base must emit 2 separate LD_BLOCK diamonds");
+      test_check(cndst_t == 0U && cndef == 0U && cndst_f == 0U && dma_em == 0U &&
+                    dma_p0 == 2U,
+                 "clobbered second base must emit 2 separate branchless LD_BLOCKs");
       ralloc_free(nir.shader);
    }
 
@@ -34965,7 +34942,8 @@ test_volcanic_ld_block_guarded_span(pco_ctx *volcanic_ctx)
       unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
       count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
                                 &dma_em, &dma_p0, &gt, &lt);
-      test_check(cndst_t == 0U && cndef == 0U && cndst_f == 2U && dma_em == 0U,
+      test_check(cndst_t == 0U && cndef == 0U && cndst_f == 0U && dma_em == 0U &&
+                    dma_p0 == 2U,
                  "predicated pre-span movi32 must not fold as constant offset");
       ralloc_free(nir.shader);
    }
@@ -39976,13 +39954,13 @@ test_volcanic_vs_ld_block_coalesce_and_batch(pco_ctx *volcanic_ctx)
    unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
    count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
                              &dma_em, &dma_p0, &gt, &lt);
-   test_check(cndst_t == 1U && cndef == 1U && cndst_f == 4U,
+   test_check(cndst_t == 1U && cndef == 1U && cndst_f == 0U,
               "4 inline per-bone VS ld.blocks coalesce into 1 CNDST/CNDEF diamond");
-   test_check(dma_em == 4U && dma_p0 == 8U,
-              "coalesced span emits 4 unpredicated fast DMAs + 8 slow DMAs");
-   test_check(s->data.volcanic.dma_loads == 12U &&
-              s->data.volcanic.dma_load_waits == 9U,
-              "4 batched fast-path DMA.LDs collapse 4 waits into 1 (12->9 total)");
+   test_check(dma_em == 4U && dma_p0 == 4U,
+              "coalesced span emits 4 unpredicated fast DMAs + 4 branchless slow DMAs");
+   test_check(s->data.volcanic.dma_loads == 8U &&
+              s->data.volcanic.dma_load_waits == 5U,
+              "4 batched fast-path DMA.LDs collapse 4 waits into 1 (8->5 total)");
    ralloc_free(nir.shader);
 
    printf("PASS: volcanic_vs_ld_block_coalesce_and_batch\n");
@@ -40087,12 +40065,12 @@ test_volcanic_vs_ld_block_12b_head(pco_ctx *volcanic_ctx)
    unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
    count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
                              &dma_em, &dma_p0, &gt, &lt);
-   test_check(cndst_t == 1U && cndef == 1U && cndst_f == 4U,
+   test_check(cndst_t == 1U && cndef == 1U && cndst_f == 0U,
               "vs_ld_block_12b_head emits 1 CNDST/CNDEF diamond");
-   test_check(dma_em == 4U && dma_p0 == 8U,
-              "vs_ld_block_12b_head emits 4 fast DMAs + 8 slow DMAs");
-   test_check(s->data.volcanic.dma_loads == 12U &&
-                 s->data.volcanic.dma_load_waits == 9U &&
+   test_check(dma_em == 4U && dma_p0 == 4U,
+              "vs_ld_block_12b_head emits 4 fast DMAs + 4 branchless slow DMAs");
+   test_check(s->data.volcanic.dma_loads == 8U &&
+                 s->data.volcanic.dma_load_waits == 5U &&
                  s->data.volcanic.batched_xyz_loads == 1U,
               "vs_ld_block_12b_head collapses [3,4,4,4] into 1 wait");
    ralloc_free(nir.shader);
@@ -40173,13 +40151,13 @@ test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx)
       unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
       count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
                                 &dma_em, &dma_p0, &gt, &lt);
-      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 4U,
+      test_check(cndst_t == 1U && cndef == 1U && cndst_f == 0U,
                  "4 consecutive 12B FS ld.blocks coalesce into 1 diamond");
-      test_check(dma_em == 4U && dma_p0 == 8U,
-                 "4 consecutive 12B FS ld.blocks emit 4 fast + 8 slow DMAs");
-      test_check(s->data.volcanic.dma_loads == 12U &&
-                    s->data.volcanic.dma_load_waits == 9U,
-                 "4 consecutive 12B FS ld.blocks collapse 4 waits into 1 (12->9)");
+      test_check(dma_em == 4U && dma_p0 == 4U,
+                 "4 consecutive 12B FS ld.blocks emit 4 fast + 4 branchless slow DMAs");
+      test_check(s->data.volcanic.dma_loads == 8U &&
+                    s->data.volcanic.dma_load_waits == 5U,
+                 "4 consecutive 12B FS ld.blocks collapse 4 waits into 1 (8->5)");
       ralloc_free(nir.shader);
    }
 
@@ -43020,4 +42998,233 @@ test_volcanic_w104_rba_ld_bounded_and_w180_fixes(pco_ctx *dxt_ctx)
    }
 
    printf("PASS: volcanic_w104_rba_ld_bounded_and_w180_fixes\n");
+}
+
+static void
+test_volcanic_w105_rba_block_merge_and_audit_fixes(pco_ctx *dxt_ctx)
+{
+   /* 1. General non-barrier compute shader under robustBufferAccess=1 merges
+    *    adjacent scalar loads in the same 16B block into load_ssbo_block_pco.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(dxt_ctx),
+         "w105_nonbarrier_block_merge");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 3, 32,
+         nir_vulkan_resource_index(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .desc_set = 0, .binding = 0,
+                                   .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+         .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_def *d = nir_trim_vector(&b, desc, 2);
+      nir_def *v0 = nir_load_ubo(&b, 1, 32, d, nir_imm_int(&b, 0),
+                                 .align_mul = 4, .range = UINT32_MAX);
+      nir_def *v1 = nir_load_ubo(&b, 1, 32, d, nir_imm_int(&b, 4),
+                                 .align_mul = 4, .range = UINT32_MAX);
+      nir_def *v2 = nir_load_ubo(&b, 1, 32, d, nir_imm_int(&b, 8),
+                                 .align_mul = 4, .range = UINT32_MAX);
+      nir_def *sum = nir_iadd(&b, nir_iadd(&b, v0, v1), v2);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *out = nir_vec2(&b, nir_ishl_imm(&b, lid, 2), nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, sum, out, .write_mask = 1, .align_mul = 4);
+
+      pco_binding_data binding = {
+         .range = { .count = 1, .stride = 1 },
+         .buffer_offset_is_zero = true,
+         .is_ubo = false,
+      };
+      pco_data data = { .common.robust_buffer_access = true };
+      data.common.desc_sets[0] = (pco_descriptor_set_data){
+         .binding_count = 1, .bindings = &binding, .used = true, .range = { .count = 1 },
+      };
+      pco_preprocess_nir(dxt_ctx, b.shader, &data);
+      pco_lower_nir(dxt_ctx, b.shader, &data);
+
+      unsigned blocks = 0U, bounded = 0U;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_ssbo_block_pco) {
+               test_check(intr->def.num_components == 3U,
+                          "w105 non-barrier CS merges 3 scalar loads into 3-dw block");
+               blocks++;
+            } else if (intr->intrinsic == nir_intrinsic_load_ssbo_bounded_pco) {
+               bounded++;
+            }
+         }
+      }
+      test_check(blocks == 1U && bounded == 0U,
+                 "w105 non-barrier CS produces 1 load_ssbo_block_pco, 0 bounded");
+
+      pco_postprocess_nir(dxt_ctx, b.shader, &data);
+      data.cs.workgroup_size[0] = 64;
+      data.cs.workgroup_size[1] = data.cs.workgroup_size[2] = 1;
+      pco_shader *sh = pco_trans_nir(dxt_ctx, b.shader, &data, b.shader);
+      test_check(sh != NULL, "w105 trans_nir succeeds");
+      pco_process_ir(dxt_ctx, sh);
+      pco_encode_ir(dxt_ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "w105 encode succeeds");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Non-UBO load_ubo separated by store_ssbo must NOT merge across write. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(dxt_ctx),
+         "w105_write_epoch_guard");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 3, 32,
+         nir_vulkan_resource_index(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .desc_set = 0, .binding = 0,
+                                   .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+         .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_def *d = nir_trim_vector(&b, desc, 2);
+      nir_def *v0 = nir_load_ubo(&b, 1, 32, d, nir_imm_int(&b, 0),
+                                 .align_mul = 4, .range = UINT32_MAX);
+      nir_store_ssbo(&b, v0, d, nir_imm_int(&b, 4),
+                     .write_mask = 1, .align_mul = 4);
+      nir_def *v1 = nir_load_ubo(&b, 1, 32, d, nir_imm_int(&b, 4),
+                                 .align_mul = 4, .range = UINT32_MAX);
+      nir_def *out = nir_vec2(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, v1, out, .write_mask = 1, .align_mul = 4);
+
+      pco_binding_data binding = {
+         .range = { .count = 1, .stride = 1 },
+         .buffer_offset_is_zero = true,
+         .is_ubo = false,
+      };
+      pco_data data = { .common.robust_buffer_access = true };
+      data.common.desc_sets[0] = (pco_descriptor_set_data){
+         .binding_count = 1, .bindings = &binding, .used = true, .range = { .count = 1 },
+      };
+      pco_preprocess_nir(dxt_ctx, b.shader, &data);
+      pco_lower_nir(dxt_ctx, b.shader, &data);
+
+      unsigned blocks = 0U, bounded = 0U;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_ssbo_block_pco)
+               blocks++;
+            else if (intr->intrinsic == nir_intrinsic_load_ssbo_bounded_pco)
+               bounded++;
+         }
+      }
+      test_check(blocks == 0U && bounded == 2U,
+                 "w105 non-UBO load_ubo does not merge across store_ssbo");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. lower_volcanic_bounded_ssbo_load() respects binding guard under
+    *    robust_ssbo_access (without robust_buffer_access).
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(dxt_ctx),
+         "w105_robust_ssbo_binding_guard");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 3, 32,
+         nir_vulkan_resource_index(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .desc_set = 0, .binding = 0,
+                                   .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+         .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      nir_def *val = nir_load_ssbo(&b, 1, 32, nir_trim_vector(&b, desc, 2),
+                                   nir_imm_int(&b, 0), .align_mul = 4);
+      nir_def *out = nir_vec2(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+      nir_store_global_2x32(&b, val, out, .write_mask = 1, .align_mul = 4);
+
+      pco_binding_data binding = {
+         .range = { .count = 1, .stride = 1 },
+         .buffer_offset_is_zero = false,
+         .is_ubo = false,
+      };
+      pco_data data = { .common.robust_ssbo_access = true };
+      data.common.desc_sets[0] = (pco_descriptor_set_data){
+         .binding_count = 1, .bindings = &binding, .used = true, .range = { .count = 1 },
+      };
+      pco_preprocess_nir(dxt_ctx, b.shader, &data);
+      pco_lower_nir(dxt_ctx, b.shader, &data);
+
+      unsigned bounded = 0U;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_ssbo_bounded_pco)
+               bounded++;
+         }
+      }
+      test_check(bounded == 0U,
+                 "w105 robust_ssbo_access skips load_ssbo_bounded_pco when buffer_offset_is_zero=false");
+      ralloc_free(b.shader);
+   }
+
+   /* 4. pco_schedule() must NOT merge ld.buffer across flush.dma, spill,
+    *    or indexed shared-register writes.
+    */
+   for (unsigned kind = 0U; kind < 3U; kind++) {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(dxt_ctx),
+         "w105_ld_barrier_%u", kind);
+      pco_shader *s = pco_shader_create(dxt_ctx, nir.shader, nir.shader);
+      s->stage = MESA_SHADER_COMPUTE;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh = pco_ref_hwreg_vec(8U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref off0 = pco_ref_new_ssa32(func);
+      pco_ref off1 = pco_ref_new_ssa32(func);
+      pco_ref d0 = pco_ref_new_ssa32(func);
+      pco_ref d1 = pco_ref_new_ssa32(func);
+      pco_ref out = pco_ref_new_ssa32(func);
+
+      pco_movi32(&b, off0, pco_ref_imm32(16U));
+      pco_movi32(&b, off1, pco_ref_imm32(20U));
+      pco_ld_buffer(&b, d0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1U), sh, off0);
+      if (kind == 0U) {
+         pco_flush_dma(&b, pco_ref_new_ssa32(func), off0);
+      } else if (kind == 1U) {
+         pco_spill(&b, pco_ref_new_ssa32(func), pco_ref_drc(PCO_DRC_0),
+                   pco_ref_imm8(1U), sh, off0);
+      } else {
+         pco_ref idx_sh = pco_ref_hwreg_idx(0U, 0U, PCO_REG_CLASS_SHARED);
+         pco_mov(&b, idx_sh, off0);
+      }
+      pco_ld_buffer(&b, d1, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1U), sh, off1);
+      pco_fadd(&b, out, d0, d1);
+      pco_nop(&b, .end = true);
+
+      pco_schedule(s);
+
+      unsigned ld_count = 0U;
+      pco_foreach_instr_in_block (ins, blk) {
+         if (ins->op == PCO_OP_LD_BUFFER)
+            ld_count++;
+      }
+      test_check(ld_count == 2U,
+                 "w105 ld.buffer must not merge across flush.dma/spill/idx-sh-write");
+      ralloc_free(nir.shader);
+   }
+
+   printf("PASS: volcanic_w105_rba_block_merge_and_audit_fixes\n");
 }
