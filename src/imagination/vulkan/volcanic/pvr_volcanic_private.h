@@ -2449,6 +2449,7 @@ struct pvr_volcanic_cmd_buffer {
    const struct pvr_volcanic_render_pass *render_pass;
    bool in_render_pass;
    bool in_dynamic_rendering;
+   bool dyn_local_read_split_pending;
    uint32_t dyn_view_mask;
    uint32_t dyn_color_store_mask;
    bool dyn_depth_store;
