@@ -3088,10 +3088,13 @@ static bool schedule_volcanic_upck_batch(pco_shader *shader, unsigned max_k)
                      }
                   }
                }
-               struct list_head *u_anchor = unpcks[0]->link.next;
+               struct list_head *u_prev = &unpcks[0]->link;
                for (unsigned j = 1; j < k; ++j) {
-                  list_del(&unpcks[j]->link);
-                  list_addtail(&unpcks[j]->link, u_anchor);
+                  if (&unpcks[j]->link != u_prev->next) {
+                     list_del(&unpcks[j]->link);
+                     list_add(&unpcks[j]->link, u_prev);
+                  }
+                  u_prev = &unpcks[j]->link;
                }
                progress = true;
                it = scan;

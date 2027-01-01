@@ -41724,5 +41724,84 @@ test_volcanic_w97_pco_fixes_and_opts(pco_ctx *dxt_ctx, pco_ctx *csf4_ctx)
       ralloc_free(b.shader);
    }
 
+   /* 3. schedule_volcanic_upck_batch() handles adjacent UNPCK quads without
+    *    NULL-deref in list_addtail(&unpcks[1]->link, unpcks[0]->link.next).
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w97_upck_adj");
+      pco_shader *shader = b.func->parent_shader;
+      shader->stage = MESA_SHADER_COMPUTE;
+
+      pco_loop *lp = pco_loop_create(b.func);
+      lp->cf_node.parent = &b.func->cf_node;
+      lp->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&lp->cf_node.link, &b.func->body);
+
+      pco_block *lp_blk = pco_block_create(b.func);
+      lp_blk->cf_node.parent = &lp->cf_node;
+      lp_blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&lp_blk->cf_node.link, &lp->body);
+
+      b.cursor = pco_cursor_after_block(lp_blk);
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+      pco_ref sh1 = pco_ref_hwreg(1, PCO_REG_CLASS_SHARED);
+      pco_ref u_dst[4];
+      pco_instr *u_ins[4];
+      for (unsigned i = 0; i < 4U; i++) {
+         u_dst[i] = pco_ref_new_ssa(b.func, 32, 4);
+         u_ins[i] = pco_unpck(&b, u_dst[i], (i & 1U) ? sh1 : sh0,
+                              .pck_fmt = PCO_PCK_FMT_U8888,
+                              .scale = true,
+                              .rpt = 4U);
+      }
+
+      pco_schedule(shader);
+      /* All 4 adjacent UNPCK quads stay cleanly linked inside lp_blk in order. */
+      unsigned idx = 0U;
+      pco_foreach_instr_in_block (in, lp_blk) {
+         if (in->op == PCO_OP_UNPCK) {
+            test_check(idx < 4U && in == u_ins[idx],
+                       "adjacent UNPCK quads stay ordered and linked");
+            idx++;
+         }
+      }
+      test_check(idx == 4U, "all 4 adjacent UNPCK quads preserved");
+      ralloc_free(shader->nir);
+   }
+
+   /* 4. Single-use pco_opt_vreg_mbyps() checks full dword spans and matching bits. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w97_su_vreg64");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref v_lo = pco_ref_new_vreg(b.func);
+      pco_ref v_hi = pco_ref_new_vreg(b.func);
+      test_check(v_hi.val == v_lo.val + 1U, "contiguous vregs for single-use 64-bit span");
+      pco_ref s0 = pco_ref_new_ssa32(b.func);
+      pco_ref s1 = pco_ref_new_ssa32(b.func);
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+
+      pco_mbyp(&b, s0, v_hi);
+      pco_ref v_pair = v_lo;
+      v_pair.bits = PCO_BITS_64;
+      v_pair.chans = 1;
+      pco_mbyp(&b, v_pair, sh0);
+      pco_instr *use = pco_fadd(&b, s1, s0, sh0);
+
+      /* Also reject mismatched bit widths on single-use vreg mbyp. */
+      pco_ref v_b = pco_ref_new_vreg(b.func);
+      v_b.bits = PCO_BITS_16;
+      pco_ref s_b = pco_ref_new_ssa32(b.func);
+      pco_ref s_c = pco_ref_new_ssa32(b.func);
+      pco_mbyp(&b, s_b, v_b);
+      pco_instr *use_b = pco_fadd(&b, s_c, s_b, sh0);
+
+      pco_opt(shader);
+      test_check(pco_ref_is_ssa(use->src[0]),
+                 "single-use 64-bit scalar vreg write to v_lo blocks forwarding v_hi");
+      test_check(pco_ref_is_ssa(use_b->src[0]),
+                 "single-use vreg mbyp rejects mismatched src/dest bit widths");
+      ralloc_free(shader->nir);
+   }
+
    printf("PASS: volcanic_w97_pco_fixes_and_opts\n");
 }
