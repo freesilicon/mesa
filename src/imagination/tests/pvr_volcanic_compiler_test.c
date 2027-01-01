@@ -1668,7 +1668,8 @@ static void test_volcanic_fminmax_encoding(pco_ctx *ctx, bool is_max, enum pco_t
  */
 static void test_volcanic_fminmax_nir(pco_ctx *ctx)
 {
-   enum { VAR, CONST, NEG_VAR, GUARD, OTHER_GUARD, OTHER_VALUE, ZERO_VAR };
+   enum { VAR, CONST, NEG_VAR, GUARD, OTHER_GUARD, OTHER_VALUE, ZERO_VAR,
+          BOTH_ABS, ONE_ABS, NEG_ABS, NONNEG_CHAIN };
    static const struct {
       unsigned kind;
       bool is_max;
@@ -1683,6 +1684,10 @@ static void test_volcanic_fminmax_nir(pco_ctx *ctx)
       { GUARD, false }, { GUARD, true },
       { OTHER_GUARD, true, .uses_pred = true }, { OTHER_VALUE, true, .uses_pred = true },
       { ZERO_VAR, true, .uses_pred = true }, { ZERO_VAR, false, .uses_pred = true },
+      { BOTH_ABS, true }, { BOTH_ABS, false },
+      { ONE_ABS, true, .uses_pred = true }, { ONE_ABS, false, .uses_pred = true },
+      { NEG_ABS, true, .uses_pred = true }, { NEG_ABS, false, .uses_pred = true },
+      { NONNEG_CHAIN, true }, { NONNEG_CHAIN, false },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -1702,10 +1707,23 @@ static void test_volcanic_fminmax_nir(pco_ctx *ctx)
             y = nir_imm_float(&b, cases[i].value);
          if (kind == NEG_VAR)
             x = nir_fneg(&b, x);
+         if (kind == BOTH_ABS) {
+            x = nir_fabs(&b, x);
+            y = nir_fabs(&b, y);
+         } else if (kind == ONE_ABS) {
+            x = nir_fabs(&b, x);
+         } else if (kind == NEG_ABS) {
+            x = nir_fneg(&b, nir_fabs(&b, x));
+            y = nir_fneg(&b, nir_fabs(&b, y));
+         } else if (kind == NONNEG_CHAIN) {
+            x = nir_fexp2(&b, x);
+            y = nir_fadd(&b, nir_fabs(&b, y), nir_fmul(&b, z, z));
+         }
 
          const bool guard = kind == GUARD || kind == OTHER_GUARD || kind == OTHER_VALUE;
          b.fp_math_ctrl = guard ? nir_fp_fast_math : nir_fp_preserve_nan | nir_fp_preserve_inf;
-         if (kind == CONST || kind == ZERO_VAR)
+         if (kind == CONST || kind == ZERO_VAR || kind == BOTH_ABS ||
+             kind == ONE_ABS || kind == NEG_ABS || kind == NONNEG_CHAIN)
             b.fp_math_ctrl |= nir_fp_preserve_signed_zero;
          nir_def *s0 = swap ? y : x, *s1 = swap ? x : y;
          nir_def *res = cases[i].is_max ? nir_fmax(&b, s0, s1) : nir_fmin(&b, s0, s1);

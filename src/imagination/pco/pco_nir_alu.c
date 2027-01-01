@@ -17,8 +17,69 @@
 #include "nir_defines.h"
 #include "pco_internal.h"
 
+static bool fval_cannot_be_neg_zero(const nir_def *def, unsigned comp,
+                                    unsigned depth)
+{
+   if (depth > 4U)
+      return false;
+
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const) {
+      const nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+      switch (def->bit_size) {
+      case 16:
+         return (lc->value[comp].u16 & 0x8000U) == 0U;
+      case 32:
+         return (lc->value[comp].u32 & 0x80000000U) == 0U;
+      case 64:
+         return (lc->value[comp].u64 & (1ULL << 63)) == 0ULL;
+      default:
+         return false;
+      }
+   }
+
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_fabs:
+   case nir_op_fexp2:
+      return true;
+   case nir_op_fmul:
+      return alu->src[0].src.ssa == alu->src[1].src.ssa &&
+             alu->src[0].swizzle[comp] == alu->src[1].swizzle[comp];
+   case nir_op_fadd:
+   case nir_op_fmin:
+   case nir_op_fmax:
+      return fval_cannot_be_neg_zero(alu->src[0].src.ssa,
+                                     alu->src[0].swizzle[comp], depth + 1U) &&
+             fval_cannot_be_neg_zero(alu->src[1].src.ssa,
+                                     alu->src[1].swizzle[comp], depth + 1U);
+   case nir_op_bcsel:
+      return fval_cannot_be_neg_zero(alu->src[1].src.ssa,
+                                     alu->src[1].swizzle[comp], depth + 1U) &&
+             fval_cannot_be_neg_zero(alu->src[2].src.ssa,
+                                     alu->src[2].swizzle[comp], depth + 1U);
+   default:
+      return false;
+   }
+}
+
+static bool alu_src_cannot_be_neg_zero(const nir_alu_instr *alu,
+                                       unsigned src_idx)
+{
+   for (unsigned c = 0; c < alu->def.num_components; c++) {
+      if (!fval_cannot_be_neg_zero(alu->src[src_idx].src.ssa,
+                                   alu->src[src_idx].swizzle[c], 0U))
+         return false;
+   }
+   return true;
+}
+
 /* A native fmin or fmax needs help to order zeros of different signs. With a
- * constant source, trans_nir picks the source that wins a tie instead.
+ * constant source, trans_nir picks the source that wins a tie instead. When
+ * neither operand can be -0.0, signed-zero tie-breaking is a no-op.
  */
 static bool lower_fminmax_zeros(nir_builder *b, nir_alu_instr *alu)
 {
@@ -27,6 +88,12 @@ static bool lower_fminmax_zeros(nir_builder *b, nir_alu_instr *alu)
        (alu->def.bit_size == 32 &&
         (nir_src_is_const(alu->src[0].src) || nir_src_is_const(alu->src[1].src))))
       return false;
+
+   if (alu_src_cannot_be_neg_zero(alu, 0) &&
+       alu_src_cannot_be_neg_zero(alu, 1)) {
+      alu->fp_math_ctrl &= ~nir_fp_preserve_signed_zero;
+      return true;
+   }
 
    const uint32_t old_fp_math_ctrl = b->fp_math_ctrl;
    b->cursor = nir_after_instr(&alu->instr);
