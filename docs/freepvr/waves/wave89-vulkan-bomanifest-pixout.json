@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave89-vulkan-bomanifest-pixout",
+  "target_sha": "2816ea1d5cfa552355bca98416e14ed1d305a1aa",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-refcounted-bo-manifest",
+      "title": "Replace per-submit BO/RT pointer copies with refcounted immutable BO manifests",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_bo_manifest,pvr_volcanic_deferred_bo_batch,submit_bo_manifest;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_bo_manifest_create,pvr_volcanic_bo_manifest_unref,pvr_volcanic_batch_wrap_manifests,pvr_volcanic_cmd_buffer_build_submit_bo_cache,pvr_volcanic_alloc_cmd_bo_batch,pvr_volcanic_alloc_submit_bo_batch,pvr_volcanic_free_cmd_bo_batch;src/imagination/vulkan/volcanic/pvr_volcanic_device.c:teardown_unref;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_cmd_buffer_reset",
+      "attribution": "Previously every submit of a cached command buffer allocated a variable-sized batch, copied all BO/RT pointers, and performed O(bo_count + rt_count) atomic refcount increments/decrements, while multi-CB submits merged all BO arrays through a hash table. Storing an immutable refcounted struct pvr_volcanic_bo_manifest on non-ONE_TIME_SUBMIT command buffers (preserving !submit_bo_cache_valid for ONE_TIME_SUBMIT and keeping per-submission suballoc_bos and inline seq on pvr_volcanic_deferred_bo_batch) turns single-CB submits, multi-CB submits, indirect recorded_batch, and tessellation overflow guard recorded_batch into O(manifest_count) ref bumps. Unrefing submit_bo_manifest at the start of pvr_volcanic_cmd_buffer_reset() also preserves CSB BO recycling into free_csb_bos. On DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, real p95 of 8 run medians): h1_submit_single_8 7.6043 -> 7.1427 ms (-6.1%, p95 8.4960 -> 7.8711 ms, 5/8 wins), h1_submit_multi_8x8 14.9130 -> 14.8495 ms (-0.4%, p95 16.3243 -> 15.8405 ms, 7/8 wins), and h1_cpu_8cb_128bo_x16 3.9804 -> 3.8789 ms (-2.5%, p95 6.9764 -> 5.7507 ms, 5/8 wins) with byte-exact simultaneous_use parity (16384/16384 bytes, 0 differing).",
+      "independent": true
+    },
+    {
+      "id": "h2-onchip-pixout-subpass-merge",
+      "title": "Merge color-only BY_REGION input-attachment subpasses onto shared on-chip PIXOUT layout",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_subpass,union_color_formats,ia_formats,has_onchip_ia;src/imagination/vulkan/volcanic/pvr_volcanic_pass.c:onchip_ia_merge;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:begin_subpass_view,CmdNextSubpass2,CmdClearAttachments;src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c:pvr_volcanic_hash_graphics_pipeline,pvr_volcanic_init_fragment_data,pvr_volcanic_setup_fragment_data,pvr_volcanic_init_color_attachments",
+      "attribution": "Previously any subpass with input_attachment_count > 0 or a different color_attachments list forced a separate hardware render plus DRAM PBE store and TPU sample round-trip, leaving the existing PCO on-chip PIXOUT lowering path unused. Merging consecutive color-only MSAA=1 BY_REGION subpasses whose union color layout fits on-chip (mrt.num_tile_buffers == 0U, union_count <= 8), populating fs.ia_formats before pco_preprocess_nir(), hashing IA union state in the graphics pipeline cache key, remapping resolve/CmdClearAttachments slots through the union layout, and marking on-chip IA consumer pipelines translucent (clearing fs_cb_opaque_full_mask) so ISP HSR never culls producer draws keeps G-buffer attachments on-chip and elides DONT_CARE DRAM writes. On DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians): h2_deferred_mixed_merged_16 3.6515 -> 1.5267 ms (-58.2%, p95 3.7394 -> 1.6384 ms, 8/8 wins) and h2_deferred_rgba8_merged_16 2.8900 -> 2.2539 ms (-22.0%, p95 5.3721 -> 2.5149 ms, 8/8 wins), while unmerged fallbacks stayed neutral (+0.3% and -0.4%). Host-side byte-exact parity passed across base-vs-cand and cand-merged-vs-unmerged (1048576/1048576 bytes, 0 differing on all 4 deferred variants).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 2816ea1d5cfa552355bca98416e14ed1d305a1aa touching src/imagination/vulkan/volcanic/pvr_volcanic_private.h, src/imagination/vulkan/volcanic/pvr_volcanic_queue.c, src/imagination/vulkan/volcanic/pvr_volcanic_device.c, src/imagination/vulkan/volcanic/pvr_volcanic_pass.c, src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c, src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c, src/imagination/tests/pvr_volcanic_drm_shim_test.c, and src/imagination/tests/pvr_volcanic_unfenced_gfx_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "DRAM PBE store and TPU sample round-trip across deferred G-buffer to lighting subpasses (h2_deferred_mixed_merged_16)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 3.6515,
+      "candidate_median": 1.5267,
+      "baseline_tail": 3.7394,
+      "candidate_tail": 1.6384,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

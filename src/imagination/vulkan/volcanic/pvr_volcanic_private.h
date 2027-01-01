@@ -182,14 +182,21 @@ struct pvr_volcanic_compute_ctx {
    struct pvr_bo *reset_status_bo; /* Only allocated for the kick profiler. */
 };
 
+struct pvr_volcanic_bo_manifest {
+   int32_t ref_count;
+   uint32_t bo_count;
+   uint32_t rt_dataset_count;
+   struct pvr_rt_dataset **rt_datasets;
+   struct pvr_bo *bos[];
+};
+
 struct pvr_volcanic_deferred_bo_batch {
    struct list_head link;
    struct list_head suballoc_bos;
    int sync_fd;
-   uint32_t count;
-   uint32_t rt_dataset_count;
-   struct pvr_rt_dataset **rt_datasets;
-   struct pvr_bo *bos[];
+   uint64_t seq;
+   uint32_t manifest_count;
+   struct pvr_volcanic_bo_manifest *manifests[];
 };
 
 struct pvr_volcanic_render_ctx {
@@ -320,6 +327,12 @@ struct pvr_volcanic_pipeline {
          uint32_t color_attachment_count;
          VkFormat color_formats[8];
          uint8_t color_attachment_locations[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+         uint32_t union_color_count;
+         VkFormat union_color_formats[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+         int8_t color_to_union_slot[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+         VkFormat ia_formats[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+         int8_t input_to_union_slot[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+         bool has_onchip_ia;
 
          VkSampleMask sample_mask;
          bool alpha_to_coverage;
@@ -760,6 +773,12 @@ struct pvr_volcanic_subpass {
    VkImageAspectFlags ds_resolve_aspects;
    VkResolveModeFlagBits depth_mode, stencil_mode;
    uint32_t input_attachment_count;
+   uint32_t input_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint32_t union_color_attachment_count;
+   uint32_t union_color_attachments[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   int8_t color_to_union_slot[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   int8_t input_to_union_slot[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   bool has_onchip_ia_merge;
    bool merges_with_prev;
 };
 
@@ -2398,8 +2417,7 @@ struct pvr_volcanic_cmd_buffer {
    struct list_head suballoc_bo_list;
    struct list_head free_csb_bos;
    struct util_dynarray compute_pipeline_bos;
-   struct util_dynarray submit_cached_bos;
-   struct util_dynarray submit_cached_rts;
+   struct pvr_volcanic_bo_manifest *submit_bo_manifest;
    bool submit_bo_cache_valid;
    bool submit_bo_cache_has_gpu_work;
    struct util_dynarray deferred_cs_scratch;
@@ -3525,6 +3543,9 @@ pvr_volcanic_alloc_mrt_layout(const struct pvr_device_info *dev_info,
 
 void pvr_volcanic_cmd_buffer_build_submit_bo_cache(
    struct pvr_volcanic_cmd_buffer *cmd_buffer);
+void pvr_volcanic_bo_manifest_unref(
+   struct pvr_device *device,
+   struct pvr_volcanic_bo_manifest *manifest);
 
 bool pvr_volcanic_image_view_byte_range(const struct pvr_image *image,
                                         const struct pvr_image_view *iview,

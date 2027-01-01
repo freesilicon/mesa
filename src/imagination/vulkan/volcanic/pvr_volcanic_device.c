@@ -920,14 +920,20 @@ static void pvr_volcanic_drain_deferred_bos(struct pvr_device *device,
       list_del(&batch->link);
       if (batch->sync_fd >= 0)
          close(batch->sync_fd);
-      for (uint32_t i = 0U; i < batch->count; i++)
-         pvr_volcanic_release_bo(device, &batch->bos[i], unquiesced);
-      for (uint32_t i = 0U; i < batch->rt_dataset_count; i++) {
-         if (unquiesced)
-            pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
-               batch->rt_datasets[i]);
-         else
-            pvr_volcanic_render_target_dataset_destroy(batch->rt_datasets[i]);
+      for (uint32_t i = 0U; i < batch->manifest_count; i++) {
+         struct pvr_volcanic_bo_manifest *m = batch->manifests[i];
+         if (!m || !p_atomic_dec_zero(&m->ref_count))
+            continue;
+         for (uint32_t b = 0U; b < m->bo_count; b++)
+            pvr_volcanic_release_bo(device, &m->bos[b], unquiesced);
+         for (uint32_t r = 0U; r < m->rt_dataset_count; r++) {
+            if (unquiesced)
+               pvr_volcanic_render_target_dataset_destroy_unquiesced_host(
+                  m->rt_datasets[r]);
+            else
+               pvr_volcanic_render_target_dataset_destroy(m->rt_datasets[r]);
+         }
+         vk_free(&device->vk.alloc, m);
       }
       list_for_each_entry_safe (struct pvr_suballoc_bo,
                                 deferred_sbo,
