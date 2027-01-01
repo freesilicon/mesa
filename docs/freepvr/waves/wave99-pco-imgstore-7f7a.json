@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave99-pco-imgstore-7f7a",
+  "target_sha": "f04587c2f4e1ccfedb41163f45066e6346297798",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-sink-scalar-splat-vecs",
+      "title": "Fold comp extracts of pure scalar splat PCO_OP_VEC ops and sink splats into non-loop cross-block users",
+      "change_ref": "src/imagination/pco/pco_opt.c:pco_volcanic_opt_sink_splat_vecs",
+      "attribution": "Folds PCO_OP_COMP extracts of pure scalar splat PCO_OP_VEC ops directly to mov of the scalar source, clones each splat into non-defining blocks (blocking sinking into deeper loops) right before its first use in that block, and removes the original def_block splat when unused there. Cuts live contiguous splat temps held across formatless image-store dispatch trees (03d3b3b0: CXTP 48->38 T / DXT 46->32 T; d83cb1b8: 38->24 T; f93ab172: 38->30/31 T) with zero FS regressions (778-FS corpus: -24 B final, -32 B all variants, bkt_up=0, spill_up=0, bad=0).",
+      "independent": true
+    },
+    {
+      "id": "h2-narrow-pck-prog-comp0",
+      "title": "Narrow Volcanic PCO_OP_PCK_PROG destinations to 1 channel when only comp offset 0 is read",
+      "change_ref": "src/imagination/pco/pco_opt.c:pco_volcanic_opt_narrow_pck_prog",
+      "attribution": "Volcanic emits PCO_OP_PCK_PROG into a single 32-bit dest register for all valid and dynamic formats (and copies MIN2(src_chans, dst_chans) for INVALID). Narrowing dest to 1 channel and rpt=1 when every user is PCO_OP_COMP offset 0 prevents RA from allocating 1-3 dead contiguous regs per pack, reducing 03d3b3b0 CXTP temps 39->38 (-7 d0 drains vs baseline), d83cb1b8 30->24 T, and f93ab172 d0 drains (-2 CXTP / -4 DXT).",
+      "independent": true
+    },
+    {
+      "id": "h3-compute-mov-d0-fence-tracking",
+      "title": "Track compute PCK/UNPCK MOV D0/D1 fences under mov_wf to fix TAP WAR/RAW race",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_mov_convert_ex",
+      "attribution": "Enables active_wf and wf[idx].reads/writes tracking on compute PCK/UNPCK conversions using D0/D1 when vc->mov_wf is enabled (preserving legacy PVR_VOLCANIC_MOV_WF=0 behavior and keeping wf0_from_mov_d0 graphics-only). Fixes a silent WAR/RAW race where compute TAP reused an in-flight pck.prog source temp pair before D0 completed (CS imageStore RGBA16F on 0x70244810 now passes with failures=0 on both FBCDC=0 and FBCDC=1).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 99 PCO commit f04587c2f4e1ccfedb41163f45066e6346297798 touching src/imagination/pco/{pco_binary_volcanic.c,pco_internal.h,pco_ir.c,pco_opt.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Wave 99 PCO register-pressure reduction on formatless image-store compute shaders (03d3b3b0: CXTP 48->38 T, d0 91->84, nop 91->84, sz 22312->23852 B; DXT 46->32 T, d0 84->90, sz 22960->23168 B; d83cb1b8: 38->24 T both; f93ab172: 38->30 T / d0 28->26 CXTP, 38->31 T / d0 28->24 DXT; 468365d4: 63 T unchanged, +20 B CXTP / -4 B DXT) plus compute MOV D0/D1 WAR/RAW hazard fix. 778-FS corpus vs 71afc4a2: DXT and CXTP 6/778 changed, final -24 B (2091236->2091212), all variants -32 B (4895592->4895560), bkt_up=0, spill_up=0, bad=0, worst=+0 B.",
+    "silicon_profile": "Dual-device verification on final ARM64 build (sha256 b928f3d3be91a7ae1b67f98d8044418112be4cca7b423ca91a2c9986281a989b). CXTP-48-1536 (0x70244810, locked 1286 MHz, HWR 16407->16407 +0): probe_w94_g0 0/24 x2 (default and SignedZeroInfNanPreserve 32), smoke FBCDC=0 and FBCDC=1 PASS (verify_pixels=1, failures=0), fmt 1432/43 guard-bytes-changed 0 (host fmt_bin 32468864 B, DIFF_BYTES=0), 8-round locked ABBA w3_c6dad1f2 10.1775->10.1387 ms (-0.38%, p95 11.1867->10.9483 ms, 5/8 wins, max_diff=0.000) and w3_36fb854d 0.2086->0.2086 ms (-0.02%, p95 0.2105->0.2093 ms, 4/8 wins, max_diff=0.000). DXT-48-1536 (0x71244812, unrooted, 8 interleaved ABBA paired runs = 4 rounds x fwd+rev, 15 reps/run; real p95 over per-run medians): probe_w94_g0 0/24 x2, probe_w92_g0 0/160 x2, smoke FBCDC=0 and FBCDC=1 PASS (verify_pixels=1, failures=0), fmt 1432/43 guard-bytes-changed 0 (host fmt_bin 32468864 B, DIFF_BYTES=0), probe_w84 306/306 PASS (HASH 98/98 DIFF=0), fsgap 6/6 diff=0.000, comp 4/4 diff=0.000 (ao3_half 2.3957->2.2189 ms -7.38%, light_16 26.6043->26.1552 ms -1.69%, doom_velocity 0.2707->0.2522 ms -6.83%, taa 4.8665->4.9428 ms +1.57%). 9/9 runnable ABBA jobs max_diff=0.000: w3_73086c0d 0.5692->0.5499 ms (-3.38%, p95 0.7249->0.7259 ms, 4/8 wins), w3_c6dad1f2 12.8103->12.6228 ms (-1.46%, p95 13.4077->14.0924 ms, 5/8 wins), doom_d7f26d55 7.3766->7.2838 ms (-1.26%, p95 9.9516->9.5605 ms, 4/8 wins), w3_cf8ff3c4 0.4929->0.4879 ms (-1.02%, p95 0.5187->0.5033 ms, 5/8 wins), w3_da53153c 4.0893->4.0823 ms (-0.17%, p95 4.1685->4.1149 ms, 4/8 wins), w3_36fb854d 0.4523->0.4523 ms (+0.00%, p95 0.4789->0.4751 ms, 4/8 wins), doom_18fc461d 4.0497->4.0612 ms (+0.28%, p95 4.0880->4.2002 ms, 4/8 wins), doom_81e5fa29 3.4322->3.4536 ms (+0.62%, p95 3.6546->3.6805 ms, 3/8 wins), gta_697e3785 0.3939->0.4019 ms (+2.03%, p95 0.4295->0.4180 ms, 4/8 wins).",
+    "matched_frame_time_ms": {
+      "baseline_median": 7.3766,
+      "candidate_median": 7.2838,
+      "baseline_tail": 9.9516,
+      "candidate_tail": 9.5605,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); CXTP-48-1536 locked 1286 MHz",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); CXTP-48-1536 locked 1286 MHz",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

@@ -45,9 +45,13 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
    PCO_PASS(_, shader, pco_cf);
 
    pco_diag_set_phase(PCO_COMPILE_PHASE_OPT);
-   PCO_PASS(_, shader, pco_shrink_vecs);
    if (ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      PCO_PASS(_, shader, pco_volcanic_opt_sink_splat_vecs);
+   PCO_PASS(_, shader, pco_shrink_vecs);
+   if (ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      PCO_PASS(_, shader, pco_volcanic_opt_narrow_pck_prog);
       PCO_PASS(_, shader, pco_volcanic_opt_cse_vecs);
+   }
 
    PCO_PASS(_, shader, pco_const_imms);
    PCO_PASS(_, shader, pco_opt_comp_only_vecs);

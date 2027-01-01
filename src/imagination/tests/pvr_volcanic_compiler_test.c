@@ -23270,6 +23270,7 @@ static void test_volcanic_w95_pco_fixes_and_opts(pco_ctx *dxt_ctx);
 static void test_volcanic_w96_pco_fixes_and_opts(pco_ctx *dxt_ctx);
 static void test_volcanic_w97_pco_fixes_and_opts(pco_ctx *dxt_ctx, pco_ctx *csf4_ctx);
 static void test_volcanic_w98_pco_fixes(pco_ctx *dxt_ctx);
+static void test_volcanic_w99_splat_and_pck_prog(pco_ctx *dxt_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23529,6 +23530,7 @@ int main(void)
       test_volcanic_w96_pco_fixes_and_opts(volcanic_ctx);
       test_volcanic_w97_pco_fixes_and_opts(volcanic_ctx, csf4_ctx);
       test_volcanic_w98_pco_fixes(volcanic_ctx);
+      test_volcanic_w99_splat_and_pck_prog(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -41933,4 +41935,140 @@ test_volcanic_w98_pco_fixes(pco_ctx *dxt_ctx)
    }
 
    printf("PASS: volcanic_w98_pco_fixes\n");
+}
+
+static void
+test_volcanic_w99_splat_and_pck_prog(pco_ctx *dxt_ctx)
+{
+   /* 1. pco_volcanic_opt_sink_splat_vecs():
+    *    - folds comp extracts of a splat vec directly to the scalar source;
+    *    - clones the splat into each non-loop cross-block user and deletes
+    *      the original def_block splat;
+    *    - leaves a splat untouched when used inside a deeper loop.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w99_sink_splat");
+      pco_shader *shader = b.func->parent_shader;
+      pco_block *def_blk = pco_func_first_block(b.func);
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+      pco_ref s_val = pco_ref_new_ssa32(b.func);
+      pco_mbyp(&b, s_val, sh0);
+
+      pco_ref splat_d = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref splat_srcs[4] = { s_val, s_val, s_val, s_val };
+      pco_instr *orig_splat = pco_vec(&b, splat_d, 4U, splat_srcs);
+      pco_ref c0 = pco_ref_new_ssa32(b.func);
+      pco_instr *comp_in_def = pco_comp(&b, c0, splat_d, pco_ref_imm8(2U));
+      pco_ref use_c0 = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, use_c0, c0, sh0);
+
+      /* Non-loop if/else branches using splat_d directly. */
+      pco_if *pif = pco_if_create(b.func);
+      pif->cf_node.parent = &b.func->cf_node;
+      pif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&pif->cf_node.link, &b.func->body);
+
+      pco_block *then_blk = pco_block_create(b.func);
+      then_blk->cf_node.parent = &pif->cf_node;
+      then_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&then_blk->cf_node.link, &pif->then_body);
+
+      pco_block *else_blk = pco_block_create(b.func);
+      else_blk->cf_node.parent = &pif->cf_node;
+      else_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_ELSE;
+      list_addtail(&else_blk->cf_node.link, &pif->else_body);
+
+      b.cursor = pco_cursor_after_block(then_blk);
+      pco_instr *t_pck = pco_pck_prog(&b, pco_ref_new_ssa(b.func, 32, 4),
+                                      splat_d, pco_ref_imm32(PCO_PCK_FORMAT_U8888),
+                                      .scale = true, .rpt = 4U);
+      b.cursor = pco_cursor_after_block(else_blk);
+      pco_instr *e_pck = pco_pck_prog(&b, pco_ref_new_ssa(b.func, 32, 4),
+                                      splat_d, pco_ref_imm32(PCO_PCK_FORMAT_U8888),
+                                      .scale = true, .rpt = 4U);
+
+      /* Loop-nested splat must NOT be sunk into the loop body. */
+      b.cursor = pco_cursor_after_block(def_blk);
+      pco_ref lp_splat_d = pco_ref_new_ssa(b.func, 32, 4);
+      pco_vec(&b, lp_splat_d, 4U, splat_srcs);
+
+      pco_loop *lp = pco_loop_create(b.func);
+      lp->cf_node.parent = &b.func->cf_node;
+      lp->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&lp->cf_node.link, &b.func->body);
+
+      pco_block *lp_blk = pco_block_create(b.func);
+      lp_blk->cf_node.parent = &lp->cf_node;
+      lp_blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&lp_blk->cf_node.link, &lp->body);
+
+      b.cursor = pco_cursor_after_block(lp_blk);
+      pco_instr *lp_pck = pco_pck_prog(&b, pco_ref_new_ssa(b.func, 32, 4),
+                                       lp_splat_d, pco_ref_imm32(PCO_PCK_FORMAT_U8888),
+                                       .scale = true, .rpt = 4U);
+
+      test_check(pco_volcanic_opt_sink_splat_vecs(shader),
+                 "sink_splat_vecs makes progress");
+      unsigned def_vecs = 0, then_vecs = 0, else_vecs = 0, lp_vecs = 0;
+      pco_foreach_instr_in_block (in, def_blk) {
+         if (in == orig_splat || in->dest[0].val == splat_d.val)
+            def_vecs++;
+         test_check(in != comp_in_def, "comp of splat folded away");
+      }
+      pco_foreach_instr_in_block (in, then_blk)
+         if (in->op == PCO_OP_VEC) then_vecs++;
+      pco_foreach_instr_in_block (in, else_blk)
+         if (in->op == PCO_OP_VEC) else_vecs++;
+      pco_foreach_instr_in_block (in, lp_blk)
+         if (in->op == PCO_OP_VEC) lp_vecs++;
+      test_check(def_vecs == 0 && then_vecs == 1 && else_vecs == 1,
+                 "non-loop splat deleted from def_blk and cloned per branch");
+      test_check(t_pck->src[0].val != splat_d.val &&
+                 e_pck->src[0].val != splat_d.val &&
+                 t_pck->src[0].val != e_pck->src[0].val,
+                 "each branch gets its own splat SSA");
+      test_check(lp_vecs == 0 && lp_pck->src[0].val == lp_splat_d.val,
+                 "loop-nested use blocks splat sinking");
+      ralloc_free(shader->nir);
+   }
+
+   /* 2. pco_volcanic_opt_narrow_pck_prog():
+    *    - narrows dest to 1 channel & rpt=1 when only comp offset 0 is read;
+    *    - leaves dest intact when comp offset 1 is also read.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w99_narrow_pck");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref sh4 = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4U);
+
+      pco_ref p0_d = pco_ref_new_ssa(b.func, 32, 4);
+      pco_instr *p0 = pco_pck_prog(&b, p0_d, sh4,
+                                   pco_ref_imm32(PCO_PCK_FORMAT_U8888),
+                                   .scale = true, .rpt = 4U);
+      pco_ref c0 = pco_ref_new_ssa32(b.func);
+      pco_comp(&b, c0, p0_d, pco_ref_imm8(0U));
+      pco_fadd(&b, pco_ref_new_ssa32(b.func), c0, c0);
+
+      pco_ref p1_d = pco_ref_new_ssa(b.func, 32, 4);
+      pco_instr *p1 = pco_pck_prog(&b, p1_d, sh4,
+                                   pco_ref_imm32(PVR_PCK_FORMAT_INVALID),
+                                   .scale = false, .rpt = 4U);
+      pco_ref c1a = pco_ref_new_ssa32(b.func);
+      pco_ref c1b = pco_ref_new_ssa32(b.func);
+      pco_comp(&b, c1a, p1_d, pco_ref_imm8(0U));
+      pco_comp(&b, c1b, p1_d, pco_ref_imm8(1U));
+      pco_fadd(&b, pco_ref_new_ssa32(b.func), c1a, c1b);
+
+      test_check(pco_volcanic_opt_narrow_pck_prog(shader),
+                 "narrow_pck_prog makes progress");
+      test_check(pco_ref_get_chans(p0->dest[0]) == 1U &&
+                 pco_instr_get_rpt(p0) == 1U,
+                 "comp0-only pck.prog narrowed to 1 channel / rpt=1");
+      test_check(pco_ref_get_chans(p1->dest[0]) == 4U &&
+                 pco_instr_get_rpt(p1) == 4U,
+                 "multi-lane pck.prog left intact");
+      ralloc_free(shader->nir);
+   }
+
+   printf("PASS: volcanic_w99_splat_and_pck_prog\n");
 }
