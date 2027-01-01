@@ -318,6 +318,184 @@ static bool pco_ld_only_comp_uses(pco_func *func, pco_ref def)
    return any;
 }
 
+static bool pco_instr_blocks_ld_merge(const pco_instr *instr)
+{
+   if (pco_op_info[instr->op].has_target_cf_node)
+      return true;
+   switch (instr->op) {
+   case PCO_OP_ST:
+   case PCO_OP_ST32:
+   case PCO_OP_ST32_BUFFER:
+   case PCO_OP_ST32_REGBL:
+   case PCO_OP_ST_LOCAL:
+   case PCO_OP_ST_TILED:
+   case PCO_OP_SMP:
+   case PCO_OP_SMP_WRT:
+   case PCO_OP_MUTEX:
+   case PCO_OP_IDF:
+   case PCO_OP_ATOMIC:
+   case PCO_OP_IADD32_ATOMIC:
+   case PCO_OP_LOGICAL_ATOMIC:
+   case PCO_OP_CMPXCHG_ATOMIC:
+   case PCO_OP_ATOMIC_LOCAL:
+   case PCO_OP_BR:
+   case PCO_OP_BR_SKIP_NEXT:
+   case PCO_OP_CNDST:
+   case PCO_OP_CNDEF:
+   case PCO_OP_CNDEND:
+   case PCO_OP_CNDLT:
+   case PCO_OP_CNDSM:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool is_small_coalesceable_ld_buffer(const pco_instr *instr)
+{
+   if (instr->op != PCO_OP_LD_BUFFER ||
+       pco_instr_get_mcu_cache_mode_ld(instr) != PCO_MCU_CACHE_MODE_LD_NORMAL ||
+       !pco_ref_is_ssa(instr->dest[0]) ||
+       pco_ref_get_bits(instr->dest[0]) != 32U ||
+       !pco_ref_is_imm(instr->src[1]) ||
+       !pco_ref_is_reg(instr->src[2]) ||
+       pco_ref_get_reg_class(instr->src[2]) != PCO_REG_CLASS_SHARED ||
+       !pco_ref_is_ssa(instr->src[3]))
+      return false;
+   if ((pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) ||
+       (pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) ||
+       (pco_instr_has_end(instr) && pco_instr_get_end(instr)))
+      return false;
+   unsigned dw = pco_ref_get_imm(instr->src[1]);
+   return dw >= 1U && dw <= 16U && pco_ref_get_chans(instr->dest[0]) == dw;
+}
+
+static void rewrite_merged_ld_uses(pco_func *func,
+                                   pco_instr *merged,
+                                   pco_ref old_def,
+                                   unsigned old_dw,
+                                   unsigned start_dw)
+{
+   if (old_dw == 1U) {
+      pco_ref scalar = pco_ref_new_ssa32(func);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_instr(merged));
+      pco_comp(&b, scalar, merged->dest[0], pco_ref_imm8(start_dw));
+      pco_foreach_instr_in_func (it, func) {
+         if (it->op == PCO_OP_COMP && pco_ref_is_ssa(it->dest[0]) &&
+             it->dest[0].val == scalar.val)
+            continue;
+         pco_foreach_instr_src_ssa (psrc, it) {
+            if (psrc->val == old_def.val)
+               psrc->val = scalar.val;
+         }
+      }
+      pco_foreach_vreg_ssa_if_in_func (pif, func) {
+         if (pco_ref_is_ssa(pif->cond) && pif->cond.val == old_def.val)
+            pif->cond.val = scalar.val;
+      }
+      return;
+   }
+
+   pco_foreach_instr_in_func (it, func) {
+      if (it->op != PCO_OP_COMP || !pco_ref_is_ssa(it->src[0]))
+         continue;
+      if (it->src[0].val == old_def.val) {
+         it->src[0] = merged->dest[0];
+         it->src[1] = pco_ref_imm8(pco_ref_get_imm(it->src[1]) + start_dw);
+      }
+   }
+}
+
+static bool coalesce_small_ld_buffer(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      bool pass_changed;
+      do {
+         pass_changed = false;
+         pco_foreach_block_in_func (block, func) {
+            for (pco_instr *l0 = pco_first_instr(block);
+                 l0 && l0->parent_block == block;
+                 l0 = pco_next_instr(l0)) {
+               if (!is_small_coalesceable_ld_buffer(l0))
+                  continue;
+
+               unsigned dw0 = pco_ref_get_imm(l0->src[1]);
+               uint32_t off0;
+               if (!pco_resolve_const_u32_in_block(block, l0->src[3], &off0))
+                  continue;
+               if ((off0 & 3U) != 0U)
+                  continue;
+               if (dw0 > 1U && !pco_ld_only_comp_uses(func, l0->dest[0]))
+                  continue;
+
+               for (pco_instr *l1 = pco_next_instr(l0);
+                    l1 && l1->parent_block == block;
+                    l1 = pco_next_instr(l1)) {
+                  if (pco_instr_blocks_ld_merge(l1))
+                     break;
+                  if (!is_small_coalesceable_ld_buffer(l1))
+                     continue;
+
+                  unsigned dw1 = pco_ref_get_imm(l1->src[1]);
+                  if (pco_ref_get_drc(l0->src[0]) != pco_ref_get_drc(l1->src[0]) ||
+                      l0->src[2].val != l1->src[2].val ||
+                      pco_instr_get_exec_cnd(l0) != pco_instr_get_exec_cnd(l1))
+                     continue;
+
+                  uint32_t off1;
+                  if (!pco_resolve_const_u32_in_block(block, l1->src[3], &off1) ||
+                      (off1 & 3U) != 0U)
+                     continue;
+
+                  uint64_t s0 = off0, e0 = s0 + (uint64_t)dw0 * 4ULL;
+                  uint64_t s1 = off1, e1 = s1 + (uint64_t)dw1 * 4ULL;
+                  /* Strictly contiguous or overlapping: never introduce an OOB gap. */
+                  if (s0 > e1 || s1 > e0)
+                     continue;
+                  uint64_t min_s = MIN2(s0, s1);
+                  uint64_t max_e = MAX2(e0, e1);
+                  uint64_t total_dw = (max_e - min_s) / 4ULL;
+                  if (total_dw == 0U || total_dw > 8U)
+                     continue;
+                  if (dw1 > 1U && !pco_ld_only_comp_uses(func, l1->dest[0]))
+                     continue;
+
+                  pco_ref old0 = l0->dest[0];
+                  pco_ref old1 = l1->dest[0];
+                  pco_ref dest = pco_ref_new_ssa(func, 32U, (unsigned)total_dw);
+                  pco_builder b = pco_builder_create(func, pco_cursor_before_instr(l0));
+                  pco_ref off_ref = l0->src[3];
+                  if (min_s != s0) {
+                     off_ref = pco_ref_new_ssa32(func);
+                     pco_movi32(&b, off_ref, pco_ref_imm32((uint32_t)min_s));
+                  }
+                  pco_instr *merged = pco_ld_buffer(&b, dest, l0->src[0],
+                     pco_ref_imm8((unsigned)total_dw), l0->src[2], off_ref,
+                     .exec_cnd = pco_instr_get_exec_cnd(l0),
+                     .mcu_cache_mode_ld = pco_instr_get_mcu_cache_mode_ld(l0));
+
+                  rewrite_merged_ld_uses(func, merged, old0, dw0, (unsigned)((s0 - min_s) / 4ULL));
+                  rewrite_merged_ld_uses(func, merged, old1, dw1, (unsigned)((s1 - min_s) / 4ULL));
+
+                  pco_instr_delete(l0);
+                  pco_instr_delete(l1);
+                  l0 = merged;
+                  pass_changed = true;
+                  progress = true;
+                  break;
+               }
+               if (pass_changed)
+                  break;
+            }
+         }
+      } while (pass_changed);
+   }
+
+   return progress;
+}
+
 static bool is_coalesceable_ld_buffer(const pco_instr *instr)
 {
    if (instr->op != PCO_OP_LD_BUFFER ||
@@ -4065,6 +4243,10 @@ bool pco_schedule(pco_shader *shader)
    if (shader->stage == MESA_SHADER_COMPUTE &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true)) {
+      if (coalesce_small_ld_buffer(shader)) {
+         pco_dce(shader);
+         progress = true;
+      }
       if ((shader->data.cs.global_shmem && shader->data.cs.shmem.count) ||
           shader->data.cs.local_shmem) {
          if (width > 2 || shader->data.volcanic.schedule_for_pressure ||

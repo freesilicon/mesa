@@ -1,0 +1,67 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave103-pco-w3-ldblock-ra",
+  "wave_kind": "performance",
+  "target_sha": "cca9a8b6ed0f1ef78be2c6303b8f2dfcd9bffc3d",
+  "hypotheses": [
+    {
+      "id": "h1-hoist-pck-format-formatless-store",
+      "title": "Hoist PVR_PCK_INFO_FORMAT extraction out of formatless float image_store branches",
+      "change_ref": "src/imagination/pco/pco_nir_tex.c:volcanic_store_formatless_group,volcanic_store_texel,volcanic_pack_formatless",
+      "attribution": "volcanic_pack_formatless() re-extracted PVR_PCK_INFO_FORMAT from pck_info inside every sibling packing branch of volcanic_store_formatless_group(). Hoisting the single extraction once per group when any store has float dest_type eliminates duplicate sh & 0xf checks (6->1 in 468365d4/2b206baa, 36->7 in 03d3b3b0).",
+      "independent": true
+    },
+    {
+      "id": "h2-cse-pure-sh-ops",
+      "title": "Add same-block pure shared-register CSE for iadd32 and logical.and",
+      "change_ref": "src/imagination/pco/pco_opt.c:pco_volcanic_opt_cse_sh_ops",
+      "attribution": "Adds a 32-entry ring-buffered same-block CSE pass for scalar 32-bit default-exec pure shared-register iadd32 and logical.and ops (commutative match, updates instruction sources and pif->cond, resets on any write to PCO_REG_CLASS_SHARED). Cuts 2b206baa game mode by -304 B / -24 IG / -6 mbyp at flat 68 T.",
+      "independent": true
+    },
+    {
+      "id": "h3-coalesce-small-ld-buffer",
+      "title": "Coalesce contiguous constant-offset small ld.buffer bursts within a basic block",
+      "change_ref": "src/imagination/pco/pco_schedule.c:coalesce_small_ld_buffer",
+      "attribution": "Runs on Volcanic compute shaders (including local_shmem shaders) to merge contiguous/overlapping constant-offset ld.buffer bursts (<= 8 dwords) without crossing stores, atomics, mutex, idf, SMP, or control flow, rewriting both scalar (comp insert) and vector comp uses. Merges 468365d4 B38 (5u+1u->6u) and B116/130/144/158/174/190 (5u+2u->7u), saving 432 B / 25 IG / 7 wdf on CXTP (69 T) and 600 B / 34 IG / 7 wdf on DXT (72 T).",
+      "independent": true
+    },
+    {
+      "id": "h4-w103-compiler-regression-tests",
+      "title": "Add unit tests for pck_format hoisting, pure-sh CSE, and small ld.buffer coalescing",
+      "change_ref": "src/imagination/tests/pvr_volcanic_compiler_test.c:test_volcanic_w103_ldblock_and_sh_cse",
+      "attribution": "Covers single pck_format extraction on formatless float image_store, commutative pure-sh iadd32 and logical.and CSE plus sh-write invalidation, and contiguous 2u@2388 + 5u@2368 -> 7u ld.buffer merging plus gap/store negative guards.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 103 PCO commit cca9a8b6ed0f1ef78be2c6303b8f2dfcd9bffc3d touching src/imagination/pco/{pco_internal.h,pco_ir.c,pco_nir_tex.c,pco_opt.c,pco_schedule.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Target compute shaders vs df3062e5: 468365d4 (default CXTP) 25236->24804 B (-432 B, ig 2664->2639 -25, wdf 180->173 -7, T 69->69), (default DXT) 26316->25716 B (-600 B, ig 2718->2684 -34, wdf 194->187 -7, T 72->72); 2b206baa (game CXTP) 15988->15684 B (-304 B, ig 1685->1661 -24, mbyp 179->173 -6, T 68->68), (game DXT) 16032->15728 B (-304 B, ig 1685->1661 -24, mbyp 179->173 -6, T 68->68); 03d3b3b0 (default DXT) 22116->21104 B (-1012 B, ig 1732->1693 -39, T 32->32), (game CXTP) 23400->22672 B (-728 B, ig 1827->1790 -37, T 38->38), (uab CXTP/DXT) -524 B / -336 B (ig -46 / -33); d83cb1b8 (default CXTP) 11324->10732 B (-592 B, T 38->31 40->32 bucket); f93ab172 (game CXTP/DXT) 12436->11680 B (-756 B) / 12676->11928 B (-748 B, T 31/31). 778-FS corpus vs df3062e5 (DXT 71.2.2448.1212 and CXTP 70.3.2448.1042): final build (with sh-write invalidation) 0/778 changed, +0 B, bkt_up=0, spill_up=0, bad=0.",
+    "silicon_profile": "Dual-device verification on Wave 103 PCO ARM64 build (sha256 5e482e84ef24b57d4d914ca0de39e20882a5d8ba0bc5ae21203ef01ef5b1d352) vs merged df3062e5 baseline (sha256 017861b8eff0a3eb5f2e645fe299d155ecaaba4358d2e66a40172ea3eaca451c). Both 0x70244810 and 0x71244812 passed the scalar_lod0 imageLoad HW matrix (2DArray, 3D, Cube x rgba8_unorm, r32ui, rgba16f: PASS=9 FAIL=0 SKIP=3, MS unsupported). 0x70244810 (locked 1286 MHz, HWR 16407->16407 +0): probe_w94_g0 0/24 x2, smoke FBCDC=0/1 PASS (failures=0), fmt 1432/43 guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0), 8-round ABBA (max_diff=0.000) w3_36fb854d 0.2097->0.2108 ms (+0.55%, p95 0.2142->0.2116 ms, 3/8 wins), w3_af00d4e5 3.4455->3.4520 ms (+0.19%, p95 3.4971->3.4987 ms, 3/8 wins), w3_c6dad1f2 10.1858->10.2228 ms (+0.36%, p95 11.0964->10.7705 ms, 4/8 wins). 0x71244812 (8 interleaved ABBA runs = 4 rounds x fwd+rev, 15 reps/run; real p95 over per-run medians): probe_w94_g0 0/24 x2, probe_w92_g0 GATE0_BAD=0/160 x2, smoke FBCDC=0/1 PASS (failures=0), fmt 1432/43 guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0), probe_w84 306/306 PASS (HASH 98/98 DIFF=0), fsgap 6/6 diff=0.000, comp 4/4 cross=0.000 max=0.000 written=100.0 (taa 4.6039->4.3796 ms -4.87%, light_16 28.3093->27.7343 ms -2.03%, doom_velocity 0.2266->0.2207 ms -2.60%, ao3_half 2.9490->3.0035 ms +1.85%). 6/6 ABBA (max_diff=0.000): w3_c6dad1f2 12.4532->11.7442 ms (-5.69%, p95 13.3995->13.0771 ms, 4/8 wins), w3_36fb854d 0.4613->0.4537 ms (-1.65%, p95 0.4758->0.4842 ms, 5/8 wins), gta_697e3785 0.3952->0.3930 ms (-0.56%, p95 0.4274->0.4233 ms, 5/8 wins), w3_af00d4e5 4.2760->4.2669 ms (-0.21%, p95 4.2972->4.3971 ms, 5/8 wins), doom_18fc461d 4.0201->4.0205 ms (+0.01%, p95 4.0931->4.1865 ms, 2/8 wins), w3_da53153c 4.2588->4.3122 ms (+1.25%, p95 4.4124->4.3792 ms, 3/8 wins). Host MALLOC_PERTURB_=10 meson test: 40/40 OK (0 fail, 0 skip, 0 timeout).",
+    "matched_frame_time_ms": {
+      "baseline_median": 12.4532,
+      "candidate_median": 11.7442,
+      "baseline_tail": 13.3995,
+      "candidate_tail": 13.0771,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted 0x71244812 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); 0x70244810 locked 1286 MHz",
+      "candidate": "unrooted 0x71244812 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); 0x70244810 locked 1286 MHz",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

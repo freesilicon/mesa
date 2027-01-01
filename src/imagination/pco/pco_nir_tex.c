@@ -1209,7 +1209,7 @@ static nir_def *volcanic_pack_int_image_data(nir_builder *b,
  */
 static nir_def *volcanic_pack_formatless(nir_builder *b,
                                          nir_def *write_data,
-                                         nir_def *pck_info,
+                                         nir_def *pck_format,
                                          unsigned size,
                                          bool common)
 {
@@ -1229,10 +1229,6 @@ static nir_def *volcanic_pack_formatless(nir_builder *b,
       { PCO_PCK_FORMAT_U1010102, 4U, .scale = true },
       { PCO_PCK_FORMAT_S1010102, 4U, .scale = true },
    };
-   nir_def *pck_format = nir_ubitfield_extract_imm(b,
-                                                   pck_info,
-                                                   PVR_PCK_INFO_FORMAT_OFFSET,
-                                                   PVR_PCK_INFO_FORMAT_LENGTH);
    nir_def *dwords[4];
 
    for (unsigned i = 0; i < DIV_ROUND_UP(size, 4U); i++) {
@@ -1314,6 +1310,7 @@ struct volcanic_formatless_store {
 
 static void volcanic_store_texel(nir_builder *b,
                                  const struct volcanic_formatless_store *store,
+                                 nir_def *pck_format,
                                  unsigned size,
                                  bool common)
 {
@@ -1321,9 +1318,10 @@ static void volcanic_store_texel(nir_builder *b,
    const nir_alu_type base_type = nir_alu_type_get_base_type(params.dest_type);
 
    if (base_type == nir_type_float) {
+      assert(pck_format != NULL);
       params.write_data = volcanic_pack_formatless(b,
                                                    params.write_data,
-                                                   store->pck_info,
+                                                   pck_format,
                                                    size,
                                                    common);
    } else if (!common) {
@@ -1352,26 +1350,39 @@ volcanic_store_formatless_group(nir_builder *b,
 {
    assert(count >= 1U);
    nir_def *pck_info = stores[0].pck_info;
+   bool need_pck_format = false;
+   for (unsigned s = 0; s < count; s++) {
+      if (nir_alu_type_get_base_type(stores[s].params.dest_type) == nir_type_float) {
+         need_pck_format = true;
+         break;
+      }
+   }
+   nir_def *pck_format =
+      need_pck_format ? nir_ubitfield_extract_imm(b,
+                                                  pck_info,
+                                                  PVR_PCK_INFO_FORMAT_OFFSET,
+                                                  PVR_PCK_INFO_FORMAT_LENGTH)
+                      : NULL;
 
    nir_push_if(b, nir_test_mask(b, pck_info, PVR_PCK_INFO_STORE_LARGE_BIT));
    {
       nir_push_if(b, nir_test_mask(b, pck_info, PVR_PCK_INFO_STORE_DOUBLE_BIT));
       for (unsigned s = 0; s < count; s++)
-         volcanic_store_texel(b, &stores[s], 8U, true);
+         volcanic_store_texel(b, &stores[s], pck_format, 8U, true);
       nir_push_else(b, NULL);
       for (unsigned s = 0; s < count; s++)
-         volcanic_store_texel(b, &stores[s], 4U, true);
+         volcanic_store_texel(b, &stores[s], pck_format, 4U, true);
       nir_pop_if(b, NULL);
    }
    nir_push_else(b, NULL);
    {
       nir_push_if(b, nir_test_mask(b, pck_info, PVR_PCK_INFO_STORE_BYTE_BIT));
       for (unsigned s = 0; s < count; s++)
-         volcanic_store_texel(b, &stores[s], 1U, true);
+         volcanic_store_texel(b, &stores[s], pck_format, 1U, true);
       nir_push_else(b, NULL);
       nir_push_if(b, nir_test_mask(b, pck_info, PVR_PCK_INFO_STORE_DOUBLE_BIT));
       for (unsigned s = 0; s < count; s++)
-         volcanic_store_texel(b, &stores[s], 2U, true);
+         volcanic_store_texel(b, &stores[s], pck_format, 2U, true);
       nir_push_else(b, NULL);
       {
          /* Other formats. Null images have no size, so nothing gets stored. */
@@ -1383,7 +1394,7 @@ volcanic_store_formatless_group(nir_builder *b,
          for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
             nir_push_if(b, nir_ieq_imm(b, texel_size, sizes[i]));
             for (unsigned s = 0; s < count; s++)
-               volcanic_store_texel(b, &stores[s], sizes[i], false);
+               volcanic_store_texel(b, &stores[s], pck_format, sizes[i], false);
             if (i + 1U < ARRAY_SIZE(sizes))
                nir_push_else(b, NULL);
          }

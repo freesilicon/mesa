@@ -2581,6 +2581,151 @@ bool pco_volcanic_opt_cse_vecs(pco_shader *shader)
    return progress;
 }
 
+static bool volcanic_ref_is_pure_sh_rhs(pco_ref ref)
+{
+   return (pco_ref_is_reg(ref) &&
+           pco_ref_get_reg_class(ref) == PCO_REG_CLASS_SHARED) ||
+          pco_ref_is_imm(ref);
+}
+
+static bool is_volcanic_cseable_sh_op(const pco_instr *instr)
+{
+   if (!instr || instr->num_dests != 1 ||
+       !pco_ref_is_ssa(instr->dest[0]) ||
+       !pco_ref_is_scalar(instr->dest[0]) ||
+       instr->dest[0].bits != PCO_BITS_32 ||
+       !pco_instr_has_default_exec(instr) ||
+       (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) > 1U) ||
+       (pco_instr_has_end(instr) && pco_instr_get_end(instr)) ||
+       (pco_instr_has_atom(instr) && pco_instr_get_atom(instr)) ||
+       (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)))
+      return false;
+
+   if (instr->op == PCO_OP_IADD32) {
+      return instr->num_srcs >= 2 &&
+             (instr->num_srcs < 3 || pco_ref_is_null(instr->src[2])) &&
+             !pco_ref_has_mods_set(instr->src[0]) &&
+             !pco_ref_has_mods_set(instr->src[1]) &&
+             pco_ref_is_reg(instr->src[0]) &&
+             pco_ref_get_reg_class(instr->src[0]) == PCO_REG_CLASS_SHARED &&
+             volcanic_ref_is_pure_sh_rhs(instr->src[1]);
+   }
+
+   if (instr->op == PCO_OP_LOGICAL) {
+      return is_simple_volcanic_logical(instr) &&
+             pco_instr_get_logiop(instr) == PCO_LOGIOP_AND &&
+             pco_ref_is_reg(instr->src[1]) &&
+             pco_ref_get_reg_class(instr->src[1]) == PCO_REG_CLASS_SHARED &&
+             volcanic_ref_is_pure_sh_rhs(instr->src[3]);
+   }
+
+   return false;
+}
+
+static bool volcanic_sh_ops_eq(const pco_instr *a, const pco_instr *b)
+{
+   if (a->op != b->op)
+      return false;
+   if (a->op == PCO_OP_IADD32) {
+      return (volcanic_ref_exact_eq(a->src[0], b->src[0]) &&
+              volcanic_ref_exact_eq(a->src[1], b->src[1])) ||
+             (volcanic_ref_exact_eq(a->src[0], b->src[1]) &&
+              volcanic_ref_exact_eq(a->src[1], b->src[0]));
+   }
+   return (volcanic_ref_exact_eq(a->src[1], b->src[1]) &&
+           volcanic_ref_exact_eq(a->src[3], b->src[3])) ||
+          (volcanic_ref_exact_eq(a->src[1], b->src[3]) &&
+           volcanic_ref_exact_eq(a->src[3], b->src[1]));
+}
+
+/**
+ * \brief Deduplicates identical pure shared-register iadd32 and logical.and
+ *        operations within each basic block (e.g. repeated sampler base+offset
+ *        adds and format-mask checks), eliminating redundant instructions and
+ *        D0 register-clobber breaks on adjacent SMP fetches.
+ */
+bool pco_volcanic_opt_cse_sh_ops(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      if (!func->next_ssa)
+         continue;
+
+      bool func_progress = false;
+      pco_ref *repl = rzalloc_array(NULL, pco_ref, func->next_ssa);
+
+      pco_foreach_block_in_func (block, func) {
+         pco_instr *seen[32] = { 0 };
+         unsigned count = 0;
+         unsigned next = 0;
+
+         pco_foreach_instr_in_block_safe (instr, block) {
+            bool writes_sh = false;
+            pco_foreach_instr_dest (pdest, instr) {
+               if (pco_ref_is_reg(*pdest) &&
+                   pco_ref_get_reg_class(*pdest) == PCO_REG_CLASS_SHARED) {
+                  writes_sh = true;
+                  break;
+               }
+            }
+            if (writes_sh) {
+               memset(seen, 0, sizeof(seen));
+               count = 0;
+               next = 0;
+               continue;
+            }
+            if (!is_volcanic_cseable_sh_op(instr))
+               continue;
+
+            pco_instr *same = NULL;
+            for (unsigned i = 0; i < count; ++i) {
+               if (seen[i] && volcanic_sh_ops_eq(seen[i], instr)) {
+                  same = seen[i];
+                  break;
+               }
+            }
+
+            if (same) {
+               repl[instr->dest[0].val] = same->dest[0];
+               pco_instr_delete(instr);
+               func_progress = true;
+               continue;
+            }
+
+            seen[next] = instr;
+            next = (next + 1U) % ARRAY_SIZE(seen);
+            if (count < ARRAY_SIZE(seen))
+               count++;
+         }
+      }
+
+      if (func_progress) {
+         pco_foreach_instr_in_func (instr, func) {
+            pco_foreach_instr_src_ssa (psrc, instr) {
+               unsigned v = psrc->val;
+               while (v < func->next_ssa && pco_ref_is_ssa(repl[v]))
+                  v = repl[v].val;
+               psrc->val = v;
+            }
+         }
+         pco_foreach_vreg_ssa_if_in_func (pif, func) {
+            if (pco_ref_is_ssa(pif->cond)) {
+               unsigned v = pif->cond.val;
+               while (v < func->next_ssa && pco_ref_is_ssa(repl[v]))
+                  v = repl[v].val;
+               pif->cond.val = v;
+            }
+         }
+         progress = true;
+      }
+
+      ralloc_free(repl);
+   }
+
+   return progress;
+}
+
 /**
  * \brief Fuses single-use fflr(x) + fadd(x, -fflr(x)) into native Volcanic FFRC.
  *
