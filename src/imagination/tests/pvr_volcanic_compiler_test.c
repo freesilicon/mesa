@@ -18445,39 +18445,43 @@ static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
     * with Tier 2 SSA-only and Tier 3 disabled modes matching graphics.
     */
    {
-      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_cs_ssa_batch_cap4");
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_cs_ssa_batch_cap6");
       pco_shader *sh = b.func->parent_shader;
       sh->stage = MESA_SHADER_COMPUTE;
-      pco_ref s[5], r[5];
-      pco_instr *i_s[5], *i_c[5];
-      for (unsigned i = 0; i < 5; i++) {
+      pco_ref s[7], r[7];
+      pco_instr *i_s[7], *i_c[7];
+      for (unsigned i = 0; i < 7; i++) {
          s[i] = pco_ref_new_ssa(b.func, 32, 4);
          r[i] = pco_ref_new_ssa32(b.func);
          i_s[i] = emit_test_smp(&b, s[i], uv);
          i_c[i] = pco_comp(&b, r[i], s[i], pco_ref_val16(0));
       }
 
-      test_check(pco_schedule(sh), "smp_cs_ssa_batch_cap4 schedules");
+      test_check(pco_schedule(sh), "smp_cs_ssa_batch_cap6 schedules");
       test_check(sh->data.volcanic.sample_schedule_applied &&
                     instr_precedes(i_s[0], i_s[1]) &&
                     instr_precedes(i_s[1], i_s[2]) &&
                     instr_precedes(i_s[2], i_s[3]) &&
-                    instr_precedes(i_s[3], i_c[0]) &&
+                    instr_precedes(i_s[3], i_s[4]) &&
+                    instr_precedes(i_s[4], i_s[5]) &&
+                    instr_precedes(i_s[5], i_c[0]) &&
                     instr_precedes(i_c[0], i_c[1]) &&
                     instr_precedes(i_c[1], i_c[2]) &&
                     instr_precedes(i_c[2], i_c[3]) &&
-                    instr_precedes(i_c[3], i_s[4]) &&
-                    instr_precedes(i_s[4], i_c[4]),
-                 "smp_cs_ssa_batch_cap4 batches S0..S3 and caps before S4");
+                    instr_precedes(i_c[3], i_c[4]) &&
+                    instr_precedes(i_c[4], i_c[5]) &&
+                    instr_precedes(i_c[5], i_s[6]) &&
+                    instr_precedes(i_s[6], i_c[6]),
+                 "smp_cs_ssa_batch_cap6 batches S0..S5 and caps before S6");
       ralloc_free(sh->nir);
    }
    {
-      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_cs_vreg_batch_cap4");
+      pco_builder b = volcanic_schedule_test_builder(ctx, "smp_cs_vreg_batch_cap6");
       pco_shader *sh = b.func->parent_shader;
       sh->stage = MESA_SHADER_COMPUTE;
-      pco_ref s[5], v[5], r[5];
-      pco_instr *i_s[5], *i_c[5], *i_m[5];
-      for (unsigned i = 0; i < 5; i++) {
+      pco_ref s[7], v[7], r[7];
+      pco_instr *i_s[7], *i_c[7], *i_m[7];
+      for (unsigned i = 0; i < 7; i++) {
          s[i] = pco_ref_new_ssa(b.func, 32, 4);
          v[i] = pco_ref_new_vreg(b.func);
          r[i] = pco_ref_new_ssa32(b.func);
@@ -18486,12 +18490,14 @@ static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
          i_m[i] = pco_mbyp(&b, v[i], r[i]);
       }
 
-      test_check(pco_schedule(sh), "smp_cs_vreg_batch_cap4 schedules");
+      test_check(pco_schedule(sh), "smp_cs_vreg_batch_cap6 schedules");
       test_check(sh->data.volcanic.sample_schedule_applied &&
                     instr_precedes(i_s[0], i_s[1]) &&
                     instr_precedes(i_s[1], i_s[2]) &&
                     instr_precedes(i_s[2], i_s[3]) &&
-                    instr_precedes(i_s[3], i_c[0]) &&
+                    instr_precedes(i_s[3], i_s[4]) &&
+                    instr_precedes(i_s[4], i_s[5]) &&
+                    instr_precedes(i_s[5], i_c[0]) &&
                     instr_precedes(i_c[0], i_m[0]) &&
                     instr_precedes(i_m[0], i_c[1]) &&
                     instr_precedes(i_c[1], i_m[1]) &&
@@ -18499,9 +18505,13 @@ static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
                     instr_precedes(i_c[2], i_m[2]) &&
                     instr_precedes(i_m[2], i_c[3]) &&
                     instr_precedes(i_c[3], i_m[3]) &&
-                    instr_precedes(i_m[3], i_s[4]) &&
-                    instr_precedes(i_s[4], i_c[4]),
-                 "smp_cs_vreg_batch_cap4 batches S0..S3 across vreg and caps before S4");
+                    instr_precedes(i_m[3], i_c[4]) &&
+                    instr_precedes(i_c[4], i_m[4]) &&
+                    instr_precedes(i_m[4], i_c[5]) &&
+                    instr_precedes(i_c[5], i_m[5]) &&
+                    instr_precedes(i_m[5], i_s[6]) &&
+                    instr_precedes(i_s[6], i_c[6]),
+                 "smp_cs_vreg_batch_cap6 batches S0..S5 across vreg and caps before S6");
       ralloc_free(sh->nir);
    }
    {
@@ -18535,9 +18545,9 @@ static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
       pco_shader *sh = b.func->parent_shader;
       sh->stage = MESA_SHADER_COMPUTE;
       sh->data.volcanic.disable_sample_vreg_alias = true;
-      pco_ref s[5], r[5];
-      pco_instr *i_s[5], *i_c[5];
-      for (unsigned i = 0; i < 5; i++) {
+      pco_ref s[7], r[7];
+      pco_instr *i_s[7], *i_c[7];
+      for (unsigned i = 0; i < 7; i++) {
          s[i] = pco_ref_new_ssa(b.func, 32, 4);
          r[i] = pco_ref_new_ssa32(b.func);
          i_s[i] = emit_test_smp(&b, s[i], uv);
@@ -18549,13 +18559,17 @@ static void test_volcanic_smp_vreg_alias(pco_ctx *ctx)
                     instr_precedes(i_s[0], i_s[1]) &&
                     instr_precedes(i_s[1], i_s[2]) &&
                     instr_precedes(i_s[2], i_s[3]) &&
-                    instr_precedes(i_s[3], i_c[0]) &&
+                    instr_precedes(i_s[3], i_s[4]) &&
+                    instr_precedes(i_s[4], i_s[5]) &&
+                    instr_precedes(i_s[5], i_c[0]) &&
                     instr_precedes(i_c[0], i_c[1]) &&
                     instr_precedes(i_c[1], i_c[2]) &&
                     instr_precedes(i_c[2], i_c[3]) &&
-                    instr_precedes(i_c[3], i_s[4]) &&
-                    instr_precedes(i_s[4], i_c[4]),
-                 "smp_cs_ssa_only_keep retains SSA-only cap-4 batching in Tier 2");
+                    instr_precedes(i_c[3], i_c[4]) &&
+                    instr_precedes(i_c[4], i_c[5]) &&
+                    instr_precedes(i_c[5], i_s[6]) &&
+                    instr_precedes(i_s[6], i_c[6]),
+                 "smp_cs_ssa_only_keep retains SSA-only cap-6 batching in Tier 2");
       ralloc_free(sh->nir);
    }
    {
@@ -23270,6 +23284,7 @@ static void test_volcanic_w109_ld_span_audit_and_preamble(pco_ctx *volcanic_ctx)
 static void test_volcanic_w110_sched_and_preamble(pco_ctx *volcanic_ctx);
 static void test_volcanic_w111_batch_samples_and_preamble(pco_ctx *volcanic_ctx);
 static void test_volcanic_w112_defer_wait_and_cs_samples(pco_ctx *volcanic_ctx);
+static void test_volcanic_w113_defer_wait_and_cs_samples(pco_ctx *volcanic_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23543,6 +23558,7 @@ int main(void)
       test_volcanic_w110_sched_and_preamble(volcanic_ctx);
       test_volcanic_w111_batch_samples_and_preamble(volcanic_ctx);
       test_volcanic_w112_defer_wait_and_cs_samples(volcanic_ctx);
+      test_volcanic_w113_defer_wait_and_cs_samples(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -44446,4 +44462,222 @@ test_volcanic_w112_defer_wait_and_cs_samples(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_w112_defer_wait_and_cs_samples\n");
+}
+
+static void
+test_volcanic_w113_defer_wait_and_cs_samples(pco_ctx *volcanic_ctx)
+{
+   /* 1) PCO_OP_KEEP_DMA_OFFSET emits 0 instructions and must not count toward
+    * the 4-op ALU window in vemit_ld_batch_has_alu_window().
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(
+         volcanic_ctx, "w113_defer_wait_skip_keep_dma_offset");
+      pco_shader *shader = b.func->parent_shader;
+      shader->data.cs.global_shmem = true;
+      pco_ref base = pco_ref_hwreg_vec(12U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref lane = pco_ref_hwreg(0U, PCO_REG_CLASS_VTXIN);
+      pco_ref drc = pco_ref_drc(PCO_DRC_0);
+
+      pco_ref off = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, off, lane, pco_ref_imm32(0U), pco_ref_null());
+      pco_ref ld = pco_ref_new_ssa32(b.func);
+      pco_ld_buffer(&b, ld, drc, pco_ref_imm8(1U), base, off);
+      pco_keep_dma_offset(&b, off);
+
+      pco_ref a = pco_ref_new_ssa32(b.func);
+      pco_ref c = pco_ref_new_ssa32(b.func);
+      pco_ref e = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, a, lane, pco_ref_imm32(1U), pco_ref_null());
+      pco_iadd32(&b, c, a, pco_ref_imm32(2U), pco_ref_null());
+      pco_iadd32(&b, e, c, pco_ref_imm32(3U), pco_ref_null());
+
+      pco_ref s = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, s, ld, e);
+      pco_st32_buffer(&b, s, drc, pco_ref_imm8(1U),
+                      pco_ref_hwreg_vec(16U, PCO_REG_CLASS_SHARED, 2U), off);
+
+      pco_pre_ra_legalize(shader);
+      pco_ra(shader);
+      pco_post_ra_legalize(shader);
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w113 defer_wait skip_keep_dma_offset encodes");
+      test_check(count_volcanic_ctrl_nop_fset1(shader) == 0U,
+                 "w113 KEEP_DMA_OFFSET + 3 ALU ops must not emit CTRL.NOP fset=1");
+      ralloc_free(shader->nir);
+   }
+
+   /* 2) PCO_OP_FLUSH_P0 emits 0 instructions and must not count toward
+    * the 4-op ALU window.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(
+         volcanic_ctx, "w113_defer_wait_skip_flush_p0");
+      pco_shader *shader = b.func->parent_shader;
+      shader->data.cs.global_shmem = true;
+      pco_ref base = pco_ref_hwreg_vec(12U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref lane = pco_ref_hwreg(0U, PCO_REG_CLASS_VTXIN);
+      pco_ref drc = pco_ref_drc(PCO_DRC_0);
+
+      pco_ref off = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, off, lane, pco_ref_imm32(0U), pco_ref_null());
+      pco_ref ld = pco_ref_new_ssa32(b.func);
+      pco_ld_buffer(&b, ld, drc, pco_ref_imm8(1U), base, off);
+      pco_flush_p0(&b);
+
+      pco_ref a = pco_ref_new_ssa32(b.func);
+      pco_ref c = pco_ref_new_ssa32(b.func);
+      pco_ref e = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, a, lane, pco_ref_imm32(1U), pco_ref_null());
+      pco_iadd32(&b, c, a, pco_ref_imm32(2U), pco_ref_null());
+      pco_iadd32(&b, e, c, pco_ref_imm32(3U), pco_ref_null());
+
+      pco_ref s = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, s, ld, e);
+      pco_st32_buffer(&b, s, drc, pco_ref_imm8(1U),
+                      pco_ref_hwreg_vec(16U, PCO_REG_CLASS_SHARED, 2U), off);
+
+      pco_pre_ra_legalize(shader);
+      pco_ra(shader);
+      pco_post_ra_legalize(shader);
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w113 defer_wait skip_flush_p0 encodes");
+      test_check(count_volcanic_ctrl_nop_fset1(shader) == 0U,
+                 "w113 FLUSH_P0 + 3 ALU ops must not emit CTRL.NOP fset=1");
+      ralloc_free(shader->nir);
+   }
+
+   /* 3) PCO_OP_UDOT8 flushes D0 and must stop the 4-op lookahead. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(
+         volcanic_ctx, "w113_defer_wait_stop_udot8");
+      pco_shader *shader = b.func->parent_shader;
+      shader->data.cs.global_shmem = true;
+      pco_ref base = pco_ref_hwreg_vec(12U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref lane = pco_ref_hwreg(0U, PCO_REG_CLASS_VTXIN);
+      pco_ref drc = pco_ref_drc(PCO_DRC_0);
+
+      pco_ref off = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, off, lane, pco_ref_imm32(0U), pco_ref_null());
+      pco_ref ld = pco_ref_new_ssa32(b.func);
+      pco_ld_buffer(&b, ld, drc, pco_ref_imm8(1U), base, off);
+
+      pco_ref a = pco_ref_new_ssa32(b.func);
+      pco_ref c = pco_ref_new_ssa32(b.func);
+      pco_ref dot = pco_ref_new_ssa32(b.func);
+      pco_ref e = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, a, lane, pco_ref_imm32(1U), pco_ref_null());
+      pco_iadd32(&b, c, a, pco_ref_imm32(2U), pco_ref_null());
+      pco_udot8(&b, dot, a, c, c);
+      pco_iadd32(&b, e, c, dot, pco_ref_null());
+
+      pco_ref s = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, s, ld, e);
+      pco_st32_buffer(&b, s, drc, pco_ref_imm8(1U),
+                      pco_ref_hwreg_vec(16U, PCO_REG_CLASS_SHARED, 2U), off);
+
+      pco_pre_ra_legalize(shader);
+      pco_ra(shader);
+      pco_post_ra_legalize(shader);
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w113 defer_wait stop_udot8 encodes");
+      test_check(count_volcanic_ctrl_nop_fset1(shader) == 0U,
+                 "w113 UDOT8 in lookahead must not emit CTRL.NOP fset=1");
+      ralloc_free(shader->nir);
+   }
+
+   /* 4) PCO_OP_WOP emits CTRL.WOP and must stop the 4-op lookahead. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(
+         volcanic_ctx, "w113_defer_wait_stop_wop");
+      pco_shader *shader = b.func->parent_shader;
+      shader->data.cs.global_shmem = true;
+      pco_ref base = pco_ref_hwreg_vec(12U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref lane = pco_ref_hwreg(0U, PCO_REG_CLASS_VTXIN);
+      pco_ref drc = pco_ref_drc(PCO_DRC_0);
+
+      pco_ref off = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, off, lane, pco_ref_imm32(0U), pco_ref_null());
+      pco_ref ld = pco_ref_new_ssa32(b.func);
+      pco_ld_buffer(&b, ld, drc, pco_ref_imm8(1U), base, off);
+
+      pco_ref a = pco_ref_new_ssa32(b.func);
+      pco_ref c = pco_ref_new_ssa32(b.func);
+      pco_ref e = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, a, lane, pco_ref_imm32(1U), pco_ref_null());
+      pco_iadd32(&b, c, a, pco_ref_imm32(2U), pco_ref_null());
+      pco_wop(&b);
+      pco_iadd32(&b, e, c, pco_ref_imm32(3U), pco_ref_null());
+
+      pco_ref s = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, s, ld, e);
+      pco_st32_buffer(&b, s, drc, pco_ref_imm8(1U),
+                      pco_ref_hwreg_vec(16U, PCO_REG_CLASS_SHARED, 2U), off);
+
+      pco_pre_ra_legalize(shader);
+      pco_ra(shader);
+      pco_post_ra_legalize(shader);
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w113 defer_wait stop_wop encodes");
+      test_check(count_volcanic_ctrl_nop_fset1(shader) == 0U,
+                 "w113 WOP in lookahead must not emit CTRL.NOP fset=1");
+      ralloc_free(shader->nir);
+   }
+
+   /* 5) Compute schedule_volcanic_samples() batches 6 independent SMP ops
+    * across >48-instruction dependent chains (lookahead=128) ahead of the
+    * first FADD consumer, and caps at 6 before a 7th SMP.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(
+         volcanic_ctx, "w113_cs_la128_ms6");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref img = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4U);
+      pco_ref smp = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_SHARED, 4U);
+      pco_ref c0 = pco_ref_chans(pco_ref_new_ssa32(b.func), 2U);
+      pco_movi32(&b, pco_ref_chans(c0, 1U), pco_ref_imm32(0U));
+      pco_ref res[7];
+      pco_ref dep[7];
+      for (unsigned i = 0U; i < 7U; ++i) {
+         res[i] = pco_ref_chans(pco_ref_new_ssa32(b.func), 4U);
+         pco_smp(&b, res[i], pco_ref_drc(PCO_DRC_0), img, c0, smp,
+                 pco_ref_null(), pco_ref_imm8(4U), .dim = PCO_DIM_2D,
+                 .lod_mode = PCO_LOD_MODE_NORMAL);
+         pco_ref x = pco_ref_new_ssa32(b.func);
+         pco_comp(&b, x, res[i], pco_ref_imm8(0U));
+         /* Add 14 dependent ALU ops per sample so 6 samples span >84 ops. */
+         pco_ref cur = x;
+         for (unsigned k = 0U; k < 14U; ++k) {
+            pco_ref nxt = pco_ref_new_ssa32(b.func);
+            pco_fadd(&b, nxt, cur, pco_ref_imm32(0x3f800000U));
+            cur = nxt;
+         }
+         dep[i] = cur;
+      }
+      (void)dep;
+      test_check(pco_schedule(shader), "w113 cs la128 ms6 schedules");
+      test_check(shader->data.volcanic.sample_schedule_applied,
+                 "w113 cs la128 ms6 marks sample_schedule_applied");
+      unsigned smp_before_fadd = 0U;
+      bool seen_fadd = false;
+      pco_foreach_instr_in_func (in, b.func) {
+         if (in->op == PCO_OP_FADD)
+            seen_fadd = true;
+         else if (!seen_fadd && in->op == PCO_OP_SMP)
+            smp_before_fadd++;
+      }
+      test_check(smp_before_fadd == 6U,
+                 "w113 cs la128 ms6 batches 6 SMP ops across >48-op gaps before FADD");
+      ralloc_free(shader->nir);
+   }
+
+   printf("PASS: volcanic_w113_defer_wait_and_cs_samples\n");
 }
