@@ -77089,6 +77089,543 @@ check_wave91_pixout_gpl_localread_defer(const char *bvnc)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static int
+run_wave93_cal_localread_merge_child(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_4,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) == VK_SUCCESS);
+
+   const char *exts[] = {
+      VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME,
+   };
+   const VkPhysicalDeviceVulkan14Features v14_feat = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
+      .dynamicRenderingLocalRead = VK_TRUE,
+   };
+   const VkPhysicalDeviceVulkan13Features v13_feat = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = (void *)&v14_feat,
+      .dynamicRendering = VK_TRUE,
+      .synchronization2 = VK_TRUE,
+   };
+   float prio = 1.0f;
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &v13_feat,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U, .queueCount = 1U, .pQueuePriorities = &prio,
+      },
+      .enabledExtensionCount = ARRAY_SIZE(exts),
+      .ppEnabledExtensionNames = exts,
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreateRenderPass);
+   LOAD_DEV(vkDestroyRenderPass);
+   LOAD_DEV(vkCreateFramebuffer);
+   LOAD_DEV(vkDestroyFramebuffer);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkDestroyPipeline);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+   LOAD_DEV(vkCmdBeginRenderPass);
+   LOAD_DEV(vkCmdNextSubpass);
+   LOAD_DEV(vkCmdEndRenderPass);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCmdPipelineBarrier2);
+   LOAD_DEV(vkCmdSetRenderingAttachmentLocations);
+   LOAD_DEV(vkCmdSetRenderingInputAttachmentIndices);
+
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+   }, NULL, &layout) == VK_SUCCESS);
+   VkShaderModule vs_mod = VK_NULL_HANDLE, fs_mod = VK_NULL_HANDLE;
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(vert_spv), .pCode = vert_spv,
+   }, NULL, &vs_mod) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(frag_spv), .pCode = frag_spv,
+   }, NULL, &fs_mod) == VK_SUCCESS);
+
+   const VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   const VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+   };
+   const VkViewport vp = { 0, 0, 32, 32, 0, 1 };
+   const VkRect2D sc = { { 0, 0 }, { 32, 32 } };
+   const VkPipelineViewportStateCreateInfo vps = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc,
+   };
+   const VkPipelineRasterizationStateCreateInfo rs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1.0f,
+   };
+   const VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   const VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xf };
+   const VkPipelineColorBlendStateCreateInfo cb1 = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1, .pAttachments = &cba,
+   };
+   const VkPipelineColorBlendAttachmentState cba2[2] = { cba, cba };
+   const VkPipelineColorBlendStateCreateInfo cb2 = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 2, .pAttachments = cba2,
+   };
+   const VkPipelineShaderStageCreateInfo stages[2] = {
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_mod, .pName = "main" },
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+   };
+
+   const VkFormat fmts2[2] = {
+      VK_FORMAT_R8G8B8A8_UNORM,
+      VK_FORMAT_R8G8B8A8_UNORM,
+   };
+   const uint32_t ia_id[2] = { 0U, 1U };
+   const uint32_t loc_id[2] = { 0U, 1U };
+   const uint32_t loc_swapped[2] = { 1U, 0U };
+   const uint32_t loc_unused0[2] = { VK_ATTACHMENT_UNUSED, 1U };
+
+   const VkRenderingInputAttachmentIndexInfo ia_info2 = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO,
+      .colorAttachmentCount = 2,
+      .pColorAttachmentInputIndices = ia_id,
+   };
+   const VkRenderingAttachmentLocationInfo cal_info_id = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO,
+      .colorAttachmentCount = 2,
+      .pColorAttachmentLocations = loc_id,
+   };
+   const VkRenderingAttachmentLocationInfo cal_info_swapped = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO,
+      .colorAttachmentCount = 2,
+      .pColorAttachmentLocations = loc_swapped,
+   };
+   const VkRenderingAttachmentLocationInfo cal_info_unused0 = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO,
+      .colorAttachmentCount = 2,
+      .pColorAttachmentLocations = loc_unused0,
+   };
+
+   const VkRenderingInputAttachmentIndexInfo ia_with_cal_id = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO,
+      .pNext = &cal_info_id,
+      .colorAttachmentCount = 2,
+      .pColorAttachmentInputIndices = ia_id,
+   };
+   const VkRenderingInputAttachmentIndexInfo ia_with_cal_swapped = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO,
+      .pNext = &cal_info_swapped,
+      .colorAttachmentCount = 2,
+      .pColorAttachmentInputIndices = ia_id,
+   };
+   const VkPipelineRenderingCreateInfo prci_id = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .pNext = &ia_with_cal_id,
+      .colorAttachmentCount = 2,
+      .pColorAttachmentFormats = fmts2,
+   };
+   const VkPipelineRenderingCreateInfo prci_swapped = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .pNext = &ia_with_cal_swapped,
+      .colorAttachmentCount = 2,
+      .pColorAttachmentFormats = fmts2,
+   };
+
+   VkPipeline pipe_id = VK_NULL_HANDLE, pipe_swap = VK_NULL_HANDLE;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &prci_id, .stageCount = 2, .pStages = stages,
+      .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+      .pViewportState = &vps, .pRasterizationState = &rs,
+      .pMultisampleState = &ms, .pColorBlendState = &cb2,
+      .layout = layout,
+   }, NULL, &pipe_id) == VK_SUCCESS);
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &prci_swapped, .stageCount = 2, .pStages = stages,
+      .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+      .pViewportState = &vps, .pRasterizationState = &rs,
+      .pMultisampleState = &ms, .pColorBlendState = &cb2,
+      .layout = layout,
+   }, NULL, &pipe_swap) == VK_SUCCESS);
+
+   VkImage cimg[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   VkDeviceMemory cmem[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   VkImageView civ[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   for (uint32_t i = 0U; i < 2U; i++) {
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = { 32U, 32U, 1U }, .mipLevels = 1U, .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      }, NULL, &cimg[i]) == VK_SUCCESS);
+      VkMemoryRequirements mr;
+      p_vkGetImageMemoryRequirements(device, cimg[i], &mr);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = mr.size, .memoryTypeIndex = 0U,
+      }, NULL, &cmem[i]) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, cimg[i], cmem[i], 0U) == VK_SUCCESS);
+      assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = cimg[i], .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+      }, NULL, &civ[i]) == VK_SUCCESS);
+   }
+
+   VkImage dimg[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   VkDeviceMemory dmem[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   VkImageView div[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   for (uint32_t i = 0U; i < 2U; i++) {
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D32_SFLOAT,
+         .extent = { 32U, 32U, 1U }, .mipLevels = 1U, .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      }, NULL, &dimg[i]) == VK_SUCCESS);
+      VkMemoryRequirements mr;
+      p_vkGetImageMemoryRequirements(device, dimg[i], &mr);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = mr.size, .memoryTypeIndex = 0U,
+      }, NULL, &dmem[i]) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, dimg[i], dmem[i], 0U) == VK_SUCCESS);
+      assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = dimg[i], .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT,
+         .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 1U, 0U, 1U },
+      }, NULL, &div[i]) == VK_SUCCESS);
+   }
+
+   VkCommandPool pool = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+      .queueFamilyIndex = 0U,
+   }, NULL, &pool) == VK_SUCCESS);
+   VkCommandBuffer cmd = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cmd) == VK_SUCCESS);
+   struct pvr_volcanic_cmd_buffer *cb_obj = pvr_volcanic_cmd_buffer_from_handle(cmd);
+
+   const VkRenderingAttachmentInfo atts_lr[2] = {
+      { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = civ[0], .imageLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE },
+      { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = civ[1], .imageLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE },
+   };
+   const VkRenderingInfo ri2 = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 32U, 32U } },
+      .layerCount = 1U, .colorAttachmentCount = 2U, .pColorAttachments = atts_lr,
+   };
+   /* H2a: combined DS + color -> IA BY_REGION barrier. */
+   const VkMemoryBarrier2 lr_ds_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT,
+   };
+   const VkDependencyInfo lr_ds_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+      .memoryBarrierCount = 1U, .pMemoryBarriers = &lr_ds_mb,
+   };
+
+   assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cmd, &ri2);
+   struct pvr_volcanic_sub_cmd *sub0 = cb_obj->current_sub_cmd;
+   p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_id);
+   p_vkCmdDraw(cmd, 3, 1, 0, 0);
+   p_vkCmdPipelineBarrier2(cmd, &lr_ds_dep);
+   assert(cb_obj->current_sub_cmd == sub0);
+   assert(cb_obj->dyn_local_read_split_pending);
+   /* H1 positive: matching CAL stays on sub0. */
+   p_vkCmdSetRenderingInputAttachmentIndices(cmd, &ia_info2);
+   p_vkCmdSetRenderingAttachmentLocations(cmd, &cal_info_id);
+   p_vkCmdDraw(cmd, 3, 1, 0, 0);
+   assert(cb_obj->current_sub_cmd == sub0);
+   /* H1 negative: swapped CAL with identity pipe must split. */
+   p_vkCmdSetRenderingAttachmentLocations(cmd, &cal_info_swapped);
+   p_vkCmdDraw(cmd, 3, 1, 0, 0);
+   assert(cb_obj->current_sub_cmd != sub0);
+   assert(!cb_obj->dyn_local_read_split_pending);
+   /* H1 positive: swapped pipe with matching swapped CAL stays merged. */
+   struct pvr_volcanic_sub_cmd *sub1 = cb_obj->current_sub_cmd;
+   p_vkCmdPipelineBarrier2(cmd, &lr_ds_dep);
+   assert(cb_obj->dyn_local_read_split_pending);
+   p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_swap);
+   p_vkCmdDraw(cmd, 3, 1, 0, 0);
+   assert(cb_obj->current_sub_cmd == sub1);
+   /* H1 negative: VK_ATTACHMENT_UNUSED CAL mismatch must split. */
+   p_vkCmdSetRenderingAttachmentLocations(cmd, &cal_info_unused0);
+   p_vkCmdDraw(cmd, 3, 1, 0, 0);
+   assert(cb_obj->current_sub_cmd != sub1);
+   assert(!cb_obj->dyn_local_read_split_pending);
+   /* H2a: fused FBCDC recompress pass defers local-read split. */
+   struct pvr_volcanic_sub_cmd *sub2 = cb_obj->current_sub_cmd;
+   sub2->has_fused_fbcdc_recompress = true;
+   p_vkCmdSetRenderingAttachmentLocations(cmd, &cal_info_id);
+   p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_id);
+   p_vkCmdDraw(cmd, 3, 1, 0, 0);
+   p_vkCmdPipelineBarrier2(cmd, &lr_ds_dep);
+   assert(cb_obj->current_sub_cmd == sub2);
+   assert(cb_obj->dyn_local_read_split_pending);
+   p_vkCmdDraw(cmd, 3, 1, 0, 0);
+   assert(cb_obj->current_sub_cmd == sub2);
+   p_vkCmdEndRendering(cmd);
+   assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+   /* H2d + H2e: DS-unused subpass merge and multi-subpass can_defer_end. */
+   const VkAttachmentDescription att_c = {
+      .format = VK_FORMAT_R8G8B8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+   };
+   const VkAttachmentDescription att_d = {
+      .format = VK_FORMAT_D32_SFLOAT, .samples = VK_SAMPLE_COUNT_1_BIT,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+   };
+   const VkAttachmentReference ref_c0 = { 0U, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+   const VkAttachmentReference ref_d1 = { 1U, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+   const VkAttachmentReference ref_d2 = { 2U, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
+
+   const VkAttachmentDescription atts_cd[2] = { att_c, att_d };
+   const VkSubpassDescription sp_ds_then_none[2] = {
+      { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = 1, .pColorAttachments = &ref_c0,
+        .pDepthStencilAttachment = &ref_d1 },
+      { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = 1, .pColorAttachments = &ref_c0,
+        .pDepthStencilAttachment = NULL },
+   };
+   VkRenderPass rp_ds_none = VK_NULL_HANDLE;
+   assert(p_vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .attachmentCount = 2, .pAttachments = atts_cd,
+      .subpassCount = 2, .pSubpasses = sp_ds_then_none,
+   }, NULL, &rp_ds_none) == VK_SUCCESS);
+   const struct pvr_volcanic_render_pass *p_dn = pvr_volcanic_render_pass_from_handle(rp_ds_none);
+   assert(p_dn->subpasses[1].merges_with_prev);
+   assert(p_dn->can_defer_end);
+
+   const VkSubpassDescription sp_none_then_ds[2] = {
+      { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = 1, .pColorAttachments = &ref_c0,
+        .pDepthStencilAttachment = NULL },
+      { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = 1, .pColorAttachments = &ref_c0,
+        .pDepthStencilAttachment = &ref_d1 },
+   };
+   VkRenderPass rp_none_ds = VK_NULL_HANDLE;
+   assert(p_vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .attachmentCount = 2, .pAttachments = atts_cd,
+      .subpassCount = 2, .pSubpasses = sp_none_then_ds,
+   }, NULL, &rp_none_ds) == VK_SUCCESS);
+   const struct pvr_volcanic_render_pass *p_nd = pvr_volcanic_render_pass_from_handle(rp_none_ds);
+   assert(p_nd->subpasses[1].merges_with_prev);
+   assert(!p_nd->can_defer_end);
+
+   /* Negative guard: DS A -> UNUSED -> DS B must NOT merge B with A. */
+   const VkAttachmentDescription atts_cdd[3] = { att_c, att_d, att_d };
+   const VkSubpassDescription sp_ds_a_none_b[3] = {
+      { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = 1, .pColorAttachments = &ref_c0,
+        .pDepthStencilAttachment = &ref_d1 },
+      { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = 1, .pColorAttachments = &ref_c0,
+        .pDepthStencilAttachment = NULL },
+      { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = 1, .pColorAttachments = &ref_c0,
+        .pDepthStencilAttachment = &ref_d2 },
+   };
+   VkRenderPass rp_a_none_b = VK_NULL_HANDLE;
+   assert(p_vkCreateRenderPass(device, &(VkRenderPassCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .attachmentCount = 3, .pAttachments = atts_cdd,
+      .subpassCount = 3, .pSubpasses = sp_ds_a_none_b,
+   }, NULL, &rp_a_none_b) == VK_SUCCESS);
+   const struct pvr_volcanic_render_pass *p_anb = pvr_volcanic_render_pass_from_handle(rp_a_none_b);
+   assert(p_anb->subpasses[1].merges_with_prev);
+   assert(!p_anb->subpasses[2].merges_with_prev);
+   assert(!p_anb->can_defer_end);
+
+   /* Exercise multi-subpass can_defer_end and DS-unused-first begin_subpass_view. */
+   const VkImageView fb_views[2] = { civ[0], div[0] };
+   VkFramebuffer fb_dn = VK_NULL_HANDLE, fb_nd = VK_NULL_HANDLE;
+   assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+      .renderPass = rp_ds_none, .attachmentCount = 2, .pAttachments = fb_views,
+      .width = 32U, .height = 32U, .layers = 1U,
+   }, NULL, &fb_dn) == VK_SUCCESS);
+   assert(p_vkCreateFramebuffer(device, &(VkFramebufferCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+      .renderPass = rp_none_ds, .attachmentCount = 2, .pAttachments = fb_views,
+      .width = 32U, .height = 32U, .layers = 1U,
+   }, NULL, &fb_nd) == VK_SUCCESS);
+   VkPipeline pipe_rp0 = VK_NULL_HANDLE;
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .stageCount = 2, .pStages = stages,
+      .pVertexInputState = &vi, .pInputAssemblyState = &ia,
+      .pViewportState = &vps, .pRasterizationState = &rs,
+      .pMultisampleState = &ms, .pColorBlendState = &cb1,
+      .layout = layout, .renderPass = rp_ds_none, .subpass = 0U,
+   }, NULL, &pipe_rp0) == VK_SUCCESS);
+   const VkClearValue cv2[2] = {
+      { .color = { .float32 = { 0, 0, 0, 1 } } },
+      { .depthStencil = { 1.0f, 0U } },
+   };
+   assert(p_vkResetCommandBuffer(cmd, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = rp_ds_none, .framebuffer = fb_dn,
+      .renderArea = { { 0, 0 }, { 32U, 32U } },
+      .clearValueCount = 2, .pClearValues = cv2,
+   }, VK_SUBPASS_CONTENTS_INLINE);
+   p_vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_rp0);
+   p_vkCmdDraw(cmd, 3, 1, 0, 0);
+   p_vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
+   assert(cb_obj->dyn_defer.eligible);
+   p_vkCmdEndRenderPass(cmd);
+   assert(cb_obj->dyn_defer.pending);
+
+   p_vkCmdBeginRenderPass(cmd, &(VkRenderPassBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = rp_none_ds, .framebuffer = fb_nd,
+      .renderArea = { { 0, 0 }, { 32U, 32U } },
+      .clearValueCount = 2, .pClearValues = cv2,
+   }, VK_SUBPASS_CONTENTS_INLINE);
+   assert(cb_obj->ds_view != NULL);
+   p_vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
+   p_vkCmdEndRenderPass(cmd);
+   assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
+
+   p_vkDestroyPipeline(device, pipe_rp0, NULL);
+   p_vkDestroyFramebuffer(device, fb_nd, NULL);
+   p_vkDestroyFramebuffer(device, fb_dn, NULL);
+   p_vkDestroyRenderPass(device, rp_a_none_b, NULL);
+   p_vkDestroyRenderPass(device, rp_none_ds, NULL);
+   p_vkDestroyRenderPass(device, rp_ds_none, NULL);
+   p_vkDestroyCommandPool(device, pool, NULL);
+   for (uint32_t i = 0U; i < 2U; i++) {
+      p_vkDestroyImageView(device, div[i], NULL);
+      p_vkDestroyImage(device, dimg[i], NULL);
+      p_vkFreeMemory(device, dmem[i], NULL);
+      p_vkDestroyImageView(device, civ[i], NULL);
+      p_vkDestroyImage(device, cimg[i], NULL);
+      p_vkFreeMemory(device, cmem[i], NULL);
+   }
+   p_vkDestroyPipeline(device, pipe_swap, NULL);
+   p_vkDestroyPipeline(device, pipe_id, NULL);
+   p_vkDestroyShaderModule(device, fs_mod, NULL);
+   p_vkDestroyShaderModule(device, vs_mod, NULL);
+   p_vkDestroyPipelineLayout(device, layout, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   return 0;
+}
+
+static void
+check_wave93_cal_localread_merge(const char *bvnc)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
+      assert(setenv("PVR_TEST_WAVE93_CHILD", "1", 1) == 0);
+      execv("/proc/self/exe", (char *[]){ "/proc/self/exe", NULL });
+      _exit(127);
+   }
+   int status = 0;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void)
 {
    /* Keep negative cache-corruption tests from poisoning the shared host
@@ -77115,6 +77652,8 @@ int main(void)
       return run_wave89_bomanifest_and_pixout_ia_child();
    if (getenv("PVR_TEST_WAVE91_CHILD"))
       return run_wave91_pixout_gpl_localread_defer_child();
+   if (getenv("PVR_TEST_WAVE93_CHILD"))
+      return run_wave93_cal_localread_merge_child();
    if (getenv("PVR_TEST_TEX_COMBINED_CACHE_ASSOC_CHILD"))
       return run_tex_combined_cache_assoc_child();
 
@@ -77376,5 +77915,6 @@ int main(void)
    check_wave86_zls_clean_draw_copy_barrier("71.2.2448.1212");
    check_wave89_bomanifest_and_pixout_ia("71.2.2448.1212");
    check_wave91_pixout_gpl_localread_defer("71.2.2448.1212");
+   check_wave93_cal_localread_merge("71.2.2448.1212");
    return 0;
 }

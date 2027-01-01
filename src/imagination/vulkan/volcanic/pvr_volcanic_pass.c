@@ -817,6 +817,7 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
       for (uint32_t c = 0U; c < group_union_count; c++)
          group_union_atts[c] = pass->subpasses[0].color_attachments[c];
       bool group_is_ia_merged = false;
+      uint32_t group_ds_att = pass->subpasses[0].depth_stencil_attachment;
 
       for (uint32_t s = 1U; s < pass->subpass_count; s++) {
          struct pvr_volcanic_subpass *sp = &pass->subpasses[s];
@@ -841,9 +842,15 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
             }
          }
 
+         const bool ds_ok =
+            sp->depth_stencil_attachment == group_ds_att ||
+            (sp->depth_stencil_attachment == VK_ATTACHMENT_UNUSED &&
+             sp->ds_resolve_aspects == 0U) ||
+            group_ds_att == VK_ATTACHMENT_UNUSED;
+
          if (!prev_has_resolve &&
              sp->view_mask == prev->view_mask &&
-             sp->depth_stencil_attachment == prev->depth_stencil_attachment) {
+             ds_ok) {
             bool same_colors =
                sp->color_attachment_count == prev->color_attachment_count;
             if (same_colors) {
@@ -924,6 +931,7 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
                      continue;
                   if (idx >= pass->attachment_count ||
                       idx == sp->depth_stencil_attachment ||
+                      idx == group_ds_att ||
                       vk_format_is_depth_or_stencil(pass->attachments[idx].format)) {
                      ia_ok = false;
                      break;
@@ -1048,6 +1056,9 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
 
          if (can_merge) {
             sp->merges_with_prev = true;
+            if (group_ds_att == VK_ATTACHMENT_UNUSED &&
+                sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED)
+               group_ds_att = sp->depth_stencil_attachment;
             if (use_ia_merge) {
                group_is_ia_merged = true;
                group_union_count = cand_union_count;
@@ -1078,6 +1089,7 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          } else {
             group_start = s;
             group_is_ia_merged = false;
+            group_ds_att = sp->depth_stencil_attachment;
             group_union_count = MIN2(sp->color_attachment_count,
                                      PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
             for (uint32_t c = 0U; c < group_union_count; c++)
@@ -1154,7 +1166,7 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
       }
    }
 
-   if (pass->subpass_count == 1U &&
+   if (pass->subpass_count >= 1U &&
        pass->max_samples <= VK_SAMPLE_COUNT_1_BIT &&
        !pass->has_unabsorbable_ext_after &&
        !pass->lanes_after &&
@@ -1162,30 +1174,59 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
        !pass->external_geom_hazard_check &&
        !pass->geom_chain_dep &&
        pCreateInfo->pSubpasses) {
-      const struct pvr_volcanic_subpass *sp = &pass->subpasses[0];
-      bool ok = sp->view_mask == 0U &&
-                sp->input_attachment_count == 0U &&
-                sp->ds_resolve_aspects == 0U &&
+      const struct pvr_volcanic_subpass *sp0 = &pass->subpasses[0];
+      bool ok = sp0->view_mask == 0U &&
+                sp0->input_attachment_count == 0U &&
+                sp0->ds_resolve_aspects == 0U &&
+                !sp0->has_onchip_ia_merge &&
                 pCreateInfo->pSubpasses[0].colorAttachmentCount <=
                    PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS;
-      for (uint32_t c = 0U; c < sp->color_attachment_count && ok; c++) {
-         if (sp->resolve_attachments[c] != VK_ATTACHMENT_UNUSED) {
+      for (uint32_t s = 1U; s < pass->subpass_count && ok; s++) {
+         const struct pvr_volcanic_subpass *sp = &pass->subpasses[s];
+         if (!sp->merges_with_prev ||
+             sp->view_mask != 0U ||
+             sp->input_attachment_count != 0U ||
+             sp->ds_resolve_aspects != 0U ||
+             sp->has_onchip_ia_merge ||
+             pCreateInfo->pSubpasses[s].colorAttachmentCount >
+                PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS ||
+             sp->color_attachment_count != sp0->color_attachment_count ||
+             (sp->depth_stencil_attachment != sp0->depth_stencil_attachment &&
+              sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED)) {
             ok = false;
             break;
          }
-         const uint32_t idx = sp->color_attachments[c];
+         for (uint32_t c = 0U; c < sp->color_attachment_count; c++) {
+            if (sp->color_attachments[c] != sp0->color_attachments[c] ||
+                sp->resolve_attachments[c] != VK_ATTACHMENT_UNUSED ||
+                (sp->color_attachments[c] != VK_ATTACHMENT_UNUSED &&
+                 !pvr_volcanic_color_layout_is_compatible(sp->color_layouts[c]))) {
+               ok = false;
+               break;
+            }
+         }
+         if (ok && sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED &&
+             !pvr_volcanic_ds_att_layout_is_compatible(sp->ds_layout))
+            ok = false;
+      }
+      for (uint32_t c = 0U; c < sp0->color_attachment_count && ok; c++) {
+         if (sp0->resolve_attachments[c] != VK_ATTACHMENT_UNUSED) {
+            ok = false;
+            break;
+         }
+         const uint32_t idx = sp0->color_attachments[c];
          if (idx == VK_ATTACHMENT_UNUSED)
             continue;
          if (idx >= pass->attachment_count ||
-             !pvr_volcanic_color_layout_is_compatible(sp->color_layouts[c]) ||
+             !pvr_volcanic_color_layout_is_compatible(sp0->color_layouts[c]) ||
              !pvr_volcanic_color_layout_is_compatible(
                 pass->attachments[idx].final_layout))
             ok = false;
       }
-      if (ok && sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
-         const uint32_t ds_idx = sp->depth_stencil_attachment;
+      if (ok && sp0->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
+         const uint32_t ds_idx = sp0->depth_stencil_attachment;
          if (ds_idx >= pass->attachment_count ||
-             !pvr_volcanic_ds_att_layout_is_compatible(sp->ds_layout) ||
+             !pvr_volcanic_ds_att_layout_is_compatible(sp0->ds_layout) ||
              !pvr_volcanic_ds_att_layout_is_compatible(
                 pass->attachments[ds_idx].final_layout))
             ok = false;

@@ -8225,6 +8225,7 @@ pvr_volcanic_tess_guard_conflicts_sub_cmd(
     * from the guarded pass's written attachments (fail-closed on any unknown).
     */
    if (sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
+       sub_cmd->wait_idle_before || sub_cmd->wait_idle_after ||
        needs_cpu_arg_wait ||
        sub_cmd->vis_test_base.addr != 0ULL ||
        !sub_cmd->frag_writes_recorded || sub_cmd->frag_writes_unknown ||
@@ -8563,7 +8564,7 @@ pvr_volcanic_queue_resolve_tess_guards_for_submit(
 
    return pvr_volcanic_drain_tess_guard_lists(other,
                                               true,
-                                              true,
+                                              false,
                                               false,
                                               &to_replay,
                                               &to_free);

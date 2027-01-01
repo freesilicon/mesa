@@ -5205,19 +5205,26 @@ pvr_volcanic_scan_pre_rast_nir_stage(const nir_shader *nir,
                continue;
 
             const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            bool instr_writes_mem = false;
             if (nir_intrinsic_writes_external_memory(intr)) {
-               *writes_mem = true;
+               instr_writes_mem = true;
             } else if (intr->intrinsic == nir_intrinsic_copy_deref) {
                const nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
                if (dst && nir_deref_mode_may_be(dst, nir_var_mem_ssbo |
                                                      nir_var_mem_global))
-                  *writes_mem = true;
+                  instr_writes_mem = true;
             } else if (intr->intrinsic == nir_intrinsic_store_global_2x32 ||
                        intr->intrinsic == nir_intrinsic_global_atomic_2x32 ||
                        intr->intrinsic == nir_intrinsic_global_atomic_pco ||
                        intr->intrinsic == nir_intrinsic_global_atomic_swap_2x32 ||
                        intr->intrinsic == nir_intrinsic_global_atomic_swap_pco) {
+               instr_writes_mem = true;
+            }
+            if (instr_writes_mem) {
                *writes_mem = true;
+               if (pre_raster_writes_mem &&
+                   nir->info.stage != MESA_SHADER_VERTEX)
+                  *pre_raster_writes_mem = true;
             }
 
             switch (intr->intrinsic) {
