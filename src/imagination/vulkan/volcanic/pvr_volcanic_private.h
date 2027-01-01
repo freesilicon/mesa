@@ -47,7 +47,9 @@
 #define PVR_VOLCANIC_FS_COVER_QUAD_NEG_AREA      (1U << 3)
 #define PVR_VOLCANIC_FS_COVER_QUAD_LIST_POS_AREA (1U << 4)
 #define PVR_VOLCANIC_FS_COVER_QUAD_LIST_NEG_AREA (1U << 5)
-#define PVR_VOLCANIC_FS_COVER_MASK               0x3fU
+#define PVR_VOLCANIC_FS_COVER_QUAD_FAN_POS_AREA  (1U << 6)
+#define PVR_VOLCANIC_FS_COVER_QUAD_FAN_NEG_AREA  (1U << 7)
+#define PVR_VOLCANIC_FS_COVER_MASK               0xffU
 /* Bindings at or above this index fail closed to used+writable. */
 #define PVR_VOLCANIC_STORAGE_BINDING_BITS 64U
 /* Limit of the shared registers used by one vertex or fragment shader. */

@@ -966,7 +966,8 @@ static bool pvr_volcanic_write_buffer_view(
    if (is_mutable)
       changed |= pvr_volcanic_set_mutable_type(set, binding, elem, desc_type);
 
-   if (desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
+   if (desc_type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+       desc_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
       uint64_t addr = 0U;
       uint64_t size = 0U;
       if (bview && bview->vk.buffer) {

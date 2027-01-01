@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave102-vulkan-fsload-elide",
+  "target_sha": "c1af7f027ceb8515f6d8201c444e1bbec1254ec1",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-fsload-elide-coverage-and-sentinel",
+      "title": "Expand sound fullscreen color LOAD_OP_LOAD elision coverage and fail-close unknown descriptor ranges",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_try_elide_fullscreen_color_load",
+      "attribution": "Accepts 4-vertex TRIANGLE_FAN fullscreen quads via bits 6..7 of vs_fullscreen_cover (PVR_VOLCANIC_FS_COVER_QUAD_FAN_{POS,NEG}_AREA, mask 0xff, zero struct growth), ignores dead VARYING_BIT_PSIZ on filled triangles, extends pvr_vs_eval_scalar() with load_constant, load_instance_id/load_base_instance (draw guard requires instance_count==1 && first_instance==0), b32csel, fcsel{,_gt,_ge}, fequ/fltu/fgeu, b2i1, bit_count, find_lsb, ufind_msb, ifind_msb, bitfield_reverse, saturating integer add/sub, and 256 memo entries, masks depth/stencil checks by sub_cmd->has_depth_buffer/has_stencil_buffer, checks only the active facing's stencil compare op on two-sided fullscreen draws, wires STORAGE_TEXEL_BUFFER sampled slot range tracking, and fixes fail-open unknown-range sentinel handling (!addr && !size skips NULL; !addr || !size fails closed). Verified by host imagination suite 45/45 PASS (MALLOC_PERTURB_=10), Android ARM64 LL-NDK build, vk_volcanic_dxvk_zink_smoke_fixed --verify-pixels FBCDC=0/1 PASS (failures=0) on both DXT-48-1536 (0x71244812) and CXTP-48-1536 (0x70244810). 8-round ABBA 1080p x32 fullscreen load microbenchmark on DXT-48-1536 (FBCDC=0, 4x fwd+rev = 8 paired runs, warmup=6, reps=40, real p95 of 8 run medians): quad_fan 6.0503 -> 6.0222 ms (-0.46%, p95 6.0966 -> 6.0504 ms), tri_psiz 6.0022 -> 6.0230 ms (+0.35%, p95 6.0396 -> 6.0388 ms), st_only_2s 6.0365 -> 6.0281 ms (-0.14%, p95 6.1127 -> 6.0843 ms), ctrl_tri 6.0150 -> 6.0186 ms (+0.06%, p95 6.0545 -> 6.0718 ms); non-covered back=NEVER control measured 13.50 ms, confirming TBDR HSR suppresses bgnd execution on opaque fullscreen draws while explicit color_load_mask elision removes bgnd load object emission.",
+      "independent": true
+    },
+    {
+      "id": "h2-fsload-diag-telemetry",
+      "title": "Add zero-overhead PVR_VOLCANIC_DIAG_TELEMETRY counters for fullscreen color-load elision",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_diag_telemetry.c:pvr_volcanic_diag_telemetry_fsload_hit",
+      "attribution": "Adds fsload_hit and fsload_rej_mask (17-bit reject reason bitmask) guarded by PVR_VOLCANIC_DIAG_TELEMETRY so disabled builds compile to no-ops with zero runtime or binary cost. Verified by pvr_volcanic_diag_telemetry unit test (exact JSON + UINT64_MAX line-size check + reset), disabled-telemetry build check, and live DXT-48-1536 (0x71244812) FreePVRStats output emitting fsload_hit=128 (4x32 elided passes) and fsload_rej_mask=16384 (PVR_DIAG_FSLOAD_REJ_SCISSOR from intentional partial-scissor control).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit c1af7f027ceb8515f6d8201c444e1bbec1254ec1 touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Fullscreen color LOAD_OP_LOAD passes (quad_fan 1080p x32, 8x RT rotation, uncompressed FBCDC=0)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=40, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 6.0503,
+      "candidate_median": 6.0222,
+      "baseline_tail": 6.0966,
+      "candidate_tail": 6.0504,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 28.0 C / post battery 28.0 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 28.0 C / post battery 28.0 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

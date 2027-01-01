@@ -775,6 +775,10 @@ main(void)
                               memory_order_relaxed) == 0U);
    CHECK(atomic_load_explicit(&g_diag.b2i_rej_last,
                               memory_order_relaxed) == 0U);
+   CHECK(atomic_load_explicit(&g_diag.fsload_hit,
+                              memory_order_relaxed) == 0U);
+   CHECK(atomic_load_explicit(&g_diag.fsload_rej_mask,
+                              memory_order_relaxed) == 0U);
 
    /* Enabled path: attribution, nesting, early return, and TLS isolation. */
    const uint64_t epoch = 0x123456789abcdef0ULL;
@@ -924,6 +928,20 @@ main(void)
    CHECK(atomic_load_explicit(&g_diag.b2i_rej_last,
                               memory_order_relaxed) == b2i_b);
 
+   const uint32_t fsload_a =
+      PVR_DIAG_FSLOAD_REJ_DS_CMP | PVR_DIAG_FSLOAD_REJ_SCISSOR;
+   const uint32_t fsload_b = PVR_DIAG_FSLOAD_REJ_DESC_ALIAS;
+   PVR_DIAG_FSLOAD_HIT_ADD();
+   PVR_DIAG_FSLOAD_HIT_ADD();
+   PVR_DIAG_FSLOAD_REJ_ADD(fsload_a);
+   PVR_DIAG_FSLOAD_REJ_ADD(fsload_b);
+   PVR_DIAG_FSLOAD_REJ_ADD(0U);
+   const uint32_t fsload_or = fsload_a | fsload_b;
+   CHECK(atomic_load_explicit(&g_diag.fsload_hit,
+                              memory_order_relaxed) == 2U);
+   CHECK(atomic_load_explicit(&g_diag.fsload_rej_mask,
+                              memory_order_relaxed) == fsload_or);
+
    /* Transfer CPU-fallback reason counters + out-of-bounds clamp. */
    PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_CB);
    PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_CI);
@@ -1005,8 +1023,9 @@ main(void)
             "\"xfer_rsn\":{\"cb\":1,\"ci\":2,\"b2i\":3,"
             "\"i2b\":1,\"cc\":1,\"cds\":1,\"fb\":1,\"ub\":1,"
             "\"blt\":1,\"fbcdc_src\":1,\"fbcdc_dst\":2,"
-            "\"b2i_rej_mask\":%" PRIu32 ",\"b2i_rej_last\":%" PRIu32 "}}",
-            b2i_or, b2i_b);
+            "\"b2i_rej_mask\":%" PRIu32 ",\"b2i_rej_last\":%" PRIu32 "}"
+            ",\"fsload_hit\":2,\"fsload_rej_mask\":%" PRIu32 "}",
+            b2i_or, b2i_b, fsload_or);
    CHECK(strstr(line, expected_xfer_rsn) != NULL);
    CHECK(strstr(line, "\"wait_ms\":{\"app\":1,\"xfer\":11,\"qry\":3,"
                       "\"ind\":13,\"tess\":4,\"ext\":6,\"int\":7}") != NULL);
@@ -1071,6 +1090,10 @@ main(void)
                          memory_order_relaxed);
    atomic_store_explicit(&g_diag.b2i_rej_last, UINT64_MAX,
                          memory_order_relaxed);
+   atomic_store_explicit(&g_diag.fsload_hit, UINT64_MAX,
+                         memory_order_relaxed);
+   atomic_store_explicit(&g_diag.fsload_rej_mask, UINT64_MAX,
+                         memory_order_relaxed);
    g_diag.seq = UINT64_MAX - 1U;
    n = pvr_diag_format_sample(line, sizeof(line), UINT64_MAX);
    CHECK(n > 0 && n < PVR_DIAG_LINE_MAX);
@@ -1125,6 +1148,10 @@ main(void)
    CHECK(atomic_load_explicit(&g_diag.b2i_rej_mask,
                               memory_order_relaxed) == 0U);
    CHECK(atomic_load_explicit(&g_diag.b2i_rej_last,
+                              memory_order_relaxed) == 0U);
+   CHECK(atomic_load_explicit(&g_diag.fsload_hit,
+                              memory_order_relaxed) == 0U);
+   CHECK(atomic_load_explicit(&g_diag.fsload_rej_mask,
                               memory_order_relaxed) == 0U);
 
    /* Multi-slice polling wait emits one logical sample with full elapsed ms,
