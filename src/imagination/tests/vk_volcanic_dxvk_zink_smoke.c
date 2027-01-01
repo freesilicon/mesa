@@ -3001,7 +3001,7 @@ run_descriptor_indexing_tests(struct vk_ctx *c, struct render_target *rt,
          { 0.0f, 0.0f, 1.0f, 1.0f },
          { 0.0f, 0.0f, 1.0f, 1.0f },
       };
-      const float ssbo_vals[4][4] = {
+      const float ssbo_vals[4][16] = {
          { 0.0f, 0.4f, 0.4f, 1.0f },
          { 0.0f, 0.0f, 0.8f, 1.0f },
          { 0.4f, 0.0f, 0.0f, 1.0f },
@@ -11913,7 +11913,7 @@ main(int argc, char **argv)
 
             VkBuffer xfb_s1 = VK_NULL_HANDLE;
             VkDeviceMemory xfbm_s1 = VK_NULL_HANDLE;
-            uint32_t xfb_zero_init[16] = { 0 };
+            uint32_t xfb_zero_init[1024] = { 0 };
             create_buf(&c, 4096U, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT,
                        xfb_zero_init, &xfb_s1, &xfbm_s1);
             {

@@ -694,11 +694,10 @@ void pvr_write_query_to_buffer(uint8_t *buffer,
                                uint64_t value)
 {
    if (flags & VK_QUERY_RESULT_64_BIT) {
-      uint64_t *query_data = (uint64_t *)buffer;
-      query_data[idx] = value;
+      memcpy(buffer + (size_t)idx * sizeof(uint64_t), &value, sizeof(uint64_t));
    } else {
-      uint32_t *query_data = (uint32_t *)buffer;
-      query_data[idx] = value;
+      uint32_t val32 = (uint32_t)value;
+      memcpy(buffer + (size_t)idx * sizeof(uint32_t), &val32, sizeof(uint32_t));
    }
 }
 
