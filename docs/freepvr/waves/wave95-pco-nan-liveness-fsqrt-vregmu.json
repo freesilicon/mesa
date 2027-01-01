@@ -1,7 +1,7 @@
 {
   "schema": "freesilicon.freepvr.wave-manifest.v1",
   "wave_id": "wave95-pco-nan-liveness-fsqrt-vregmu",
-  "target_sha": "fe15bf46c787d76bf8dbddb22819c8def808bd6f",
+  "target_sha": "0539983522f82ea99d1856bbd11f3b1417ae19ef",
   "wave_kind": "performance",
   "hypotheses": [
     {
@@ -38,12 +38,19 @@
       "change_ref": "src/imagination/pco/pco_opt.c:pco_opt_vreg_mbyps",
       "attribution": "Extends pco_opt_vreg_mbyps() to forward multi-use same-block scalar mbyp %ssa, $vreg copies when every use is safe (skipping COMP, BCMP to preserve compound-break pred_exec chaining, phi, non-scalar, rpt > 1, non-default exec_cnd, olchk), bit widths match, and no intervening instruction clobbers the source vreg span. Isolated 778-FS delta vs 1b6f0e17: 19/778 changed, 2093556->2093484 B (-72 B; -64 B combined with BCMP skip), temps +0, d0 +0, nop +0, bkt_up=0, spill_up=0, bad=0 (doom_d7f26d55 -20 B).",
       "independent": true
+    },
+    {
+      "id": "h5-cf-node-sentinel-bounds",
+      "title": "Stop pco_next_cf_node/pco_prev_cf_node at parent list sentinels",
+      "change_ref": "src/imagination/pco/pco_internal.h:pco_next_cf_node",
+      "attribution": "Fixes SIGSEGV in pvr_volcanic_compiler_test under MALLOC_PERTURB_=10 when a loop or if body ends with a nested CF node: walks up enclosing CF nodes in a loop and checks parent_cf_node != pco_cf_node_tail(parent_list) / pco_cf_node_head(parent_list) before advancing via pco_cf_node_next()/pco_cf_node_prev(). Zero binary delta on 778-FS corpus vs fe15bf46 (final 2091252 B, all variants 4895656 B, bad=0).",
+      "independent": true
     }
   ],
   "rollback_path": {
     "previous_tag": "freepvr-android-c06aa88b",
     "steps": [
-      "Revert commit fe15bf46c787d76bf8dbddb22819c8def808bd6f touching src/imagination/pco/{pco_legalize.c,pco_nir.c,pco_opt.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Revert commits 0539983522f82ea99d1856bbd11f3b1417ae19ef and fe15bf46c787d76bf8dbddb22819c8def808bd6f touching src/imagination/pco/{pco_internal.h,pco_legalize.c,pco_nir.c,pco_opt.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
       "Re-run host imagination unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
     ]
   },
