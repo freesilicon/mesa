@@ -10459,7 +10459,13 @@ fold_volcanic_fsat_nan_guards(nir_shader *nir)
                         nir_def *cl = nir_fmax(&b, mn, nir_imm_float(&b, 0.0f));
                         nir_def_as_alu(cl)->fp_math_ctrl =
                            nir_fp_preserve_nan | nir_fp_preserve_inf;
-                        res = nir_fmul_imm(&b, nir_fadd_imm(&b, cl, df), ef);
+                        nir_def *add_def =
+                           nir_fadd(&b, cl, nir_imm_float(&b, df));
+                        nir_alu_instr *new_add = nir_def_as_alu(add_def);
+                        new_add->fp_math_ctrl = add->fp_math_ctrl;
+                        res = nir_fmul(&b, add_def, nir_imm_float(&b, ef));
+                        nir_alu_instr *new_mul = nir_def_as_alu(res);
+                        new_mul->fp_math_ctrl = ea->fp_math_ctrl;
                         matched = true;
                         break;
                      }
@@ -10498,8 +10504,58 @@ fold_volcanic_fsat_nan_guards(nir_shader *nir)
                            nir_fp_preserve_nan | nir_fp_preserve_inf;
                         res = nir_ffma(&b, cl, nir_imm_float(&b, bf),
                                        nir_imm_float(&b, cf));
+                        nir_alu_instr *new_fma = nir_def_as_alu(res);
+                        new_fma->fp_math_ctrl = ea->fp_math_ctrl;
                         matched = true;
                      }
+                  }
+               }
+            }
+
+            if (!matched && tu == 0x00000000U && ea->op == nir_op_fsat) {
+               /* Volcanic fsat(NaN) == +0.0f and fsat(+-0.0f) == +0.0f, so
+                * drop bcsel(fneu(a, a), +0.0f, fsat(expr)) when a == NaN
+                * guarantees expr evaluates to NaN or +-0.0f (or fsat(a)*x ->
+                * 0.0*x -> +-0.0f/NaN -> fsat -> +0.0f).
+                */
+               nir_instr *si = nir_def_instr(ea->src[0].src.ssa);
+               if (ea->src[0].swizzle[0] == 0 &&
+                   si->type == nir_instr_type_alu) {
+                  nir_alu_instr *sa = nir_instr_as_alu(si);
+                  bool nan_to_zero = false;
+                  if (sa->def.num_components == 1 &&
+                      sa->def.bit_size == 32 &&
+                      (sa->op == nir_op_fmul || sa->op == nir_op_fadd)) {
+                     for (int k = 0; k < 2; k++) {
+                        if (sa->src[k].src.ssa == ad &&
+                            sa->src[k].swizzle[0] == asw) {
+                           nan_to_zero = true;
+                        } else if (sa->op == nir_op_fmul) {
+                           nir_instr *ki = nir_def_instr(sa->src[k].src.ssa);
+                           if (sa->src[k].swizzle[0] == 0 &&
+                               ki->type == nir_instr_type_alu) {
+                              nir_alu_instr *ka = nir_instr_as_alu(ki);
+                              if (ka->op == nir_op_fsat &&
+                                  ka->def.num_components == 1 &&
+                                  ka->def.bit_size == 32 &&
+                                  ka->src[0].src.ssa == ad &&
+                                  ka->src[0].swizzle[0] == asw)
+                                 nan_to_zero = true;
+                           }
+                        }
+                     }
+                  } else if (sa->def.num_components == 1 &&
+                             sa->def.bit_size == 32 &&
+                             sa->op == nir_op_ffma) {
+                     for (int k = 0; k < 3; k++) {
+                        if (sa->src[k].src.ssa == ad &&
+                            sa->src[k].swizzle[0] == asw)
+                           nan_to_zero = true;
+                     }
+                  }
+                  if (nan_to_zero) {
+                     res = &ea->def;
+                     matched = true;
                   }
                }
             }
