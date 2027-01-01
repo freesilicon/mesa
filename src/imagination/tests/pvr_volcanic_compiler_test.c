@@ -23266,6 +23266,7 @@ static void test_volcanic_ffrc(pco_ctx *dxt_ctx, pco_ctx *cxtp_ctx);
 static void test_volcanic_redundant_mbyp_elim(pco_ctx *ctx);
 static void test_volcanic_copyprop_dead_mbyps(pco_ctx *ctx);
 static void test_volcanic_w94_nan_guards(pco_ctx *dxt_ctx, pco_ctx *csf4_ctx);
+static void test_volcanic_w95_pco_fixes_and_opts(pco_ctx *dxt_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23521,6 +23522,7 @@ int main(void)
       test_volcanic_redundant_mbyp_elim(volcanic_ctx);
       test_volcanic_copyprop_dead_mbyps(volcanic_ctx);
       test_volcanic_w94_nan_guards(volcanic_ctx, csf4_ctx);
+      test_volcanic_w95_pco_fixes_and_opts(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -41150,4 +41152,306 @@ test_volcanic_w94_nan_guards(pco_ctx *dxt_ctx, pco_ctx *csf4_ctx)
       ralloc_free(mem_ctx);
    }
    printf("PASS: volcanic_w94_nan_guards\n");
+}
+
+static void
+test_volcanic_w95_pco_fixes_and_opts(pco_ctx *dxt_ctx)
+{
+   /* 1. P1 regression: multi-use vec4 shared across u8888 and f16 pack_pco keeps NaN guard. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(dxt_ctx),
+                                                     "w95_pack_nan_multiuse");
+      b.shader->info.internal = false;
+      nir_def *x = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                  .base = 0, .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+      nir_def *g = nir_bcsel(&b, nir_fneu(&b, x, x), nir_imm_float(&b, 0.0f), x);
+      nir_def *v = nir_vec4(&b, g, g, g, nir_imm_float(&b, 1.0f));
+      nir_def *p0 = nir_pack_pco(&b, v, .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+      nir_def *p1 = nir_pack_pco(&b, v, .format = PIPE_FORMAT_R16G16B16A16_FLOAT);
+      nir_store_output(&b, p0, nir_imm_int(&b, 0),
+                       .base = 0, .write_mask = 1,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+      nir_store_output(&b, p1, nir_imm_int(&b, 0),
+                       .base = 1, .write_mask = 1,
+                       .io_semantics = { .location = FRAG_RESULT_DATA1, .num_slots = 1 });
+      pco_data d = { 0 };
+      pco_postprocess_nir(dxt_ctx, b.shader, &d);
+      unsigned bcsels = 0, fneus = 0;
+      nir_foreach_function_impl (impl, b.shader) {
+         nir_foreach_block (blk, impl) {
+            nir_foreach_instr (in, blk) {
+               if (in->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *a_in = nir_instr_as_alu(in);
+               if (a_in->op == nir_op_bcsel)
+                  bcsels++;
+               if (a_in->op == nir_op_fneu)
+                  fneus++;
+            }
+         }
+      }
+      test_check(bcsels == 1U && fneus == 1U,
+                 "multi-use vec4 shared with R16G16B16A16_FLOAT keeps NaN guard");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. General fsat affine NaN-guard folds (fmul(fadd(fsat)) and ffma(fsat)). */
+   for (unsigned neg = 0U; neg < 2U; neg++) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(dxt_ctx),
+                                                     "w95_fsat_gen");
+      b.shader->info.internal = false;
+      nir_def *a = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                  .base = 0, .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+      nir_def *isn = nir_fneu(&b, a, a);
+      float df = 0.0078125f, ef = 0.99609375f;
+      float fb1 = neg ? 0.5f : (1.0f + df) * ef;
+      float bf = 0.3f, cf = 0.7f;
+      float fb2 = neg ? 0.5f : fmaf(1.0f, bf, cf);
+      nir_def *r1 = nir_bcsel(&b, isn, nir_imm_float(&b, fb1),
+                              nir_fmul_imm(&b, nir_fadd_imm(&b, nir_fsat(&b, a), df), ef));
+      nir_def *r2 = nir_bcsel(&b, isn, nir_imm_float(&b, fb2),
+                              nir_ffma(&b, nir_fsat(&b, a), nir_imm_float(&b, bf), nir_imm_float(&b, cf)));
+      nir_store_output(&b, nir_vec2(&b, r1, r2), nir_imm_int(&b, 0),
+                       .base = 0, .write_mask = 3,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+      pco_data d = { 0 };
+      pco_postprocess_nir(dxt_ctx, b.shader, &d);
+      unsigned bcsels = 0, fneus = 0;
+      nir_foreach_function_impl (impl, b.shader) {
+         nir_foreach_block (blk, impl) {
+            nir_foreach_instr (in, blk) {
+               if (in->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *a_in = nir_instr_as_alu(in);
+               if (a_in->op == nir_op_bcsel)
+                  bcsels++;
+               if (a_in->op == nir_op_fneu)
+                  fneus++;
+            }
+         }
+      }
+      if (!neg)
+         test_check(bcsels == 0U && fneus == 0U,
+                    "general fsat affine NaN guards fold both bcsel+fneu pairs");
+      else
+         test_check(bcsels == 2U && fneus == 1U,
+                    "mismatched fsat affine fallback keeps both bcsels and shared fneu");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. P2: 64-bit scalar temp read in successor block preserves r5 mbyp. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w95_liveness_64b");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+      pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+      pco_ref r6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+      pco_ref r4_64 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+      r4_64.bits = PCO_BITS_64;
+
+      pco_mbyp(&b, r5, r0);
+      pco_if *pif = pco_if_create(b.func);
+      pif->cf_node.parent = &b.func->cf_node;
+      pif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      pif->cond = r0;
+      list_addtail(&pif->cf_node.link, &b.func->body);
+      pco_block *pro = pco_block_create(b.func);
+      pro->cf_node.parent = &pif->cf_node;
+      pro->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&pro->cf_node.link, &pif->prologue);
+      pco_block *then_blk = pco_block_create(b.func);
+      then_blk->cf_node.parent = &pif->cf_node;
+      then_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&then_blk->cf_node.link, &pif->then_body);
+      pco_block *epi = pco_block_create(b.func);
+      epi->cf_node.parent = &pif->cf_node;
+      epi->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+      list_addtail(&epi->cf_node.link, &pif->epilogue);
+      pco_block *after = pco_block_create(b.func);
+      after->cf_node.parent = &b.func->cf_node;
+      after->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&after->cf_node.link, &b.func->body);
+      b.cursor = pco_cursor_after_block(then_blk);
+      pco_mbyp(&b, r6, r4_64);
+      (void)r4;
+
+      pco_post_ra_legalize(shader);
+      unsigned mbyps = 0;
+      pco_foreach_block_in_func (blk, b.func) {
+         pco_foreach_instr_in_block (in, blk) {
+            if (in->op == PCO_OP_MBYP)
+               mbyps++;
+         }
+      }
+      test_check(mbyps == 2U, "64-bit scalar read in successor keeps high-word r5 mbyp");
+      ralloc_free(shader->nir);
+   }
+
+   /* 4. P2: idx_reg source fails closed cleanly in mbyp_compute_liveness. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w95_liveness_idx");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+      pco_mbyp(&b, r2, r0);
+      pco_if *pif = pco_if_create(b.func);
+      pif->cf_node.parent = &b.func->cf_node;
+      pif->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      pif->cond = r0;
+      list_addtail(&pif->cf_node.link, &b.func->body);
+      pco_block *pro = pco_block_create(b.func);
+      pro->cf_node.parent = &pif->cf_node;
+      pro->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&pro->cf_node.link, &pif->prologue);
+      pco_block *then_blk = pco_block_create(b.func);
+      then_blk->cf_node.parent = &pif->cf_node;
+      then_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&then_blk->cf_node.link, &pif->then_body);
+      pco_block *epi = pco_block_create(b.func);
+      epi->cf_node.parent = &pif->cf_node;
+      epi->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+      list_addtail(&epi->cf_node.link, &pif->epilogue);
+      pco_block *after = pco_block_create(b.func);
+      after->cf_node.parent = &b.func->cf_node;
+      after->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&after->cf_node.link, &b.func->body);
+      b.cursor = pco_cursor_after_block(then_blk);
+      pco_mbyp(&b, r3, pco_ref_hwreg_idx(0, 2, PCO_REG_CLASS_TEMP));
+      pco_post_ra_legalize(shader);
+      unsigned mbyps = 0;
+      pco_foreach_block_in_func (blk, b.func) {
+         pco_foreach_instr_in_block (in, blk) {
+            if (in->op == PCO_OP_MBYP)
+               mbyps++;
+         }
+      }
+      test_check(mbyps == 2U, "idx_reg in shader fails closed and keeps mbyp");
+      ralloc_free(shader->nir);
+   }
+
+   /* 5. P2: loop ending in nested IF preserves live-out on exit edge. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w95_liveness_loop_if");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+
+      pco_loop *lp = pco_loop_create(b.func);
+      lp->cf_node.parent = &b.func->cf_node;
+      lp->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&lp->cf_node.link, &b.func->body);
+      pco_block *lp_pro = pco_block_create(b.func);
+      lp_pro->cf_node.parent = &lp->cf_node;
+      lp_pro->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&lp_pro->cf_node.link, &lp->prologue);
+      pco_if *inner = pco_if_create(b.func);
+      inner->cf_node.parent = &lp->cf_node;
+      inner->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      inner->cond = r0;
+      list_addtail(&inner->cf_node.link, &lp->body);
+      pco_block *in_pro = pco_block_create(b.func);
+      in_pro->cf_node.parent = &inner->cf_node;
+      in_pro->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&in_pro->cf_node.link, &inner->prologue);
+      pco_block *then_blk = pco_block_create(b.func);
+      then_blk->cf_node.parent = &inner->cf_node;
+      then_blk->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&then_blk->cf_node.link, &inner->then_body);
+      b.cursor = pco_cursor_after_block(then_blk);
+      pco_mbyp(&b, r2, r0);
+      pco_block *lp_epi = pco_block_create(b.func);
+      lp_epi->cf_node.parent = &lp->cf_node;
+      lp_epi->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+      list_addtail(&lp_epi->cf_node.link, &lp->epilogue);
+      b.cursor = pco_cursor_after_block(lp_epi);
+      pco_fadd(&b, r3, r2, r1);
+      pco_block *after_blk = pco_block_create(b.func);
+      after_blk->cf_node.parent = &b.func->cf_node;
+      after_blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&after_blk->cf_node.link, &b.func->body);
+
+      pco_post_ra_legalize(shader);
+      unsigned mbyps = 0;
+      pco_foreach_instr_in_block (in, then_blk) {
+         if (in->op == PCO_OP_MBYP)
+            mbyps++;
+      }
+      test_check(mbyps == 1U, "loop ending in nested IF keeps r2 mbyp live across exit");
+      ralloc_free(shader->nir);
+   }
+
+   /* 6. PCO_OP_FSQRT folds into trailing mbyp. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w95_fsqrt_fold");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+      pco_instr *sq = pco_fsqrt(&b, r1, r0);
+      pco_mbyp(&b, r2, r1);
+      /* Keep r2 live so mbyp isn't dropped as dead. */
+      pco_fadd(&b, r3, r2, r0);
+      pco_instr *smp = pco_instr_create(b.func, 1, 6);
+      smp->op = PCO_OP_SMP;
+      smp->dest[0] = r0;
+      smp->src[0] = pco_ref_drc(0);
+      smp->src[1] = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4);
+      smp->src[2] = pco_ref_hwreg_vec(2, PCO_REG_CLASS_TEMP, 2);
+      smp->src[3] = pco_ref_hwreg_vec(4, PCO_REG_CLASS_SHARED, 4);
+      smp->src[4] = pco_ref_null();
+      smp->src[5] = pco_ref_imm8(1);
+      pco_builder_insert_instr(&b, smp);
+      pco_post_ra_legalize(shader);
+      unsigned mbyps = 0;
+      pco_foreach_block_in_func (blk, b.func) {
+         pco_foreach_instr_in_block (in, blk) {
+            if (in->op == PCO_OP_MBYP)
+               mbyps++;
+         }
+      }
+      test_check(sq->dest[0].val == 2U && mbyps == 0U,
+                 "PCO_OP_FSQRT folds directly into trailing mbyp dest");
+      ralloc_free(shader->nir);
+   }
+
+   /* 7. Multi-use same-block pco_opt_vreg_mbyps forwards when unclobbered, skips when clobbered. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w95_vreg_mu");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref v0 = pco_ref_new_vreg(b.func);
+      pco_ref s0 = pco_ref_new_ssa32(b.func);
+      pco_ref s1 = pco_ref_new_ssa32(b.func);
+      pco_ref s2 = pco_ref_new_ssa32(b.func);
+      pco_ref s3 = pco_ref_new_ssa32(b.func);
+      pco_mbyp(&b, s0, v0);
+      pco_instr *u1 = pco_fadd(&b, s1, s0, s0);
+      pco_instr *u2 = pco_fadd(&b, s2, s0, s1);
+
+      pco_ref v1 = pco_ref_new_vreg(b.func);
+      pco_ref t0 = pco_ref_new_ssa32(b.func);
+      pco_ref t1 = pco_ref_new_ssa32(b.func);
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+      pco_mbyp(&b, t0, v1);
+      pco_instr *u3 = pco_fadd(&b, t1, t0, s2);
+      pco_mbyp(&b, v1, sh0);
+      pco_instr *u4 = pco_fadd(&b, pco_ref_new_ssa32(b.func), t0, t1);
+      (void)s3;
+
+      pco_opt(shader);
+      test_check(pco_ref_is_vreg(u1->src[0]) && u1->src[0].val == v0.val &&
+                 pco_ref_is_vreg(u2->src[0]) && u2->src[0].val == v0.val,
+                 "multi-use same-block vreg mbyp forwards all unclobbered uses");
+      test_check(pco_ref_is_ssa(u3->src[0]) && pco_ref_is_ssa(u4->src[0]),
+                 "multi-use same-block vreg mbyp skips when vreg is clobbered");
+      ralloc_free(shader->nir);
+   }
+
+   printf("PASS: volcanic_w95_pco_fixes_and_opts\n");
 }

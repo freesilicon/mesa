@@ -1268,40 +1268,46 @@ static inline pco_cf_node *pco_next_cf_node(pco_cf_node *cf_node,
       UNREACHABLE("");
    }
 
-   /* Reached the end; go to the next cf node from the parent cf node. */
-   pco_cf_node *parent_cf_node = cf_node->parent;
-   switch (parent_cf_node->type) {
-   case PCO_CF_NODE_TYPE_IF: {
-      pco_cf_node *next_cf_node = pco_next_if_cf_node(cf_node);
-      if (next_cf_node)
-         return next_cf_node;
+   /* Reached the end; walk up to the next section or sibling without
+    * stepping past the parent list sentinel.
+    */
+   for (pco_cf_node *parent_cf_node = cf_node->parent; ;
+        cf_node = parent_cf_node, parent_cf_node = cf_node->parent) {
+      switch (parent_cf_node->type) {
+      case PCO_CF_NODE_TYPE_IF: {
+         pco_cf_node *next_cf_node = pco_next_if_cf_node(cf_node);
+         if (next_cf_node)
+            return next_cf_node;
 
-      break;
-   }
+         break;
+      }
 
-   case PCO_CF_NODE_TYPE_LOOP: {
-      pco_cf_node *next_cf_node = pco_next_loop_cf_node(cf_node);
-      if (next_cf_node)
-         return next_cf_node;
+      case PCO_CF_NODE_TYPE_LOOP: {
+         pco_cf_node *next_cf_node = pco_next_loop_cf_node(cf_node);
+         if (next_cf_node)
+            return next_cf_node;
 
-      break;
-   }
+         break;
+      }
 
-   /* End of the function; return NULL. */
-   case PCO_CF_NODE_TYPE_FUNC:
+      /* End of the function; return NULL. */
+      case PCO_CF_NODE_TYPE_FUNC:
+         if (cf_node_completed)
+            *cf_node_completed = parent_cf_node;
+
+         return NULL;
+
+      default:
+         UNREACHABLE("");
+      }
+
       if (cf_node_completed)
          *cf_node_completed = parent_cf_node;
 
-      return NULL;
-
-   default:
-      UNREACHABLE("");
+      struct list_head *parent_list = pco_parent_cf_node_head(parent_cf_node);
+      if (parent_cf_node != pco_cf_node_tail(parent_list))
+         return pco_cf_node_next(parent_cf_node);
    }
-
-   if (cf_node_completed)
-      *cf_node_completed = parent_cf_node;
-
-   return pco_cf_node_next(parent_cf_node);
 #undef pco_cf_node_next
 }
 
@@ -1346,40 +1352,46 @@ static inline pco_cf_node *pco_prev_cf_node(pco_cf_node *cf_node,
       UNREACHABLE("");
    }
 
-   /* Reached the start; go to the previous cf node from the parent cf node. */
-   pco_cf_node *parent_cf_node = cf_node->parent;
-   switch (parent_cf_node->type) {
-   case PCO_CF_NODE_TYPE_IF: {
-      pco_cf_node *prev_cf_node = pco_prev_if_cf_node(cf_node);
-      if (prev_cf_node)
-         return prev_cf_node;
+   /* Reached the start; walk up to the previous section or sibling without
+    * stepping before the parent list sentinel.
+    */
+   for (pco_cf_node *parent_cf_node = cf_node->parent; ;
+        cf_node = parent_cf_node, parent_cf_node = cf_node->parent) {
+      switch (parent_cf_node->type) {
+      case PCO_CF_NODE_TYPE_IF: {
+         pco_cf_node *prev_cf_node = pco_prev_if_cf_node(cf_node);
+         if (prev_cf_node)
+            return prev_cf_node;
 
-      break;
-   }
+         break;
+      }
 
-   case PCO_CF_NODE_TYPE_LOOP: {
-      pco_cf_node *prev_cf_node = pco_prev_loop_cf_node(cf_node);
-      if (prev_cf_node)
-         return prev_cf_node;
+      case PCO_CF_NODE_TYPE_LOOP: {
+         pco_cf_node *prev_cf_node = pco_prev_loop_cf_node(cf_node);
+         if (prev_cf_node)
+            return prev_cf_node;
 
-      break;
-   }
+         break;
+      }
 
-   /* Start of the function; return NULL. */
-   case PCO_CF_NODE_TYPE_FUNC:
+      /* Start of the function; return NULL. */
+      case PCO_CF_NODE_TYPE_FUNC:
+         if (cf_node_completed)
+            *cf_node_completed = parent_cf_node;
+
+         return NULL;
+
+      default:
+         UNREACHABLE("");
+      }
+
       if (cf_node_completed)
          *cf_node_completed = parent_cf_node;
 
-      return NULL;
-
-   default:
-      UNREACHABLE("");
+      struct list_head *parent_list = pco_parent_cf_node_head(parent_cf_node);
+      if (parent_cf_node != pco_cf_node_head(parent_list))
+         return pco_cf_node_prev(parent_cf_node);
    }
-
-   if (cf_node_completed)
-      *cf_node_completed = parent_cf_node;
-
-   return pco_cf_node_prev(parent_cf_node);
 #undef pco_cf_node_prev
 }
 
