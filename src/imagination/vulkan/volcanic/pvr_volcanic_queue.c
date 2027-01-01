@@ -5161,6 +5161,7 @@ pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(
           next->pre_timestamp_ops.size == 0U &&
           next->post_timestamp_ops.size == 0U &&
           next->query_ops.size == 0U &&
+          !next->geom_wait_frag &&
           !(next->wait_lanes & PVR_VOLCANIC_LANE_GFX) &&
           !(saw_app_compute && (next->wait_lanes & PVR_VOLCANIC_LANE_COMPUTE))) {
          link = link->next;
@@ -5222,6 +5223,7 @@ pvr_volcanic_sub_cmd_is_submit_tail(
           next->pre_timestamp_ops.size == 0U &&
           next->post_timestamp_ops.size == 0U &&
           next->query_ops.size == 0U &&
+          !next->geom_wait_frag &&
           !(next->wait_lanes & PVR_VOLCANIC_LANE_GFX) &&
           !(saw_app_compute && (next->wait_lanes & PVR_VOLCANIC_LANE_COMPUTE))) {
          link = link->next;
@@ -10183,6 +10185,11 @@ VkResult PVR_PER_ARCH(QueueWaitIdle)(VkQueue _queue)
                                            0ULL,
                                            0ULL,
                                            0ULL);
+      if (__atomic_load_n(&queue->volcanic_completed_seq, __ATOMIC_ACQUIRE) >=
+             __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_ACQUIRE) &&
+          !queue->volcanic_compute_sync && !queue->volcanic_gfx_sync) {
+         queue->volcanic_saw_gs_pre_compute = false;
+      }
       if (queue->gfx_ctx) {
          struct pvr_volcanic_render_ctx *render_ctx =
             (struct pvr_volcanic_render_ctx *)queue->gfx_ctx;

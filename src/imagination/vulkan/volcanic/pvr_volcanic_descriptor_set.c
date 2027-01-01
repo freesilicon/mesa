@@ -1360,7 +1360,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
             if (dst_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
                 dst_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
                 dst_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
-                dst_type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
+                dst_type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+                dst_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
                uint64_t addr = 0U;
                uint64_t size = 0U;
                if (!src_unset && src->sampled_image_addrs &&

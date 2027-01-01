@@ -17665,8 +17665,32 @@ static void pvr_volcanic_emit_dce_draw_common(
     *    optional texture/uniform PDS (pds_tex_unicode_base) and remain 0 when
     *    no texture/uniform PDS is bound.
     */
+   /* In a depth/stencil-only pass (no color attachments), a side-effect-free
+    * fragment shader has no observable output. Suppressing it matches the
+    * NULL-FS path: tag_write_disable=true, OPAQUE passtype, triangle merging
+    * enabled, and no FS descriptor/shared PDS uploads or PPP delta words.
+    */
+   bool sub_depth_only =
+      cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   if (sub_depth_only) {
+      for (uint32_t c = 0U; c < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; c++) {
+         if (sub_cmd->color_formats[c] != VK_FORMAT_UNDEFINED) {
+            sub_depth_only = false;
+            break;
+         }
+      }
+   }
+   const bool fs_no_effects =
+      pipe && !bisect_pstbl_bgnd_blob &&
+      !pipe->graphics.fs_writes_memory &&
+      !pipe->graphics.fs_uses_discard &&
+      !pipe->graphics.fs_has_discard_or_mask &&
+      !pipe->graphics.fs_uses_depth_feedback &&
+      !pipe->graphics.alpha_to_coverage &&
+      !pipe->graphics.fs_sample_rate;
    const bool has_fs_pds =
-      pipe && pipe->graphics.fs_pds_primary.pvr_bo != NULL;
+      pipe && pipe->graphics.fs_pds_primary.pvr_bo != NULL &&
+      !(fs_no_effects && sub_depth_only);
    pvr_dev_addr_t fs_pds_blob_off =
       has_fs_pds ? PVR_DEV_ADDR(pipe->graphics.fs_pds_primary.data_offset)
                  : PVR_DEV_ADDR(device->volcanic.fs_nop_pds.data_offset);
@@ -17756,7 +17780,7 @@ static void pvr_volcanic_emit_dce_draw_common(
                                                  : PCO_FRONT_FACE_OP_TRUE;
 
    /* FS shared-register descriptor upload (DOUTD -> SH) via shared helper. */
-   if (pipe && pipe->graphics.fs_usc_shareds > 0U) {
+   if (has_fs_pds && pipe->graphics.fs_usc_shareds > 0U) {
       const bool dump_cs = unlikely(PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM));
       struct pvr_volcanic_compute_pds_prog tex_pds;
       pvr_dev_addr_t code_off;
@@ -18293,9 +18317,9 @@ static void pvr_volcanic_emit_dce_draw_common(
          fs_tex_pds_code_off,
          fs_coeff_off,
          fs_tex_pds_data_dw,
-         coeff ? coeff->data_size : 0U,
+         (has_fs_pds && coeff) ? coeff->data_size : 0U,
          fs_usc_bytes,
-         fs_usc_coeffs,
+         has_fs_pds ? fs_usc_coeffs : 0U,
          disable_tri_merge,
          ps_entry);
       /* Strictly opt-in PSTBL ENTRY1 clear (NO-OP when unset). */
@@ -18540,7 +18564,7 @@ static void pvr_volcanic_emit_dce_draw_common(
          .vpt_tgt_pres = pipe && pipe->graphics.vs_has_viewport,
          .render_tgt_pres = pipe && pipe->graphics.vs_has_layer,
          .rhw_pres = true,
-         .unclamped_z_pres = pipe && pipe->graphics.fs_uses_z,
+         .unclamped_z_pres = has_fs_pds && pipe->graphics.fs_uses_z,
          .clip_cull_planes = pipe ? pipe->graphics.vs_clip_cull_planes : 0U,
          .output_clip_planes = pipe ? pipe->graphics.vs_output_clip_planes : 0U,
          .winding_ccw = (front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE),
@@ -18586,7 +18610,7 @@ static void pvr_volcanic_emit_dce_draw_common(
          ppp_count = forced_count;
       }
 
-      uint32_t delta_words[3];
+      uint32_t delta_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
       emit_ppp_count = pvr_volcanic_ppp_update(
          ppp_words, ppp_count, sub_cmd->last_ppp_words,
          sub_cmd->last_ppp_valid ? sub_cmd->last_ppp_count : 0U, delta_words);

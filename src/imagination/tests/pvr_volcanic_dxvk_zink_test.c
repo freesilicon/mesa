@@ -199,7 +199,7 @@ test_volcanic_ppp_updates(void)
       { 1, 2, 3, -4, -0.0f, -1 },
       [PVR_VOLCANIC_MAX_VIEWPORTS - 1] = { 8, 9, 10, 11, 12, 13 },
    };
-   uint32_t words[PVR_VOLCANIC_MAX_PPP_DWORDS], delta[3] = { 0 };
+   uint32_t words[PVR_VOLCANIC_MAX_PPP_DWORDS], delta[PVR_VOLCANIC_MAX_PPP_DWORDS] = { 0 };
 
    for (unsigned shape = 0; shape < 32; shape++) {
       const struct pvr_volcanic_ppp_state_info info = {
@@ -241,15 +241,43 @@ test_volcanic_ppp_updates(void)
       for (unsigned i = 0; i < n; i++) {
          prev[i] ^= 1U;
          const uint32_t update = pvr_volcanic_ppp_update(words, n, prev, n, delta);
-         if (i >= pds && i < pds + len) {
+         const unsigned rc_off = pds + len;
+         const unsigned vp_off = rc_off + 2U;
+         const unsigned vp_dw = info.viewport_count * VOLCANIC_TA_STATE_VIEWPORT_length;
+         const unsigned so_prog_off = info.omit_stream_out_program ? n : n - 2U;
+         if (i == 0U) {
+            check_true(update == n, "header change requires a full PPP");
+         } else if (i >= pds && i < pds + len) {
             const struct VOLCANIC_TA_STATE_HEADER hdr =
                pvr_csb_unpack(delta, TA_STATE_HEADER);
             check_true(update == 1 + len && hdr.pres_pds_shader_table_fsr &&
                           hdr.pres_pds_data_addr == (len == 2) &&
                           !memcmp(delta + 1, words + pds, len * sizeof(*words)),
                        "PDS change must emit the entire PDS section");
+         } else if (i >= rc_off && i < rc_off + 2U) {
+            const struct VOLCANIC_TA_STATE_HEADER hdr =
+               pvr_csb_unpack(delta, TA_STATE_HEADER);
+            check_true(update == 3U && hdr.pres_region_clip &&
+                          !hdr.pres_viewport && !hdr.pres_pds_shader_table_fsr &&
+                          !memcmp(delta + 1, words + rc_off, 2U * sizeof(*words)),
+                       "region_clip change must emit a 3-dword delta");
+         } else if (i >= vp_off && i < vp_off + vp_dw) {
+            const struct VOLCANIC_TA_STATE_HEADER hdr =
+               pvr_csb_unpack(delta, TA_STATE_HEADER);
+            check_true(update == 1U + vp_dw && hdr.pres_viewport &&
+                          hdr.view_port_count == info.viewport_count - 1U &&
+                          !hdr.pres_region_clip &&
+                          !memcmp(delta + 1, words + vp_off, vp_dw * sizeof(*words)),
+                       "viewport change must emit only the viewport section");
+         } else if (i >= so_prog_off) {
+            const struct VOLCANIC_TA_STATE_HEADER hdr =
+               pvr_csb_unpack(delta, TA_STATE_HEADER);
+            check_true(update == 3U && hdr.pres_stream_out_program &&
+                          !memcmp(delta + 1, words + so_prog_off, 2U * sizeof(*words)),
+                       "stream_out_program change must emit a 3-dword delta");
          } else {
-            check_true(update == n, "non-PDS change requires a full PPP");
+            check_true(update == 2U && delta[1] == words[i],
+                       "single-word PPP field change must emit a 2-dword delta");
          }
          prev[i] ^= 1U;
       }
