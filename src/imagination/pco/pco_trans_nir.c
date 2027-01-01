@@ -635,6 +635,9 @@ static pco_instr *trans_load_input_fs(trans_ctx *tctx,
       PVR_HAS_FEATURE(tctx->pco_ctx->dev_info, usc_itrsmp_enhanced);
 
    switch (interp_mode) {
+   case INTERP_MODE_NONE:
+      /* Matches pco_rev_link_nir / pvr_arch_pipeline when unlinked. */
+      FALLTHROUGH;
    case INTERP_MODE_SMOOTH: {
       assert(fs_data->uses.w);
 

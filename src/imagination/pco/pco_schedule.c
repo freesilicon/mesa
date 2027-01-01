@@ -3846,6 +3846,73 @@ static bool sink_volcanic_xnor_logical(pco_shader *shader)
    return progress;
 }
 
+static bool is_fitr_op(enum pco_op op)
+{
+   return op == PCO_OP_FITR || op == PCO_OP_FITRP;
+}
+
+/* Cluster independent FITR/FITRP ops separated by at most 2 intervening ops
+ * so the Volcanic encoder shares one wait fence instead of alternating W0/W1
+ * while preserving FOP/FITR overlap across longer spans.
+ */
+static bool schedule_volcanic_fitrs(pco_block *block, bool allow_vreg_stage)
+{
+   bool progress = false;
+   pco_instr *cur = pco_first_instr(block);
+   while (cur && cur->parent_block == block) {
+      if (!is_fitr_op(cur->op) || !in_sample_window(cur, allow_vreg_stage)) {
+         cur = pco_next_instr(cur);
+         continue;
+      }
+
+      pco_instr *fitrs[16] = { cur };
+      unsigned n_fitrs = 1;
+      pco_instr *between[2];
+      unsigned n_between = 0;
+      pco_instr *scan = pco_next_instr(cur);
+      while (scan && scan->parent_block == block &&
+             n_between < ARRAY_SIZE(between) &&
+             n_fitrs < ARRAY_SIZE(fitrs)) {
+         pco_instr *next = pco_next_instr(scan);
+         if (!in_sample_window(scan, allow_vreg_stage) ||
+             scan->op == PCO_OP_SMP || scan->op == PCO_OP_LD ||
+             scan->op == PCO_OP_LD_BUFFER || scan->op == PCO_OP_LD_BOUNDED)
+            break;
+
+         if (is_fitr_op(scan->op)) {
+            bool dep = false;
+            for (unsigned j = 0; j < n_between; j++) {
+               if (instr_has_sample_window_dep(between[j], scan)) {
+                  dep = true;
+                  break;
+               }
+            }
+            for (unsigned j = 0; !dep && j < n_fitrs; j++) {
+               if (instr_has_sample_window_dep(fitrs[j], scan)) {
+                  dep = true;
+                  break;
+               }
+            }
+            if (!dep) {
+               pco_instr *last_fitr = fitrs[n_fitrs - 1];
+               if (n_between > 0) {
+                  list_del(&scan->link);
+                  list_add(&scan->link, &last_fitr->link);
+                  progress = true;
+               }
+               fitrs[n_fitrs++] = scan;
+               scan = next;
+               continue;
+            }
+         }
+         between[n_between++] = scan;
+         scan = next;
+      }
+      cur = pco_next_instr(fitrs[n_fitrs - 1]);
+   }
+   return progress;
+}
+
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
@@ -3869,6 +3936,14 @@ bool pco_schedule(pco_shader *shader)
       }
       shader->data.volcanic.sample_schedule_applied |= sample_progress;
       progress |= sample_progress;
+   }
+   if (shader->stage == MESA_SHADER_FRAGMENT &&
+       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
+      const bool allow_vreg = !shader->data.volcanic.disable_sample_vreg_alias;
+      pco_foreach_func_in_shader (func, shader) {
+         pco_foreach_block_in_func (block, func)
+            progress |= schedule_volcanic_fitrs(block, allow_vreg);
+      }
    }
    if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
        pco_volcanic_wf_tail_enabled()) {
