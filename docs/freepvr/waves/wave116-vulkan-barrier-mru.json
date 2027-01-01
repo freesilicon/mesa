@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave116-vulkan-barrier-mru",
+  "wave_kind": "performance",
+  "target_sha": "cb0c9cc3fe807b11f09d2c5791b75e3baf8272dc",
+  "hypotheses": [
+    {
+      "id": "h1-coalesced-desc-barrier-and-storage-id-bypass",
+      "title": "Coalesce non-UAB descriptor write barriers via stlr + submit-time dsb ishst and short-circuit storage_id == 0 ldar",
+      "change_ref": "src/imagination/vulkan/winsys/pvr_winsys.h:volcanic_cpu_coherent;src/imagination/vulkan/winsys/pvrsrvkm/pvr_srv.c:volcanic_cpu_coherent;src/imagination/vulkan/pvr_device.h:desc_write_pending;src/imagination/vulkan/volcanic/pvr_volcanic_descriptor_set.c:pvr_volcanic_desc_write_barrier,pvr_volcanic_publish_run,pvr_volcanic_write_sampler_at;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_desc_write_flush;src/imagination/vulkan/volcanic/pvr_volcanic_fbcdc_storage.h:pvr_volcanic_fbcdc_storage_has_moved",
+      "attribution": "On DDK25+ pvrsrvkm (Normal Write-Back coherent CPU-mapped non-imported BOs), defers non-UAB / non-UPDATE_UNUSED_WHILE_PENDING descriptor barriers using __ATOMIC_RELEASE (stlr) on a cache-line-aligned desc_write_pending flag and flushes once with acquire/acq_rel-gated dsb ishst in pvr_volcanic_driver_queue_submit(), preserving immediate dsb ishst for UAB/unused-while-pending bindings and non-coherent mappings. Packs immediate_barrier into bit 63 of pvr_volcanic_publish_run::end_off (24 B), checks sampler words[0]|words[1] before bytes_nonzero(), and short-circuits pvr_volcanic_fbcdc_storage_has_moved() when image->fbcdc.storage_id == 0U to remove the paired ldar stall on sampled-only images after stlr. Measured on exact-SHA 8-round prime-core ABBA (FBCDC=0, warmup=4, reps=25): DXT-48-1536 (CPU7) desc_img_churn 1.0307->0.6351 ms (-38.38%, p95 1.0739->0.6445 ms, 8/8 wins) and desc_ubo_churn 1.2089->0.8380 ms (-30.68%, p95 1.3662->0.9074 ms, 8/8 wins); CXTP-48-1536 (CPU6) desc_img_churn 0.8292->0.5854 ms (-29.40%, p95 0.8705->0.6485 ms, 8/8 wins) and desc_ubo_churn 1.0991->0.8285 ms (-24.62%, p95 1.1472->0.8740 ms, 8/8 wins). Tested dmb ishst + relaxed store in R3 and rejected it after it stalled desc_img_churn (-5.04%) and desc_ubo_churn (-2.63%) vs stlr (-38.38% / -30.68%). Note: desc_ubo_noop shifted +0.0316 ms (+27.65%, DXT) / +0.0170 ms (+18.22%, CXTP) for 4096 calls (+4-8 ns/call), outweighed ~12-20x by real update wins.",
+      "independent": true
+    },
+    {
+      "id": "h2-rp-pbe-isp-and-write-image-fixes",
+      "title": "Fix rp_pbe_isp_cache isp_ctl clobber (P1), DS FBCDC align leak (P2), and R32 storage_mip_rebased shadow guard (P2)",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_rp_pbe_isp_cache_entry;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_setup_render_pass_pbe_isp;src/imagination/vulkan/volcanic/pvr_volcanic_descriptor_set.c:pvr_volcanic_write_image;src/imagination/tests/pvr_volcanic_drm_shim_test.c:e2",
+      "attribution": "Removes isp_ctl from pvr_volcanic_rp_pbe_isp_cache_entry so depth_clear, stencil_clear, and has_resolve_attachment retain freshly computed process_empty_tiles (0x7540U) on cache hits, tracks color-only load_tile_clip_align_x/y so depth/stencil FBCDC alignment cannot leak across passes, and guards write_image() use_shadow_img against rebased R32 storage views (base_mip_level > 0). Verified by 45/45 host imagination tests (MALLOC_PERTURB_=10), 4/4 Android smoke runs (DXT-48-1536 and CXTP-48-1536, FBCDC=0/1, 193/193 checks, failures=0), and 11/11 exact pixel hash parity on both GPUs.",
+      "independent": true
+    },
+    {
+      "id": "h3-bind-desc-single-dyn-and-draw-mru-fast-path",
+      "title": "Eliminate single-offset memcmp/memcpy PLT calls in CmdBindDescriptorSets2KHR and inline single-set draw_mru checks",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:CmdBindDescriptorSets2KHR,pvr_volcanic_draw_mru_dyn_offsets_match,pvr_volcanic_try_emit_draw_mru",
+      "attribution": "Adds count == 1U dynamic-offset fast path in CmdBindDescriptorSets2KHR() (eliminating memcmp/memcpy PLT calls for single 4-byte offsets), marks pvr_volcanic_draw_mru_dyn_offsets_match() always_inline, and adds single-set power-of-two fast paths for both desc_mask loops in pvr_volcanic_try_emit_draw_mru(). Verified in exact-SHA 8-round ABBA: DXT-48-1536 bind_pipe_dyn 5.0436->4.9854 ms (-1.15%, 5/8 wins; simpleperf try_emit_draw_mru 35.45%->34.35%, CmdBindDescriptorSets2KHR 6.35%->3.39%); CXTP-48-1536 bind_pipe_dyn 3.9319->3.9251 ms (-0.17%, 5/8 wins, p95 3.9814->3.9606 ms).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit cb0c9cc3fe807b11f09d2c5791b75e3baf8272dc touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests and Android ARM64 NDK 27.3 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Per-update descriptor write barriers (dsb ishst + paired ldar on non-storage images) and single-offset CmdBindDescriptorSets2KHR / draw_mru overhead",
+    "silicon_profile": "Dual-phone prime-core pinned 8-round ABBA (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=4, reps=25, real linear p95 of 8 run medians): DXT-48-1536 (CPU7, 32.0 C) desc_img_churn 1.0307->0.6351 ms (-38.38%, p95 1.0739->0.6445 ms, 8/8 wins), desc_ubo_churn 1.2089->0.8380 ms (-30.68%, p95 1.3662->0.9074 ms, 8/8 wins), bind_pipe_dyn 5.0436->4.9854 ms (-1.15%, 5/8 wins), kick_submit_64 4.4981->4.4252 ms (-1.62%, 3/8 wins bimodal), desc_ubo_noop 0.1141->0.1457 ms (+27.65%, 0/8 wins); CXTP-48-1536 (CPU6, 35.0->34.7 C) desc_img_churn 0.8292->0.5854 ms (-29.40%, p95 0.8705->0.6485 ms, 8/8 wins), desc_ubo_churn 1.0991->0.8285 ms (-24.62%, p95 1.1472->0.8740 ms, 8/8 wins), bind_pipe_dyn 3.9319->3.9251 ms (-0.17%, 5/8 wins), kick_submit_64 5.2580->5.3274 ms (+1.32%, 5/8 wins), desc_ubo_noop 0.0933->0.1103 ms (+18.22%, 0/8 wins)",
+    "matched_frame_time_ms": {
+      "baseline_median": 1.0307,
+      "candidate_median": 0.6351,
+      "baseline_tail": 1.0739,
+      "candidate_tail": 0.6445,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (DXT 32.0 C pre/post; CXTP 35.0 C pre / 34.7 C post)",
+      "candidate": "ABBA interleaved (DXT 32.0 C pre/post; CXTP 35.0 C pre / 34.7 C post)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
