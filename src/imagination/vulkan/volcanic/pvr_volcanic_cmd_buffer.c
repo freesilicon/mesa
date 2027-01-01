@@ -16891,7 +16891,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
             }
          }
          if (likely(sys_ok)) {
-            mru_checked = (m == 0U);
+            mru_checked |= (m == 0U);
             bool ok = true;
             uint32_t mask = mru->used_mask;
             while (mask) {
@@ -17920,7 +17920,8 @@ pvr_volcanic_try_emit_scissor_only_fast(
        pipe->graphics.has_static_scissor ||
        pipe->graphics.static_scissor_count > 1U ||
        pipe->graphics.gs_viewport_dw_plus_one ||
-       !BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_SCISSORS) ||
+       !(BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_SCISSORS) ||
+         BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT)) ||
        (pipe->graphics.static_scissor_count == 0U &&
         dyn->vp.scissor_count != 1U))
       return false;
@@ -18159,6 +18160,7 @@ pvr_volcanic_try_emit_scissor_only_fast(
       q += 3U;
       assert(q == total_qws);
       BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+      BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSOR_COUNT);
       sub_cmd->draw_count++;
    } else {
       cmd_buffer->status = pvr_csb_get_status(&sub_cmd->control_stream);
@@ -18205,12 +18207,18 @@ static void pvr_volcanic_emit_dce_draw_common(
       bool clean_ok = true;
       bool sc_dirty_only = true;
       const unsigned sc_word = BITSET_BITWORD(MESA_VK_DYNAMIC_VP_SCISSORS);
+      const unsigned scc_word = BITSET_BITWORD(MESA_VK_DYNAMIC_VP_SCISSOR_COUNT);
       const BITSET_WORD sc_mask = BITSET_BIT(MESA_VK_DYNAMIC_VP_SCISSORS);
+      const BITSET_WORD scc_mask = BITSET_BIT(MESA_VK_DYNAMIC_VP_SCISSOR_COUNT);
       for (unsigned i = 0U; i < ARRAY_SIZE(dyn->dirty); i++) {
          const BITSET_WORD w = dyn->dirty[i];
          if (w) {
             clean_ok = false;
-            const BITSET_WORD other = (i == sc_word) ? (w & ~sc_mask) : w;
+            BITSET_WORD other = w;
+            if (i == sc_word)
+               other &= ~sc_mask;
+            if (i == scc_word)
+               other &= ~scc_mask;
             if (other) {
                sc_dirty_only = false;
                break;
