@@ -538,21 +538,32 @@ struct pvr_tess_iv_ctx {
 };
 
 static bool
-pvr_tess_iv_ctx_push_cmp(struct pvr_tess_iv_ctx *dst,
-                         const struct pvr_tess_iv_ctx *src,
-                         nir_scalar cond,
-                         bool is_true)
+pvr_tess_iv_ctx_push_cmp_into(struct pvr_tess_iv_ctx *dst,
+                              nir_scalar cond,
+                              bool is_true,
+                              unsigned depth)
 {
-   *dst = *src;
+   if (depth > 8U)
+      return false;
    cond = nir_scalar_chase_movs(cond);
    while (nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_inot) {
       is_true = !is_true;
       cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
    }
-   if (!nir_scalar_is_alu(cond) || dst->num_bounds >= ARRAY_SIZE(dst->bounds))
+   if (!nir_scalar_is_alu(cond))
       return false;
    const nir_op op = nir_scalar_alu_op(cond);
-   if (op != nir_op_flt && op != nir_op_fge)
+   if ((op == nir_op_iand && is_true) || (op == nir_op_ior && !is_true)) {
+      const bool ok0 = pvr_tess_iv_ctx_push_cmp_into(
+         dst, nir_scalar_chase_alu_src(cond, 0), is_true, depth + 1U);
+      const bool ok1 = pvr_tess_iv_ctx_push_cmp_into(
+         dst, nir_scalar_chase_alu_src(cond, 1), is_true, depth + 1U);
+      return ok0 || ok1;
+   }
+   if (dst->num_bounds >= ARRAY_SIZE(dst->bounds))
+      return false;
+   if (op != nir_op_flt && op != nir_op_fge &&
+       !(op == nir_op_feq && is_true) && !(op == nir_op_fneu && !is_true))
       return false;
 
    nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
@@ -566,6 +577,17 @@ pvr_tess_iv_ctx_push_cmp(struct pvr_tess_iv_ctx *dst,
    if (!isfinite(k))
       return false;
    nir_scalar target = a_const ? b : a;
+   if (op == nir_op_feq || op == nir_op_fneu) {
+      dst->bounds[dst->num_bounds++] = (struct pvr_tess_cond_bound){
+         .target = target,
+         .has_lo = true,
+         .lo = k,
+         .has_hi = true,
+         .hi = k,
+         .requires_non_nan = !is_true,
+      };
+      return true;
+   }
    /* Normalize to relation on `target` relative to `k`:
     * true branch of flt(a, b) / fge(a, b) guarantees both operands non-NaN.
     * false branch may include NaN, so requires_non_nan = !is_true.
@@ -589,6 +611,16 @@ pvr_tess_iv_ctx_push_cmp(struct pvr_tess_iv_ctx *dst,
    };
    dst->bounds[dst->num_bounds++] = cb;
    return true;
+}
+
+static bool
+pvr_tess_iv_ctx_push_cmp(struct pvr_tess_iv_ctx *dst,
+                         const struct pvr_tess_iv_ctx *src,
+                         nir_scalar cond,
+                         bool is_true)
+{
+   *dst = *src;
+   return pvr_tess_iv_ctx_push_cmp_into(dst, cond, is_true, 0U);
 }
 
 static bool
@@ -725,6 +757,23 @@ pvr_tess_scalar_interval_ctx(nir_scalar s, unsigned depth,
             base.hi = 1.0;
          }
          have_base = true;
+         break;
+      }
+      case nir_op_b2f32:
+      case nir_op_b2f16:
+         base.lo = 0.0;
+         base.hi = 1.0;
+         have_base = true;
+         break;
+      case nir_op_ffract: {
+         struct pvr_tess_interval x;
+         if (pvr_tess_scalar_interval_ctx(nir_scalar_chase_alu_src(s, 0),
+                                          depth + 1U, ctx, &x) &&
+             isfinite(x.lo) && isfinite(x.hi)) {
+            base.lo = 0.0;
+            base.hi = 1.0;
+            have_base = true;
+         }
          break;
       }
       case nir_op_f2f32:

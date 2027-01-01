@@ -2839,6 +2839,15 @@ bool pvr_volcanic_sub_cmd_only_needs_tess_cdm_draws(
    const struct pvr_volcanic_sub_cmd *sub_cmd);
 bool pvr_volcanic_sub_cmd_can_speculate_tess(
    const struct pvr_volcanic_sub_cmd *sub_cmd);
+static inline bool
+pvr_volcanic_timestamp_ops_spec_safe(const struct util_dynarray *ops)
+{
+   util_dynarray_foreach (ops, const struct pvr_volcanic_query_op, op) {
+      if (op->kind != PVR_VOLCANIC_QUERY_OP_WRITE_TIMESTAMP)
+         return false;
+   }
+   return true;
+}
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
 uint32_t pvr_volcanic_sub_cmd_spec_reject_mask(
    const struct pvr_volcanic_sub_cmd *sub_cmd);

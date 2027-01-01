@@ -2283,16 +2283,6 @@ static void
 pvr_volcanic_flush_tess_batch(struct pvr_volcanic_cmd_buffer *cmd,
                               struct pvr_volcanic_sub_cmd *comp_sub);
 
-static bool
-pvr_volcanic_timestamp_ops_spec_safe(const struct util_dynarray *ops)
-{
-   util_dynarray_foreach (ops, const struct pvr_volcanic_query_op, op) {
-      if (op->kind != PVR_VOLCANIC_QUERY_OP_WRITE_TIMESTAMP)
-         return false;
-   }
-   return true;
-}
-
 static inline bool
 pvr_volcanic_stencil_face_idempotent_replace(const VkStencilOpState *st,
                                              uint8_t *wmask_out,
@@ -4264,19 +4254,22 @@ pvr_volcanic_sub_cmd_record_gfx_reads(
       return;
    }
 
-   const bool check_all_sets =
-      pipe->graphics.is_tess || pipe->graphics.has_gs;
+   /* pvr_volcanic_gather_pre_rast_hazard_info() scans VS/TCS/TES/GS before
+    * tess/GS lowering and preserves vs_non_ubo_bindings for is_tess/has_gs
+    * pipelines, failing closed to PVR_VOLCANIC_VS_NON_UBO_UNKNOWN on any
+    * dynamic index, bindless handle, or binding >= 63. Avoid scanning
+    * unrelated bound descriptor sets (e.g. update_after_bind/mutable sets
+    * unused by any stage).
+    */
    for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
       const bool fs_used = pipe->graphics.fs_desc_set_used[s];
       const bool vs_used = pipe->graphics.vs_uses_non_ubo_desc &&
                            pipe->graphics.vs_non_ubo_bindings[s] != 0ULL;
-      const bool other_used =
-         check_all_sets && cmd->draw.gfx_desc_sets[s] != NULL;
-      if (!fs_used && !vs_used && !other_used)
+      if (!fs_used && !vs_used)
          continue;
 
       uint64_t used_mask = 0ULL;
-      bool check_all_bindings = other_used;
+      bool check_all_bindings = false;
       if (fs_used) {
          const uint64_t fs_mask = pipe->graphics.fs_non_ubo_bindings[s];
          if (fs_mask & BITFIELD64_BIT(63))
