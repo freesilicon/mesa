@@ -49,6 +49,7 @@
 #include "pvr_winsys.h"
 #include "util/u_atomic.h"
 #include "vk_sync.h"
+#include "pvr_rt_dataset.h"
 #include "volcanic/pvr_volcanic_private.h"
 
 #define MiB (1024ull * 1024ull)
@@ -1141,10 +1142,7 @@ static void test_submit_bo_cache(void)
                    struct pvr_volcanic_cmd_buffer, vk);
    assert(cb0->submit_bo_cache_valid);
    assert(!cb0->submit_bo_cache_has_gpu_work);
-   assert(util_dynarray_num_elements(&cb0->submit_cached_bos,
-                                     struct pvr_bo *) == 0U);
-   assert(util_dynarray_num_elements(&cb0->submit_cached_rts,
-                                     struct pvr_rt_dataset *) == 0U);
+   assert(cb0->submit_bo_manifest == NULL);
 
    /* Submitting an empty cached CB produces no inflight batch. */
    submit(cmds[0]);
@@ -1177,23 +1175,23 @@ static void test_submit_bo_cache(void)
 
    assert(cb0->submit_bo_cache_valid);
    assert(cb0->submit_bo_cache_has_gpu_work);
-   const uint32_t cached_bos =
-      util_dynarray_num_elements(&cb0->submit_cached_bos, struct pvr_bo *);
-   const uint32_t cached_rts =
-      util_dynarray_num_elements(&cb0->submit_cached_rts,
-                                 struct pvr_rt_dataset *);
+   assert(cb0->submit_bo_manifest != NULL);
+   const uint32_t cached_bos = cb0->submit_bo_manifest->bo_count;
+   const uint32_t cached_rts = cb0->submit_bo_manifest->rt_dataset_count;
    assert(cached_bos > 0U);
    assert(cached_rts == 1U);
 
-   /* Submit twice and confirm batch counts match the cached arrays. */
+   /* Submit twice and confirm batch shares the cached immutable manifest. */
    for (unsigned iter = 0U; iter < 2U; iter++) {
       submit(cmds[0]);
       assert(!list_is_empty(&drv_queue->volcanic_inflight_bo_batches));
       struct pvr_volcanic_deferred_bo_batch *tail =
          list_last_entry(&drv_queue->volcanic_inflight_bo_batches,
                          struct pvr_volcanic_deferred_bo_batch, link);
-      assert(tail->count == cached_bos);
-      assert(tail->rt_dataset_count == cached_rts);
+      assert(tail->manifest_count == 1U);
+      assert(tail->manifests[0] == cb0->submit_bo_manifest);
+      assert(tail->manifests[0]->bo_count == cached_bos);
+      assert(tail->manifests[0]->rt_dataset_count == cached_rts);
    }
    assert(vk.QueueWaitIdle(queue) == VK_SUCCESS);
 
@@ -1234,17 +1232,40 @@ static void test_submit_bo_cache(void)
    }
    assert(vk.EndCommandBuffer(cmds[0]) == VK_SUCCESS);
    assert(cb0->submit_bo_cache_valid);
-   const uint32_t big_cached_bos =
-      util_dynarray_num_elements(&cb0->submit_cached_bos, struct pvr_bo *);
+   assert(cb0->submit_bo_manifest != NULL);
+   const uint32_t big_cached_bos = cb0->submit_bo_manifest->bo_count;
    assert(big_cached_bos == cached_bos + ARRAY_SIZE(extra_bos));
-   /* Unlink and free synthetic BOs before resetting cb0. */
+   /* Unlink and free synthetic BOs before resetting cb0. Drop the manifest's
+    * extra refs on real BOs/RTs without calling unexported driver symbols on
+    * the fake extra_bos entries.
+    */
+   for (uint32_t i = 0U; i < cb0->submit_bo_manifest->bo_count; i++) {
+      struct pvr_bo *bo = cb0->submit_bo_manifest->bos[i];
+      bool is_extra = false;
+      for (unsigned j = 0U; j < ARRAY_SIZE(extra_bos); j++) {
+         if (bo == extra_bos[j]) {
+            is_extra = true;
+            break;
+         }
+      }
+      if (!is_extra) {
+         assert(p_atomic_read(&bo->ref_count) > 1);
+         p_atomic_dec(&bo->ref_count);
+      }
+   }
+   for (uint32_t i = 0U; i < cb0->submit_bo_manifest->rt_dataset_count; i++) {
+      struct pvr_rt_dataset *rt = cb0->submit_bo_manifest->rt_datasets[i];
+      assert(p_atomic_read(&rt->ref_count) > 1);
+      p_atomic_dec(&rt->ref_count);
+   }
+   free(cb0->submit_bo_manifest);
+   cb0->submit_bo_manifest = NULL;
    util_dynarray_clear(&cb0->outgrown_scratch_bos);
    for (unsigned i = 0U; i < ARRAY_SIZE(extra_bos); i++) {
       list_del(&extra_bos[i]->link);
       free(extra_bos[i]);
    }
    cb0->submit_bo_cache_valid = false;
-   util_dynarray_clear(&cb0->submit_cached_bos);
 
    /* 4. Reset clears cache validity cleanly. */
    reset(cmds[0]);

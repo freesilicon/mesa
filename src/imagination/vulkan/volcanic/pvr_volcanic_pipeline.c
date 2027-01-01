@@ -2649,6 +2649,21 @@ pvr_volcanic_hash_graphics_pipeline(struct pvr_device *device,
          };
          _mesa_blake3_update(&ctx, rt_words, sizeof(rt_words));
       }
+      if (pipeline->graphics.has_onchip_ia) {
+         const uint32_t ia_tag[2] = {
+            1U,
+            pipeline->graphics.union_color_count,
+         };
+         _mesa_blake3_update(&ctx, ia_tag, sizeof(ia_tag));
+         _mesa_blake3_update(&ctx, pipeline->graphics.union_color_formats,
+                             sizeof(pipeline->graphics.union_color_formats));
+         _mesa_blake3_update(&ctx, pipeline->graphics.color_to_union_slot,
+                             sizeof(pipeline->graphics.color_to_union_slot));
+         _mesa_blake3_update(&ctx, pipeline->graphics.ia_formats,
+                             sizeof(pipeline->graphics.ia_formats));
+         _mesa_blake3_update(&ctx, pipeline->graphics.input_to_union_slot,
+                             sizeof(pipeline->graphics.input_to_union_slot));
+      }
    }
 
    _mesa_blake3_final(&ctx, key_out);
@@ -4809,6 +4824,22 @@ static void pvr_volcanic_init_fragment_data(
          }
       }
    }
+   bool has_onchip_ia_read = false;
+   if (pipeline->graphics.has_onchip_ia) {
+      for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
+         if (pipeline->graphics.input_to_union_slot[i] >= 0 &&
+             pipeline->graphics.ia_formats[i] != VK_FORMAT_UNDEFINED) {
+            has_onchip_ia_read = true;
+            break;
+         }
+      }
+   }
+   /* On-chip input-attachment consumers read PIXOUT values produced by an
+    * earlier subpass in the same hardware render. Mark them translucent so
+    * ISP HSR never culls the producer subpass draws underneath them.
+    */
+   if (has_onchip_ia_read)
+      translucent = true;
    pipeline->graphics.is_translucent = translucent;
    bool cb_dyn_unsafe = false;
    if (info && info->pDynamicState && info->pDynamicState->pDynamicStates) {
@@ -4830,7 +4861,7 @@ static void pvr_volcanic_init_fragment_data(
       }
    }
    uint8_t cb_opaque_full_mask = 0U;
-   if (!cb_dyn_unsafe && info && info->pColorBlendState &&
+   if (!has_onchip_ia_read && !cb_dyn_unsafe && info && info->pColorBlendState &&
        (!info->pColorBlendState->logicOpEnable ||
         info->pColorBlendState->logicOp == VK_LOGIC_OP_COPY) &&
        info->pColorBlendState->pAttachments) {
@@ -4852,6 +4883,16 @@ static void pvr_volcanic_init_fragment_data(
    }
    pipeline->graphics.fs_cb_dyn_unsafe = cb_dyn_unsafe;
    pipeline->graphics.fs_cb_opaque_full_mask = cb_opaque_full_mask;
+
+   if (pipeline->graphics.has_onchip_ia) {
+      for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
+         if (pipeline->graphics.input_to_union_slot[i] >= 0 &&
+             pipeline->graphics.ia_formats[i] != VK_FORMAT_UNDEFINED) {
+            data->fs.ia_formats[i] =
+               vk_format_to_pipe_format(pipeline->graphics.ia_formats[i]);
+         }
+      }
+   }
 
    for (uint32_t a = 0; a < rt_count; a++) {
       const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
@@ -5400,13 +5441,42 @@ static void pvr_volcanic_setup_fragment_data(
    const unsigned rt_count = MIN2(pipeline->graphics.color_attachment_count,
                                   PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
    struct pvr_volcanic_mrt_layout mrt;
-   pvr_volcanic_alloc_mrt_layout(dev_info,
-                                 pipeline->graphics.color_formats,
-                                 rt_count,
-                                 &mrt);
+   if (pipeline->graphics.has_onchip_ia) {
+      const unsigned union_count = MIN2(pipeline->graphics.union_color_count,
+                                        PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+      pvr_volcanic_alloc_mrt_layout(dev_info,
+                                    pipeline->graphics.union_color_formats,
+                                    union_count,
+                                    &mrt);
+      assert(mrt.num_tile_buffers == 0U);
+      for (unsigned i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
+         const int8_t u = pipeline->graphics.input_to_union_slot[i];
+         if (u >= 0 && (unsigned)u < union_count &&
+             pipeline->graphics.ia_formats[i] != VK_FORMAT_UNDEFINED) {
+            const struct pvr_volcanic_mrt_rt *ia_loc = &mrt.rts[u];
+            assert(!ia_loc->in_tile_buffer);
+            data->fs.ia_formats[i] =
+               vk_format_to_pipe_format(pipeline->graphics.ia_formats[i]);
+            data->fs.ias_onchip[i] = (pco_range){
+               .start = ia_loc->pout_or_tb,
+               .count = ia_loc->dwords,
+            };
+         }
+      }
+   } else {
+      pvr_volcanic_alloc_mrt_layout(dev_info,
+                                    pipeline->graphics.color_formats,
+                                    rt_count,
+                                    &mrt);
+   }
 
    for (unsigned a = 0; a < rt_count; a++) {
-      const struct pvr_volcanic_mrt_rt *rt_loc = &mrt.rts[a];
+      const int8_t slot = pipeline->graphics.has_onchip_ia
+                             ? pipeline->graphics.color_to_union_slot[a]
+                             : (int8_t)a;
+      if (slot < 0 || (unsigned)slot >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+         continue;
+      const struct pvr_volcanic_mrt_rt *rt_loc = &mrt.rts[slot];
       const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
       if (loc_idx >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
          continue;
@@ -11140,6 +11210,16 @@ static void pvr_volcanic_init_color_attachments(
    memset(pipeline->graphics.color_attachment_locations,
           MESA_VK_ATTACHMENT_UNUSED,
           sizeof(pipeline->graphics.color_attachment_locations));
+   pipeline->graphics.union_color_count = 0U;
+   memset(pipeline->graphics.union_color_formats, 0,
+          sizeof(pipeline->graphics.union_color_formats));
+   memset(pipeline->graphics.color_to_union_slot, -1,
+          sizeof(pipeline->graphics.color_to_union_slot));
+   memset(pipeline->graphics.ia_formats, 0,
+          sizeof(pipeline->graphics.ia_formats));
+   memset(pipeline->graphics.input_to_union_slot, -1,
+          sizeof(pipeline->graphics.input_to_union_slot));
+   pipeline->graphics.has_onchip_ia = false;
 
    if (info->renderPass != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(pvr_volcanic_render_pass, pass, info->renderPass);
@@ -11156,6 +11236,32 @@ static void pvr_volcanic_init_color_attachments(
                pipeline->graphics.color_formats[a] =
                   pass->attachment_formats[index];
             pipeline->graphics.color_attachment_locations[a] = (uint8_t)a;
+            pipeline->graphics.color_to_union_slot[a] =
+               subpass->has_onchip_ia_merge ? subpass->color_to_union_slot[a]
+                                            : (int8_t)a;
+         }
+         if (subpass->has_onchip_ia_merge) {
+            pipeline->graphics.has_onchip_ia = true;
+            pipeline->graphics.union_color_count =
+               MIN2(subpass->union_color_attachment_count,
+                    PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+            for (uint32_t u = 0U; u < pipeline->graphics.union_color_count; ++u) {
+               uint32_t index = subpass->union_color_attachments[u];
+               if (index != VK_ATTACHMENT_UNUSED && pass->attachment_formats &&
+                   index < pass->attachment_count)
+                  pipeline->graphics.union_color_formats[u] =
+                     pass->attachment_formats[index];
+            }
+            const uint32_t icount = MIN2(subpass->input_attachment_count,
+                                         PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+            for (uint32_t i = 0U; i < icount; ++i) {
+               const int8_t u = subpass->input_to_union_slot[i];
+               if (u >= 0 && (uint32_t)u < pipeline->graphics.union_color_count) {
+                  pipeline->graphics.input_to_union_slot[i] = u;
+                  pipeline->graphics.ia_formats[i] =
+                     pipeline->graphics.union_color_formats[u];
+               }
+            }
          }
       }
       return;
