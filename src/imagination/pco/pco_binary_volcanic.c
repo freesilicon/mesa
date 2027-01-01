@@ -6423,14 +6423,16 @@ static bool vemit_get_temp_pair_align(struct vemit_ctx *vc,
                                       unsigned align,
                                       struct pco_volcanic_reg *out)
 {
-   if (vc->even_temp_scratch == UINT16_MAX) {
+   if (vc->even_temp_scratch == UINT16_MAX ||
+       (vc->even_temp_scratch & (align - 1U)) != 0U) {
       if (vc->live_temps) {
          uint64_t busy[2];
          vemit_build_scratch_busy_mask(vc, busy);
          unsigned lim = MIN2(vc->ra_temps, 128U);
          for (unsigned step = 4U; step >= align; step >>= 1U) {
             for (unsigned q = 0; q + 1U < lim; q += step) {
-               if (((busy[q >> 6] >> (q & 63U)) & 3ULL) == 0ULL) {
+               if (((busy[q >> 6] >> (q & 63U)) & 1ULL) == 0ULL &&
+                   ((busy[(q + 1U) >> 6] >> ((q + 1U) & 63U)) & 1ULL) == 0ULL) {
                   vc->even_temp_scratch = (uint16_t)q;
                   vemit_mark_temp_busy(vc->scratch_used_mask, q);
                   vemit_mark_temp_busy(vc->scratch_used_mask, q + 1U);
@@ -17161,7 +17163,7 @@ imadd64_unfolded:
       struct pco_volcanic_reg tap_addr;
       /* TAP and DMA.ST accept unaligned TEMP pairs on 0x70244810/0x71244812. */
       if (!vemit_get_temp_pair_align(vc, 1U, &tap_addr)) {
-         mesa_loge("pco-volcanic: smp.wrt failed to allocate even temp pair");
+         mesa_loge("pco-volcanic: smp.wrt failed to allocate temp pair");
          return false;
       }
 

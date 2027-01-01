@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave102-pco-w3-comp-main",
+  "wave_kind": "performance",
+  "target_sha": "12647a9066643ad9b8ab8babe517674df33c29f8",
+  "hypotheses": [
+    {
+      "id": "h1-cross64-tap-pair-mask-and-align",
+      "title": "Fix cross-64-bit live_temps_mask check and reuse alignment guard in vemit_get_temp_pair_align()",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_get_temp_pair_align",
+      "attribution": "Fixes a P1 bug introduced by unaligned (align=1U) smp.wrt tap_addr pairs in #657: at q==63U, ((busy[q >> 6] >> (q & 63U)) & 3ULL) shifted busy[0] by 63 without inspecting busy[1] & 1ULL (r64), allowing TAP to overwrite live r64 when ra_temps >= 65 and r63 is dead. Tests bit q and bit q+1 separately, requires (vc->even_temp_scratch & (align - 1U)) == 0U before reusing a cached pair, and updates the stale allocation error message to temp pair.",
+      "independent": true
+    },
+    {
+      "id": "h2-scalar-lod0-txf-and-image-load",
+      "title": "Enable Volcanic scalar_lod0 for txf integer constant lod=0 and image_load",
+      "change_ref": "src/imagination/pco/pco_nir_tex.c:lower_tex,lower_image",
+      "attribution": "lower_tex() emitted an unfolded nir_i2f32(b, lod) for integer LOD sources, blocking emit_nir_smp_impl()'s nir_src_is_const() check on every txf(..., lod=0). Emit nir_imm_float(b, 0.0f) when integer LOD is constant 0. lower_image() called pco_emit_nir_smp() which hardcoded volcanic_scalar_lod0 = false; pass is_load && arch == VOLCANIC to emit_nir_smp_impl(). Drops 1 move and shrinks coord vecs 3->2 regs per tap on 0x70244810 and 0x71244812.",
+      "independent": true
+    },
+    {
+      "id": "h3-w102-compiler-regression-tests",
+      "title": "Add regression tests for cross-64-bit tap_addr allocation and scalar_lod0 lowering",
+      "change_ref": "src/imagination/tests/pvr_volcanic_compiler_test.c:test_volcanic_w102_tap_cross64_and_scalar_lod0",
+      "attribution": "Covers ra_temps=68 with r63 dead and r64 live (both bump-past-68 and odd dead r65..66 reuse cases), txf integer constant lod=0 (!pplod, range=2) vs lod=2 (pplod, range=3), and image_load const lod=0 (!pplod, range=2).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 102 PCO commit 12647a9066643ad9b8ab8babe517674df33c29f8 touching src/imagination/pco/{pco_binary_volcanic.c,pco_nir_tex.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Target compute shaders vs 75ea6392: 468365d4 (default 70.3.2448.1042) 25536->25236 B (-300 B, ig 2678->2664 -14, mbyp 111->97 -14, 69->69 T), (default 71.2.2448.1212) 26472->26316 B (-156 B, ig 2730->2718 -12, mbyp 117->105 -12, 72->72 T); 2b206baa (default both) 8936->8728 / 8980->8772 B (-208 B, ig 996->973 -23, mbyp 91->68 -23, 72->72 T), (uab both) 9632->9300 / 9676->9344 B (-332 B, ig 1041->999 -42, mbyp 91->70 -21, 78->78 T); 03d3b3b0 (default) -64 B / -80 B (-9 / -8 ig, -9 / -8 mbyp, 32->32 T). 778-FS corpus vs 75ea6392 (both 71.2.2448.1212 and 70.3.2448.1042 identical): 84/778 changed, final -1512 B (2088392->2086880), all variants -20532 B (4888776->4868244), temps -9, spill +0, scratch +0, d0 -4, nop -4, bkt_up=0, spill_up=0 (rc=0 on all 778/778; retry counts halved on doom_b43271ac 6->3, gta_24f1d693 2->1, w3_48aff24e 2->1).",
+    "silicon_profile": "Dual-device verification on Wave 102 PCO ARM64 build (sha256 88e4f799cdb3a7bf9dad67f8560775a4b02ce77071dcd53a4ba5971f0ec195fb) vs 75ea6392 baseline (sha256 7ba29f7a037b1d16c2d2a847dedef1fd22c0ff6a22d947d833f449a1e3fc390a), plus merged W177+W102 ARM64 build (sha256 017861b8eff0a3eb5f2e645fe299d155ecaaba4358d2e66a40172ea3eaca451c; smoke FBCDC=0/1 PASS failures=0 on both 0x70244810 and 0x71244812, HWR +0 on 0x70244810). 0x70244810 (locked 1286 MHz, HWR 16407->16407 +0): probe_w94_g0 0/24 x2, smoke FBCDC=0/1 PASS (failures=0), fmt 1432/43 guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0), 8-round ABBA (max_diff=0.000) w3_36fb854d 0.2091->0.2095 ms (+0.17%, p95 0.2111->0.2113 ms, 2/8 wins), w3_c6dad1f2 10.1143->10.2542 ms (+1.38%, p95 10.4225->10.3783 ms, 2/8 wins); dedicated 6-round clock-locked ABBA on w3_da53153c (nz=54.3, diff=0.000 max=0.000): 3.3692->3.1993 ms (-5.04%, p95 3.3869->3.2124 ms, 6/6 wins). 0x71244812 (8 interleaved ABBA runs = 4 rounds x fwd+rev, 15 reps/run; real p95 over per-run medians): probe_w94_g0 0/24 x2, probe_w92_g0 GATE0_BAD=0/160 x2, smoke FBCDC=0/1 PASS (failures=0), fmt 1432/43 guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0), probe_w84 306/306 PASS (HASH 98/98 DIFF=0), fsgap 6/6 diff=0.000, comp 4/4 cross=0.000 max=0.000 written=100.0 (ao3_half 2.7307->2.3318 ms -14.61%, taa 4.4017->3.9178 ms -10.99%, light_16 28.4921->27.1655 ms -4.66%, doom_velocity 0.2330->0.2329 ms -0.04%). 9/9 ABBA (max_diff=0.000): doom_81e5fa29 3.5285->3.4433 ms (-2.41%, p95 3.6751->3.6715 ms, 4/8 wins), w3_73086c0d 0.5557->0.5482 ms (-1.36%, p95 0.6476->0.6378 ms, 3/8 wins), gta_697e3785 0.3968->0.3949 ms (-0.48%, p95 0.4138->0.4190 ms, 4/8 wins), doom_18fc461d 4.0380->4.0463 ms (+0.20%, p95 4.0467->4.1969 ms, 4/8 wins), doom_d7f26d55 7.4695->7.4965 ms (+0.36%, p95 8.3462->7.9245 ms, 3/8 wins), w3_36fb854d 0.4597->0.4618 ms (+0.46%, p95 0.4890->0.4749 ms, 5/8 wins), w3_c6dad1f2 11.4756->11.6047 ms (+1.12%, p95 12.9442->12.6605 ms, 4/8 wins), w3_cf8ff3c4 0.4817->0.4915 ms (+2.03%, p95 0.5492->0.5078 ms, 3/8 wins), w3_da53153c (nz=0.0 on this fixture) 4.0899->4.2333 ms (+3.51%, p95 4.1971->4.3290 ms, 0/8 wins). Host MALLOC_PERTURB_=10 meson test on merged W177+W102: 40/40 OK (0 fail, 0 skip, 0 timeout).",
+    "matched_frame_time_ms": {
+      "baseline_median": 3.3692,
+      "candidate_median": 3.1993,
+      "baseline_tail": 3.3869,
+      "candidate_tail": 3.2124,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted 0x71244812 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); 0x70244810 locked 1286 MHz",
+      "candidate": "unrooted 0x71244812 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); 0x70244810 locked 1286 MHz",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
