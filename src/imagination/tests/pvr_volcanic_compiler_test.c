@@ -23264,6 +23264,7 @@ static void test_volcanic_w105_rba_block_merge_and_audit_fixes(pco_ctx *dxt_ctx)
 static void test_volcanic_w106_rba_img_txf_and_ld_block(pco_ctx *volcanic_ctx);
 static void test_volcanic_w107_pck_prog_rdef_img_oob_and_ld_block(pco_ctx *volcanic_ctx);
 static void test_volcanic_w108_pck_interlogue_and_tex_preamble(pco_ctx *volcanic_ctx);
+static void test_volcanic_w109_ld_span_audit_and_preamble(pco_ctx *volcanic_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23533,6 +23534,7 @@ int main(void)
       test_volcanic_w106_rba_img_txf_and_ld_block(volcanic_ctx);
       test_volcanic_w107_pck_prog_rdef_img_oob_and_ld_block(volcanic_ctx);
       test_volcanic_w108_pck_interlogue_and_tex_preamble(volcanic_ctx);
+      test_volcanic_w109_ld_span_audit_and_preamble(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -34496,12 +34498,14 @@ test_volcanic_ld_block_dyn_burst(pco_ctx *volcanic_ctx)
                 (bit.sf == PCO_VOLCANIC_SF_0 || bit.sf == PCO_VOLCANIC_SF_ALT))
                avail_wf = bit.sf == PCO_VOLCANIC_SF_ALT ? 2U : 1U;
          } else if (pco_volcanic_decode_fop(words + pos, len, &fop, NULL)) {
-            const bool is_inplace_z0 =
-               !cases[c].temp_addr && cases[c].off_reg == cases[c].dst_base &&
-               fop.dst0.index == cases[c].dst_base &&
+            const bool is_inplace_zk =
+               !cases[c].temp_addr &&
+               cases[c].off_reg >= cases[c].dst_base &&
+               cases[c].off_reg < cases[c].dst_base + cases[c].dwords &&
+               fop.dst0.index == cases[c].off_reg &&
                fop.cc == PCO_VOLCANIC_CC_P0;
             if (in_diamond && fop.op == PCO_VOLCANIC_FOP_FMOV &&
-                (fop.cc == PCO_VOLCANIC_CC_EXEC_MASK || is_inplace_z0) &&
+                (fop.cc == PCO_VOLCANIC_CC_EXEC_MASK || is_inplace_zk) &&
                 fop.src2.bank == PCO_VOLCANIC_BANK_SC && fop.src2.index == 0U &&
                 fop.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
                 fop.dst0.index >= cases[c].dst_base &&
@@ -34527,7 +34531,9 @@ test_volcanic_ld_block_dyn_burst(pco_ctx *volcanic_ctx)
       }
 
       const bool expect_inplace =
-         !cases[c].temp_addr && cases[c].off_reg == cases[c].dst_base;
+         !cases[c].temp_addr &&
+         cases[c].off_reg >= cases[c].dst_base &&
+         cases[c].off_reg < cases[c].dst_base + cases[c].dwords;
       test_check(dma_total == 1U && dma_fast == 0U && dma_dyn == 1U,
                  "ld_block_dyn_burst emits 1 branchless TEMP DMA.LD");
       test_check(dyn_ld.cc == (expect_inplace ? PCO_VOLCANIC_CC_NOT_P0
@@ -34546,8 +34552,8 @@ test_volcanic_ld_block_dyn_burst(pco_ctx *volcanic_ctx)
                     "ld_block_dyn_burst temp_addr pair does not overlap dst");
       } else if (expect_inplace) {
          test_check(dyn_ld.addr_off.bank == PCO_VOLCANIC_BANK_TEMP &&
-                    dyn_ld.addr_off.index == cases[c].dst_base,
-                    "ld_block_dyn_burst inplace_d0 keeps addr_off at dst[0]");
+                    dyn_ld.addr_off.index == cases[c].off_reg,
+                    "ld_block_dyn_burst inplace_dk keeps addr_off at dst[k]");
       } else {
          test_check(dyn_ld.addr_off.bank == PCO_VOLCANIC_BANK_TEMP &&
                     !(dyn_ld.addr_off.index >= cases[c].dst_base &&
@@ -43798,4 +43804,228 @@ test_volcanic_w108_pck_interlogue_and_tex_preamble(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_w108_pck_interlogue_and_tex_preamble\n");
+}
+
+static void
+test_volcanic_w109_ld_span_audit_and_preamble(pco_ctx *volcanic_ctx)
+{
+   /* 1) P1-PCO2 + P2-PCO1/P2-PCO2 + span-head/trailing LD_BOUNDED promotion:
+    * Verify that predicated AND(P0) masks are rejected by
+    * vresolve_and_mask_sh(), and that unpredicated sh_sz masks promote a
+    * [LD_BOUNDED, LD_BLOCK, LD_BLOCK, LD_BOUNDED] sequence into a single
+    * CNDST/CNDEF/CNDEND guarded diamond without emitting extra guarded checks
+    * on the fast path.
+    */
+   for (unsigned mode = 0U; mode < 2U; ++mode) {
+      const bool pred_and = mode == 0U;
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+         pred_and ? "w109_pred_and_mask" : "w109_head_tail_bounded_span");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 16U;
+      s->data.common.shareds = 12U;
+
+      pco_func *fn = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(fn);
+      blk->cf_node.parent = &fn->cf_node;
+      list_addtail(&blk->cf_node.link, &fn->body);
+      pco_builder b = pco_builder_create(fn, pco_cursor_after_block(blk));
+
+      pco_ref sh_base = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref sh_sz = pco_ref_hwreg(6U, PCO_REG_CLASS_SHARED);
+      pco_ref r_lim = pco_ref_hwreg(8U, PCO_REG_CLASS_TEMP);
+      pco_ref r_blim = pco_ref_hwreg(9U, PCO_REG_CLASS_TEMP);
+      pco_logical(&b, r_lim, pco_ref_null(), sh_sz,
+                  pco_ref_null(), pco_ref_imm32(~3U),
+                  .logiop = PCO_LOGIOP_AND,
+                  .exec_cnd = pred_and ? PCO_EXEC_CND_E1_Z1 : PCO_EXEC_CND_E1_ZX);
+      pco_logical(&b, r_blim, pco_ref_null(), sh_sz,
+                  pco_ref_null(), pco_ref_imm32(~15U),
+                  .logiop = PCO_LOGIOP_AND);
+
+      /* Span head: 1-dword LD_BOUNDED at offset 0. */
+      pco_ld_bounded(&b, pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP),
+                     pco_ref_drc(PCO_DRC_0), pco_ref_imm32(1U),
+                     sh_base, pco_ref_imm32(0U), pco_ref_imm32(0U), r_lim);
+      /* Middle: two 2-dword LD_BLOCK ops at offsets 16 and 32. */
+      pco_ld_block(&b, pco_ref_hwreg_vec(2U, PCO_REG_CLASS_TEMP, 2U),
+                   pco_ref_drc(PCO_DRC_0), pco_ref_imm32(2U),
+                   sh_base, pco_ref_imm32(16U), r_lim, r_blim);
+      pco_ld_block(&b, pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 2U),
+                   pco_ref_drc(PCO_DRC_0), pco_ref_imm32(2U),
+                   sh_base, pco_ref_imm32(32U), r_lim, r_blim);
+      /* Span tail: 1-dword LD_BOUNDED at offset 48. */
+      pco_ld_bounded(&b, pco_ref_hwreg(6U, PCO_REG_CLASS_TEMP),
+                     pco_ref_drc(PCO_DRC_0), pco_ref_imm32(1U),
+                     sh_base, pco_ref_imm32(48U), pco_ref_imm32(48U), r_lim);
+      pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+
+      pco_encode_ir(volcanic_ctx, s);
+      const uint32_t *words = (const uint32_t *)s->binary.data;
+      const unsigned nw = s->binary.size / 4U;
+      test_check(nw > 0U, "w109 bounded span encodes non-empty binary");
+
+      unsigned cndst = 0U, cndef = 0U, cndend = 0U;
+      for (unsigned off = 0U; off < nw;) {
+         struct pco_volcanic_cond cnd;
+         unsigned len = 0U;
+         if (pco_volcanic_decode_cond(words + off, nw - off, &cnd, &len) &&
+             len > 0U) {
+            if (cnd.op == PCO_VOLCANIC_COND_CNDST &&
+                !(cnd.neg0 && cnd.p0 == 0U && cnd.cc2 == 0U))
+               cndst++;
+            else if (cnd.op == PCO_VOLCANIC_COND_CNDEF)
+               cndef++;
+            else if (cnd.op == PCO_VOLCANIC_COND_CNDEND)
+               cndend++;
+            off += len;
+            continue;
+         }
+         enum pco_volcanic_family fam;
+         uint32_t raw[4];
+         if (!pco_volcanic_unpack_words(words + off, nw - off, &fam, raw, &len) ||
+             !len)
+            break;
+         off += len;
+      }
+      if (pred_and) {
+         /* Predicated AND must prevent head LD_BOUNDED promotion; only the
+          * two middle LD_BLOCKs may form a diamond.
+          */
+         test_check(cndst <= 1U && cndst == cndef && cndef == cndend,
+                    "w109 predicated AND keeps head LD_BOUNDED unpromoted");
+      } else {
+         test_check(cndst == 1U && cndef == 1U && cndend == 1U,
+                    "w109 head/tail LD_BOUNDED merges into single diamond");
+      }
+
+      ralloc_free(s);
+   }
+
+   /* 2) inplace_dk: addr_off == dst[1] (k = 1) must emit P0 zero-fill on
+    * dst[1], EXEC_MASK zero-fill on dst[0], and NOT_P0 DMA.LD.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+         "w109_ld_block_inplace_d1");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 16U;
+      s->data.common.shareds = 8U;
+
+      pco_func *fn = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(fn);
+      blk->cf_node.parent = &fn->cf_node;
+      list_addtail(&blk->cf_node.link, &fn->body);
+      pco_builder b = pco_builder_create(fn, pco_cursor_after_block(blk));
+
+      pco_ref sh_base = pco_ref_hwreg_vec(2U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref r_dst = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 2U);
+      pco_ref r_off = pco_ref_hwreg(5U, PCO_REG_CLASS_TEMP); /* dst[1] */
+      pco_ref r_lim = pco_ref_hwreg(6U, PCO_REG_CLASS_TEMP);
+      pco_ref r_blim = pco_ref_hwreg(7U, PCO_REG_CLASS_TEMP);
+
+      pco_ld_block(&b, r_dst, pco_ref_drc(PCO_DRC_0), pco_ref_imm32(2U),
+                   sh_base, r_off, r_lim, r_blim);
+      pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+
+      pco_encode_ir(volcanic_ctx, s);
+      const uint32_t *words = (const uint32_t *)s->binary.data;
+      const unsigned nw = s->binary.size / 4U;
+      bool saw_zero_d0_exec = false, saw_zero_d1_p0 = false, saw_dma_not_p0 = false;
+      for (unsigned off = 0U; off < nw;) {
+         struct pco_volcanic_fop fop;
+         struct pco_volcanic_dma dma;
+         unsigned len = 0U;
+         if (pco_volcanic_decode_fop(words + off, nw - off, &fop, &len) &&
+             len > 0U) {
+            if (fop.op == PCO_VOLCANIC_FOP_FMOV &&
+                fop.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                fop.src2.bank == PCO_VOLCANIC_BANK_SC &&
+                fop.src2.index == 0U) {
+               if (fop.dst0.index == 4U && fop.cc == PCO_VOLCANIC_CC_EXEC_MASK)
+                  saw_zero_d0_exec = true;
+               if (fop.dst0.index == 5U && fop.cc == PCO_VOLCANIC_CC_P0)
+                  saw_zero_d1_p0 = true;
+            }
+            off += len;
+            continue;
+         }
+         if (pco_volcanic_decode_dma(words + off, nw - off, &dma, &len) &&
+             len > 0U) {
+            if (dma.cc == PCO_VOLCANIC_CC_NOT_P0)
+               saw_dma_not_p0 = true;
+            off += len;
+            continue;
+         }
+         enum pco_volcanic_family fam;
+         uint32_t raw[4];
+         if (!pco_volcanic_unpack_words(words + off, nw - off, &fam, raw, &len) ||
+             !len)
+            break;
+         off += len;
+      }
+      test_check(saw_zero_d0_exec && saw_zero_d1_p0 && saw_dma_not_p0,
+                 "w109 inplace_dk zeroes dst[0] on EXEC, dst[1] on P0, DMA on !P0");
+      ralloc_free(s);
+   }
+
+   /* 3) P2-PCO4: chained hoisted roots in hoist_volcanic_uniform_tex_decode()
+    * must reuse pval directly without emitting load_preamble inside preamble.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+         "w109_tex_preamble_chained");
+      b.shader->info.internal = false;
+      const struct glsl_type *img_type =
+         glsl_sampler_type(GLSL_SAMPLER_DIM_3D, false, false, GLSL_TYPE_FLOAT);
+      nir_variable *tex_var = nir_variable_create(
+         b.shader, nir_var_uniform, img_type, "tex");
+      tex_var->data.descriptor_set = 0;
+      tex_var->data.binding = 0;
+      nir_deref_instr *deref = nir_build_deref_var(&b, tex_var);
+      nir_tex_instr *txf = nir_tex_instr_create(b.shader, 4);
+      txf->op = nir_texop_txf;
+      txf->sampler_dim = GLSL_SAMPLER_DIM_3D;
+      txf->dest_type = nir_type_float32;
+      txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, lid);
+      txf->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+      txf->src[3] = nir_tex_src_for_ssa(nir_tex_src_backend1, nir_imm_int(&b, 0));
+      nir_def_init(&txf->instr, &txf->def, 4, 32);
+      nir_builder_instr_insert(&b, &txf->instr);
+      nir_store_ssbo(&b, &txf->def, nir_imm_ivec2(&b, 0, 0),
+                     nir_imm_int(&b, 0), .write_mask = 0xf, .align_mul = 16);
+
+      pco_nir_lower_null_descriptors(b.shader,
+                                     pco_nir_lower_volcanic_robust_images);
+      pco_data data = { 0 };
+      data.common.shareds = 8U;
+      bool progress = pco_nir_opt_preamble(b.shader, &data, true);
+      test_check(progress, "w109 chained tex preamble succeeds");
+      nir_function_impl *pimpl = NULL;
+      nir_foreach_function_impl (impl, b.shader) {
+         if (impl->function->is_preamble)
+            pimpl = impl;
+      }
+      test_check(pimpl != NULL, "w109 preamble exists");
+      unsigned preamble_loads = 0U;
+      nir_foreach_block (blk, pimpl) {
+         nir_foreach_instr (instr, blk) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_preamble)
+               preamble_loads++;
+         }
+      }
+      test_check(preamble_loads == 0U,
+                 "w109 tex preamble reuses pval without store->load round-trip");
+      ralloc_free(b.shader);
+   }
+
+   printf("PASS: volcanic_w109_ld_span_audit_and_preamble\n");
 }

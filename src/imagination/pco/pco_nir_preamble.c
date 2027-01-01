@@ -382,6 +382,7 @@ static bool tex_alu_is_trivial(const nir_alu_instr *alu)
 static unsigned count_tex_dag_ops(const nir_def *def,
                                   const struct set *tex_defs,
                                   const struct hash_table *already,
+                                  struct hash_table_u64 *slot_to_pval,
                                   struct set *visited,
                                   bool *has_tex_leaf)
 {
@@ -396,7 +397,9 @@ static unsigned count_tex_dag_ops(const nir_def *def,
    if (instr->type == nir_instr_type_intrinsic) {
       const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (intr->intrinsic == nir_intrinsic_load_tex_state_pco ||
-          intr->intrinsic == nir_intrinsic_load_tex_meta_pco)
+          intr->intrinsic == nir_intrinsic_load_tex_meta_pco ||
+          (intr->intrinsic == nir_intrinsic_load_preamble &&
+           _mesa_hash_table_u64_search(slot_to_pval, nir_intrinsic_base(intr))))
          *has_tex_leaf = true;
       return 0u;
    }
@@ -406,14 +409,15 @@ static unsigned count_tex_dag_ops(const nir_def *def,
    unsigned cost = tex_alu_is_trivial(alu) ? 0u : 1u;
    for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
       cost += count_tex_dag_ops(alu->src[i].src.ssa, tex_defs, already,
-                                visited, has_tex_leaf);
+                                slot_to_pval, visited, has_tex_leaf);
    }
    return cost;
 }
 
 static nir_def *clone_tex_dag_to_preamble(nir_builder *pb,
                                           nir_def *def,
-                                          struct hash_table *remap)
+                                          struct hash_table *remap,
+                                          struct hash_table_u64 *slot_to_pval)
 {
    struct hash_entry *e = _mesa_hash_table_search(remap, def);
    if (e)
@@ -447,6 +451,12 @@ static nir_def *clone_tex_dag_to_preamble(nir_builder *pb,
    if (instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (intr->intrinsic == nir_intrinsic_load_preamble) {
+         nir_def *pv = _mesa_hash_table_u64_search(slot_to_pval,
+                                                   nir_intrinsic_base(intr));
+         if (pv) {
+            _mesa_hash_table_insert(remap, def, pv);
+            return pv;
+         }
          nir_def *ld = nir_load_preamble(pb, intr->def.num_components,
                                          intr->def.bit_size,
                                          .base = nir_intrinsic_base(intr),
@@ -476,7 +486,8 @@ static nir_def *clone_tex_dag_to_preamble(nir_builder *pb,
             }
          }
       }
-      nir_def *elem = clone_tex_dag_to_preamble(pb, intr->src[0].ssa, remap);
+      nir_def *elem = clone_tex_dag_to_preamble(pb, intr->src[0].ssa, remap,
+                                                slot_to_pval);
       nir_intrinsic_instr *copy = nir_intrinsic_instr_create(pb->shader, intr->intrinsic);
       copy->num_components = intr->def.num_components;
       copy->src[0] = nir_src_for_ssa(elem);
@@ -493,7 +504,8 @@ static nir_def *clone_tex_dag_to_preamble(nir_builder *pb,
    nir_alu_instr *copy = nir_alu_instr_create(pb->shader, alu->op);
    unsigned nsrc = nir_op_infos[alu->op].num_inputs;
    for (unsigned i = 0; i < nsrc; i++) {
-      nir_def *s = clone_tex_dag_to_preamble(pb, alu->src[i].src.ssa, remap);
+      nir_def *s = clone_tex_dag_to_preamble(pb, alu->src[i].src.ssa, remap,
+                                             slot_to_pval);
       copy->src[i].src = nir_src_for_ssa(s);
       memcpy(copy->src[i].swizzle, alu->src[i].swizzle, sizeof(copy->src[i].swizzle));
    }
@@ -591,6 +603,7 @@ static bool hoist_volcanic_uniform_tex_decode(nir_shader *shader,
    nir_function_impl *pimpl = NULL;
    nir_builder pb;
    struct hash_table *remap = _mesa_pointer_hash_table_create(mem_ctx);
+   struct hash_table_u64 *slot_to_pval = _mesa_hash_table_u64_create(mem_ctx);
 
    /* Respect existing preamble if present; bail out if later shareds already
     * extend beyond it.
@@ -621,7 +634,8 @@ static bool hoist_volcanic_uniform_tex_decode(nir_shader *shader,
       nir_def *r = *rp;
       _mesa_set_clear(visited, NULL);
       bool saw_tex = false;
-      unsigned ops = count_tex_dag_ops(r, has_tex, hoisted, visited, &saw_tex);
+      unsigned ops = count_tex_dag_ops(r, has_tex, hoisted, slot_to_pval,
+                                       visited, &saw_tex);
       if (!saw_tex || ops < min_ops)
          continue;
       cand_count++;
@@ -638,7 +652,8 @@ static bool hoist_volcanic_uniform_tex_decode(nir_shader *shader,
          continue;
       _mesa_set_clear(visited, NULL);
       bool saw_tex = false;
-      unsigned ops = count_tex_dag_ops(r, has_tex, hoisted, visited, &saw_tex);
+      unsigned ops = count_tex_dag_ops(r, has_tex, hoisted, slot_to_pval,
+                                       visited, &saw_tex);
       if (!saw_tex || ops < min_ops)
          continue;
       if (!pimpl) {
@@ -648,10 +663,11 @@ static bool hoist_volcanic_uniform_tex_decode(nir_shader *shader,
          pb = nir_builder_at(nir_after_block(nir_start_block(pimpl)));
       }
       unsigned slot = (*next_slot)++;
-      nir_def *pval = clone_tex_dag_to_preamble(&pb, r, remap);
+      nir_def *pval = clone_tex_dag_to_preamble(&pb, r, remap, slot_to_pval);
       nir_store_preamble(&pb, pval,
                          .base = slot,
                          .preamble_class = nir_preamble_class_general);
+      _mesa_hash_table_u64_insert(slot_to_pval, slot, pval);
       _mesa_hash_table_insert(hoisted, r, r);
 
       nir_builder eb = nir_builder_at(nir_before_instr(nir_def_instr(r)));
