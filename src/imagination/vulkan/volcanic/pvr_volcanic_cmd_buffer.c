@@ -644,7 +644,9 @@ pvr_volcanic_reset_stage_caches(struct pvr_volcanic_cmd_buffer *cmd_buffer,
       *stage_ptr = NULL;
       return;
    }
-   stage->push.valid_gen = 0U;
+   stage->push[0].valid_gen = 0U;
+   stage->push[1].valid_gen = 0U;
+   stage->push_mru = 0U;
    for (uint32_t i = 0U; i < PVR_VOLCANIC_STAGE_SH_CACHE_SIZE; i++) {
       stage->sh_cache[i].valid_gen = 0U;
       stage->sh_cache[i].tmpl_static_gen = 0ULL;
@@ -4351,15 +4353,7 @@ pvr_volcanic_sub_cmd_record_gfx_reads(
     * monotonically and is fully determined by (pipe, bound sets & update_gens)
     * for the non-UBO sets referenced by the pipeline.
     */
-   uint32_t memo_used_mask = 0U;
-   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
-      const bool fs_used = pipe->graphics.fs_desc_set_used[s] &&
-                           pipe->graphics.fs_non_ubo_bindings[s] != 0ULL;
-      const bool vs_used = pipe->graphics.vs_uses_non_ubo_desc &&
-                           pipe->graphics.vs_non_ubo_bindings[s] != 0ULL;
-      if (fs_used || vs_used)
-         memo_used_mask |= BITFIELD_BIT(s);
-   }
+   const uint32_t memo_used_mask = pipe->graphics.gfx_non_ubo_set_mask;
    if (!memo_used_mask)
       return;
 
@@ -4370,8 +4364,7 @@ pvr_volcanic_sub_cmd_record_gfx_reads(
          const struct pvr_volcanic_cmd_draw_caches *cc = caches;
          if (cc->gfx_read_memo[m].valid_gen != gen ||
              cc->gfx_read_memo[m].sub != sub ||
-             cc->gfx_read_memo[m].pipe != pipe ||
-             cc->gfx_read_memo[m].used_mask != memo_used_mask)
+             cc->gfx_read_memo[m].pipe != pipe)
             continue;
          bool hit = true;
          uint32_t mask = memo_used_mask;
@@ -15554,8 +15547,10 @@ static inline void
 pvr_volcanic_tmpl_stamp_dyn_gens(struct pvr_volcanic_stage_desc_template *tmpl,
                                  const struct pvr_volcanic_draw_state *draw)
 {
-   if (!tmpl->dyn_patch_count)
+   if (!tmpl->dyn_patch_count) {
+      tmpl->dyn_offsets_valid = false;
       return;
+   }
    uint32_t mask = tmpl->dyn_set_mask;
    if (!mask)
       mask = (1U << PVR_MAX_DESCRIPTOR_SETS) - 1U;
@@ -15563,11 +15558,29 @@ pvr_volcanic_tmpl_stamp_dyn_gens(struct pvr_volcanic_stage_desc_template *tmpl,
       const uint32_t s = u_bit_scan(&mask);
       tmpl->dyn_gens[s] = draw->dyn_offset_gen[s];
    }
+   bool offs_ok = tmpl->dyn_patches_sorted_valid && tmpl->dyn_patches != NULL;
+   uint32_t active = 0U;
+   if (offs_ok) {
+      for (uint32_t p = 0U; p < tmpl->dyn_patch_count; p++) {
+         const struct pvr_volcanic_dyn_sh_patch *dp = &tmpl->dyn_patches[p];
+         if (!dp->active)
+            continue;
+         if (active >= PVR_VOLCANIC_TMPL_FAST_DYN_MAX ||
+             dp->set_idx >= PVR_MAX_DESCRIPTOR_SETS ||
+             dp->dyn_idx >= ARRAY_SIZE(draw->gfx_dynamic_offsets[0])) {
+            offs_ok = false;
+            break;
+         }
+         tmpl->dyn_offsets[active++] =
+            draw->gfx_dynamic_offsets[dp->set_idx][dp->dyn_idx];
+      }
+   }
+   tmpl->dyn_offsets_valid = offs_ok && active > 0U;
 }
 
 static inline bool
 pvr_volcanic_tmpl_dyn_gens_match(
-   const struct pvr_volcanic_stage_desc_template *tmpl,
+   struct pvr_volcanic_stage_desc_template *tmpl,
    const struct pvr_volcanic_draw_state *draw)
 {
    if (!tmpl->dyn_patch_count)
@@ -15575,10 +15588,32 @@ pvr_volcanic_tmpl_dyn_gens_match(
    uint32_t mask = tmpl->dyn_set_mask;
    if (!mask)
       mask = (1U << PVR_MAX_DESCRIPTOR_SETS) - 1U;
-   while (mask) {
-      const uint32_t s = u_bit_scan(&mask);
-      if (tmpl->dyn_gens[s] != draw->dyn_offset_gen[s])
+   bool gens_ok = true;
+   uint32_t check = mask;
+   while (check) {
+      const uint32_t s = u_bit_scan(&check);
+      if (tmpl->dyn_gens[s] != draw->dyn_offset_gen[s]) {
+         gens_ok = false;
+         break;
+      }
+   }
+   if (gens_ok)
+      return true;
+   if (!tmpl->dyn_offsets_valid || !tmpl->dyn_set_mask)
+      return false;
+   uint32_t active = 0U;
+   for (uint32_t p = 0U; p < tmpl->dyn_patch_count; p++) {
+      const struct pvr_volcanic_dyn_sh_patch *dp = &tmpl->dyn_patches[p];
+      if (!dp->active)
+         continue;
+      if (tmpl->dyn_offsets[active++] !=
+          draw->gfx_dynamic_offsets[dp->set_idx][dp->dyn_idx])
          return false;
+   }
+   check = mask;
+   while (check) {
+      const uint32_t s = u_bit_scan(&check);
+      tmpl->dyn_gens[s] = draw->dyn_offset_gen[s];
    }
    return true;
 }
@@ -16614,6 +16649,7 @@ pvr_volcanic_build_stage_sh_pds_slow(
                tmpl->dyn_patch_count = 0U;
                tmpl->dyn_set_mask = 0U;
                tmpl->dyn_patches_sorted_valid = false;
+               tmpl->dyn_offsets_valid = false;
                tmpl->valid_gen = 0U;
                cmd_buffer->status = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
                return false;
@@ -17011,7 +17047,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
     * needs neither a descriptor template nor a slow-path build on every
     * new push generation. Reserved unused spill registers and padding must
     * still be loaded as zeros. With no UBO spans this is exactly one
-    * DOUTD. Check the 1-entry MRU first, then probe sh_caches directly on
+    * DOUTD. Check the 2-entry MRU first, then probe sh_caches directly on
     * cycling push constants or pipeline switches.
     */
    const bool const_pool_ok =
@@ -17028,7 +17064,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
       !ubo_sh->count && !push_const_start && push_const_count &&
       push_const_count <= PVR_MAX_PUSH_CONSTANTS_SIZE / sizeof(uint32_t) &&
       push_const_count <= total_sh_dw &&
-      total_sh_dw <= ARRAY_SIZE(stage->push.words) &&
+      total_sh_dw <= ARRAY_SIZE(stage->push[0].words) &&
       const_pool_ok &&
       used_mask == 0U &&
       (fragment
@@ -17040,26 +17076,56 @@ static bool pvr_volcanic_build_stage_sh_pds(
              !pipe->graphics.fs_front_face_op_count)
           : (!pipe->graphics.vs_point_sampler.count && !meta_count));
    if (stage_push_only) {
-      struct pvr_volcanic_vs_push_upload *push = &stage->push;
       const size_t bytes = PVR_DW_TO_BYTES(push_const_count);
       const size_t total = PVR_DW_TO_BYTES(total_sh_dw);
-      const bool mru_meta_match =
-         push->valid_gen == cmd_buffer->cache_gen &&
-         push->push_dw == push_const_count &&
-         push->total_dw == total_sh_dw &&
-         push->const_pool_count == const_pool_count &&
-         push->const_pool_sh_start == const_pool_sh_start &&
-         push->has_preamble == has_preamble &&
-         ((!const_pool_count && !has_preamble) || push->pipe == pipe);
-      if (!mru_meta_match ||
-          (push->push_gen != stage_push_gen &&
-           memcmp(push->words, cmd_buffer->draw.push_constants, bytes) != 0)) {
+      const uint32_t mru_idx = stage->push_mru & 1U;
+      const uint32_t prev_idx = mru_idx ^ 1U;
+      bool meta_match[2] = { false, false };
+      struct pvr_volcanic_vs_push_upload *push = NULL;
+      for (uint32_t m = 0U; m < 2U; m++) {
+         const uint32_t idx = (m == 0U) ? mru_idx : prev_idx;
+         struct pvr_volcanic_vs_push_upload *cand = &stage->push[idx];
+         const bool mm =
+            cand->valid_gen == cmd_buffer->cache_gen &&
+            cand->push_dw == push_const_count &&
+            cand->total_dw == total_sh_dw &&
+            cand->const_pool_count == const_pool_count &&
+            cand->const_pool_sh_start == const_pool_sh_start &&
+            cand->has_preamble == has_preamble &&
+            ((!const_pool_count && !has_preamble) || cand->pipe == pipe);
+         meta_match[m] = mm;
+         if (mm &&
+             (cand->push_gen == stage_push_gen ||
+              memcmp(cand->words, cmd_buffer->draw.push_constants, bytes) == 0)) {
+            cand->push_gen = stage_push_gen;
+            stage->push_mru = (uint8_t)idx;
+            push = cand;
+            goto push_only_hit;
+         }
+      }
+      {
+         /* Prefer updating an invalid slot; else update a metadata-matching
+          * slot in place to keep the alternating partner live; else evict LRU.
+          */
+         uint32_t slot = prev_idx;
+         bool slot_meta_match = meta_match[1];
+         if (stage->push[mru_idx].valid_gen != cmd_buffer->cache_gen) {
+            slot = mru_idx;
+            slot_meta_match = false;
+         } else if (stage->push[prev_idx].valid_gen != cmd_buffer->cache_gen) {
+            slot = prev_idx;
+            slot_meta_match = false;
+         } else if (meta_match[0]) {
+            slot = mru_idx;
+            slot_meta_match = true;
+         }
+         push = &stage->push[slot];
          struct pvr_volcanic_compute_pds_prog local_prog;
          struct pvr_volcanic_compute_pds_prog *out_prog =
             prog_out ? prog_out : &local_prog;
          push->valid_gen = 0U;
          memcpy(push->words, cmd_buffer->draw.push_constants, bytes);
-         if (!mru_meta_match) {
+         if (!slot_meta_match) {
             if (total > bytes)
                memset(push->words + push_const_count, 0, total - bytes);
             if (const_pool_count > 0U)
@@ -17104,6 +17170,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
                   push->has_preamble = has_preamble;
                   push->push_gen = stage_push_gen;
                   push->valid_gen = cmd_buffer->cache_gen;
+                  stage->push_mru = (uint8_t)slot;
                   goto push_only_hit;
                }
             }
@@ -17177,8 +17244,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
          push->has_preamble = has_preamble;
          push->push_gen = stage_push_gen;
          push->valid_gen = cmd_buffer->cache_gen;
-      } else {
-         push->push_gen = stage_push_gen;
+         stage->push_mru = (uint8_t)slot;
       }
 push_only_hit:;
       const uint32_t push_code_dw = 1U + (has_preamble ? 1U : 0U);
@@ -19180,6 +19246,21 @@ static void pvr_volcanic_emit_dce_draw_common(
          sub_cmd->last_ps_entry[1] == ps_entry[1];
       if (ps_entry_hit) {
          ps_entry_va = PVR_DEV_ADDR(sub_cmd->last_ps_entry_va);
+      } else if (sub_cmd->draw_count > 0U &&
+                 sub_cmd->prev_ps_entry_va != 0ULL &&
+                 sub_cmd->prev_ps_entry[0] == ps_entry[0] &&
+                 sub_cmd->prev_ps_entry[1] == ps_entry[1]) {
+         const uint64_t tmp0 = sub_cmd->last_ps_entry[0];
+         const uint64_t tmp1 = sub_cmd->last_ps_entry[1];
+         const uint64_t tmp_va = sub_cmd->last_ps_entry_va;
+         sub_cmd->last_ps_entry[0] = sub_cmd->prev_ps_entry[0];
+         sub_cmd->last_ps_entry[1] = sub_cmd->prev_ps_entry[1];
+         sub_cmd->last_ps_entry_va = sub_cmd->prev_ps_entry_va;
+         sub_cmd->prev_ps_entry[0] = tmp0;
+         sub_cmd->prev_ps_entry[1] = tmp1;
+         sub_cmd->prev_ps_entry_va = tmp_va;
+         ps_entry_va = PVR_DEV_ADDR(sub_cmd->last_ps_entry_va);
+         ps_entry_hit = true;
       } else {
          struct pvr_volcanic_cmd_draw_caches *ps_caches =
             (!have_bisect_bgnd && cmd_buffer->cache_gen != 0U)
@@ -19230,6 +19311,11 @@ static void pvr_volcanic_emit_dce_draw_common(
                      .valid_gen = cmd_buffer->cache_gen,
                   };
             }
+         }
+         if (sub_cmd->last_ps_entry_va != 0ULL) {
+            sub_cmd->prev_ps_entry[0] = sub_cmd->last_ps_entry[0];
+            sub_cmd->prev_ps_entry[1] = sub_cmd->last_ps_entry[1];
+            sub_cmd->prev_ps_entry_va = sub_cmd->last_ps_entry_va;
          }
          sub_cmd->last_ps_entry[0] = ps_entry[0];
          sub_cmd->last_ps_entry[1] = ps_entry[1];
@@ -20553,10 +20639,12 @@ vbo_pds_done:;
                  (pipe->graphics.vs_usc_shareds == 0U ||
                   (sub_cmd->last_vs_sh_valid &&
                    (!cmd_buffer->caches || !cmd_buffer->caches->last_vs_desc_tmpl ||
+                    cmd_buffer->caches->last_vs_desc_tmpl->valid_gen != cmd_buffer->cache_gen ||
                     cmd_buffer->caches->last_vs_desc_tmpl->pipe != pipe ||
                     cmd_buffer->caches->last_vs_desc_tmpl->fast_mru_ok))) &&
                  (pipe->graphics.fs_usc_shareds == 0U ||
                   (!cmd_buffer->caches || !cmd_buffer->caches->last_fs_desc_tmpl ||
+                   cmd_buffer->caches->last_fs_desc_tmpl->valid_gen != cmd_buffer->cache_gen ||
                    cmd_buffer->caches->last_fs_desc_tmpl->pipe != pipe ||
                    cmd_buffer->caches->last_fs_desc_tmpl->fast_mru_ok)))) {
          uint32_t dmask = 0U;

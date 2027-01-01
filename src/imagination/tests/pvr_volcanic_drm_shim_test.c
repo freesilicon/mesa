@@ -14409,7 +14409,8 @@ static int run_shim_test_cache(enum fence_mode mode,
                   bool same = memcmp(packet, sub->last_vs_sh_qws, sizeof(packet)) == 0;
                   assert(same == (i == 1));
                }
-               const struct pvr_volcanic_vs_push_upload *push = &cmd->caches->vs_stage->push;
+               const struct pvr_volcanic_vs_push_upload *push =
+                  &cmd->caches->vs_stage->push[cmd->caches->vs_stage->push_mru & 1U];
                assert(push->valid_gen == cmd->cache_gen && push->push_dw == 4);
                assert(memcmp(push->words, pos, sizeof(pos)) == 0);
                for (unsigned j = push->push_dw; j < push->total_dw; j++)
@@ -14418,7 +14419,9 @@ static int run_shim_test_cache(enum fence_mode mode,
             p_vkCmdEndRenderPass(cb);
             assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
             assert(p_vkResetCommandPool(device, cpool, 0) == VK_SUCCESS);
-            assert(!cmd->caches || !cmd->caches->vs_stage || cmd->caches->vs_stage->push.valid_gen != cmd->cache_gen);
+            assert(!cmd->caches || !cmd->caches->vs_stage ||
+                   (cmd->caches->vs_stage->push[0].valid_gen != cmd->cache_gen &&
+                    cmd->caches->vs_stage->push[1].valid_gen != cmd->cache_gen));
          }
          p_vkDestroyPipeline(device, pipe, NULL);
          p_vkDestroyShaderModule(device, stages[0].module, NULL);
@@ -66452,7 +66455,8 @@ run_sh_cache_512_and_push_const_pool_child(void)
    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_a);
    p_vkCmdPushConstants(cb, pl_push, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(pc_v1), pc_v1);
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
-   const struct pvr_volcanic_vs_push_upload *fp = &cmd->caches->fs_stage->push;
+   struct pvr_volcanic_cmd_stage_caches *fs_stage = cmd->caches->fs_stage;
+   const struct pvr_volcanic_vs_push_upload *fp = &fs_stage->push[fs_stage->push_mru & 1U];
    if (expect_push_only) {
       assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pa);
       assert(fp->const_pool_count == pa->graphics.fs_const_pool_count);
@@ -66468,39 +66472,81 @@ run_sh_cache_512_and_push_const_pool_child(void)
       /* Re-push identical bytes: MRU hit, exact same offsets. */
       p_vkCmdPushConstants(cb, pl_push, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(pc_v1), pc_v1);
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      fp = &fs_stage->push[fs_stage->push_mru & 1U];
       assert(fp->code_offset == a1_code && fp->data_offset == a1_data);
 
       /* New push bytes on same pipe: const_pool preserved, offsets updated. */
       p_vkCmdPushConstants(cb, pl_push, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(pc_v2), pc_v2);
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      fp = &fs_stage->push[fs_stage->push_mru & 1U];
       assert(fp->pipe == pa && memcmp(fp->words, pc_v2, sizeof(pc_v2)) == 0);
       assert(memcmp(fp->words + fp->const_pool_sh_start, pa->graphics.fs_const_pool,
                     pa->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
-      const uint32_t a2_data = fp->data_offset;
+      const uint32_t a2_code = fp->code_offset, a2_data = fp->data_offset;
+      const uint8_t mru_pa = fs_stage->push_mru & 1U;
       assert(a2_data != a1_data);
 
-      /* Switch to pipe_b with identical push bytes/gen/dw: MUST refresh const_pool. */
+      /* Switch to pipe_b with identical push bytes/gen/dw: populates slot 1,
+       * refreshes const_pool, and preserves pipe_a in the alternating slot. */
       p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_b);
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      fp = &fs_stage->push[fs_stage->push_mru & 1U];
+      const uint8_t mru_pb = fs_stage->push_mru & 1U;
+      assert(mru_pb == (mru_pa ^ 1U));
       assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pb);
       assert(memcmp(fp->words, pc_v2, sizeof(pc_v2)) == 0);
       assert(memcmp(fp->words + fp->const_pool_sh_start, pb->graphics.fs_const_pool,
                     pb->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
-      assert(fp->data_offset != a2_data);
+      const uint32_t b2_code = fp->code_offset, b2_data = fp->data_offset;
+      assert(b2_data != a2_data);
+
+      /* Wave 113: alternate back to pipe_a (pc_v2) -> direct 2-entry MRU hit! */
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_a);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert((fs_stage->push_mru & 1U) == mru_pa);
+      fp = &fs_stage->push[fs_stage->push_mru & 1U];
+      assert(fp->pipe == pa && fp->code_offset == a2_code && fp->data_offset == a2_data);
+
+      /* Alternate back to pipe_b (pc_v2) -> direct 2-entry MRU hit! */
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_b);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert((fs_stage->push_mru & 1U) == mru_pb);
+      fp = &fs_stage->push[fs_stage->push_mru & 1U];
+      assert(fp->pipe == pb && fp->code_offset == b2_code && fp->data_offset == b2_data);
+
+      /* Wave 113: verify 2-entry sub_cmd ps_entry MRU tracks both pipes. */
+      struct pvr_volcanic_sub_cmd *ps_sub = cmd->render_sub_cmd;
+      assert(ps_sub && ps_sub->last_ps_entry_va != 0ULL &&
+             ps_sub->prev_ps_entry_va != 0ULL &&
+             (ps_sub->last_ps_entry_va != ps_sub->prev_ps_entry_va ||
+              ps_sub->last_ps_entry[0] != ps_sub->prev_ps_entry[0] ||
+              ps_sub->last_ps_entry[1] != ps_sub->prev_ps_entry[1]));
+      const uint64_t pb_ps_va = ps_sub->last_ps_entry_va;
+      const uint64_t pa_ps_va = ps_sub->prev_ps_entry_va;
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_a);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(ps_sub->last_ps_entry_va == pa_ps_va &&
+             ps_sub->prev_ps_entry_va == pb_ps_va);
 
       /* Switch back to pipe_a with pc_v1: hits sh_cache directly. */
       p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_a);
       p_vkCmdPushConstants(cb, pl_push, VK_SHADER_STAGE_FRAGMENT_BIT, 0U, sizeof(pc_v1), pc_v1);
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      fp = &fs_stage->push[fs_stage->push_mru & 1U];
       assert(fp->pipe == pa && fp->code_offset == a1_code && fp->data_offset == a1_data);
 
       /* Wide push-only + const_pool (>64 dwords): must fit without truncation. */
       p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_wide);
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      fp = &fs_stage->push[fs_stage->push_mru & 1U];
       assert(fp->valid_gen == cmd->cache_gen && fp->pipe == pw);
       assert(fp->total_dw == pw->graphics.fs_usc_shareds && fp->total_dw > 64U);
       assert(memcmp(fp->words + fp->const_pool_sh_start, pw->graphics.fs_const_pool,
                     pw->graphics.fs_const_pool_count * sizeof(uint32_t)) == 0);
+      /* Wave 113: push-only pipelines have zero non-UBO descriptor sets. */
+      assert(pa->graphics.gfx_non_ubo_set_mask == 0U);
+      assert(pb->graphics.gfx_non_ubo_set_mask == 0U);
+      assert(pw->graphics.gfx_non_ubo_set_mask == 0U);
    }
 
    /* A2. Cycling push constants + pipeline switches with large const_pool
@@ -66754,6 +66800,7 @@ run_sh_cache_512_and_push_const_pool_child(void)
             sc_hit->tmpl_static_gen = 0ULL;
          }
          const uint32_t pre_n = sh_cache_count_entries(cmd, p_bc);
+         tmpl->dyn_offsets_valid = false;
          cmd->draw.dyn_offset_gen[0]++;
          p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_dyn, 0U, 1U, &ds_dyn, 1U, &dyn3);
          p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
@@ -66775,6 +66822,7 @@ run_sh_cache_512_and_push_const_pool_child(void)
       }
       sc_hit->code_off = PVR_DEV_ADDR(sentinel_code);
       const uint32_t pre_hit = sh_cache_count_entries(cmd, p_bc);
+      tmpl->dyn_offsets_valid = false;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_dyn, 0U, 1U, &ds_dyn, 1U, &dyn3);
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
@@ -66786,6 +66834,7 @@ run_sh_cache_512_and_push_const_pool_child(void)
       const uint64_t saved_tmpl_static_gen = tmpl->static_gen;
       tmpl->words[static_dw] ^= 0x0f0f0f0fU;
       tmpl->static_gen = ++cmd->caches->sh_tmpl_static_gen_next;
+      tmpl->dyn_offsets_valid = false;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_dyn, 0U, 1U, &ds_dyn, 1U, &dyn3);
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
@@ -68602,7 +68651,7 @@ run_dyn_patches_presort_and_merge_child(void)
    const char *bvnc = getenv("PVR_SHIM_DEVICE_BVNC");
    assert(bvnc != NULL);
    assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
-   assert(sizeof(struct pvr_volcanic_stage_desc_template) == 216U);
+   assert(sizeof(struct pvr_volcanic_stage_desc_template) == 232U);
 
    void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
    assert(vk_lib != NULL);
@@ -69045,6 +69094,7 @@ run_dyn_patches_presort_and_merge_child(void)
    const uint32_t saved_code4 = sc4->code_off.addr;
    const uint32_t sentinel = 0x71c0ffeeU;
    sc4->code_off = PVR_DEV_ADDR(sentinel);
+   t4->dyn_offsets_valid = false;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(t4->code_offset == sentinel);
@@ -69067,6 +69117,7 @@ run_dyn_patches_presort_and_merge_child(void)
       memcpy(saved_words4, sc4->words + adj_starts[k], (size_t)pc_dw * 4U);
       memcpy(sc4->words + adj_starts[k], pc_vals, (size_t)pc_dw * 4U);
       sc4->code_off = PVR_DEV_ADDR(sentinel);
+      t4->dyn_offsets_valid = false;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t4->code_offset == sentinel);
@@ -69086,6 +69137,7 @@ run_dyn_patches_presort_and_merge_child(void)
        * push) must miss sc4, and verify pc_only never aliases it either. */
       sc4->words[ovl] = pc_vals[0];
       sc4->code_off = PVR_DEV_ADDR(sentinel);
+      t4->dyn_offsets_valid = false;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t4->code_offset != sentinel);
@@ -69097,6 +69149,7 @@ run_dyn_patches_presort_and_merge_child(void)
     * pc_only and falls back cleanly to slow path by_content hit. */
    sc4->code_off = PVR_DEV_ADDR(sentinel);
    t4->dyn_patches_sorted_valid = false;
+   t4->dyn_offsets_valid = false;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(t4->code_offset == sentinel);
@@ -69120,6 +69173,7 @@ run_dyn_patches_presort_and_merge_child(void)
    assert(scm != NULL);
    const uint32_t saved_codem = scm->code_off.addr;
    scm->code_off = PVR_DEV_ADDR(sentinel);
+   tm->dyn_offsets_valid = false;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(tm->code_offset == sentinel);
@@ -69138,6 +69192,7 @@ run_dyn_patches_presort_and_merge_child(void)
    assert(scn != NULL);
    const uint32_t saved_coden = scn->code_off.addr;
    scn->code_off = PVR_DEV_ADDR(sentinel);
+   tn->dyn_offsets_valid = false;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(tn->code_offset == sentinel);
@@ -69160,6 +69215,7 @@ run_dyn_patches_presort_and_merge_child(void)
    assert(sc32 != NULL);
    const uint32_t saved_code32 = sc32->code_off.addr;
    sc32->code_off = PVR_DEV_ADDR(sentinel);
+   t32->dyn_offsets_valid = false;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(t32->code_offset == sentinel);
@@ -69183,6 +69239,7 @@ run_dyn_patches_presort_and_merge_child(void)
    assert(sc33 != NULL);
    const uint32_t saved_code33 = sc33->code_off.addr;
    sc33->code_off = PVR_DEV_ADDR(sentinel);
+   t33->dyn_offsets_valid = false;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(t33->code_offset == sentinel);
@@ -69975,7 +70032,7 @@ run_per_stage_push_and_dyn_set_gen_child(void)
    const char *bvnc = getenv("PVR_SHIM_DEVICE_BVNC");
    assert(bvnc != NULL);
    assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
-   assert(sizeof(struct pvr_volcanic_stage_desc_template) == 216U);
+   assert(sizeof(struct pvr_volcanic_stage_desc_template) == 232U);
    assert(sizeof(struct pvr_volcanic_stage_desc_template) <= 256U);
 
    void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
@@ -70321,10 +70378,13 @@ run_per_stage_push_and_dyn_set_gen_child(void)
    struct pvr_volcanic_stage_desc_template *fs_tmpl = cmd->caches->last_fs_desc_tmpl;
    assert(fs_tmpl != NULL && fs_tmpl->dyn_patch_count == 1U);
    assert(fs_tmpl->dyn_set_mask == (1U << 1));
+   assert(fs_tmpl->dyn_offsets_valid);
    const uint32_t fs_gen0 = cmd->draw.fs_push_const_gen;
    const uint32_t vs_gen0 = cmd->draw.vs_push_const_gen;
    assert(fs_tmpl->push_gen == fs_gen0);
-   assert(cmd->caches->vs_stage->push.push_gen == vs_gen0);
+   struct pvr_volcanic_vs_push_upload *vs_push =
+      &cmd->caches->vs_stage->push[cmd->caches->vs_stage->push_mru & 1U];
+   assert(vs_push->push_gen == vs_gen0);
 
    /* (a) VS-only push with new bytes updates VS gen and leaves FS tmpl->push_gen
     * intact across draw without touching FS cache! */
@@ -70337,20 +70397,42 @@ run_per_stage_push_and_dyn_set_gen_child(void)
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(fs_tmpl->code_offset == sentinel);
    assert(fs_tmpl->push_gen == fs_gen0);
-   assert(cmd->caches->vs_stage->push.push_gen == cmd->draw.vs_push_const_gen);
+   vs_push = &cmd->caches->vs_stage->push[cmd->caches->vs_stage->push_mru & 1U];
+   assert(vs_push->push_gen == cmd->draw.vs_push_const_gen);
 
    /* (a2) FS-only push with new bytes invalidates FS tmpl and leaves VS push_gen intact. */
    const uint32_t vs_gen1 = cmd->draw.vs_push_const_gen;
-   const uint32_t saved_vs_code = cmd->caches->vs_stage->push.code_offset;
-   cmd->caches->vs_stage->push.code_offset = sentinel;
+   const uint32_t saved_vs_code = vs_push->code_offset;
+   vs_push->code_offset = sentinel;
    p_vkCmdPushConstants(cb, pl_both, VK_SHADER_STAGE_FRAGMENT_BIT, 16U, sizeof(fs_b), fs_b);
    assert(cmd->draw.fs_push_const_gen > fs_gen0);
    assert(cmd->draw.vs_push_const_gen == vs_gen1);
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(fs_tmpl->code_offset != sentinel);
    assert(fs_tmpl->push_gen == cmd->draw.fs_push_const_gen);
-   assert(cmd->caches->vs_stage->push.code_offset == sentinel);
-   cmd->caches->vs_stage->push.code_offset = saved_vs_code;
+   assert(vs_push->code_offset == sentinel);
+   vs_push->code_offset = saved_vs_code;
+
+   /* (a3) Wave 113: dyn_offsets[] value match survives dyn_offset_gen bumps
+    * when offset returns to the template's value, and misses on a new offset. */
+   const uint32_t saved_fs_code_a3 = fs_tmpl->code_offset;
+   const uint32_t saved_dyn_gen_a3 = cmd->draw.dyn_offset_gen[1];
+   assert(fs_tmpl->dyn_offsets_valid && fs_tmpl->dyn_offsets[0] == 0U);
+   fs_tmpl->code_offset = sentinel;
+   uint32_t d1_alt = 256U;
+   p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_both, 1U, 1U, &ds1, 1U, &d1_alt);
+   p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_both, 1U, 1U, &ds1, 1U, &d1);
+   assert(cmd->draw.dyn_offset_gen[1] > saved_dyn_gen_a3);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   assert(fs_tmpl->code_offset == sentinel);
+   assert(fs_tmpl->dyn_gens[1] == cmd->draw.dyn_offset_gen[1]);
+   p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_both, 1U, 1U, &ds1, 1U, &d1_alt);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   assert(fs_tmpl->code_offset != sentinel);
+   assert(fs_tmpl->dyn_offsets_valid && fs_tmpl->dyn_offsets[0] == 256U);
+   p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_both, 1U, 1U, &ds1, 1U, &d1);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   assert(fs_tmpl->code_offset == saved_fs_code_a3);
 
    /* (c) Unrecognized / ALL / ALL_GRAPHICS / 0 stageFlags fail closed and bump both. */
    const VkShaderStageFlags fail_closed_flags[] = {
@@ -72871,7 +72953,7 @@ run_sh_cache_static_skip_child(void)
    assert(bvnc != NULL);
    assert(setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) == 0);
    assert(sizeof(struct pvr_volcanic_stage_sh_cache) == 64U);
-   assert(sizeof(struct pvr_volcanic_stage_desc_template) == 216U);
+   assert(sizeof(struct pvr_volcanic_stage_desc_template) == 232U);
 
    void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
    assert(vk_lib != NULL);
@@ -73253,6 +73335,7 @@ run_sh_cache_static_skip_child(void)
       /* 4. Clearing sc0->tmpl_static_gen forces full static memcmp -> MISS on
        * mutated static word, and re-uploads exact unmutated bytes. */
       sc0->tmpl_static_gen = 0ULL;
+      t0->dyn_offsets_valid = false;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t0->code_offset != sentinel);
@@ -73263,6 +73346,7 @@ run_sh_cache_static_skip_child(void)
        * HIT and re-stamps sc0->tmpl_static_gen == gen0. */
       sc0->code_off = PVR_DEV_ADDR(sentinel);
       sc0->tmpl_static_gen = 0ULL;
+      t0->dyn_offsets_valid = false;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t0->code_offset == sentinel);
@@ -73273,11 +73357,13 @@ run_sh_cache_static_skip_child(void)
       t0->static_gen = 0ULL;
       sc0->tmpl_static_gen = 0ULL;
       sc0->words[static_idx] = orig_static ^ 0x55aa55aaU;
+      t0->dyn_offsets_valid = false;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t0->code_offset != sentinel);
       sc0->words[static_idx] = orig_static;
       sc0->code_off = PVR_DEV_ADDR(sentinel);
+      t0->dyn_offsets_valid = false;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t0->code_offset == sentinel);
@@ -73297,6 +73383,7 @@ run_sh_cache_static_skip_child(void)
    const uint32_t orig_dp = sc0->words[dp_off];
    sc0->words[dp_off] = orig_dp ^ 0x00010000U;
    sc0->code_off = PVR_DEV_ADDR(sentinel);
+   t0->dyn_offsets_valid = false;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(t0->code_offset != sentinel);
@@ -73307,6 +73394,7 @@ run_sh_cache_static_skip_child(void)
       const uint32_t orig_pcw = sc0->words[pc_start];
       sc0->words[pc_start] = orig_pcw ^ 0x00000001U;
       sc0->code_off = PVR_DEV_ADDR(sentinel);
+      t0->dyn_offsets_valid = false;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t0->code_offset != sentinel);
@@ -75211,7 +75299,9 @@ run_desc_tmpl_scratch_spill_child(void)
                         0U, sizeof(pc0), pc0);
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    CHECK_STAGE_PARITY(cmd->caches->last_fs_desc_tmpl, P_FS_SPILL_PC, true);
-   assert(!cmd->caches->fs_stage || cmd->caches->fs_stage->push.valid_gen != cmd->cache_gen);
+   assert(!cmd->caches->fs_stage ||
+          (cmd->caches->fs_stage->push[0].valid_gen != cmd->cache_gen &&
+           cmd->caches->fs_stage->push[1].valid_gen != cmd->cache_gen));
 
    /* 3. Mid-cmdbuf real driver stride growth for FS scratch invalidates old template. */
    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[P_FS_SCRATCH]);
