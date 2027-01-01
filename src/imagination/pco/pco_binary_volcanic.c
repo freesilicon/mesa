@@ -5399,7 +5399,9 @@ static bool vemit_mov(struct vemit_ctx *vc, struct pco_volcanic_mov m)
 static bool vemit_batch_load(struct vemit_ctx *vc, const struct pco_volcanic_dma *ld)
 {
    if (vc->ld_batch_count == ARRAY_SIZE(vc->ld_batch) ||
-       (ld->burst_bytes.index == 12U && !vc->ld_block_unguarded)) {
+       (ld->burst_bytes.index == 12U && !vc->ld_block_unguarded &&
+        !(vc->batch_xyz && vc->dma_ld_batch &&
+          vc->shader->stage == MESA_SHADER_COMPUTE))) {
       if (!vemit_flush_ld_batch_d0(vc))
          return false;
    }
@@ -9244,8 +9246,7 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
       if (ld.addr_off.bank == dst.bank &&
           ld.addr_off.index >= dst.index &&
           ld.addr_off.index < dst.index + dwords &&
-          offset.bank == ld.addr_off.bank && offset.index == ld.addr_off.index &&
-          !vreg_overlap(avail, 1, dst, dwords)) {
+          offset.bank == ld.addr_off.bank && offset.index == ld.addr_off.index) {
          inplace_k = (int)(ld.addr_off.index - dst.index);
       } else {
          const struct pco_volcanic_reg src = ld.addr_off;

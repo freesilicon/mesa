@@ -232,9 +232,13 @@ static bool avoid_instr(const nir_instr *instr, const void *data)
  */
 static unsigned estimate_volcanic_gfx_sh_usage(nir_shader *shader)
 {
+   void *mem_ctx = ralloc_context(NULL);
+   struct hash_table_u64 *seen_tex = _mesa_hash_table_u64_create(mem_ctx);
+   struct hash_table_u64 *seen_smp = _mesa_hash_table_u64_create(mem_ctx);
+   struct hash_table_u64 *seen_buf = _mesa_hash_table_u64_create(mem_ctx);
+   struct hash_table_u64 *seen_off = _mesa_hash_table_u64_create(mem_ctx);
    unsigned n_tex = 0u, n_smp = 0u, n_ubo = 0u, n_ubo_off = 0u;
    unsigned max_pc = 0u;
-   uint64_t seen_tex = 0ULL, seen_smp = 0ULL, seen_buf = 0ULL, seen_off = 0ULL;
 
    nir_function_impl *entry = nir_shader_get_entrypoint(shader);
    nir_foreach_block (block, entry) {
@@ -244,37 +248,37 @@ static unsigned estimate_volcanic_gfx_sh_usage(nir_shader *shader)
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          switch (intr->intrinsic) {
          case nir_intrinsic_load_tex_state_pco: {
-            unsigned key = (nir_intrinsic_desc_set(intr) * 31u +
-                            nir_intrinsic_binding(intr)) & 63u;
-            if (!(seen_tex & (1ULL << key))) {
-               seen_tex |= 1ULL << key;
+            uint64_t key = ((uint64_t)nir_intrinsic_desc_set(intr) << 32) |
+                           (uint64_t)nir_intrinsic_binding(intr);
+            if (!_mesa_hash_table_u64_search(seen_tex, key)) {
+               _mesa_hash_table_u64_insert(seen_tex, key, instr);
                n_tex++;
             }
             break;
          }
          case nir_intrinsic_load_smp_state_pco: {
-            unsigned key = (nir_intrinsic_desc_set(intr) * 31u +
-                            nir_intrinsic_binding(intr)) & 63u;
-            if (!(seen_smp & (1ULL << key))) {
-               seen_smp |= 1ULL << key;
+            uint64_t key = ((uint64_t)nir_intrinsic_desc_set(intr) << 32) |
+                           (uint64_t)nir_intrinsic_binding(intr);
+            if (!_mesa_hash_table_u64_search(seen_smp, key)) {
+               _mesa_hash_table_u64_insert(seen_smp, key, instr);
                n_smp++;
             }
             break;
          }
          case nir_intrinsic_load_ubo:
          case nir_intrinsic_load_ubo_vec4: {
-            unsigned key = nir_src_is_const(intr->src[0])
-                              ? (nir_src_as_uint(intr->src[0]) & 63u)
-                              : 0u;
-            if (!(seen_buf & (1ULL << key))) {
-               seen_buf |= 1ULL << key;
+            uint64_t key = nir_src_is_const(intr->src[0])
+                              ? ((uint64_t)nir_src_as_uint(intr->src[0]) + 1ULL)
+                              : 0ULL;
+            if (!_mesa_hash_table_u64_search(seen_buf, key)) {
+               _mesa_hash_table_u64_insert(seen_buf, key, instr);
                n_ubo++;
             }
             if (nir_src_is_const(intr->src[1])) {
-               unsigned ok =
-                  ((nir_src_as_uint(intr->src[1]) >> 2) ^ (key * 13u)) & 63u;
-               if (!(seen_off & (1ULL << ok))) {
-                  seen_off |= 1ULL << ok;
+               uint32_t off_dw = nir_src_as_uint(intr->src[1]) >> 2;
+               uint64_t ok = (key << 32) | (uint64_t)off_dw;
+               if (!_mesa_hash_table_u64_search(seen_off, ok)) {
+                  _mesa_hash_table_u64_insert(seen_off, ok, instr);
                   n_ubo_off++;
                }
             }
@@ -291,6 +295,7 @@ static unsigned estimate_volcanic_gfx_sh_usage(nir_shader *shader)
       }
    }
 
+   ralloc_free(mem_ctx);
    return n_tex * 16u + n_smp * 4u + n_ubo * 4u + DIV_ROUND_UP(max_pc, 4u) +
           n_ubo_off * 2u;
 }
@@ -399,6 +404,7 @@ static unsigned count_tex_dag_ops(const nir_def *def,
       if (intr->intrinsic == nir_intrinsic_load_tex_state_pco ||
           intr->intrinsic == nir_intrinsic_load_tex_meta_pco ||
           (intr->intrinsic == nir_intrinsic_load_preamble &&
+           nir_intrinsic_preamble_class(intr) == nir_preamble_class_general &&
            _mesa_hash_table_u64_search(slot_to_pval, nir_intrinsic_base(intr))))
          *has_tex_leaf = true;
       return 0u;
@@ -414,10 +420,33 @@ static unsigned count_tex_dag_ops(const nir_def *def,
    return cost;
 }
 
+struct preamble_tex_leaf_key {
+   uint32_t intrinsic;
+   uint32_t num_components;
+   uint32_t bit_size;
+   uint32_t desc_set;
+   uint32_t binding;
+   uint32_t component;
+   uint32_t elem_val;
+};
+
+static uint32_t preamble_tex_leaf_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct preamble_tex_leaf_key));
+}
+
+static bool preamble_tex_leaf_eq(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(struct preamble_tex_leaf_key)) == 0;
+}
+
 static nir_def *clone_tex_dag_to_preamble(nir_builder *pb,
                                           nir_def *def,
                                           struct hash_table *remap,
-                                          struct hash_table_u64 *slot_to_pval)
+                                          struct hash_table_u64 *slot_to_pval,
+                                          struct hash_table_u64 *const_to_def,
+                                          struct hash_table *tex_to_def,
+                                          void *mem_ctx)
 {
    struct hash_entry *e = _mesa_hash_table_search(remap, def);
    if (e)
@@ -425,22 +454,23 @@ static nir_def *clone_tex_dag_to_preamble(nir_builder *pb,
 
    nir_instr *instr = nir_def_instr(def);
    /* Reuse matching load_const / load_tex_*_pco leaves already emitted into the
-    * preamble across separate hoisted roots.
+    * preamble across separate hoisted roots via O(1) hash lookup.
     */
    if (instr->type == nir_instr_type_load_const) {
       nir_load_const_instr *lc = nir_instr_as_load_const(instr);
       if (lc->def.num_components == 1u && lc->def.bit_size == 32u) {
-         uint32_t v = lc->value[0].u32;
-         nir_foreach_instr (pi, nir_impl_last_block(pb->impl)) {
-            if (pi->type == nir_instr_type_load_const) {
-               nir_load_const_instr *plc = nir_instr_as_load_const(pi);
-               if (plc->def.num_components == 1u && plc->def.bit_size == 32u &&
-                   plc->value[0].u32 == v) {
-                  _mesa_hash_table_insert(remap, def, &plc->def);
-                  return &plc->def;
-               }
-            }
+         uint64_t v = (uint64_t)lc->value[0].u32;
+         nir_def *existing = _mesa_hash_table_u64_search(const_to_def, v);
+         if (existing) {
+            _mesa_hash_table_insert(remap, def, existing);
+            return existing;
          }
+         nir_instr *c = nir_instr_clone(pb->shader, instr);
+         nir_builder_instr_insert(pb, c);
+         nir_def *cd = nir_instr_def(c);
+         _mesa_hash_table_u64_insert(const_to_def, v, cd);
+         _mesa_hash_table_insert(remap, def, cd);
+         return cd;
       }
       nir_instr *c = nir_instr_clone(pb->shader, instr);
       nir_builder_instr_insert(pb, c);
@@ -451,11 +481,13 @@ static nir_def *clone_tex_dag_to_preamble(nir_builder *pb,
    if (instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (intr->intrinsic == nir_intrinsic_load_preamble) {
-         nir_def *pv = _mesa_hash_table_u64_search(slot_to_pval,
-                                                   nir_intrinsic_base(intr));
-         if (pv) {
-            _mesa_hash_table_insert(remap, def, pv);
-            return pv;
+         if (nir_intrinsic_preamble_class(intr) == nir_preamble_class_general) {
+            nir_def *pv = _mesa_hash_table_u64_search(slot_to_pval,
+                                                      nir_intrinsic_base(intr));
+            if (pv) {
+               _mesa_hash_table_insert(remap, def, pv);
+               return pv;
+            }
          }
          nir_def *ld = nir_load_preamble(pb, intr->def.num_components,
                                          intr->def.bit_size,
@@ -464,30 +496,27 @@ static nir_def *clone_tex_dag_to_preamble(nir_builder *pb,
          _mesa_hash_table_insert(remap, def, ld);
          return ld;
       }
-      if (nir_src_is_const(intr->src[0])) {
-         uint32_t elem_val = nir_src_as_uint(intr->src[0]);
-         unsigned dset = nir_intrinsic_desc_set(intr);
-         unsigned bind = nir_intrinsic_binding(intr);
-         unsigned comp = nir_intrinsic_component(intr);
-         nir_foreach_instr (pi, nir_impl_last_block(pb->impl)) {
-            if (pi->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *pintr = nir_instr_as_intrinsic(pi);
-            if (pintr->intrinsic == intr->intrinsic &&
-                pintr->def.num_components == intr->def.num_components &&
-                pintr->def.bit_size == intr->def.bit_size &&
-                nir_intrinsic_desc_set(pintr) == dset &&
-                nir_intrinsic_binding(pintr) == bind &&
-                nir_intrinsic_component(pintr) == comp &&
-                nir_src_is_const(pintr->src[0]) &&
-                nir_src_as_uint(pintr->src[0]) == elem_val) {
-               _mesa_hash_table_insert(remap, def, &pintr->def);
-               return &pintr->def;
-            }
+      struct preamble_tex_leaf_key key = { 0 };
+      const bool can_dedup = nir_src_is_const(intr->src[0]);
+      if (can_dedup) {
+         key = (struct preamble_tex_leaf_key){
+            .intrinsic = (uint32_t)intr->intrinsic,
+            .num_components = intr->def.num_components,
+            .bit_size = intr->def.bit_size,
+            .desc_set = nir_intrinsic_desc_set(intr),
+            .binding = nir_intrinsic_binding(intr),
+            .component = nir_intrinsic_component(intr),
+            .elem_val = nir_src_as_uint(intr->src[0]),
+         };
+         struct hash_entry *te = _mesa_hash_table_search(tex_to_def, &key);
+         if (te) {
+            _mesa_hash_table_insert(remap, def, te->data);
+            return te->data;
          }
       }
       nir_def *elem = clone_tex_dag_to_preamble(pb, intr->src[0].ssa, remap,
-                                                slot_to_pval);
+                                                slot_to_pval, const_to_def,
+                                                tex_to_def, mem_ctx);
       nir_intrinsic_instr *copy = nir_intrinsic_instr_create(pb->shader, intr->intrinsic);
       copy->num_components = intr->def.num_components;
       copy->src[0] = nir_src_for_ssa(elem);
@@ -496,6 +525,11 @@ static nir_def *clone_tex_dag_to_preamble(nir_builder *pb,
       nir_intrinsic_set_component(copy, nir_intrinsic_component(intr));
       nir_def_init(&copy->instr, &copy->def, intr->def.num_components, intr->def.bit_size);
       nir_builder_instr_insert(pb, &copy->instr);
+      if (can_dedup) {
+         struct preamble_tex_leaf_key *kcopy = ralloc(mem_ctx, struct preamble_tex_leaf_key);
+         *kcopy = key;
+         _mesa_hash_table_insert(tex_to_def, kcopy, &copy->def);
+      }
       _mesa_hash_table_insert(remap, def, &copy->def);
       return &copy->def;
    }
@@ -505,7 +539,8 @@ static nir_def *clone_tex_dag_to_preamble(nir_builder *pb,
    unsigned nsrc = nir_op_infos[alu->op].num_inputs;
    for (unsigned i = 0; i < nsrc; i++) {
       nir_def *s = clone_tex_dag_to_preamble(pb, alu->src[i].src.ssa, remap,
-                                             slot_to_pval);
+                                             slot_to_pval, const_to_def,
+                                             tex_to_def, mem_ctx);
       copy->src[i].src = nir_src_for_ssa(s);
       memcpy(copy->src[i].swizzle, alu->src[i].swizzle, sizeof(copy->src[i].swizzle));
    }
@@ -604,6 +639,10 @@ static bool hoist_volcanic_uniform_tex_decode(nir_shader *shader,
    nir_builder pb;
    struct hash_table *remap = _mesa_pointer_hash_table_create(mem_ctx);
    struct hash_table_u64 *slot_to_pval = _mesa_hash_table_u64_create(mem_ctx);
+   struct hash_table_u64 *const_to_def = _mesa_hash_table_u64_create(mem_ctx);
+   struct hash_table *tex_to_def =
+      _mesa_hash_table_create(mem_ctx, preamble_tex_leaf_hash,
+                              preamble_tex_leaf_eq);
 
    /* Respect existing preamble if present; bail out if later shareds already
     * extend beyond it.
@@ -620,6 +659,35 @@ static bool hoist_volcanic_uniform_tex_decode(nir_shader *shader,
       if (!pimpl)
          goto out;
       pb = nir_builder_at(nir_after_block(nir_impl_last_block(pimpl)));
+      nir_foreach_instr (pi, nir_impl_last_block(pimpl)) {
+         if (pi->type == nir_instr_type_load_const) {
+            nir_load_const_instr *plc = nir_instr_as_load_const(pi);
+            if (plc->def.num_components == 1u && plc->def.bit_size == 32u) {
+               uint64_t v = (uint64_t)plc->value[0].u32;
+               if (!_mesa_hash_table_u64_search(const_to_def, v))
+                  _mesa_hash_table_u64_insert(const_to_def, v, &plc->def);
+            }
+         } else if (pi->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *pintr = nir_instr_as_intrinsic(pi);
+            if ((pintr->intrinsic == nir_intrinsic_load_tex_state_pco ||
+                 pintr->intrinsic == nir_intrinsic_load_tex_meta_pco) &&
+                nir_src_is_const(pintr->src[0])) {
+               struct preamble_tex_leaf_key *k =
+                  ralloc(mem_ctx, struct preamble_tex_leaf_key);
+               *k = (struct preamble_tex_leaf_key){
+                  .intrinsic = (uint32_t)pintr->intrinsic,
+                  .num_components = pintr->def.num_components,
+                  .bit_size = pintr->def.bit_size,
+                  .desc_set = nir_intrinsic_desc_set(pintr),
+                  .binding = nir_intrinsic_binding(pintr),
+                  .component = nir_intrinsic_component(pintr),
+                  .elem_val = nir_src_as_uint(pintr->src[0]),
+               };
+               if (!_mesa_hash_table_search(tex_to_def, k))
+                  _mesa_hash_table_insert(tex_to_def, k, &pintr->def);
+            }
+         }
+      }
    }
 
    struct set *visited = _mesa_pointer_set_create(mem_ctx);
@@ -663,7 +731,9 @@ static bool hoist_volcanic_uniform_tex_decode(nir_shader *shader,
          pb = nir_builder_at(nir_after_block(nir_start_block(pimpl)));
       }
       unsigned slot = (*next_slot)++;
-      nir_def *pval = clone_tex_dag_to_preamble(&pb, r, remap, slot_to_pval);
+      nir_def *pval = clone_tex_dag_to_preamble(&pb, r, remap, slot_to_pval,
+                                                const_to_def, tex_to_def,
+                                                mem_ctx);
       nir_store_preamble(&pb, pval,
                          .base = slot,
                          .preamble_class = nir_preamble_class_general);
