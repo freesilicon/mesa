@@ -5381,6 +5381,7 @@ pvr_volcanic_gather_pre_rast_hazard_info(
    pipeline->graphics.vs_uses_non_ubo_desc = uses_non_ubo;
    memcpy(pipeline->graphics.vs_non_ubo_bindings, masks,
           sizeof(pipeline->graphics.vs_non_ubo_bindings));
+   pvr_volcanic_refresh_gfx_non_ubo_set_mask(pipeline);
 }
 
 static bool pvr_volcanic_nir_uses_intrinsic(const nir_shader *nir,
@@ -10993,6 +10994,7 @@ pvr_volcanic_get_clamp_pipeline(struct pvr_device *device,
    }
    pvr_volcanic_fill_vs_non_ubo_bindings(cp->graphics.fs_non_ubo_bindings,
                                          &sdata->common);
+   pvr_volcanic_refresh_gfx_non_ubo_set_mask(cp);
    cp->graphics.fs_push_const_start = sdata->common.push_consts.range.start;
    cp->graphics.fs_push_const_count = sdata->common.push_consts.range.count;
    cp->graphics.fs_ia_sampler = sdata->common.ia_sampler;
@@ -11674,6 +11676,7 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.vs_uses_non_ubo_desc = src->graphics.vs_uses_non_ubo_desc;
          memcpy(dst->graphics.vs_non_ubo_bindings, src->graphics.vs_non_ubo_bindings,
                 sizeof(dst->graphics.vs_non_ubo_bindings));
+         pvr_volcanic_refresh_gfx_non_ubo_set_mask(dst);
          dst->graphics.vs_clip_cull_planes = src->graphics.vs_clip_cull_planes;
          dst->graphics.vs_output_clip_planes = src->graphics.vs_output_clip_planes;
          dst->graphics.vs_fullscreen_cover = src->graphics.vs_fullscreen_cover;
@@ -11851,6 +11854,7 @@ static VkResult pvr_volcanic_gpl_merge_library(
          memcpy(dst->graphics.fs_non_ubo_bindings,
                 src->graphics.fs_non_ubo_bindings,
                 sizeof(dst->graphics.fs_non_ubo_bindings));
+         pvr_volcanic_refresh_gfx_non_ubo_set_mask(dst);
          memcpy(dst->graphics.fs_desc_set_sh_start, src->graphics.fs_desc_set_sh_start,
                 sizeof(dst->graphics.fs_desc_set_sh_start));
          memcpy(dst->graphics.fs_desc_set_sh_count, src->graphics.fs_desc_set_sh_count,
@@ -12231,6 +12235,7 @@ pvr_volcanic_gpl_apply_vs_cache_hdr(
    pipeline->graphics.vs_uses_non_ubo_desc = hdr->vs_uses_non_ubo_desc;
    memcpy(pipeline->graphics.vs_non_ubo_bindings, hdr->vs_non_ubo_bindings,
           sizeof(hdr->vs_non_ubo_bindings));
+   pvr_volcanic_refresh_gfx_non_ubo_set_mask(pipeline);
    pipeline->graphics.vs_clip_cull_planes = hdr->vs_clip_cull_planes;
    pipeline->graphics.vs_output_clip_planes = hdr->vs_output_clip_planes;
    pipeline->graphics.vs_fullscreen_cover = hdr->vs_fullscreen_cover;
@@ -12674,6 +12679,7 @@ static VkResult pvr_volcanic_gpl_compile_vs_lib(
       pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
    pvr_volcanic_fill_vs_non_ubo_bindings(pipeline->graphics.vs_non_ubo_bindings,
                                          &sdata->common);
+   pvr_volcanic_refresh_gfx_non_ubo_set_mask(pipeline);
 
    struct pvr_volcanic_vertex_pds_info vpds = { 0 };
    if (sdata->common.sys_vals[SYSTEM_VALUE_VERTEX_ID_ZERO_BASE].count > 0U) {
@@ -12872,6 +12878,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
                   memcpy(pipeline->graphics.fs_non_ubo_bindings,
                          hdr->fs_non_ubo_bindings,
                          sizeof(hdr->fs_non_ubo_bindings));
+                  pvr_volcanic_refresh_gfx_non_ubo_set_mask(pipeline);
                   memcpy(pipeline->graphics.fs_desc_set_sh_start, hdr->fs_desc_set_sh_start,
                          sizeof(hdr->fs_desc_set_sh_start));
                   memcpy(pipeline->graphics.fs_desc_set_sh_count, hdr->fs_desc_set_sh_count,
@@ -13299,6 +13306,7 @@ static VkResult pvr_volcanic_gpl_compile_fs_lib(
    }
    pvr_volcanic_fill_vs_non_ubo_bindings(pipeline->graphics.fs_non_ubo_bindings,
                                          &sdata->common);
+   pvr_volcanic_refresh_gfx_non_ubo_set_mask(pipeline);
    pipeline->graphics.fs_push_const_start = sdata->common.push_consts.range.start;
    pipeline->graphics.fs_push_const_count = sdata->common.push_consts.range.count;
    pipeline->graphics.fs_ia_sampler = sdata->common.ia_sampler;
@@ -14960,6 +14968,7 @@ static VkResult pvr_volcanic_gpl_link_lto(
             pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
          pvr_volcanic_fill_vs_non_ubo_bindings(pipeline->graphics.vs_non_ubo_bindings,
                                                &sdata->common);
+         pvr_volcanic_refresh_gfx_non_ubo_set_mask(pipeline);
       }
       result = pvr_volcanic_upload_vertex_pds(device, pipeline, sdata);
       if (result != VK_SUCCESS)
@@ -15076,6 +15085,7 @@ static VkResult pvr_volcanic_gpl_link_lto(
       }
       pvr_volcanic_fill_vs_non_ubo_bindings(
          pipeline->graphics.fs_non_ubo_bindings, &sdata->common);
+      pvr_volcanic_refresh_gfx_non_ubo_set_mask(pipeline);
       pipeline->graphics.fs_push_const_start = sdata->common.push_consts.range.start;
       pipeline->graphics.fs_push_const_count = sdata->common.push_consts.range.count;
       pipeline->graphics.fs_ia_sampler = sdata->common.ia_sampler;
@@ -15808,6 +15818,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      memcpy(pipeline->graphics.vs_non_ubo_bindings,
                             hdr->vs_non_ubo_bindings,
                             sizeof(hdr->vs_non_ubo_bindings));
+                     pvr_volcanic_refresh_gfx_non_ubo_set_mask(pipeline);
                      pipeline->graphics.vs_clip_cull_planes = hdr->vs_clip_cull_planes;
                      pipeline->graphics.vs_output_clip_planes = hdr->vs_output_clip_planes;
                      pipeline->graphics.vs_fullscreen_cover = hdr->vs_fullscreen_cover;
@@ -15930,6 +15941,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      memcpy(pipeline->graphics.fs_non_ubo_bindings,
                             hdr->fs_non_ubo_bindings,
                             sizeof(hdr->fs_non_ubo_bindings));
+                     pvr_volcanic_refresh_gfx_non_ubo_set_mask(pipeline);
                      memcpy(pipeline->graphics.fs_desc_set_sh_start, hdr->fs_desc_set_sh_start,
                             sizeof(hdr->fs_desc_set_sh_start));
                      memcpy(pipeline->graphics.fs_desc_set_sh_count, hdr->fs_desc_set_sh_count,
@@ -16542,6 +16554,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                pvr_volcanic_uses_non_ubo_descriptors(&sdata->common);
             pvr_volcanic_fill_vs_non_ubo_bindings(
                pipeline->graphics.vs_non_ubo_bindings, &sdata->common);
+            pvr_volcanic_refresh_gfx_non_ubo_set_mask(pipeline);
          }
 
          result = pvr_volcanic_upload_vertex_pds(device, pipeline, sdata);
@@ -16699,6 +16712,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          }
          pvr_volcanic_fill_vs_non_ubo_bindings(
             pipeline->graphics.fs_non_ubo_bindings, &sdata->common);
+         pvr_volcanic_refresh_gfx_non_ubo_set_mask(pipeline);
          pipeline->graphics.fs_push_const_start =
             sdata->common.push_consts.range.start;
          pipeline->graphics.fs_push_const_count =
