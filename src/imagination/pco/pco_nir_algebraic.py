@@ -7,6 +7,7 @@ import math
 
 a = 'a'
 b = 'b'
+c = 'c'
 
 lower_algebraic = []
 lower_algebraic_late = []
@@ -136,6 +137,25 @@ for op in ('fmin', 'fmax'):
       opt_volcanic_minmax.append(
          (('bcsel@32', ('fneu', a, a), b, (op, src, b)), (op + '(preserve_nan_inf)', src, b)))
 
+# Volcanic fsat(NaN) returns +0.0 and FMOVC returns the non-NaN operand, so
+# fold surviving NClamp/NMax/NMin NaN-guard selects around fsat and affine
+# consumers of fsat. NMax(NMin(a, 1.0), 0.0) lowers to two FMOVCs without a
+# predicate compare.
+opt_volcanic_minmax.extend([
+   (('bcsel@32', ('fneu', a, a), 1.0, ('fsat', a)),
+    ('fmax(preserve_nan_inf)', ('fmin(preserve_nan_inf)', a, 1.0), 0.0)),
+   (('bcsel@32', ('fneu', a, a), 0.0, ('fsat', a)),
+    ('fsat', a)),
+   (('bcsel@32', ('fneu', a, a), '#b(const_in_unit)', ('fsat', ('fmax', a, b))),
+    ('fsat', ('fmax(preserve_nan_inf)', a, b))),
+   (('bcsel@32', ('fneu', a, a), 0.0, ('fmul', ('fsat', a), '#b(const_finite_nonneg)')),
+    ('fmul', ('fsat', a), b)),
+   (('bcsel@32', ('fneu', a, a), '#b(const_finite_not_negzero)', ('fadd', ('fsat', a), b)),
+    ('fadd', ('fsat', a), b)),
+   (('bcsel@32', ('fneu', a, a), '#c(const_finite_not_negzero)', ('ffma', ('fsat', a), '#b(const_finite)', c)),
+    ('ffma', ('fsat', a), b, c)),
+])
+
 # Fold clamp(a, +0.0, 1.0) into fsat after the NaN checks are removed so
 # FADD/FMUL/FMAD producers can absorb .sat directly (or emit one FADD.sat).
 # fmax(a, +0.0) returns +0.0 on NaN and -0.0, matching fsat; skip when FP32
@@ -201,7 +221,69 @@ params=[]
 
 def run():
     import nir_algebraic  # pylint: disable=import-error
-    print('#include "pco_internal.h"')
+    print('''#include <math.h>
+#include "pco_internal.h"
+#include "compiler/nir/nir_search_helpers.h"
+
+static bool
+const_in_unit(const nir_search_state *state, const nir_alu_instr *instr,
+              unsigned src, unsigned num_components, const uint8_t *swizzle)
+{
+   for (unsigned i = 0; i < num_components; i++) {
+      if (!nir_src_is_const(instr->src[src].src))
+         return false;
+      float f = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
+      if (!(f >= 0.0f && f <= 1.0f))
+         return false;
+   }
+   return true;
+}
+
+static bool
+const_finite_nonneg(const nir_search_state *state, const nir_alu_instr *instr,
+                    unsigned src, unsigned num_components,
+                    const uint8_t *swizzle)
+{
+   for (unsigned i = 0; i < num_components; i++) {
+      if (!nir_src_is_const(instr->src[src].src))
+         return false;
+      float f = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
+      if (!isfinite(f) || f < 0.0f)
+         return false;
+   }
+   return true;
+}
+
+static bool
+const_finite_not_negzero(const nir_search_state *state,
+                         const nir_alu_instr *instr, unsigned src,
+                         unsigned num_components, const uint8_t *swizzle)
+{
+   for (unsigned i = 0; i < num_components; i++) {
+      if (!nir_src_is_const(instr->src[src].src))
+         return false;
+      uint32_t u = nir_src_comp_as_uint(instr->src[src].src, swizzle[i]);
+      float f = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
+      if (!isfinite(f) || u == 0x80000000U)
+         return false;
+   }
+   return true;
+}
+
+static bool
+const_finite(const nir_search_state *state, const nir_alu_instr *instr,
+             unsigned src, unsigned num_components, const uint8_t *swizzle)
+{
+   for (unsigned i = 0; i < num_components; i++) {
+      if (!nir_src_is_const(instr->src[src].src))
+         return false;
+      float f = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
+      if (!isfinite(f))
+         return false;
+   }
+   return true;
+}
+''')
     print(nir_algebraic.AlgebraicPass('pco_nir_lower_algebraic', lower_algebraic, params=params).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_int', opt_volcanic_int).render())
     print(nir_algebraic.AlgebraicPass('pco_nir_opt_volcanic_minmax', opt_volcanic_minmax).render())
