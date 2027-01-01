@@ -1973,44 +1973,96 @@ uint32_t pvr_volcanic_ppp_update(const uint32_t *words,
                                  uint32_t count,
                                  const uint32_t *prev,
                                  uint32_t prev_count,
-                                 uint32_t delta[3])
+                                 uint32_t delta[PVR_VOLCANIC_MAX_PPP_DWORDS])
 {
    if (prev_count != count || words[0] != prev[0])
       return count;
 
-   /* Compare the packed image once, excluding the one or two words that
-    * can change independently. Equal lengths alone don't imply equal layouts.
+   /* Emit a partial TA_STATE_HEADER carrying only the sections whose packed
+    * words changed. Equal lengths alone don't imply equal layouts, so require
+    * matching headers above.
     */
    const struct VOLCANIC_TA_STATE_HEADER hdr =
       pvr_csb_unpack(words, TA_STATE_HEADER);
-   const uint32_t pds = 3U + hdr.pres_ispctl_fb + hdr.pres_ispctl_ba +
-                        hdr.pres_ispctl_bb;
-   const uint32_t end = pds + 1U + hdr.pres_pds_data_addr;
-   assert(end <= count);
+   struct VOLCANIC_TA_STATE_HEADER dhdr = { 0 };
+   uint32_t idx = 1U;
+   uint32_t out = 1U;
 
-   /* Single viewport with stream out: two clip words, six viewport words,
-    * WCLAMP, output selects, three varyings, control and three stream words.
-    */
-   if (pds == 3U && count - end == 17U) {
-      if (words[1] != prev[1] || words[2] != prev[2] ||
-          memcmp(words + end, prev + end, 17U * sizeof(*words)))
-         return count;
-   } else if (memcmp(words + 1, prev + 1, (pds - 1U) * sizeof(*words)) ||
-              memcmp(words + end, prev + end, (count - end) * sizeof(*words))) {
-      return count;
+#define PPP_COPY_WORD(flag, present)                                     \
+   if (present) {                                                        \
+      if (words[idx] != prev[idx]) {                                     \
+         dhdr.flag = true;                                               \
+         delta[out++] = words[idx];                                      \
+      }                                                                  \
+      idx++;                                                             \
    }
 
-   if (words[pds] == prev[pds] && words[end - 1U] == prev[end - 1U])
-      return 0U;
+   PPP_COPY_WORD(pres_ispctl, hdr.pres_ispctl);
+   PPP_COPY_WORD(pres_ispctl_fa, hdr.pres_ispctl_fa);
+   PPP_COPY_WORD(pres_ispctl_fb, hdr.pres_ispctl_fb);
+   PPP_COPY_WORD(pres_ispctl_ba, hdr.pres_ispctl_ba);
+   PPP_COPY_WORD(pres_ispctl_bb, hdr.pres_ispctl_bb);
 
-   pvr_csb_pack (&delta[0], TA_STATE_HEADER, dhdr) {
+   /* Keep the PDS shader table and optional PDS data addr paired when either
+    * changes.
+    */
+   const uint32_t pds_len = 1U + hdr.pres_pds_data_addr;
+   if (words[idx] != prev[idx] ||
+       words[idx + pds_len - 1U] != prev[idx + pds_len - 1U]) {
       dhdr.pres_pds_data_addr = hdr.pres_pds_data_addr;
       dhdr.pres_pds_shader_table_fsr = true;
+      memcpy(&delta[out], &words[idx], pds_len * sizeof(*words));
+      out += pds_len;
    }
-   delta[1] = words[pds];
-   if (hdr.pres_pds_data_addr)
-      delta[2] = words[pds + 1U];
-   return 1U + end - pds;
+   idx += pds_len;
+
+   if (hdr.pres_region_clip) {
+      if (words[idx] != prev[idx] || words[idx + 1U] != prev[idx + 1U]) {
+         dhdr.pres_region_clip = true;
+         delta[out++] = words[idx];
+         delta[out++] = words[idx + 1U];
+      }
+      idx += 2U;
+   }
+
+   if (hdr.pres_viewport) {
+      const uint32_t vp_dw =
+         (hdr.view_port_count + 1U) * VOLCANIC_TA_STATE_VIEWPORT_length;
+      if (memcmp(&words[idx], &prev[idx], vp_dw * sizeof(*words)) != 0) {
+         dhdr.pres_viewport = true;
+         dhdr.view_port_count = hdr.view_port_count;
+         memcpy(&delta[out], &words[idx], vp_dw * sizeof(*words));
+         out += vp_dw;
+      }
+      idx += vp_dw;
+   }
+
+   PPP_COPY_WORD(pres_wclamp, hdr.pres_wclamp);
+   PPP_COPY_WORD(pres_outselects, hdr.pres_outselects);
+   PPP_COPY_WORD(pres_varying_word0, hdr.pres_varying_word0);
+   PPP_COPY_WORD(pres_varying_word1, hdr.pres_varying_word1);
+   PPP_COPY_WORD(pres_varying_word2, hdr.pres_varying_word2);
+   PPP_COPY_WORD(pres_ppp_ctrl, hdr.pres_ppp_ctrl);
+   PPP_COPY_WORD(pres_stream_out_size, hdr.pres_stream_out_size);
+
+   if (hdr.pres_stream_out_program) {
+      if (words[idx] != prev[idx] || words[idx + 1U] != prev[idx + 1U]) {
+         dhdr.pres_stream_out_program = true;
+         delta[out++] = words[idx];
+         delta[out++] = words[idx + 1U];
+      }
+      idx += 2U;
+   }
+
+#undef PPP_COPY_WORD
+
+   assert(idx == count);
+   if (out == 1U)
+      return 0U;
+   if (out >= count)
+      return count;
+   VOLCANIC_TA_STATE_HEADER_pack(&delta[0], &dhdr);
+   return out;
 }
 
 uint32_t pvr_volcanic_pack_ppp_single_viewport_state(

@@ -13211,6 +13211,69 @@ static int run_shim_test_cache(enum fence_mode mode,
             const struct pvr_descriptor_set *mst_dst = (const void *)(uintptr_t)mst_sets[1];
             assert(mst_dst->storage_pck_info != NULL && mst_dst->storage_pck_info[0] == exp_pck);
 
+            /* Wave 103: vkCopyDescriptorSet of STORAGE_TEXEL_BUFFER must copy
+             * sampled_image_addrs/sizes so color-load elision aliasing does
+             * not treat the destination slot as unbound (0, 0).
+             */
+            const VkDescriptorSetLayoutBinding stb_bind = {
+               .binding = 0,
+               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+               .descriptorCount = 1,
+               .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+            };
+            const VkDescriptorSetLayoutCreateInfo stb_dsl_ci = {
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+               .bindingCount = 1,
+               .pBindings = &stb_bind,
+            };
+            VkDescriptorSetLayout stb_dsl = VK_NULL_HANDLE;
+            assert(p_vkCreateDescriptorSetLayout(device, &stb_dsl_ci, NULL, &stb_dsl) == VK_SUCCESS);
+            const VkDescriptorPoolSize stb_ps = {
+               .type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+               .descriptorCount = 2,
+            };
+            const VkDescriptorPoolCreateInfo stb_dp_ci = {
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+               .maxSets = 2,
+               .poolSizeCount = 1,
+               .pPoolSizes = &stb_ps,
+            };
+            VkDescriptorPool stb_dp = VK_NULL_HANDLE;
+            assert(p_vkCreateDescriptorPool(device, &stb_dp_ci, NULL, &stb_dp) == VK_SUCCESS);
+            VkDescriptorSetLayout stb_layouts[2] = { stb_dsl, stb_dsl };
+            const VkDescriptorSetAllocateInfo stb_ai = {
+               .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+               .descriptorPool = stb_dp,
+               .descriptorSetCount = 2,
+               .pSetLayouts = stb_layouts,
+            };
+            VkDescriptorSet stb_sets[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+            assert(p_vkAllocateDescriptorSets(device, &stb_ai, stb_sets) == VK_SUCCESS);
+            const VkWriteDescriptorSet stb_w = {
+               .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+               .dstSet = stb_sets[0],
+               .dstBinding = 0,
+               .descriptorCount = 1,
+               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+               .pTexelBufferView = &stb_bv,
+            };
+            p_vkUpdateDescriptorSets(device, 1, &stb_w, 0, NULL);
+            const VkCopyDescriptorSet copy_stb = {
+               .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+               .srcSet = stb_sets[0], .srcBinding = 0, .srcArrayElement = 0,
+               .dstSet = stb_sets[1], .dstBinding = 0, .dstArrayElement = 0,
+               .descriptorCount = 1,
+            };
+            p_vkUpdateDescriptorSets(device, 0, NULL, 1, &copy_stb);
+            const struct pvr_descriptor_set *stb_src = (const void *)(uintptr_t)stb_sets[0];
+            const struct pvr_descriptor_set *stb_dst = (const void *)(uintptr_t)stb_sets[1];
+            assert(stb_src->sampled_image_count >= 1U && stb_dst->sampled_image_count >= 1U);
+            assert(stb_src->sampled_image_addrs[0] != 0U && stb_src->sampled_image_sizes[0] != 0U);
+            assert(stb_dst->sampled_image_addrs[0] == stb_src->sampled_image_addrs[0]);
+            assert(stb_dst->sampled_image_sizes[0] == stb_src->sampled_image_sizes[0]);
+            p_vkDestroyDescriptorPool(device, stb_dp, NULL);
+            p_vkDestroyDescriptorSetLayout(device, stb_dsl, NULL);
+
             /* Mutable (stride=80) -> smaller mutable (stride=32) */
             const VkMutableDescriptorTypeListEXT img_ml = {
                .descriptorTypeCount = ARRAY_SIZE(t_img), .pDescriptorTypes = t_img,
@@ -16956,20 +17019,39 @@ static int run_depth_only_nofs_and_d24s8_swizzle(void)
       .renderPass = rp_cd,
    };
 
+   const VkGraphicsPipelineCreateInfo gp_donly_withfs_ci = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .stageCount = 2U,
+      .pStages = stages,
+      .pVertexInputState = &vi,
+      .pInputAssemblyState = &ia,
+      .pViewportState = &vps,
+      .pRasterizationState = &rs,
+      .pMultisampleState = &ms,
+      .pDepthStencilState = &ds_state,
+      .layout = pl,
+      .renderPass = rp_donly,
+   };
+
    VkPipeline pipe_donly_nofs = VK_NULL_HANDLE;
+   VkPipeline pipe_donly_withfs = VK_NULL_HANDLE;
    VkPipeline pipe_cd_nofs = VK_NULL_HANDLE;
    VkPipeline pipe_cd_withfs = VK_NULL_HANDLE;
    assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
                                       &gp_donly_nofs_ci, NULL, &pipe_donly_nofs) == VK_SUCCESS);
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
+                                      &gp_donly_withfs_ci, NULL, &pipe_donly_withfs) == VK_SUCCESS);
    assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
                                       &gp_cd_nofs_ci, NULL, &pipe_cd_nofs) == VK_SUCCESS);
    assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
                                       &gp_cd_withfs_ci, NULL, &pipe_cd_withfs) == VK_SUCCESS);
 
    struct pvr_volcanic_pipeline *p_donly = pvr_volcanic_pipeline_from_handle(pipe_donly_nofs);
+   struct pvr_volcanic_pipeline *p_donly_fs = pvr_volcanic_pipeline_from_handle(pipe_donly_withfs);
    struct pvr_volcanic_pipeline *p_cd_nofs = pvr_volcanic_pipeline_from_handle(pipe_cd_nofs);
    struct pvr_volcanic_pipeline *p_cd_fs = pvr_volcanic_pipeline_from_handle(pipe_cd_withfs);
    assert(p_donly->graphics.fs_pds_primary.pvr_bo == NULL);
+   assert(p_donly_fs->graphics.fs_pds_primary.pvr_bo != NULL);
    assert(p_cd_nofs->graphics.fs_pds_primary.pvr_bo == NULL);
    assert(p_cd_fs->graphics.fs_pds_primary.pvr_bo != NULL);
 
@@ -17007,6 +17089,13 @@ static int run_depth_only_nofs_and_d24s8_swizzle(void)
    } draw_cases[] = {
       {
          rp_donly, fb_donly, 1U, &clears[1], pipe_donly_nofs,
+         true, VOLCANIC_TA_PASSTYPE_OPAQUE, pvr_dev->volcanic.fs_nop_pds.data_offset,
+      },
+      {
+         /* Wave 103: depth-only pass with a side-effect-free FS suppresses FS
+          * dispatch, keeping tagwritedisable=true and OPAQUE passtype.
+          */
+         rp_donly, fb_donly, 1U, &clears[1], pipe_donly_withfs,
          true, VOLCANIC_TA_PASSTYPE_OPAQUE, pvr_dev->volcanic.fs_nop_pds.data_offset,
       },
       {
@@ -17062,6 +17151,7 @@ static int run_depth_only_nofs_and_d24s8_swizzle(void)
 
    p_vkDestroyCommandPool(device, cpool, NULL);
    p_vkDestroyPipeline(device, pipe_donly_nofs, NULL);
+   p_vkDestroyPipeline(device, pipe_donly_withfs, NULL);
    p_vkDestroyPipeline(device, pipe_cd_nofs, NULL);
    p_vkDestroyPipeline(device, pipe_cd_withfs, NULL);
    p_vkDestroyShaderModule(device, fs_sm, NULL);
@@ -30730,7 +30820,23 @@ run_rt_slot_seq_tracking_child(void)
          assert(g_rt_seq_spy.render_submit_frag_sig_null == 0U);
          assert(pvr_q0->volcanic_geom_wait_sync != NULL);
          assert(p_vkQueueWaitIdle(q0) == VK_SUCCESS);
+         /* Wave 103: QueueWaitIdle clears volcanic_saw_gs_pre_compute once
+          * idle, re-enabling true cross-submit frag-signal elision (!next).
+          */
+         assert(!pvr_q0->volcanic_saw_gs_pre_compute);
          assert(g_rt_seq_spy.export_timeline_frag_calls == 0U);
+         g_rt_seq_spy.render_submit_count = 0U;
+         g_rt_seq_spy.render_submit_frag_sig_null = 0U;
+         assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U,
+            .pCommandBuffers = &xcb[7],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_rt_seq_spy.render_submit_count == 1U);
+         assert(g_rt_seq_spy.render_submit_frag_sig_null == 1U);
+         assert(p_vkQueueWaitIdle(q0) == VK_SUCCESS);
+         g_rt_seq_spy.export_timeline_frag_calls = 0U;
+         pvr_q0->volcanic_saw_gs_pre_compute = true;
          g_rt_seq_spy.render_submit_count = 0U;
          g_rt_seq_spy.render_submit_frag_sig_null = 0U;
          VkCommandBuffer pair_w101[2] = { xcb[0], xcb[1] };
@@ -38869,6 +38975,11 @@ run_tess_prefix_order_child(const char *bvnc)
          ovf_dc->overflow = 0U;
          for (unsigned c = INDEP; c <= GEOM_WRITE_THEN_DEP * 4U; c++) {
             const unsigned kind = c % (GEOM_WRITE_THEN_DEP + 1U);
+            /* Wave 103: QueueWaitIdle clears volcanic_saw_gs_pre_compute;
+             * re-arm it per iteration so Case I exercises steady-state
+             * cross-submit retention after a prior gs_pre_compute.
+             */
+            pvr_q->volcanic_saw_gs_pre_compute = true;
 
             /* Plain job, fragments -> geometry dependency, plain job */
             if (kind == GEOM_WRITE_THEN_DEP) {
@@ -39444,6 +39555,11 @@ run_tess_prefix_order_child(const char *bvnc)
                   list_inithead(&app_comp_w101.control_stream.pvr_bo_list);
                   list_del(&empty_comp_lane_w101.link);
                   list_addtail(&app_comp_w101.link, &drv_disj_w98->sub_cmds);
+                  /* Wave 103: QueueWaitIdle at the end of W101-A cleared
+                   * volcanic_saw_gs_pre_compute; re-arm it here so W101-B
+                   * tests steady-state app_compute submit-tail retention.
+                   */
+                  pvr_q1->volcanic_saw_gs_pre_compute = true;
                   assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
                      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                      .commandBufferCount = 1U, .pCommandBuffers = &cb_disj,
@@ -39453,6 +39569,10 @@ run_tess_prefix_order_child(const char *bvnc)
                   assert(p_vkWaitForFences(device, 1U, &w101_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
                   assert(p_vkResetFences(device, 1U, &w101_fence) == VK_SUCCESS);
                   assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+                  /* Re-arm after QueueWaitIdle so this strictly checks that
+                   * empty_comp_lane_w101 blocks keep_tail_geom.
+                   */
+                  pvr_q1->volcanic_saw_gs_pre_compute = true;
                   list_addtail(&empty_comp_lane_w101.link, &drv_disj_w98->sub_cmds);
                   assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
                      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -39461,9 +39581,37 @@ run_tess_prefix_order_child(const char *bvnc)
                   assert(pvr_q1->volcanic_geom_wait_sync == NULL);
                   assert(p_vkWaitForFences(device, 1U, &w101_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
                   assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
-                  p_vkDestroyFence(device, w101_fence, NULL);
                   list_del(&empty_comp_lane_w101.link);
                   list_del(&app_comp_w101.link);
+
+                  /* Wave 103: empty graphics sub-cmd with geom_wait_frag=true
+                   * stops empty-gfx lookahead in both precedes_indep_gs_pre_compute
+                   * and is_submit_tail so no wasted geom sync is exported.
+                   */
+                  struct pvr_volcanic_sub_cmd empty_gwf_w103 = {
+                     .type = PVR_SUB_CMD_TYPE_GRAPHICS,
+                     .geom_wait_frag = true,
+                  };
+                  pvr_dev->volcanic.elide_unused_geom_sync = true;
+                  pvr_q1->volcanic_saw_gs_pre_compute = true;
+                  list_addtail(&empty_gwf_w103.link, &drv_disj_w98->sub_cmds);
+                  assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .commandBufferCount = 1U, .pCommandBuffers = &cb_disj,
+                  }, w101_fence) == VK_SUCCESS);
+                  assert(pvr_q1->volcanic_geom_wait_sync == NULL);
+                  assert(p_vkWaitForFences(device, 1U, &w101_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+                  assert(p_vkResetFences(device, 1U, &w101_fence) == VK_SUCCESS);
+                  assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+                  assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .commandBufferCount = 2U, .pCommandBuffers = w98_cbs,
+                  }, VK_NULL_HANDLE) == VK_SUCCESS);
+                  assert(pvr_q1->volcanic_geom_wait_sync == NULL);
+                  assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+                  list_del(&empty_gwf_w103.link);
+                  pvr_dev->volcanic.elide_unused_geom_sync = saved_elide;
+                  p_vkDestroyFence(device, w101_fence, NULL);
 
                   /* Wave 101 W101-C: idle_frag_only_sem allows gs_pre_compute
                    * to overlap a frag-only wait semaphore when

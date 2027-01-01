@@ -725,14 +725,14 @@ uint32_t pvr_volcanic_pack_ppp_state(
    uint32_t dword_capacity);
 
 /* Return zero for unchanged state, count for a full update, or the number
- * of words written to delta for a PDS-only update. Pass prev_count = 0
- * when there is no previous full state.
+ * of words written to delta for a partial TA_STATE_HEADER update. Pass
+ * prev_count = 0 when there is no previous full state.
  */
 uint32_t pvr_volcanic_ppp_update(const uint32_t *words,
                                  uint32_t count,
                                  const uint32_t *prev,
                                  uint32_t prev_count,
-                                 uint32_t delta[3]);
+                                 uint32_t delta[PVR_VOLCANIC_MAX_PPP_DWORDS]);
 
 uint32_t pvr_volcanic_pack_ppp_single_viewport_state(
    const struct pvr_volcanic_ppp_single_vp_info *info,
