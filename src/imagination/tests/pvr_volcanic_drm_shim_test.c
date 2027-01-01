@@ -63929,6 +63929,7 @@ run_twiddle_vec_and_copy3d_128b_child(void)
    LOAD_DEV(vkCmdCopyBuffer);
    LOAD_DEV(vkCmdPipelineBarrier2);
    LOAD_DEV(vkCmdCopyBufferToImage);
+   LOAD_DEV(vkCmdCopyImageToBuffer);
    LOAD_DEV(vkCmdCopyImage);
 
    struct pvr_device *pvr_dev = pvr_device_from_handle(device);
@@ -64279,6 +64280,201 @@ run_twiddle_vec_and_copy3d_128b_child(void)
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
       assert(co_sc->prof_xfer_bytes == 256U);
 #endif
+   }
+
+   /* 3d. Coalescing contiguous regions in B2I, I2B, and CmdCopyImage2. */
+   {
+      /* B2I linear Y-strips (4 contiguous rows of 80px -> 1 dispatch). */
+      const VkBufferImageCopy b2i_y[4] = {
+         { .bufferOffset = 0U, .bufferRowLength = 80U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .imageOffset = { 0, 0, 0 }, .imageExtent = { 80U, 1U, 1U } },
+         { .bufferOffset = 320U, .bufferRowLength = 80U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .imageOffset = { 0, 1, 0 }, .imageExtent = { 80U, 1U, 1U } },
+         { .bufferOffset = 640U, .bufferRowLength = 80U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .imageOffset = { 0, 2, 0 }, .imageExtent = { 80U, 1U, 1U } },
+         { .bufferOffset = 960U, .bufferRowLength = 80U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .imageOffset = { 0, 3, 0 }, .imageExtent = { 80U, 1U, 1U } },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBufferToImage(cb, src_buf, lin_img, VK_IMAGE_LAYOUT_GENERAL, 4U, b2i_y);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      struct pvr_volcanic_sub_cmd *c_sc =
+         list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
+      assert(c_sc->dispatch_count == 1U);
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+      assert(c_sc->prof_xfer_bytes == 1280U);
+#endif
+
+      /* B2I linear X-strips (2x 16x1 = 64B strips -> 1x COPY_1D_128B). */
+      const VkBufferImageCopy b2i_x[2] = {
+         { .bufferOffset = 0U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .imageOffset = { 0, 0, 0 }, .imageExtent = { 16U, 1U, 1U } },
+         { .bufferOffset = 64U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .imageOffset = { 16, 0, 0 }, .imageExtent = { 16U, 1U, 1U } },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBufferToImage(cb, src_buf, lin_img, VK_IMAGE_LAYOUT_GENERAL, 2U, b2i_x);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      c_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->dispatch_count == 1U);
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+      assert(c_sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_1D_128B);
+      assert(c_sc->prof_xfer_bytes == 128U);
+#endif
+
+      /* B2I linear array layers (2 contiguous layers -> 1 dispatch). */
+      const VkBufferImageCopy b2i_l[2] = {
+         { .bufferOffset = 0U, .bufferRowLength = 80U, .bufferImageHeight = 8U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .imageExtent = { 80U, 4U, 1U } },
+         { .bufferOffset = 80U * 8U * 4U, .bufferRowLength = 80U, .bufferImageHeight = 8U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 1U }, .imageExtent = { 80U, 4U, 1U } },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBufferToImage(cb, src_buf, lin_img, VK_IMAGE_LAYOUT_GENERAL, 2U, b2i_l);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      c_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->dispatch_count == 1U);
+
+      /* B2I linear non-contiguous Y-strips stay split (2 dispatches). */
+      const VkBufferImageCopy b2i_gap[2] = {
+         { .bufferOffset = 0U, .bufferRowLength = 80U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .imageOffset = { 0, 0, 0 }, .imageExtent = { 80U, 1U, 1U } },
+         { .bufferOffset = 640U, .bufferRowLength = 80U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .imageOffset = { 0, 2, 0 }, .imageExtent = { 80U, 1U, 1U } },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBufferToImage(cb, src_buf, lin_img, VK_IMAGE_LAYOUT_GENERAL, 2U, b2i_gap);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      c_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->dispatch_count == 2U);
+
+      /* B2I twiddled Y-strips (2 contiguous strips -> 1 dispatch). */
+      const VkBufferImageCopy b2i_tw_y[2] = {
+         { .bufferOffset = 0U, .bufferRowLength = 64U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .imageOffset = { 0, 0, 0 }, .imageExtent = { 64U, 16U, 1U } },
+         { .bufferOffset = 64U * 16U * 4U, .bufferRowLength = 64U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .imageOffset = { 0, 16, 0 }, .imageExtent = { 64U, 16U, 1U } },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBufferToImage(cb, src_buf, tw_rgba, VK_IMAGE_LAYOUT_GENERAL, 2U, b2i_tw_y);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      c_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->dispatch_count == 1U);
+
+      /* B2I twiddled array layers (2 contiguous layers -> 1 dispatch). */
+      const VkBufferImageCopy b2i_tw_l[2] = {
+         { .bufferOffset = 0U, .bufferRowLength = 64U, .bufferImageHeight = 64U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .imageExtent = { 64U, 64U, 1U } },
+         { .bufferOffset = 64U * 64U * 4U, .bufferRowLength = 64U, .bufferImageHeight = 64U, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 1U }, .imageExtent = { 64U, 64U, 1U } },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBufferToImage(cb, src_buf, tw_rgba, VK_IMAGE_LAYOUT_GENERAL, 2U, b2i_tw_l);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      c_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->dispatch_count == 1U);
+
+      /* I2B linear Y-strips (2 contiguous rows -> 1 dispatch). */
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyImageToBuffer(cb, lin_img, VK_IMAGE_LAYOUT_GENERAL, dst_buf, 2U, b2i_y);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      c_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->dispatch_count == 1U);
+
+      /* I2B linear array layers (2 contiguous layers -> 1 dispatch). */
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyImageToBuffer(cb, lin_img, VK_IMAGE_LAYOUT_GENERAL, dst_buf, 2U, b2i_l);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      c_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->dispatch_count == 1U);
+
+      /* CmdCopyImage2 linear tests with a second disjoint linear image. */
+      VkImage lin_img2 = VK_NULL_HANDLE;
+      VkDeviceMemory lin_mem2 = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = { 80U, 8U, 1U },
+         .mipLevels = 1U,
+         .arrayLayers = 2U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_LINEAR,
+         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      }, NULL, &lin_img2) == VK_SUCCESS);
+      VkMemoryRequirements mr2;
+      p_vkGetImageMemoryRequirements(device, lin_img2, &mr2);
+      const uint32_t mt2 = tw_find_mem_type(&mem_props, mr2.memoryTypeBits,
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = mr2.size, .memoryTypeIndex = mt2,
+      }, NULL, &lin_mem2) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, lin_img2, lin_mem2, 0U) == VK_SUCCESS);
+
+      /* CI linear Y-strips (4 contiguous rows -> 1 dispatch). */
+      const VkImageCopy ci_y[4] = {
+         { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .srcOffset = { 0, 0, 0 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .dstOffset = { 0, 0, 0 }, .extent = { 80U, 1U, 1U } },
+         { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .srcOffset = { 0, 1, 0 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .dstOffset = { 0, 1, 0 }, .extent = { 80U, 1U, 1U } },
+         { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .srcOffset = { 0, 2, 0 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .dstOffset = { 0, 2, 0 }, .extent = { 80U, 1U, 1U } },
+         { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .srcOffset = { 0, 3, 0 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .dstOffset = { 0, 3, 0 }, .extent = { 80U, 1U, 1U } },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyImage(cb, lin_img, VK_IMAGE_LAYOUT_GENERAL, lin_img2, VK_IMAGE_LAYOUT_GENERAL, 4U, ci_y);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      c_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->dispatch_count == 1U);
+
+      /* CI linear X-strips (2x 16x1 = 64B strips -> 1x COPY_1D_128B). */
+      const VkImageCopy ci_x[2] = {
+         { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .srcOffset = { 0, 0, 0 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .dstOffset = { 0, 0, 0 }, .extent = { 16U, 1U, 1U } },
+         { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .srcOffset = { 16, 0, 0 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .dstOffset = { 16, 0, 0 }, .extent = { 16U, 1U, 1U } },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyImage(cb, lin_img, VK_IMAGE_LAYOUT_GENERAL, lin_img2, VK_IMAGE_LAYOUT_GENERAL, 2U, ci_x);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      c_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->dispatch_count == 1U);
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+      assert(c_sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_1D_128B);
+      assert(c_sc->prof_xfer_bytes == 128U);
+#endif
+
+      /* CI linear array layers (2 contiguous layers -> 1 dispatch). */
+      const VkImageCopy ci_l[2] = {
+         { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .extent = { 80U, 4U, 1U } },
+         { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 1U }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 1U }, .extent = { 80U, 4U, 1U } },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyImage(cb, lin_img, VK_IMAGE_LAYOUT_GENERAL, lin_img2, VK_IMAGE_LAYOUT_GENERAL, 2U, ci_l);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      c_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->dispatch_count == 1U);
+
+      /* CI linear non-contiguous Y-strips stay split (2 dispatches). */
+      const VkImageCopy ci_gap[2] = {
+         { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .srcOffset = { 0, 0, 0 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .dstOffset = { 0, 0, 0 }, .extent = { 80U, 1U, 1U } },
+         { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .srcOffset = { 0, 2, 0 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .dstOffset = { 0, 2, 0 }, .extent = { 80U, 1U, 1U } },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyImage(cb, lin_img, VK_IMAGE_LAYOUT_GENERAL, lin_img2, VK_IMAGE_LAYOUT_GENERAL, 2U, ci_gap);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      c_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->dispatch_count == 2U);
+
+      /* CI same-image merged-overlap (row 0->1, row 1->2) stays split. */
+      const VkImageCopy ci_ovl[2] = {
+         { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .srcOffset = { 0, 0, 0 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .dstOffset = { 0, 1, 0 }, .extent = { 80U, 1U, 1U } },
+         { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .srcOffset = { 0, 1, 0 }, .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U }, .dstOffset = { 0, 2, 0 }, .extent = { 80U, 1U, 1U } },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyImage(cb, lin_img, VK_IMAGE_LAYOUT_GENERAL, lin_img, VK_IMAGE_LAYOUT_GENERAL, 2U, ci_ovl);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      c_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(c_sc->dispatch_count == 2U);
+
+      p_vkDestroyImage(device, lin_img2, NULL);
+      p_vkFreeMemory(device, lin_mem2, NULL);
    }
 
    /* 4. COPY_3D_128B: row_bytes=300 (75*4), rows=4, 2 layers, row_pitch=320. */
