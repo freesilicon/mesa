@@ -1147,12 +1147,18 @@ static bool volcanic_is_plain_temp32(pco_ref ref, unsigned *idx_out)
    return true;
 }
 
+static unsigned volcanic_ref_dwords(pco_ref ref)
+{
+   return MAX2(pco_ref_get_chans(ref), 1U) *
+          DIV_ROUND_UP(pco_ref_get_bits(ref), 32U);
+}
+
 static bool volcanic_ref_touches_temp(pco_ref ref, unsigned idx)
 {
    if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP)
       return false;
-   unsigned chans = MAX2(pco_ref_get_chans(ref), 1U);
-   return idx >= ref.val && idx < ref.val + chans;
+   unsigned dwords = volcanic_ref_dwords(ref);
+   return idx >= ref.val && idx < ref.val + dwords;
 }
 
 static bool volcanic_instr_reads_temp(const pco_instr *instr, unsigned idx)
@@ -1194,6 +1200,7 @@ static bool volcanic_instr_is_safe_sync_def_for_mbyp_fold(const pco_instr *def)
    case PCO_OP_FABS:
    case PCO_OP_FRCP:
    case PCO_OP_FRSQ:
+   case PCO_OP_FSQRT:
    case PCO_OP_FEXP:
    case PCO_OP_FLOG:
    case PCO_OP_IADD32:
@@ -1417,8 +1424,8 @@ static void mbyp_bitset_add_temp_ref(BITSET_WORD *set,
 {
    if (!pco_ref_is_reg(ref) || pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP)
       return;
-   unsigned chans = MAX2(pco_ref_get_chans(ref), 1U);
-   for (unsigned c = 0U; c < chans; ++c) {
+   unsigned dwords = volcanic_ref_dwords(ref);
+   for (unsigned c = 0U; c < dwords; ++c) {
       unsigned t = ref.val + c;
       if (t < num_temps)
          BITSET_SET(set, t);
@@ -1568,6 +1575,44 @@ static unsigned mbyp_next_entry_after(const struct mbyp_cfg *cfg,
    return fallback;
 }
 
+static void mbyp_add_list_exit_succ(struct mbyp_cfg *cfg,
+                                    const struct list_head *list,
+                                    unsigned succ_idx)
+{
+   if (list_is_empty(list) || succ_idx == ~0U)
+      return;
+   pco_cf_node *last = list_last_entry(list, pco_cf_node, link);
+   if (last->type == PCO_CF_NODE_TYPE_BLOCK) {
+      pco_block *lb = pco_cf_node_as_block(last);
+      if (lb->index < cfg->blk_idx_cap)
+         mbyp_add_succ(cfg, cfg->blk_idx_map[lb->index], succ_idx);
+   } else if (last->type == PCO_CF_NODE_TYPE_IF) {
+      pco_if *pif = pco_cf_node_as_if(last);
+      if (!list_is_empty(&pif->epilogue)) {
+         mbyp_add_list_exit_succ(cfg, &pif->epilogue, succ_idx);
+      } else {
+         if (!list_is_empty(&pif->then_body))
+            mbyp_add_list_exit_succ(cfg, &pif->then_body, succ_idx);
+         else
+            mbyp_add_list_exit_succ(cfg, &pif->prologue, succ_idx);
+         if (!list_is_empty(&pif->else_body))
+            mbyp_add_list_exit_succ(cfg, &pif->else_body, succ_idx);
+         else if (!list_is_empty(&pif->interlogue))
+            mbyp_add_list_exit_succ(cfg, &pif->interlogue, succ_idx);
+         else if (list_is_empty(&pif->then_body))
+            mbyp_add_list_exit_succ(cfg, &pif->prologue, succ_idx);
+      }
+   } else if (last->type == PCO_CF_NODE_TYPE_LOOP) {
+      pco_loop *lp = pco_cf_node_as_loop(last);
+      if (!list_is_empty(&lp->epilogue))
+         mbyp_add_list_exit_succ(cfg, &lp->epilogue, succ_idx);
+      else if (!list_is_empty(&lp->interlogue))
+         mbyp_add_list_exit_succ(cfg, &lp->interlogue, succ_idx);
+      else
+         mbyp_add_list_exit_succ(cfg, &lp->body, succ_idx);
+   }
+}
+
 static void mbyp_build_cf_edges(struct mbyp_cfg *cfg,
                                 const struct list_head *list,
                                 unsigned after_idx,
@@ -1644,47 +1689,68 @@ static void mbyp_build_cf_edges(struct mbyp_cfg *cfg,
                              lp_exit, lp_cont);
          /* Back-edge and exit from loop interlogue/body tail. */
          if (!list_is_empty(&lp->interlogue) && lp_exit != ~0U) {
-            pco_cf_node *last =
-               list_last_entry(&lp->interlogue, pco_cf_node, link);
-            if (last->type == PCO_CF_NODE_TYPE_BLOCK) {
-               pco_block *lb = pco_cf_node_as_block(last);
-               if (lb->index < cfg->blk_idx_cap)
-                  mbyp_add_succ(cfg, cfg->blk_idx_map[lb->index], lp_exit);
-            }
+            mbyp_add_list_exit_succ(cfg, &lp->interlogue, lp_exit);
          } else if (inter_e == ~0U && !list_is_empty(&lp->body) &&
                     lp_exit != ~0U) {
-            pco_cf_node *last = list_last_entry(&lp->body, pco_cf_node, link);
-            if (last->type == PCO_CF_NODE_TYPE_BLOCK) {
-               pco_block *lb = pco_cf_node_as_block(last);
-               if (lb->index < cfg->blk_idx_cap)
-                  mbyp_add_succ(cfg, cfg->blk_idx_map[lb->index], lp_exit);
-            }
+            mbyp_add_list_exit_succ(cfg, &lp->body, lp_exit);
          }
          mbyp_build_cf_edges(cfg, &lp->epilogue, nxt, break_idx, cont_idx);
       }
    }
 }
 
+static void mbyp_collect_blocks(struct util_dynarray *blocks,
+                                const struct list_head *list)
+{
+   list_for_each_entry (pco_cf_node, cn, list, link) {
+      if (cn->type == PCO_CF_NODE_TYPE_BLOCK) {
+         pco_block *b = pco_cf_node_as_block(cn);
+         util_dynarray_append_typed(blocks, pco_block *, b);
+      } else if (cn->type == PCO_CF_NODE_TYPE_IF) {
+         pco_if *pif = pco_cf_node_as_if(cn);
+         mbyp_collect_blocks(blocks, &pif->prologue);
+         mbyp_collect_blocks(blocks, &pif->then_body);
+         mbyp_collect_blocks(blocks, &pif->interlogue);
+         mbyp_collect_blocks(blocks, &pif->else_body);
+         mbyp_collect_blocks(blocks, &pif->epilogue);
+      } else if (cn->type == PCO_CF_NODE_TYPE_LOOP) {
+         pco_loop *lp = pco_cf_node_as_loop(cn);
+         mbyp_collect_blocks(blocks, &lp->prologue);
+         mbyp_collect_blocks(blocks, &lp->body);
+         mbyp_collect_blocks(blocks, &lp->interlogue);
+         mbyp_collect_blocks(blocks, &lp->epilogue);
+      }
+   }
+}
+
 static bool mbyp_compute_liveness(struct mbyp_cfg *cfg, pco_func *func)
 {
+   struct util_dynarray block_list;
+   util_dynarray_init(&block_list, cfg->mem_ctx);
+   mbyp_collect_blocks(&block_list, &func->body);
+
    unsigned num_temps = 0U;
-   unsigned num_blocks = 0U;
-   pco_foreach_block_in_func (block, func) {
-      num_blocks++;
+   unsigned num_blocks = util_dynarray_num_elements(&block_list, pco_block *);
+   util_dynarray_foreach (&block_list, pco_block *, pb) {
+      pco_block *block = *pb;
       pco_foreach_instr_in_block (instr, block) {
          pco_foreach_instr_src (src, instr) {
+            if (pco_ref_is_idx_reg(*src))
+               return false;
             if (pco_ref_is_reg(*src) &&
                 pco_ref_get_reg_class(*src) == PCO_REG_CLASS_TEMP) {
-               unsigned end = src->val + MAX2(pco_ref_get_chans(*src), 1U);
+               unsigned end = src->val + volcanic_ref_dwords(*src);
                if (end > num_temps)
                   num_temps = end;
             }
          }
          for (unsigned d = 0U; d < instr->num_dests; ++d) {
             pco_ref dst = instr->dest[d];
+            if (!pco_ref_is_null(dst) && pco_ref_is_idx_reg(dst))
+               return false;
             if (!pco_ref_is_null(dst) && pco_ref_is_reg(dst) &&
                 pco_ref_get_reg_class(dst) == PCO_REG_CLASS_TEMP) {
-               unsigned end = dst.val + MAX2(pco_ref_get_chans(dst), 1U);
+               unsigned end = dst.val + volcanic_ref_dwords(dst);
                if (end > num_temps)
                   num_temps = end;
             }
@@ -1704,7 +1770,8 @@ static bool mbyp_compute_liveness(struct mbyp_cfg *cfg, pco_func *func)
 
    cfg->blocks = rzalloc_array(cfg->mem_ctx, struct mbyp_block_info, num_blocks);
    unsigned bi = 0U;
-   pco_foreach_block_in_func (block, func) {
+   util_dynarray_foreach (&block_list, pco_block *, pb) {
+      pco_block *block = *pb;
       struct mbyp_block_info *info = &cfg->blocks[bi];
       info->block = block;
       util_dynarray_init(&info->succs, cfg->mem_ctx);
@@ -1720,8 +1787,8 @@ static bool mbyp_compute_liveness(struct mbyp_cfg *cfg, pco_func *func)
             if (!pco_ref_is_reg(*src) ||
                 pco_ref_get_reg_class(*src) != PCO_REG_CLASS_TEMP)
                continue;
-            unsigned chans = MAX2(pco_ref_get_chans(*src), 1U);
-            for (unsigned c = 0U; c < chans; ++c) {
+            unsigned dwords = volcanic_ref_dwords(*src);
+            for (unsigned c = 0U; c < dwords; ++c) {
                unsigned t = src->val + c;
                if (t < num_temps && !BITSET_TEST(info->kill, t))
                   BITSET_SET(info->use, t);

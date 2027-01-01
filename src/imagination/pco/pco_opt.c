@@ -1378,6 +1378,85 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
             continue;
 
          unsigned id = move->dest[0].val;
+         if (use_count[id] > 1U) {
+            if (pco_ref_get_bits(move->src[0]) != pco_ref_get_bits(move->dest[0]))
+               continue;
+            bool mu_ok = true;
+            unsigned seen = 0U;
+            pco_instr *last_use = NULL;
+            for (struct list_head *n = move->link.next;
+                 n != &move->parent_block->instrs;
+                 n = n->next) {
+               pco_instr *scan = list_entry(n, pco_instr, link);
+               bool reads_id = false;
+               pco_foreach_instr_src_ssa (psrc, scan) {
+                  if (psrc->val == id) {
+                     reads_id = true;
+                     seen++;
+                     if (scan->op == PCO_OP_COMP ||
+                         scan->op == PCO_OP_BCMP ||
+                         !list_is_empty(&scan->phi_srcs) ||
+                         !pco_ref_is_scalar(*psrc) ||
+                         (pco_instr_has_rpt(scan) && pco_instr_get_rpt(scan) > 1) ||
+                         (pco_instr_has_exec_cnd(scan) &&
+                          pco_instr_get_exec_cnd(scan) != PCO_EXEC_CND_E1_ZX) ||
+                         (pco_instr_has_olchk(scan) && pco_instr_get_olchk(scan))) {
+                        mu_ok = false;
+                        break;
+                     }
+                  }
+               }
+               if (!mu_ok)
+                  break;
+               if (reads_id)
+                  last_use = scan;
+            }
+            if (!mu_ok || !last_use || seen != use_count[id])
+               continue;
+
+            bool clobbered = false;
+            for (struct list_head *n = move->link.next;
+                 n != &move->parent_block->instrs;
+                 n = n->next) {
+               pco_instr *scan = list_entry(n, pco_instr, link);
+               if (scan == last_use)
+                  break;
+               if (!pco_instr_has_default_exec(scan)) {
+                  clobbered = true;
+                  break;
+               }
+               pco_foreach_instr_dest_vreg (pdest, scan) {
+                  unsigned dch = MAX2(pco_ref_get_chans(*pdest), 1U);
+                  if (move->src[0].val >= pdest->val &&
+                      move->src[0].val < pdest->val + dch) {
+                     clobbered = true;
+                     break;
+                  }
+               }
+               if (clobbered)
+                  break;
+            }
+            if (clobbered)
+               continue;
+
+            for (struct list_head *n = move->link.next;
+                 n != &move->parent_block->instrs;
+                 n = n->next) {
+               pco_instr *scan = list_entry(n, pco_instr, link);
+               pco_foreach_instr_src_ssa (psrc, scan) {
+                  if (psrc->val == id) {
+                     psrc->type = move->src[0].type;
+                     psrc->reg_class = move->src[0].reg_class;
+                     psrc->val = move->src[0].val;
+                  }
+               }
+               if (scan == last_use)
+                  break;
+            }
+            pco_instr_delete(move);
+            progress = true;
+            continue;
+         }
          if (use_count[id] != 1U || !single_use[id].instr)
             continue;
 
