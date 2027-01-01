@@ -348,6 +348,8 @@ static bool pco_instr_blocks_ld_merge(const pco_instr *instr)
    case PCO_OP_OP_ATOMIC_OFFSET:
    case PCO_OP_ATOMIC_LOCAL:
    case PCO_OP_FENCE:
+   case PCO_OP_WOP:
+   case PCO_OP_WDF:
    case PCO_OP_BR:
    case PCO_OP_BR_NEXT:
    case PCO_OP_BR_SKIP_NEXT:

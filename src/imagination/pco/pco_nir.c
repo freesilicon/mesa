@@ -2798,7 +2798,9 @@ static bool volcanic_block_ssbo(nir_intrinsic_instr *intr,
 {
    if (intr->intrinsic != nir_intrinsic_load_ssbo || intr->def.bit_size != 32 ||
        intr->def.num_components != 1 || nir_intrinsic_align(intr) < 4 ||
-       nir_intrinsic_offset_shift(intr) != 0 || !nir_intrinsic_can_reorder(intr))
+       nir_intrinsic_offset_shift(intr) != 0 ||
+       !nir_intrinsic_can_reorder(intr) ||
+       (nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
       return false;
 
    const pco_binding_data *binding = volcanic_load_binding(intr, common);
@@ -3174,7 +3176,8 @@ static bool lower_volcanic_bounded_ssbo_load(nir_builder *b,
    const pco_common_data *common = data;
    if (intr->intrinsic != nir_intrinsic_load_ssbo ||
        !util_is_power_of_two_nonzero(intr->def.num_components) ||
-       nir_intrinsic_offset_shift(intr) != 0)
+       nir_intrinsic_offset_shift(intr) != 0 ||
+       (nir_intrinsic_access(intr) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
       return false;
 
    if (common && (common->robust_buffer_access || common->robust_ssbo_access)) {
