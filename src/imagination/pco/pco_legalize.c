@@ -1862,6 +1862,190 @@ static bool volcanic_fold_post_ra_mbyps(pco_shader *shader)
    return progress;
 }
 
+struct mbyp_val_entry {
+   uint32_t kind; /* 1=temp, 2=shared, 3=vtxin, 4=coeff, 5=const, 6=imm */
+   uint32_t key;
+   uint64_t id;
+};
+
+static bool mbyp_val_key(pco_ref ref, uint32_t *kind_out, uint32_t *key_out)
+{
+   if (pco_ref_get_bits(ref) != 32U || pco_ref_get_chans(ref) != 1U ||
+       pco_ref_has_mods_set(ref))
+      return false;
+
+   if (pco_ref_is_imm(ref)) {
+      *kind_out = 6U;
+      *key_out = pco_ref_get_imm(ref);
+      return true;
+   }
+   if (!pco_ref_is_reg(ref))
+      return false;
+   switch (pco_ref_get_reg_class(ref)) {
+   case PCO_REG_CLASS_TEMP:
+      *kind_out = 1U;
+      *key_out = ref.val;
+      return true;
+   case PCO_REG_CLASS_SHARED:
+      *kind_out = 2U;
+      *key_out = ref.val;
+      return true;
+   case PCO_REG_CLASS_VTXIN:
+      *kind_out = 3U;
+      *key_out = ref.val;
+      return true;
+   case PCO_REG_CLASS_COEFF:
+      *kind_out = 4U;
+      *key_out = ref.val;
+      return true;
+   case PCO_REG_CLASS_CONST:
+      *kind_out = 5U;
+      *key_out = ref.val;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static uint64_t mbyp_val_get(struct mbyp_val_entry *tab, unsigned *cnt,
+                             unsigned cap, uint64_t *next_id,
+                             uint32_t kind, uint32_t key)
+{
+   for (unsigned i = 0U; i < *cnt; ++i) {
+      if (tab[i].kind == kind && tab[i].key == key)
+         return tab[i].id;
+   }
+   uint64_t id = (*next_id)++;
+   if (*cnt < cap)
+      tab[(*cnt)++] = (struct mbyp_val_entry){ .kind = kind, .key = key, .id = id };
+   return id;
+}
+
+static void mbyp_val_set(struct mbyp_val_entry *tab, unsigned *cnt,
+                         unsigned cap, uint32_t kind, uint32_t key, uint64_t id)
+{
+   for (unsigned i = 0U; i < *cnt; ++i) {
+      if (tab[i].kind == kind && tab[i].key == key) {
+         tab[i].id = id;
+         return;
+      }
+   }
+   if (*cnt < cap)
+      tab[(*cnt)++] = (struct mbyp_val_entry){ .kind = kind, .key = key, .id = id };
+}
+
+static void mbyp_val_clobber_kind_range(struct mbyp_val_entry *tab, unsigned *cnt,
+                                        uint32_t kind, uint32_t start,
+                                        unsigned count)
+{
+   unsigned i = 0U;
+   while (i < *cnt) {
+      if (tab[i].kind == kind &&
+          tab[i].key >= start && tab[i].key < start + count) {
+         tab[i] = tab[--(*cnt)];
+         continue;
+      }
+      i++;
+   }
+}
+
+static bool mbyp_val_clobber_dests(struct mbyp_val_entry *tab, unsigned *cnt,
+                                   const pco_instr *instr)
+{
+   unsigned extra = 1U;
+   switch (instr->op) {
+   case PCO_OP_LD:
+   case PCO_OP_LD_BOUNDED:
+   case PCO_OP_LD_BUFFER:
+   case PCO_OP_LD_BLOCK:
+   case PCO_OP_LD_LOCAL:
+   case PCO_OP_LD_REGBL:
+      if (instr->num_srcs < 2U || !pco_ref_is_imm(instr->src[1]))
+         return false;
+      extra = MAX2(pco_ref_get_imm(instr->src[1]), 1U);
+      break;
+   case PCO_OP_FITR:
+   case PCO_OP_FITRP:
+      if (instr->num_srcs < 3U || !pco_ref_is_imm(instr->src[2]))
+         return false;
+      extra = MAX2(pco_ref_get_imm(instr->src[2]), 1U);
+      break;
+   default:
+      break;
+   }
+
+   unsigned rpt = pco_instr_has_rpt(instr) ? MAX2(pco_instr_get_rpt(instr), 1U) : 1U;
+   for (unsigned d = 0U; d < instr->num_dests; ++d) {
+      pco_ref dst = instr->dest[d];
+      if (pco_ref_is_null(dst) || !pco_ref_is_reg(dst))
+         continue;
+      uint32_t kind = 0U;
+      switch (pco_ref_get_reg_class(dst)) {
+      case PCO_REG_CLASS_TEMP: kind = 1U; break;
+      case PCO_REG_CLASS_SHARED: kind = 2U; break;
+      case PCO_REG_CLASS_VTXIN: kind = 3U; break;
+      case PCO_REG_CLASS_COEFF: kind = 4U; break;
+      case PCO_REG_CLASS_CONST: kind = 5U; break;
+      default: continue;
+      }
+      unsigned chans = MAX2(pco_ref_get_chans(dst), 1U);
+      unsigned span = MAX2(chans, extra) * rpt;
+      mbyp_val_clobber_kind_range(tab, cnt, kind, dst.val, span);
+   }
+   return true;
+}
+
+static bool volcanic_elim_redundant_mbyps(pco_shader *shader)
+{
+   bool progress = false;
+   enum { CAP = 512 };
+
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         struct mbyp_val_entry tab[CAP];
+         unsigned cnt = 0U;
+         uint64_t next_id = 1U;
+
+         pco_foreach_instr_in_block_safe (instr, block) {
+            if (instr->op == PCO_OP_WDF)
+               continue;
+            if (volcanic_instr_is_cf_or_side_effect(instr)) {
+               cnt = 0U;
+               continue;
+            }
+            if (instr->op == PCO_OP_MBYP && instr->num_dests == 1U &&
+                instr->num_srcs == 1U &&
+                pco_instr_has_default_exec(instr) &&
+                (!pco_instr_has_rpt(instr) || pco_instr_get_rpt(instr) == 1U) &&
+                (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr)) &&
+                (!pco_instr_has_end(instr) || !pco_instr_get_end(instr)) &&
+                (!pco_instr_has_atom(instr) || !pco_instr_get_atom(instr))) {
+               uint32_t dk = 0U, dv = 0U, sk = 0U, sv = 0U;
+               if (mbyp_val_key(instr->dest[0], &dk, &dv) && dk == 1U &&
+                   mbyp_val_key(instr->src[0], &sk, &sv)) {
+                  uint64_t sid = mbyp_val_get(tab, &cnt, CAP, &next_id, sk, sv);
+                  uint64_t did = mbyp_val_get(tab, &cnt, CAP, &next_id, dk, dv);
+                  if (sid == did) {
+                     pco_instr_delete(instr);
+                     progress = true;
+                     continue;
+                  }
+                  if (cnt >= CAP)
+                     mbyp_val_clobber_kind_range(tab, &cnt, dk, dv, 1U);
+                  else
+                     mbyp_val_set(tab, &cnt, CAP, dk, dv, sid);
+                  continue;
+               }
+            }
+            if (!mbyp_val_clobber_dests(tab, &cnt, instr))
+               cnt = 0U;
+         }
+      }
+   }
+
+   return progress;
+}
+
 /**
  * \brief Post-RA legalization pass.
  *
@@ -1890,8 +2074,10 @@ bool pco_post_ra_legalize(pco_shader *shader)
       }
    }
 
-   if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+   if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
       progress |= volcanic_fold_post_ra_mbyps(shader);
+      progress |= volcanic_elim_redundant_mbyps(shader);
+   }
 
    shader->is_legalized = true;
    return progress;
