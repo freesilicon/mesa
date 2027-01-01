@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave88-vulkan-subpass-shadow-barriers",
+  "target_sha": "b650969059c419a664d041f48125ed86bfe9f4e8",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h2-subpass-resolve-merge-and-shadow-scoping",
+      "title": "Merge resolve-bearing final subpasses and scope dirty FBCDC shadow defer checks to render attachments",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_pass.c:merges_with_prev;src/imagination/vulkan/volcanic/pvr_volcanic_fbcdc_storage.h:pvr_volcanic_fbcdc_storage_has_dirty_attachment;src/imagination/vulkan/volcanic/pvr_volcanic_fbcdc_storage.c:find_state,pvr_volcanic_fbcdc_storage_has_dirty_attachment;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:begin_subpass_view,CmdNextSubpass2,can_continue_deferred_legacy_render,can_defer_legacy_render_end,can_continue_deferred_render,can_defer_render_end",
+      "attribution": "Previously any subpass with a color or depth/stencil resolve blocked merging with the preceding subpass, forcing an extra hardware render plus MSAA store/load round-trip, and any unrelated dirty FBCDC storage shadow blocked deferred render coalescing across the whole command buffer. Allowing the final subpass of a merged chain to carry resolves (while keeping resolve-bearing subpasses from merging forward and populating store masks from last_sp) yields on DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=10, reps=60, real p95 of 8 run medians): h2a_subpass_resolve_merge_24 20.0802 -> 17.3021 ms (-13.8%, p95 22.6371 -> 17.5183 ms, 8/8 wins) with host-side byte-exact parity (262144/262144 bytes, 0 differing). Scoping dirty shadow checks via pvr_volcanic_fbcdc_storage_has_dirty_attachment() keeps unrelated dirty shadows from disabling render defer/continue while syncing_fbcdc_shadows remains fail-closed.",
+      "independent": true
+    },
+    {
+      "id": "h3-per-stage-write-src-and-color-written-mask",
+      "title": "Track per-stage write_src_mask and color_written_mask to eliminate spurious barrier render splits",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_write_src_bit,pre_raster_writes_memory,write_src_mask,color_written_mask,render_write_src_mask;src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c:PVR_VOLCANIC_GFX_VS_FLAG_PRE_RAST_WRITES_MEM,pvr_volcanic_scan_pre_rast_nir_stage,pvr_volcanic_gather_pre_rast_hazard_info;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:graphics_write_src_mask,pvr_volcanic_sub_cmd_record_write_src,color_layout_is_read_only,color_layout_is_compatible,color_barrier_attachments_written,write_src_mask_to_stages,stage_access_needs_render_split,render_write_src_mask,dynamic_barrier_needs_split,record_view_op,clear_view",
+      "attribution": "Replacing coarse boolean shader_writes tracking with per-stage write_src_mask ({VS, PRE_RASTER, FS, XFB}, plus pre_raster_writes_memory for TCS/TES/GS and UNKNOWN fail-closed fallback), recording write sources for indirect/tess/GS draw paths, and adding color_written_mask so unwritten color layout transitions stay inside the open render pass avoids unnecessary TBDR splits while failing closed on ALL_COMMANDS/ALL_GRAPHICS + MEMORY_WRITE, UNKNOWN overflow, and storage-write destination accesses. On DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=10, reps=60, real p95 of 8 run medians): h3a_fs_write_vs_barrier_40 7.9495 -> 2.3647 ms (-70.3%, p95 8.0633 -> 2.4442 ms, 8/8 wins; color 262144/262144 bytes, 0 differing; SSBO 256/256 bytes, 0 differing) and h3b_color_unwritten_trans_40 10.6311 -> 4.1753 ms (-60.7%, p95 11.2267 -> 4.4136 ms, 8/8 wins; 262144/262144 bytes, 0 differing). Isolated safety probe h3a_fs_write_fs_barrier_safe_8 (3 rounds) remained neutral (2.1477 vs 2.1597 ms) with byte-exact parity (color 262144/262144 bytes, SSBO 256/256 bytes, 0 differing).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit b650969059c419a664d041f48125ed86bfe9f4e8 touching src/imagination/vulkan/volcanic/pvr_volcanic_private.h, src/imagination/vulkan/volcanic/pvr_volcanic_pass.c, src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c, src/imagination/vulkan/volcanic/pvr_volcanic_fbcdc_storage.h, src/imagination/vulkan/volcanic/pvr_volcanic_fbcdc_storage.c, src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c, and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Repeated render splits from mismatched per-stage shader-write barriers (h3a_fs_write_vs_barrier_40)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=10, reps=60, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 7.9495,
+      "candidate_median": 2.3647,
+      "baseline_tail": 8.0633,
+      "candidate_tail": 2.4442,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
