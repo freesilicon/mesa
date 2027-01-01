@@ -1241,6 +1241,8 @@ struct pvr_volcanic_shmem_patch {
 #define PVR_VOLCANIC_TESS_GPU_SUBALLOCATOR_SIZE (2U * 1024U * 1024U)
 #define PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE (24ULL * 1024ULL * 1024ULL)
 #define PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES (96ULL * 1024ULL * 1024ULL)
+#define PVR_VOLCANIC_TESS_MAX_VERTICES 262144U
+#define PVR_VOLCANIC_TESS_MAX_INDICES 1572864U
 #define PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS 12U
 #define PVR_VOLCANIC_TESS_HW_IND_MAX_DRAW_BYTES (160ULL * 1024ULL * 1024ULL)
 #define PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER 8U
@@ -1421,20 +1423,31 @@ pvr_volcanic_tess_max_per_patch_level(uint32_t domain,
    }
 }
 
+static inline uint32_t
+pvr_volcanic_tess_idx_cap(uint32_t vtx_cap)
+{
+   return (uint32_t)MIN2((uint64_t)PVR_VOLCANIC_TESS_MAX_INDICES,
+                         (uint64_t)vtx_cap * 6ULL);
+}
+
 static inline struct pvr_volcanic_tess_limits
 pvr_volcanic_tess_limits(uint32_t patches, uint32_t stride, uint32_t level,
                          bool points)
 {
    /* Unknown factors: cover a full 16x16 quad per patch, and always
     * accommodate at least one maximum-size patch for overflow replay.
+    * Quad tessellation emits up to 6 indices per vertex (6:1 ratio).
     */
    const uint64_t n = level ? level : 16U;
    const uint64_t vertices = patches * (n + 1) * (n + 1);
    const uint64_t indices = patches * 6ULL * n * n;
-   const uint32_t cap = MAX2(4225U, MIN2(262144U, (16U << 20) / MAX2(stride, 16U)));
+   const uint32_t cap =
+      MAX2(4225U, MIN2(PVR_VOLCANIC_TESS_MAX_VERTICES,
+                       (16U << 20) / MAX2(stride, 16U)));
+   const uint32_t idx_cap = pvr_volcanic_tess_idx_cap(cap);
    return (struct pvr_volcanic_tess_limits){
       .vertices = MIN2(MAX2(vertices, 4225U), cap),
-      .indices = points ? 0 : MIN2(MAX2(indices, 24576U), 1048576U),
+      .indices = points ? 0 : MIN2(MAX2(indices, 24576U), idx_cap),
    };
 }
 
