@@ -2168,17 +2168,12 @@ static bool instr_defs_ssa_val(const pco_instr *instr, unsigned val)
 
 static unsigned volcanic_occ_bucket(unsigned temps)
 {
-   if (temps <= 32U) return 32U;
-   if (temps <= 38U) return 38U;
-   if (temps <= 48U) return 48U;
-   if (temps <= 56U) return 56U;
-   if (temps <= 64U) return 64U;
-   if (temps <= 80U) return 80U;
-   if (temps <= 96U) return 96U;
-   if (temps <= 128U) return 128U;
-   if (temps <= 160U) return 160U;
-   if (temps <= 224U) return 224U;
-   return 256U;
+   const unsigned base = MAX2(ALIGN_POT(MAX2(temps, 1U), 8U), 32U);
+   const unsigned occ = pco_volcanic_compute_occ_bucket(base);
+   unsigned b = base;
+   while (b < 256U && pco_volcanic_compute_occ_bucket(b + 8U) == occ)
+      b += 8U;
+   return b;
 }
 
 static unsigned volcanic_block_headroom(pco_func *func, pco_block *block)
@@ -3718,7 +3713,9 @@ static bool collect_addr_slice(pco_instr *first, pco_instr *before,
 static bool schedule_volcanic_vs_ld_block_bases(pco_shader *shader)
 {
    if (shader->stage != MESA_SHADER_VERTEX &&
-       shader->stage != MESA_SHADER_FRAGMENT)
+       shader->stage != MESA_SHADER_FRAGMENT &&
+       !(shader->stage == MESA_SHADER_COMPUTE &&
+         !shader->data.volcanic.high_reg_pressure))
       return false;
 
    enum {
@@ -4196,11 +4193,198 @@ static bool schedule_volcanic_fitrs(pco_block *block, bool allow_vreg_stage)
    return progress;
 }
 
+static bool is_pure_ld_buf_span_op(const pco_instr *in)
+{
+   if (!pco_instr_has_default_exec(in) ||
+       (pco_instr_has_end(in) && pco_instr_get_end(in)) ||
+       (pco_instr_has_olchk(in) && pco_instr_get_olchk(in)) ||
+       (pco_instr_has_atom(in) && pco_instr_get_atom(in)))
+      return false;
+
+   if (in->op == PCO_OP_LD_BUFFER)
+      return pco_instr_get_mcu_cache_mode_ld(in) == PCO_MCU_CACHE_MODE_LD_NORMAL &&
+             pco_ref_is_hwreg(in->src[2]) &&
+             pco_ref_get_reg_class(in->src[2]) == PCO_REG_CLASS_SHARED &&
+             pco_ref_is_ssa(in->src[3]) &&
+             pco_ref_is_imm(in->src[1]) &&
+             pco_ref_get_imm(in->src[1]) >= 1U &&
+             pco_ref_get_imm(in->src[1]) <= 4U &&
+             in->num_dests == 1U &&
+             pco_ref_is_ssa(in->dest[0]);
+
+   switch (in->op) {
+   case PCO_OP_COMP:
+   case PCO_OP_VEC:
+   case PCO_OP_MOV:
+   case PCO_OP_MOVI32:
+   case PCO_OP_MBYP:
+   case PCO_OP_FADD:
+   case PCO_OP_FMUL:
+   case PCO_OP_FMAD:
+   case PCO_OP_FNEG:
+   case PCO_OP_FABS:
+   case PCO_OP_FFLR:
+   case PCO_OP_FFRC:
+   case PCO_OP_FCEIL:
+   case PCO_OP_FRCP:
+   case PCO_OP_FRSQ:
+   case PCO_OP_FSQRT:
+   case PCO_OP_FLOG:
+   case PCO_OP_FEXP:
+   case PCO_OP_MIN:
+   case PCO_OP_MAX:
+   case PCO_OP_IADD32:
+   case PCO_OP_IMUL32:
+   case PCO_OP_IMADD32:
+   case PCO_OP_LOGICAL:
+   case PCO_OP_SHIFT:
+   case PCO_OP_PCK:
+   case PCO_OP_UNPCK:
+   case PCO_OP_BCMP:
+   case PCO_OP_SCMP:
+   case PCO_OP_BCSEL:
+   case PCO_OP_CSEL:
+      break;
+   default:
+      return false;
+   }
+
+   /* Ensure pure ops only write SSA defs (no mutable vreg aliasing hazards). */
+   pco_foreach_instr_dest (pdest, in) {
+      if (!pco_ref_is_null(*pdest) && !pco_ref_is_ssa(*pdest) &&
+          !pco_ref_is_pred(*pdest))
+         return false;
+   }
+   pco_foreach_instr_src (psrc, in) {
+      if (pco_ref_is_vreg(*psrc))
+         return false;
+   }
+   return true;
+}
+
+/* Cluster nearby independent compute ld.buffer ops sharing the same immutable
+ * SH buffer base across pure ALU so vemit_batch_load() issues them on a single
+ * D0 round-trip instead of serializing each load behind its immediate consumer.
+ */
+static bool schedule_volcanic_cs_ld_buffer_batches(pco_shader *shader,
+                                                   unsigned max_batch)
+{
+   if (max_batch < 2U || shader->stage != MESA_SHADER_COMPUTE)
+      return false;
+
+   bool progress = false;
+   pco_foreach_func_in_shader (func, shader) {
+      pco_foreach_block_in_func (block, func) {
+         pco_instr *first = pco_first_instr(block);
+         while (first && first->parent_block == block) {
+            if (first->op != PCO_OP_LD_BUFFER ||
+                !is_pure_ld_buf_span_op(first)) {
+               first = pco_next_instr(first);
+               continue;
+            }
+            /* Leave already-contiguous LD_BUFFER bursts to keep_dma_load_offsets()
+             * and keep_consecutive_ld_offsets() so their wider batching/matvec
+             * contracts stay intact.
+             */
+            pco_instr *imm = pco_next_instr(first);
+            while (imm && imm->parent_block == block && imm->op == PCO_OP_COMP)
+               imm = pco_next_instr(imm);
+            if (imm && imm->parent_block == block && imm->op == PCO_OP_LD_BUFFER) {
+               while (imm && imm->parent_block == block &&
+                      (imm->op == PCO_OP_LD_BUFFER || imm->op == PCO_OP_COMP))
+                  imm = pco_next_instr(imm);
+               first = imm;
+               continue;
+            }
+
+            pco_instr *lds[6] = { first };
+            pco_instr *off_defs[6] = { NULL };
+            unsigned n = 1U;
+            unsigned words = pco_ref_get_imm(first->src[1]);
+            unsigned dist = 0U;
+            const unsigned cap = MIN2(max_batch, ARRAY_SIZE(lds));
+            pco_instr *scan = pco_next_instr(first);
+            while (scan && scan->parent_block == block && n < cap &&
+                   dist < 80U) {
+               pco_instr *next = pco_next_instr(scan);
+               if (!is_pure_ld_buf_span_op(scan))
+                  break;
+               dist++;
+               if (scan->op == PCO_OP_LD_BUFFER &&
+                   pco_refs_are_equal(scan->src[2], first->src[2], true)) {
+                  unsigned nw = pco_ref_get_imm(scan->src[1]);
+                  if (words + nw > 16U)
+                     break;
+                  pco_instr *od =
+                     find_ssa_def_in_range(first, scan, scan->src[3]);
+                  bool ok = true;
+                  if (od) {
+                     if (!is_vs_ld_block_addr_op(od)) {
+                        ok = false;
+                     } else {
+                        pco_foreach_instr_src (ps, od) {
+                           if (find_ssa_def_in_range(first, od, *ps)) {
+                              ok = false;
+                              break;
+                           }
+                        }
+                     }
+                  }
+                  if (ok) {
+                     pco_foreach_instr_src (ps, scan) {
+                        pco_instr *d =
+                           find_ssa_def_in_range(first, scan, *ps);
+                        if (d && d != od) {
+                           ok = false;
+                           break;
+                        }
+                     }
+                  }
+                  if (!ok)
+                     break;
+                  lds[n] = scan;
+                  off_defs[n] = od;
+                  words += nw;
+                  n++;
+               }
+               scan = next;
+            }
+
+            if (n >= 2U) {
+               pco_instr *tail = first;
+               for (unsigned i = 1U; i < n; ++i) {
+                  if (off_defs[i]) {
+                     list_del(&off_defs[i]->link);
+                     list_addtail(&off_defs[i]->link, &first->link);
+                  }
+                  list_del(&lds[i]->link);
+                  list_add(&lds[i]->link, &tail->link);
+                  tail = lds[i];
+               }
+               pco_builder kb =
+                  pco_builder_create(func, pco_cursor_after_instr(tail));
+               for (unsigned i = 0U; i + 1U < n; ++i) {
+                  if (pco_ref_is_ssa(lds[i]->src[3]))
+                     pco_keep_dma_offset(&kb, lds[i]->src[3]);
+               }
+               first = pco_next_instr(tail);
+               progress = true;
+            } else {
+               first = pco_next_instr(first);
+            }
+         }
+      }
+   }
+   return progress;
+}
+
 bool pco_schedule(pco_shader *shader)
 {
    bool progress = false;
    if ((shader->stage == MESA_SHADER_VERTEX ||
-        shader->stage == MESA_SHADER_FRAGMENT) &&
+        shader->stage == MESA_SHADER_FRAGMENT ||
+        (shader->stage == MESA_SHADER_COMPUTE &&
+         !shader->data.volcanic.high_reg_pressure)) &&
        shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
       progress |= schedule_volcanic_vs_ld_block_bases(shader);
    if ((shader->stage == MESA_SHADER_FRAGMENT ||
@@ -4251,6 +4435,7 @@ bool pco_schedule(pco_shader *shader)
       progress |= schedule_volcanic_upck_dma_cover(shader);
       progress |= fold_volcanic_vreg_acc_wrappers(shader);
       progress |= schedule_volcanic_fop_ilp(shader, 3U, 0U);
+      progress |= schedule_volcanic_cs_ld_buffer_batches(shader, 2U);
    }
    if (shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
       pco_foreach_func_in_shader (func, shader)
