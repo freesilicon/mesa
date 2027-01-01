@@ -22830,10 +22830,12 @@ pvr_volcanic_tess_hw_indirect_max_patches(const struct pvr_volcanic_cmd_buffer *
    }
 
    const uint32_t vtx_cap =
-      MAX2(4225U, MIN2(262144U, (16U << 20) / MAX2(tes_stride_bytes, 16U)));
+      MAX2(4225U, MIN2(PVR_VOLCANIC_TESS_MAX_VERTICES,
+                       (16U << 20) / MAX2(tes_stride_bytes, 16U)));
+   const uint32_t idx_cap = pvr_volcanic_tess_idx_cap(vtx_cap);
    uint64_t max_patches = vtx_cap / max_vtx;
    if (!point_mode && max_idx > 0U)
-      max_patches = MIN2(max_patches, 1048576ULL / max_idx);
+      max_patches = MIN2(max_patches, idx_cap / max_idx);
 
    if (max_patches == 0ULL) {
       pvr_volcanic_diag_set_ind_reason(rsn_out, PVR_DIAG_IND_TESS_OVF);
@@ -25664,8 +25666,10 @@ pvr_volcanic_expand_tess_draw(
    const uint32_t tes_stride_bytes =
       MAX2(pipe->graphics.tess_tes_out_dwords, 1U) * 4U;
    const uint32_t eff_vtx_limit =
-      MAX2(MIN2(262144U, (16U * 1024U * 1024U) / MAX2(tes_stride_bytes, 16U)), 4225U);
-   const uint32_t eff_idx_limit = 1048576U;
+      MAX2(MIN2(PVR_VOLCANIC_TESS_MAX_VERTICES,
+                (16U * 1024U * 1024U) / MAX2(tes_stride_bytes, 16U)),
+           4225U);
+   const uint32_t eff_idx_limit = pvr_volcanic_tess_idx_cap(eff_vtx_limit);
 
    uint64_t diag_tot_v = 0ULL;
    uint64_t diag_tot_i = 0ULL;

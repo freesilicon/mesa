@@ -3190,7 +3190,12 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
    assert(medium.vertices == 28900 && medium.indices == 153600);
    const struct pvr_volcanic_tess_limits large =
       pvr_volcanic_tess_limits(UINT32_MAX, 128, 0, false);
-   assert(large.vertices == 131072 && large.indices == 1048576);
+   assert(large.vertices == 131072 && large.indices == 786432);
+   const struct pvr_volcanic_tess_limits w104_quad =
+      pvr_volcanic_tess_limits(6144, 64, 64, false);
+   assert(w104_quad.vertices == 262144 && w104_quad.indices == 1572864);
+   assert(w104_quad.vertices >= 251906U && w104_quad.indices >= 1237578U);
+   assert(pvr_volcanic_tess_limits(UINT32_MAX, 16, 0, false).indices == 1572864);
    assert(pvr_volcanic_tess_limits(1, 128, 0, true).indices == 0);
 
    VkImage rt_img = VK_NULL_HANDLE;
@@ -3530,10 +3535,11 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
    /* Level three now proves tess_max_level=3 and takes zero-readback HW
     * indirect even at 100 patches. Level thirty-three (non-power-of-two,
     * ~4.5 MiB at 100 patches) now also fits under the 16 MiB multi-patch
-    * hw_indirect gate; at 200 patches it exceeds the index cap and exercises
-    * the fused VS with both general generation (simultaneous use + overflow
-    * replay) and count-only recording. Sixteen and thirty-two keep the static
-    * grid, including across store/load job boundaries.
+    * hw_indirect gate; at 2800 patches it exceeds the 12-chunk cap (13 chunks
+    * at the 6:1 index cap of 226 patches/chunk) and exercises the fused VS
+    * with both general generation (simultaneous use + overflow replay) and
+    * count-only recording. Sixteen and thirty-two keep the static grid,
+    * including across store/load job boundaries.
     */
    const unsigned levels[] = { 3, 33, 33, 16, 32, 33, 33 };
    for (unsigned i = 0; i < ARRAY_SIZE(levels); i++) {
@@ -3564,7 +3570,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
       const unsigned draws = eval_vs ? 2 : 50;
       const bool ovf_33 = (i == 2 || i == 5);
       const bool chunk_33 = (i == 6);
-      const unsigned patches = ovf_33 ? 2600 : (levels[i] == 32 || chunk_33) ? 200 : 100;
+      const unsigned patches = ovf_33 ? 2800 : chunk_33 ? 240 : (levels[i] == 32) ? 200 : 100;
       const bool count_only = (i == 5);
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
@@ -3597,10 +3603,12 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
             assert(sub->spec_tess_hw_ind && sub->indirect_draws.size);
          } else if (chunk_33) {
             const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
-            /* 200 patches at level 33 split into 2 static chunks (160 + 40) per draw. */
+            /* 240 patches at level 33 split into 2 static chunks (226 + 14) per draw
+             * under the 6:1 index cap (max_vtx=262144 / 1156 = 226, max_idx=1572864 / 6534 = 240).
+             */
             assert(pre->tess_resets.size == 4 * sizeof(*r));
-            assert(r[0].patch_count == 160 && r[1].patch_count == 40);
-            assert(r[2].patch_count == 160 && r[3].patch_count == 40);
+            assert(r[0].patch_count == 226 && r[1].patch_count == 14);
+            assert(r[2].patch_count == 226 && r[3].patch_count == 14);
             assert(!sub->indirect_draws.size && !sub->spec_tess_hw_ind && !sub->geom_wait_frag);
          } else if (levels[i] == 3 || i == 1) {
             const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
@@ -3631,8 +3639,8 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
                   const struct pvr_volcanic_tess_draw_cmd *dc = r[0].draw_cmd_map;
                   const struct pvr_volcanic_tess_patch_desc *desc = (const void *)(dc + 1);
                   assert(dc->overflow && !dc->cpu_chunk_mode);
-                  assert(desc[41].idx_base == 41 * 24576);
-                  assert(!desc[42].idx_base && !desc[84].vtx_base);
+                  assert(desc[61].idx_base == 61 * 24576);
+                  assert(!desc[62].idx_base && !desc[124].vtx_base);
                }
             }
          } else {
