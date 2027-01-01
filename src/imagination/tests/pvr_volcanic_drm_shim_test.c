@@ -81091,7 +81091,24 @@ run_wave107_ta_cpu_fast_child(void)
       assert(sub->last_clean_draw_gen == cmd->draw_state_clean_gen);
    }
 
+   /* Re-visiting tile 1 and tile 0 must hit rc_ppp_cache without uploading
+    * new TA_REGION_CLIP delta records into shared_regs_upload.
+    */
+   const uint32_t rc_up_off_before = cmd->shared_regs_upload.next_offset;
+   struct pvr_suballoc_bo *const rc_up_bo_before = cmd->shared_regs_upload.bo;
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc_t1);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc_t0b);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   assert(cmd->shared_regs_upload.bo == rc_up_bo_before);
+   assert(cmd->shared_regs_upload.next_offset == rc_up_off_before);
+   q_prev = (uint32_t)(sub->control_stream.deferred_cs_mem.size / sizeof(uint64_t));
+
    /* Exercise lazy 256/256 draw_data cache and upload chunk roll. */
+   static_assert(PVR_VOLCANIC_RC_PPP_CACHE_SIZE == 16U,
+                 "rc_ppp_cache must stay at 16 entries");
+   static_assert(sizeof(struct pvr_volcanic_rc_ppp_cache_entry) == 24U,
+                 "rc_ppp_cache entry must stay compact");
    static_assert(PVR_VOLCANIC_DRAW_DATA_CACHE_SIZE == 256U,
                  "indexed draw_data cache must stay at 256 entries");
    static_assert(PVR_VOLCANIC_NON_IDX_CACHE_SIZE == 256U,

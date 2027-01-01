@@ -2165,6 +2165,15 @@ struct pvr_volcanic_slot_bo {
 #define PVR_VOLCANIC_BGND_LOAD_PDS_CACHE_SIZE \
    (PVR_VOLCANIC_BGND_LOAD_PDS_CACHE_BUCKETS * \
     PVR_VOLCANIC_BGND_LOAD_PDS_CACHE_WAYS)
+#define PVR_VOLCANIC_RC_PPP_CACHE_SIZE 16U
+
+struct pvr_volcanic_rc_ppp_cache_entry {
+   pvr_dev_addr_t addr;
+   uint32_t hdr;
+   uint32_t rc0;
+   uint32_t rc1;
+   uint32_t valid_gen;
+};
 
 struct pvr_volcanic_bgnd_load_pds_cache_entry {
    uint32_t valid_gen;
@@ -2305,6 +2314,8 @@ struct pvr_volcanic_cmd_gfx_caches {
    struct pvr_volcanic_ps_entry_cache_entry
       ps_entry_cache[PVR_VOLCANIC_PS_ENTRY_CACHE_SIZE];
    uint32_t ps_entry_cache_next;
+   struct pvr_volcanic_rc_ppp_cache_entry
+      rc_ppp_cache[PVR_VOLCANIC_RC_PPP_CACHE_SIZE];
    struct pvr_volcanic_dce_non_indexed_draw_data last_non_indexed_draw;
    pvr_dev_addr_t last_non_indexed_draw_addr;
    uint32_t last_non_indexed_draw_valid_gen;
