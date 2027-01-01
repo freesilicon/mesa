@@ -184,6 +184,15 @@ opt_volcanic_minmax.append((
    '!(info->float_controls_execution_mode & FLOAT_CONTROLS_DENORM_PRESERVE_FP32)',
 ))
 
+# Non-negative producers (fexp2, fabs, a*a) can never be negative or -0.0, and
+# for NaN fmin(NaN, b) returns b >= +0.0 on Volcanic FMOVC, so the outer
+# fmax(..., 0.0) is bit-exact redundant for all IEEE-754 float32 inputs.
+for nonneg in (('fexp2', a), ('fabs', a), ('fmul', a, a)):
+   opt_volcanic_minmax.append((
+      ('fmax@32', ('fmin', nonneg, '#b(const_finite_nonneg)'), 0.0),
+      ('fmin(preserve_nan_inf)', nonneg, b),
+   ))
+
 # Share the workgroup and lane bases across accesses with different constant
 # displacements. Run after imad formation to retain the common base.
 opt_volcanic_shared_offsets = [

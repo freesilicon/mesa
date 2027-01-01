@@ -10456,6 +10456,106 @@ volcanic_vec_all_uses_are_u8888_pack(const nir_alu_instr *va)
 }
 
 static bool
+fold_volcanic_shift_mask_shift_instr(nir_builder *b, nir_instr *instr, void *unused)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *outer = nir_instr_as_alu(instr);
+   if ((outer->op != nir_op_ishl && outer->op != nir_op_ushr) ||
+       outer->def.num_components != 1 || outer->def.bit_size != 32 ||
+       !nir_src_is_const(outer->src[1].src))
+      return false;
+
+   uint32_t d = nir_src_comp_as_uint(outer->src[1].src, outer->src[1].swizzle[0]) & 31U;
+   if (d == 0U)
+      return false;
+
+   nir_instr *and_i = nir_def_instr(outer->src[0].src.ssa);
+   if (and_i->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *and_a = nir_instr_as_alu(and_i);
+   if (and_a->op != nir_op_iand || and_a->def.num_components != 1 ||
+       and_a->def.bit_size != 32 || !list_is_singular(&and_a->def.uses))
+      return false;
+
+   unsigned const_idx;
+   if (nir_src_is_const(and_a->src[1].src))
+      const_idx = 1U;
+   else if (nir_src_is_const(and_a->src[0].src))
+      const_idx = 0U;
+   else
+      return false;
+
+   uint32_t c = nir_src_comp_as_uint(and_a->src[const_idx].src,
+                                     and_a->src[const_idx].swizzle[0]);
+   nir_alu_src *inner_src = &and_a->src[1U - const_idx];
+   nir_instr *inner_i = nir_def_instr(inner_src->src.ssa);
+   if (inner_i->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *inner = nir_instr_as_alu(inner_i);
+   if ((inner->op != nir_op_ishl && inner->op != nir_op_ushr) ||
+       inner->def.num_components != 1 || inner->def.bit_size != 32 ||
+       inner->src[0].src.ssa->num_components != 1 ||
+       inner->src[0].swizzle[0] != 0 ||
+       !nir_src_is_const(inner->src[1].src))
+      return false;
+
+   uint32_t sh1 = nir_src_comp_as_uint(inner->src[1].src, inner->src[1].swizzle[0]) & 31U;
+   if (sh1 == 0U)
+      return false;
+
+   nir_def *a = inner->src[0].src.ssa;
+   b->cursor = nir_before_instr(instr);
+
+   uint32_t new_mask = (outer->op == nir_op_ishl) ? (c << d) : (c >> d);
+   nir_def *rep = NULL;
+   if (new_mask == 0U) {
+      rep = nir_imm_int(b, 0);
+   } else if (inner->op != outer->op && sh1 == d) {
+      rep = nir_iand_imm(b, a, new_mask);
+   } else if (new_mask > 0xffU && c <= 0xffU) {
+      /* Avoid trading a compact low-byte mask for a wider mask constant. */
+      return false;
+   } else if (new_mask > 0xffffU && c <= 0xffffU) {
+      return false;
+   } else if (inner->op != outer->op) {
+      if (list_is_singular(&inner->def.uses)) {
+         nir_def *shifted;
+         if (inner->op == nir_op_ushr) {
+            shifted = (sh1 > d) ? nir_ushr_imm(b, a, sh1 - d)
+                                : nir_ishl_imm(b, a, d - sh1);
+         } else {
+            shifted = (d > sh1) ? nir_ushr_imm(b, a, d - sh1)
+                                : nir_ishl_imm(b, a, sh1 - d);
+         }
+         rep = nir_iand_imm(b, shifted, new_mask);
+      }
+   } else {
+      if (sh1 + d >= 32U)
+         rep = nir_imm_int(b, 0);
+      else if (list_is_singular(&inner->def.uses))
+         rep = nir_iand_imm(b,
+                            (outer->op == nir_op_ishl)
+                               ? nir_ishl_imm(b, a, sh1 + d)
+                               : nir_ushr_imm(b, a, sh1 + d),
+                            new_mask);
+   }
+   if (!rep)
+      return false;
+
+   nir_def_rewrite_uses(&outer->def, rep);
+   nir_instr_remove(instr);
+   return true;
+}
+
+static bool
+fold_volcanic_shift_mask_shift(nir_shader *nir)
+{
+   return nir_shader_instructions_pass(nir, fold_volcanic_shift_mask_shift_instr,
+                                       nir_metadata_control_flow, NULL);
+}
+
+static bool
 fold_volcanic_fsat_nan_guards(nir_shader *nir)
 {
    bool progress = false;
@@ -10724,6 +10824,12 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          }
          if (folded)
             NIR_PASS(_, nir, nir_opt_cse);
+      }
+      if (volcanic) {
+         bool sms_folded = false;
+         NIR_PASS(sms_folded, nir, fold_volcanic_shift_mask_shift);
+         if (sms_folded)
+            NIR_PASS(_, nir, nir_opt_dce);
       }
       if (volcanic && !internal && nir->info.stage == MESA_SHADER_FRAGMENT &&
           (ctx->dev_info->ident.device_id == 0x71244812 ||
