@@ -23274,6 +23274,7 @@ static void test_volcanic_w99_splat_and_pck_prog(pco_ctx *dxt_ctx);
 static void test_volcanic_w100_absneg_and_narrow_flags(pco_ctx *dxt_ctx);
 static void test_volcanic_w101_cs_imgstore_and_live_temps(pco_ctx *dxt_ctx);
 static void test_volcanic_w102_tap_cross64_and_scalar_lod0(pco_ctx *dxt_ctx);
+static void test_volcanic_w103_ldblock_and_sh_cse(pco_ctx *dxt_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23537,6 +23538,7 @@ int main(void)
       test_volcanic_w100_absneg_and_narrow_flags(volcanic_ctx);
       test_volcanic_w101_cs_imgstore_and_live_temps(volcanic_ctx);
       test_volcanic_w102_tap_cross64_and_scalar_lod0(volcanic_ctx);
+      test_volcanic_w103_ldblock_and_sh_cse(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -42656,4 +42658,173 @@ test_volcanic_w102_tap_cross64_and_scalar_lod0(pco_ctx *dxt_ctx)
    }
 
    printf("PASS: volcanic_w102_tap_cross64_and_scalar_lod0\n");
+}
+
+static void
+test_volcanic_w103_ldblock_and_sh_cse(pco_ctx *dxt_ctx)
+{
+   /* 1. pco_nir_lower_images() hoists pck_format extraction once per
+    *    formatless float image_store group instead of repeating it inside
+    *    every packing branch.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(dxt_ctx), "w103_pck_fmt_hoist");
+      nir_image_deref_store(&b,
+                            nir_imm_ivec3(&b, 0, 0, 0),
+                            nir_imm_ivec4(&b, 1, 2, 0, 0),
+                            nir_imm_int(&b, 0),
+                            nir_imm_vec4(&b, 1.0f, 0.5f, 0.25f, 1.0f),
+                            nir_imm_int(&b, 0),
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_NONE,
+                            .src_type = nir_type_float32);
+
+      pco_data data = { 0 };
+      pco_binding_data img_bind = { .used = true };
+      data.common.desc_sets[0].used = true;
+      data.common.desc_sets[0].binding_count = 1U;
+      data.common.desc_sets[0].bindings = &img_bind;
+      test_check(pco_nir_lower_images(b.shader, &data, dxt_ctx),
+                 "w103 lower formatless image_store");
+      nir_validate_shader(b.shader, "w103_pck_fmt_hoist");
+
+      unsigned fmt_extracts = 0U;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (ins, blk) {
+            if (ins->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(ins);
+            if (alu->op == nir_op_ubitfield_extract &&
+                nir_src_is_const(alu->src[1].src) &&
+                nir_src_is_const(alu->src[2].src) &&
+                nir_src_as_uint(alu->src[1].src) == PVR_PCK_INFO_FORMAT_OFFSET &&
+                nir_src_as_uint(alu->src[2].src) == PVR_PCK_INFO_FORMAT_LENGTH) {
+               fmt_extracts++;
+            } else if (alu->op == nir_op_iand &&
+                       ((nir_src_is_const(alu->src[0].src) &&
+                         nir_src_as_uint(alu->src[0].src) == 0xfU) ||
+                        (nir_src_is_const(alu->src[1].src) &&
+                         nir_src_as_uint(alu->src[1].src) == 0xfU))) {
+               fmt_extracts++;
+            }
+         }
+      }
+      test_check(fmt_extracts == 1U,
+                 "formatless float image_store extracts pck_format once");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. pco_volcanic_opt_cse_sh_ops() deduplicates identical pure-sh iadd32
+    *    and logical.and ops within a block, and resets on any sh write.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(dxt_ctx), "w103_cse_sh_ops");
+      pco_shader *s = pco_shader_create(dxt_ctx, nir.shader, nir.shader);
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh0 = pco_ref_hwreg(16U, PCO_REG_CLASS_SHARED);
+      pco_ref sh1 = pco_ref_hwreg(51U, PCO_REG_CLASS_SHARED);
+      pco_ref a0 = pco_ref_new_ssa32(func);
+      pco_ref a1 = pco_ref_new_ssa32(func);
+      pco_ref a2 = pco_ref_new_ssa32(func);
+      pco_ref m0 = pco_ref_new_ssa32(func);
+      pco_ref m1 = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, a0, sh0, sh1, pco_ref_null());
+      pco_iadd32(&b, a1, sh1, sh0, pco_ref_null()); /* commutative dup */
+      pco_logical(&b, m0, pco_ref_null(), sh0, pco_ref_null(),
+                  pco_ref_imm32(0xfU), .logiop = PCO_LOGIOP_AND);
+      pco_logical(&b, m1, pco_ref_null(), sh0, pco_ref_null(),
+                  pco_ref_imm32(0xfU), .logiop = PCO_LOGIOP_AND);
+      pco_movi32(&b, sh1, pco_ref_imm32(99U)); /* clobbers sh1 -> invalidate */
+      pco_iadd32(&b, a2, sh0, sh1, pco_ref_null());
+
+      pco_ref sum0 = pco_ref_new_ssa32(func);
+      pco_ref sum1 = pco_ref_new_ssa32(func);
+      pco_ref sum2 = pco_ref_new_ssa32(func);
+      pco_iadd32(&b, sum0, a0, a1, pco_ref_null());
+      pco_iadd32(&b, sum1, m0, m1, pco_ref_null());
+      pco_iadd32(&b, sum2, sum0, a2, pco_ref_null());
+
+      test_check(pco_volcanic_opt_cse_sh_ops(s),
+                 "w103 cse_sh_ops reports progress");
+
+      unsigned sh_adds = 0U, sh_ands = 0U;
+      pco_foreach_instr_in_block (ins, blk) {
+         if (ins->op == PCO_OP_IADD32 &&
+             pco_ref_is_reg(ins->src[0]) &&
+             pco_ref_get_reg_class(ins->src[0]) == PCO_REG_CLASS_SHARED)
+            sh_adds++;
+         if (ins->op == PCO_OP_LOGICAL &&
+             pco_ref_is_reg(ins->src[1]) &&
+             pco_ref_get_reg_class(ins->src[1]) == PCO_REG_CLASS_SHARED)
+            sh_ands++;
+      }
+      test_check(sh_adds == 2U, "w103 cse_sh_ops merges pre-clobber sh iadd32 but preserves post-clobber");
+      test_check(sh_ands == 1U, "w103 cse_sh_ops merges duplicate sh logical.and");
+      ralloc_free(nir.shader);
+   }
+
+   /* 3. pco_schedule() merges contiguous constant-offset ld.buffer bursts
+    *    (e.g. 2u@2388 + 5u@2368 -> 7u@2368) and does NOT merge across gaps
+    *    or SMP/store barriers.
+    */
+   for (unsigned mode = 0U; mode < 3U; mode++) {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(dxt_ctx),
+         "w103_ld_merge_%u", mode);
+      pco_shader *s = pco_shader_create(dxt_ctx, nir.shader, nir.shader);
+      s->stage = MESA_SHADER_COMPUTE;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh = pco_ref_hwreg_vec(8U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref off0 = pco_ref_new_ssa32(func);
+      pco_ref off1 = pco_ref_new_ssa32(func);
+      pco_ref d0 = pco_ref_new_ssa(func, 32U, 2U);
+      pco_ref d1 = pco_ref_new_ssa(func, 32U, 5U);
+      pco_ref c0 = pco_ref_new_ssa32(func);
+      pco_ref c1 = pco_ref_new_ssa32(func);
+      pco_ref out = pco_ref_new_ssa32(func);
+
+      pco_movi32(&b, off0, pco_ref_imm32(mode == 1U ? 2392U : 2388U));
+      pco_movi32(&b, off1, pco_ref_imm32(2368U));
+      pco_ld_buffer(&b, d0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(2U), sh, off0);
+      pco_comp(&b, c0, d0, pco_ref_imm8(0U));
+      if (mode == 2U)
+         pco_st32_buffer(&b, c0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1U), sh, off0);
+      pco_ld_buffer(&b, d1, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(5U), sh, off1);
+      pco_comp(&b, c1, d1, pco_ref_imm8(0U));
+      pco_fadd(&b, out, c0, c1);
+      pco_nop(&b, .end = true);
+
+      pco_schedule(s);
+      pco_validate_shader(s, "w103_ld_merge");
+
+      unsigned ld_count = 0U, ld_dw = 0U;
+      pco_foreach_instr_in_block (ins, blk) {
+         if (ins->op == PCO_OP_LD_BUFFER) {
+            ld_count++;
+            ld_dw = pco_ref_get_imm(ins->src[1]);
+         }
+      }
+      if (mode == 0U) {
+         test_check(ld_count == 1U && ld_dw == 7U,
+                    "contiguous 2u@2388 + 5u@2368 merges to 1 ld.buffer 7u");
+      } else {
+         test_check(ld_count == 2U,
+                    "gapped or store-separated ld.buffer must not merge");
+      }
+      ralloc_free(nir.shader);
+   }
+
+   printf("PASS: volcanic_w103_ldblock_and_sh_cse\n");
 }

@@ -1981,6 +1981,7 @@ bool pco_volcanic_opt_reuse_consts(pco_shader *shader);
 bool pco_volcanic_opt_sink_splat_vecs(pco_shader *shader);
 bool pco_volcanic_opt_narrow_pck_prog(pco_shader *shader);
 bool pco_volcanic_opt_cse_vecs(pco_shader *shader);
+bool pco_volcanic_opt_cse_sh_ops(pco_shader *shader);
 bool pco_volcanic_opt_ffrc(pco_shader *shader);
 bool pco_volcanic_opt_loops(pco_shader *shader);
 bool pco_volcanic_wf_tail_enabled(void);
