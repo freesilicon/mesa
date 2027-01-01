@@ -329,8 +329,13 @@ static bool pco_instr_blocks_ld_merge(const pco_instr *instr)
    case PCO_OP_ST32_REGBL:
    case PCO_OP_ST_LOCAL:
    case PCO_OP_ST_TILED:
+   case PCO_OP_ST_REGBL:
+   case PCO_OP_SPILL:
+   case PCO_OP_FLUSH_DMA:
    case PCO_OP_SMP:
+   case PCO_OP_SMP_DYNIDX:
    case PCO_OP_SMP_WRT:
+   case PCO_OP_SMP_WRT_DYNIDX:
    case PCO_OP_MUTEX:
    case PCO_OP_IDF:
    case PCO_OP_ATOMIC:
@@ -344,7 +349,10 @@ static bool pco_instr_blocks_ld_merge(const pco_instr *instr)
    case PCO_OP_ATOMIC_LOCAL:
    case PCO_OP_FENCE:
    case PCO_OP_BR:
+   case PCO_OP_BR_NEXT:
    case PCO_OP_BR_SKIP_NEXT:
+   case PCO_OP_BREAK:
+   case PCO_OP_CONTINUE:
    case PCO_OP_CNDST:
    case PCO_OP_CNDEF:
    case PCO_OP_CNDEND:
@@ -363,6 +371,9 @@ static bool pco_instr_writes_sh_pair(const pco_instr *instr, pco_ref ref)
    unsigned ref_chans = MAX2(pco_ref_get_chans(ref), 2U);
    unsigned rpt = pco_instr_has_rpt(instr) ? pco_instr_get_rpt(instr) : 1U;
    pco_foreach_instr_dest (pdest, instr) {
+      if (pco_ref_is_idx_reg(*pdest) &&
+          pco_ref_get_reg_class(*pdest) == PCO_REG_CLASS_SHARED)
+         return true;
       if (!pco_ref_is_reg(*pdest) ||
           pco_ref_get_reg_class(*pdest) != PCO_REG_CLASS_SHARED)
          continue;

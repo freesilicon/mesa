@@ -9127,10 +9127,13 @@ static bool vemit_bit_lut2(struct vemit_ctx *vc,
                            struct pco_volcanic_reg s0,
                            struct pco_volcanic_reg s1);
 
-/* Load up to 4 dwords of one 16-byte block. Lanes with the whole block in
- * bounds load them at once. In the others, zero dst and issue one DMA.LD with
- * burst_bytes clamped to the in-bounds dword-aligned prefix. Usually there are
- * none, and a branch skips that.
+/* Load up to 4 dwords of one 16-byte block with exact partial-tail zeroing.
+ *
+ * Branchless form: compute avail = (offset < limit) ? min((limit - offset) & ~3,
+ * dwords * 4) : 0, zero dst[0..dwords-1], then issue one predicated DMA.LD(avail).
+ * Eliminates the per-block CNDST/BR/CNDEND fallback diamond, slot-cache flush,
+ * and duplicate DMA.LD. Straight-line spans of >= 2 PCO_OP_LD_BLOCK ops still
+ * receive a single shared fast-path guard in vtry_emit_ld_block_guarded_span().
  */
 static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
                            unsigned dwords, struct pco_volcanic_reg offset,
@@ -9139,74 +9142,35 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
 {
    const enum pco_volcanic_cc cc = PCO_VOLCANIC_CC_EXEC_MASK;
    const struct pco_volcanic_reg dst = ld.dst;
-   if (!vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_LESS,
-                            offset, false, false, block_limit, false, false))
-      return false;
-   ld.cc = PCO_VOLCANIC_CC_P0;
-   vemit_flip_load_fence(vc, &ld);
-   if (!vemit_dma(vc, ld))
-      return false;
-
-   /* Preserve non-clobbered slot_const entries across the closed internal
-    * CNDST -> CTRL.BR -> dynamic-burst fallback -> CNDEND diamond. Do not
-    * restore fences, p0_valid, or any other block cache.
-    */
-   struct vslot_const_entry saved_slot_const[ARRAY_SIZE(vc->slot_const)];
-   memcpy(saved_slot_const, vc->slot_const, sizeof(saved_slot_const));
-   const uint8_t saved_slot_clobber_mask = vc->slot_clobber_mask;
-   vc->slot_clobber_mask = 0U;
-
-   /* Skip the rest unless a lane is left. */
-   if (!vemit_cond(vc, (struct pco_volcanic_cond){
-          .op = PCO_VOLCANIC_COND_CNDST,
-          .cc = PCO_VOLCANIC_CC_ALWAYS,
-          .cc2 = 3,
-          .sf = 4,
-          .p0 = 1,
-       }))
-      return false;
-   struct pco_volcanic_ctrl br = {
-      .op = PCO_VOLCANIC_CTRL_BR,
-      .bcc = 2,
-      .fence_wait = vemit_consume_wait(vc),
-      .min_words = 2,
-   };
-   if (!vemit_wf_split_wait(vc, &br.fence_wait))
-      return false;
-   const unsigned br_dword = vemit_cur_dword(vc);
-   if (!vemit_ctrl(vc, br))
-      return false;
-   memcpy(vc->slot_const, saved_slot_const, sizeof(vc->slot_const));
-
-   /* Compute avail = (offset < limit) ? min((limit - offset) & ~3, dwords * 4) : 0
-    * while offset, limit, and dst are still intact. Hardware rounds sub-dword
-    * DMA.LD bursts up to full dwords, so clear the low 2 bits before clamping.
-    */
    const struct pco_volcanic_reg zero = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
-   struct pco_volcanic_reg avail, sc_3, max_b;
+   (void)block_limit;
+
+   /* Compute avail = (offset < limit) ? min(limit - offset, dwords * 4) : 0
+    * while offset, limit, and dst are still intact. All PCO_OP_LD_BLOCK callers
+    * guarantee 4-byte aligned offset and limit = size & -4, so avail is already
+    * a multiple of 4.
+    */
+   struct pco_volcanic_reg avail, max_b;
    if (!vemit_alloc_scratch_temp(vc, &avail) ||
        !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, avail,
                       limit, false, false, offset, true, false) ||
        !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GEQUAL,
                             offset, false, false, limit, false, false) ||
        !vemit_fmov_raw(vc, PCO_VOLCANIC_CC_P0, avail, zero,
-                       false, false, false) ||
-       !vemit_const_u32_ex(vc, 3U, true, &sc_3) ||
-       !vemit_bit_lut2(vc, cc, 0x2222U, avail, avail, sc_3))
+                       false, false, false))
       return false;
    if (dwords == 3U) {
       /* Clamp to 12 without CTRL.LIMM 0xc (avoids SLOT clobber): since avail
        * is 4-byte aligned, avail < 12 iff avail <= 8 (SC[46]), and on P0
-       * (avail > 8) materialize 12 as 8 + 4 (SC[46] + SC[61]).
+       * (avail > 8) write 12 directly as 8 + 4 (SC[46] + SC[61]).
        */
       struct pco_volcanic_reg sc_4;
       if (!vemit_const_u32_ex(vc, 8U, true, &max_b) ||
           !vemit_const_u32_ex(vc, 4U, true, &sc_4) ||
           !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GREATER,
                                avail, false, false, max_b, false, false) ||
-          !vemit_bit_mov(vc, PCO_VOLCANIC_CC_P0, avail, max_b) ||
           !vemit_int_add(vc, PCO_VOLCANIC_CC_P0, PCO_VOLCANIC_INT_FMT_U32, avail,
-                         avail, false, false, sc_4, false, false))
+                         max_b, false, false, sc_4, false, false))
          return false;
    } else {
       if (!vemit_const_u32_ex(vc, dwords * 4U, true, &max_b) ||
@@ -9252,42 +9216,11 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
    ld.dst = dst;
    ld.cc = PCO_VOLCANIC_CC_P0;
    ld.burst_bytes = avail;
-   vemit_flip_load_fence(vc, &ld);
-   if (!vemit_dma_ex(vc, ld, dwords))
-      return false;
-
-   /* The taken branch already waited the CNDST fence. Fallthrough CNDEND can
-    * absorb a leftover slot/EMC wait instead of a CTRL.NOP drain.
-    */
-   if (vc->optimize_waits && !vc->wf0_from_mov_d0) {
-      if (!vcond_fold_slot_wait(vc))
-         return false;
-   } else {
-      const uint8_t wait = vc->active_wf | vemit_slot_ctrl_fence_mask(vc);
-      if (wait && !vemit_wf_nop(vc, wait))
-         return false;
+   if (vc->active_wf == ld.fence_set) {
+      ld.sf = 3U - ld.sf;
+      ld.fence_set = 3U - ld.fence_set;
    }
-   uint32_t w[4];
-   br.imm = vemit_cur_dword(vc) - br_dword;
-   if (pco_volcanic_encode_ctrl(&br, w) != 2U)
-      return false;
-   memcpy((uint32_t *)vc->dwords.data + br_dword, w, 2U * sizeof(*w));
-   vc->wf_tail.fence = 0;
-   vc->wf_chain_start = UINT32_MAX;
-   if (!vemit_cond(vc, (struct pco_volcanic_cond){
-          .op = PCO_VOLCANIC_COND_CNDEND,
-          .cc = PCO_VOLCANIC_CC_ALWAYS,
-          .sf = 4,
-          .p0 = 1,
-       }))
-      return false;
-   const uint8_t diamond_clobber = vc->slot_clobber_mask;
-   for (unsigned s = 0U; s < ARRAY_SIZE(vc->slot_const); ++s) {
-      if (saved_slot_const[s].valid && !(diamond_clobber & (1U << s)))
-         vc->slot_const[s] = saved_slot_const[s];
-   }
-   vc->slot_clobber_mask = saved_slot_clobber_mask | diamond_clobber;
-   return true;
+   return vemit_dma_ex(vc, ld, dwords);
 }
 
 static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
