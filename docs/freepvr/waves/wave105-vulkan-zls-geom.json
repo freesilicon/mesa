@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave105-vulkan-zls-geom",
+  "target_sha": "674c83b880a32e2c84d458c0763919bf4e26af11",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-zls-dead-load-elision",
+      "title": "Elide spurious ZLS depth/stencil loads for FragDepth without depth test, zero stencil compareMask, and culled polygons",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_emit_dce_draw_common",
+      "attribution": "Removes the unconditional fs_uses_depth_feedback clause from draw_reads_depth (writing gl_FragDepth does not read prior Z unless depthTestEnable is true with compareOp != ALWAYS/NEVER), masks draw_reads_stencil by compareMask != 0, and skips attachment read/write tracking (including color_written_mask) when cull_all_tris is true. Verified by check_wave105_zls_and_partial_dce() drm-shim test (all 6 cases) and 8-round ABBA on DXT-48-1536 (1920x1080 D32_SFLOAT_S8_UINT LOAD_OP_LOAD/STORE_OP_DONT_CARE + RGBA8 LOAD_OP_LOAD/STORE_OP_STORE, 16x rotating passes, FBCDC=0, 4x fwd+rev, warmup=4, reps=25, real p95 of 8 run medians): fragdepth_no_dtest 12.586 -> 6.890 ms (-45.25%, p95 12.637 -> 6.950 ms), stencil_cmask0 12.583 -> 6.905 ms (-45.12%, p95 12.636 -> 7.004 ms), cull_both 1.993 -> 1.960 ms (-1.66%, p95 2.686 -> 3.194 ms).",
+      "independent": true
+    },
+    {
+      "id": "h2-partial-dce-scissor-dbias-emits",
+      "title": "Split DCE scissor, viewport-clip, sample-mask, and depth-bias packet emission and commit flags",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_emit_dce_draw_common",
+      "attribution": "Emits USER scissor table, VIEWPORT_CLIP scissor table, SAMPLE_MASK, and DEPTH_BIAS independently when each section changes, and commits only dirty halves via SCISSOR_DBIAS_EMIT(vp_count, emit_db_commit, emit_sc_commit). Scissor-only churn shrinks from 9 to 6 QWORDs/draw (-33.3% CSB size); viewport-only and depth-bias-only updates skip unchanged tables and sample-mask packets. Verified by check_wave105_zls_and_partial_dce() per-draw CSB scan, updated handle-split test long_draws={7000,11000,90000}, exact hash parity on partial_dce (0xf5ca3b9127262325, drawn pixel 0xffbf8040) and all 4 geom_shadow_bench cases on DXT-48-1536 (FBCDC=0, 8-round ABBA: shadow_rc_churn 4.379 -> 4.384 ms, shadow_noop_fs 47.177 -> 47.543 ms, shadow_cull_churn 14.352 -> 14.358 ms, ctrl_same_state 20.237 -> 20.081 ms, battery 27.6 C pre/post), plus smoke FBCDC=0/1 PASS (failures=0) on DXT-48-1536.",
+      "independent": true
+    },
+    {
+      "id": "h3-ppp-update-fsr-assert",
+      "title": "Assert pres_pds_shader_table_fsr invariant in pvr_volcanic_ppp_update",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_csb.c:pvr_volcanic_ppp_update",
+      "attribution": "Adds assert(hdr.pres_pds_shader_table_fsr) before indexing the paired PDS shader table words in pvr_volcanic_ppp_update(), matching pvr_volcanic_pack_ppp_state(). Also verified pvr_volcanic_pipeline.c:10972 against pco_nir.c:4745-4751: no_isp_feedback already requires !writes_depth (FRAG_RESULT_DEPTH), and FRAG_RESULT_STENCIL is unimplemented in src/imagination/.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 674c83b880a32e2c84d458c0763919bf4e26af11 touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "1920x1080 D32_SFLOAT_S8_UINT LOAD_OP_LOAD/STORE_OP_DONT_CARE + RGBA8 LOAD_OP_LOAD/STORE_OP_STORE passes (16x rotating passes/submit, uncompressed FBCDC=0)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=4, reps=25, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 12.586,
+      "candidate_median": 6.890,
+      "baseline_tail": 12.637,
+      "candidate_tail": 6.950,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 27.8 C / post battery 27.9 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 27.8 C / post battery 27.9 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
