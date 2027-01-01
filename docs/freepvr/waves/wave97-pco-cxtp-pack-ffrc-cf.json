@@ -1,0 +1,81 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave97-pco-cxtp-pack-ffrc-cf",
+  "target_sha": "78e0d8049ceb563b06022cd6ce0deeaad94dff4b",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-cxtp-u8888-pack-nan-guard",
+      "title": "Widen R8G8B8A8_UNORM pack_pco NaN-guard elision to verified device 0x70244810",
+      "change_ref": "src/imagination/pco/pco_nir.c:pco_postprocess_nir",
+      "attribution": "Gate-0 24-input fragment probe on CXTP-48-1536 (0x70244810, locked 1286 MHz, HWR +0) across qNaN/nqNaN/sNaN, +/-inf, subnormals, +/-0.0, and unit range verified 0/24 mismatches (R == G == B) under both default and SignedZeroInfNanPreserve 32 modes, both before and after widening. 778-FS corpus delta vs 613a71e1: CXTP (70.3.2448.1042) 30/778 changed, final variant 2098384->2091236 B (-7,148 B), all variants 4910592->4895592 B (-15,000 B), temps +50, d0 -6, nop -6, bkt_up=0, spill_up=0, bad=0, worst_final=-40 B, worst_all=-40 B; DXT (71.2.2448.1212) 0/778 changed (+0 B). Matches DXT byte-for-byte on the 778-FS corpus.",
+      "independent": true
+    },
+    {
+      "id": "h2-lower-if-else-only-swap-fix",
+      "title": "Fix triple latent bug in lower_if() else-only body swap in pco_cf.c",
+      "change_ref": "src/imagination/pco/pco_cf.c:lower_if",
+      "attribution": "Replaces the buggy memcpy(&pif->else_body, &pif->then_body, ...) swap (which overwrote else_body with itself and left intrusive struct list_head sentinels referencing &pif->else_body) with list_replace(&pif->else_body, &pif->then_body) + list_inithead(&pif->else_body), and updates moved nodes' cf_node.flag from PCO_CF_NODE_FLAG_IF_ELSE to PCO_CF_NODE_FLAG_IF_THEN so pco_parent_cf_node_head(), pco_next_cf_node(), and pco_prev_cf_node() traverse the swapped body without looping. Verified by test_volcanic_w97_pco_fixes_and_opts() under ASan/UBSan and MALLOC_PERTURB_=10; zero delta on 778-FS corpus.",
+      "independent": true
+    },
+    {
+      "id": "h3-drop-hardcoded-fsat-ffma-rule",
+      "title": "Remove hardcoded (0.6f, 0.4f) ffma(fsat(a), ...) NaN-guard rule superseded by fold_volcanic_fsat_nan_guards()",
+      "change_ref": "src/imagination/pco/pco_nir_algebraic.py:opt_volcanic_minmax",
+      "attribution": "Drops the hardcoded (f32(0.6), f32(0.4)) ffma(fsat(a), ...) NaN-guard rule in opt_volcanic_minmax, which is strictly generalized by fold_volcanic_fsat_nan_guards() in pco_nir.c (matching any finite b, c with f32(fmaf(1.0f, b, c)) == tf) while preserving fp_math_ctrl. Verified by test_volcanic_w94_nan_guards() and test_volcanic_w97_pco_fixes_and_opts() with 0/778 DXT corpus delta.",
+      "independent": true
+    },
+    {
+      "id": "h4-cxtp-ffrc-abba-and-sat-audit",
+      "title": "Post-#644 CXTP-48-1536 FFRC 8-round ABBA and pco_volcanic_opt_ffrc() sat audit",
+      "change_ref": "src/imagination/pco/pco_opt.c:pco_volcanic_opt_ffrc",
+      "attribution": "Measures post-#644 FFRC widening on CXTP-48-1536 (0x70244810, locked 1286 MHz, HWR +0, 8 interleaved ABBA paired runs = 4 rounds x fwd+rev, 15 reps/run): doom_81e5fa29 2.5493->2.5551 ms (+0.23%, p95 2.5640->2.5729 ms, 1/8 wins, diff=0.000 max=0.000) and doom_d7f26d55 4.9073->4.8918 ms (-0.32%, p95 5.0291->5.0959 ms, 5/8 wins, diff=0.000 max=0.000). Retains the sat skip in pco_volcanic_opt_ffrc() because O_FFRC omits OM_SAT, vemit_fop leaves .sat=0, and fadd.sat(NaN) returns +0.0f whereas ffrc(NaN) propagates NaN.",
+      "independent": true
+    },
+    {
+      "id": "h5-schedule-upck-batch-adj-fix",
+      "title": "Fix P0 NULL-deref SIGSEGV on adjacent UNPCK quads in schedule_volcanic_upck_batch()",
+      "change_ref": "src/imagination/pco/pco_schedule.c:schedule_volcanic_upck_batch",
+      "attribution": "Fixes the #647 regression where u_anchor = unpcks[0]->link.next aliased &unpcks[1]->link when unpcks[1] directly followed unpcks[0], causing list_del() to NULL prev/next before list_addtail() dereferenced u_anchor. Tracks u_prev = &unpcks[0]->link and calls list_add() only when non-adjacent, keeping unpcks in order. Verified by test_volcanic_w97_pco_fixes_and_opts() (4 adjacent UNPCK quads) and 778-FS corpus (0 regression).",
+      "independent": true
+    },
+    {
+      "id": "h6-vreg-mbyp-single-use-span-bits",
+      "title": "Check full dword-span overlap and matching bit widths in single-use pco_opt_vreg_mbyps()",
+      "change_ref": "src/imagination/pco/pco_opt.c:pco_opt_vreg_mbyps",
+      "attribution": "Hoists the src/dest bit-width equality check above the multi-use branch and applies full dword-span overlap (chans * DIV_ROUND_UP(bits, 32U)) to the single-use vreg clobber scan, matching the multi-use path hardened in #647. Verified by test_volcanic_w97_pco_fixes_and_opts() and 778-FS corpus (0 regression).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 97 PCO commits through 78e0d8049ceb563b06022cd6ce0deeaad94dff4b touching src/imagination/pco/{pco_cf.c,pco_nir.c,pco_nir_algebraic.py,pco_opt.c,pco_schedule.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "CXTP-48-1536 R8G8B8A8_UNORM pack NaN-guard elision, lower_if else-only swap fix, and algebraic rule cleanup (778-FS corpus vs 613a71e1: CXTP 30/778 changed, -7,148 B final / -15,000 B all variants, temps +50, d0 -6, nop -6, bkt_up=0, spill_up=0, bad=0, worst -40 B; DXT 0/778 changed, +0 B); includes P0 schedule_volcanic_upck_batch adjacent-UNPCK fix and P1 single-use pco_opt_vreg_mbyps dword-span/bits fix",
+    "silicon_profile": "Dual-device verification on final ARM64 build. CXTP-48-1536 (0x70244810, locked 1286 MHz, HWR +0): Gate-0 probe_w94_g0 0/24 x2 (default and SignedZeroInfNanPreserve 32), smoke FBCDC=0 and FBCDC=1 PASS, fmt 1432/43 guard-bytes-changed 0 (host fmt_bin 32468864 B, 0 diff bytes), post-#644 FFRC 8-round ABBA doom_81e5fa29 2.5493->2.5551 ms (+0.23%, p95 2.5640->2.5729 ms, 1/8 wins) and doom_d7f26d55 4.9073->4.8918 ms (-0.32%, p95 5.0291->5.0959 ms, 5/8 wins), both diff=0.000 max=0.000. DXT-48-1536 (0x71244812, unrooted, 8 interleaved ABBA paired runs = 4 rounds x fwd+rev, 15 reps/run; real p95 over per-run medians): all 9 runnable jobs diff=0.000 max=0.000: gta_697e3785 0.4114->0.3902 ms (-5.14%, p95 0.4173->0.4029 ms, 6/8 wins), doom_d7f26d55 7.3666->7.2691 ms (-1.32%, p95 10.3554->9.7948 ms, 5/8 wins), w3_c6dad1f2 11.9764->11.8430 ms (-1.11%, p95 13.2288->13.2047 ms, 5/8 wins), doom_18fc461d 4.0976->4.0562 ms (-1.01%, p95 4.4721->4.1928 ms, 5/8 wins), w3_da53153c 4.0786->4.0825 ms (+0.09%, p95 4.1942->4.1037 ms, 4/8 wins), w3_73086c0d 0.5525->0.5535 ms (+0.18%, p95 0.6349->0.5753 ms, 3/8 wins), doom_81e5fa29 3.4459->3.4621 ms (+0.47%, p95 3.5855->3.6847 ms, 4/8 wins), w3_cf8ff3c4 0.4924->0.4991 ms (+1.38%, p95 0.5636->0.5643 ms, 4/8 wins), w3_36fb854d 0.4572->0.4664 ms (+2.02%, p95 0.5729->0.5557 ms, 4/8 wins); w3_fa6d833f returned NOINPUT. DXT-48-1536 Gate-0: R8G8B8A8_UNORM 0/24 x2, B8G8R8A8_UNORM 0/24 x2, R8G8B8A8_SRGB 0/24 x2, probe_w92_g0 0/160 x2, smoke FBCDC=0 and FBCDC=1 PASS, fmt 1432/43 guard-bytes-changed 0 (host fmt_bin 32468864 B, 0 diff bytes), fsgap 6/6 diff=0.000, probe_w84 306/306 PASS (98/98 hash diff=0), comp 4/4 diff=0.000. Post-hotfix DXT-48-1536 parity (sha256 1f1954f7ca3a...): smoke FBCDC=0 and FBCDC=1 PASS, fmt 1432/43 guard-bytes-changed 0 (host fmt_bin 32468864 B, 0 diff bytes), probe_w84 306/306 PASS (98/98 hash diff=0).",
+    "matched_frame_time_ms": {
+      "baseline_median": 7.3666,
+      "candidate_median": 7.2691,
+      "baseline_tail": 10.3554,
+      "candidate_tail": 9.7948,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); CXTP-48-1536 locked 1286 MHz",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); CXTP-48-1536 locked 1286 MHz",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

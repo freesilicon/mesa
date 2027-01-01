@@ -1377,10 +1377,11 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
              pco_instr_get_exec_cnd(move) != PCO_EXEC_CND_E1_ZX)
             continue;
 
+         if (pco_ref_get_bits(move->src[0]) != pco_ref_get_bits(move->dest[0]))
+            continue;
+
          unsigned id = move->dest[0].val;
          if (use_count[id] > 1U) {
-            if (pco_ref_get_bits(move->src[0]) != pco_ref_get_bits(move->dest[0]))
-               continue;
             bool mu_ok = true;
             unsigned seen = 0U;
             pco_instr *last_use = NULL;
@@ -1491,6 +1492,8 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
              (pco_instr_has_olchk(use) && pco_instr_get_olchk(use)))
             continue;
 
+         unsigned sw = MAX2(pco_ref_get_chans(move->src[0]), 1U) *
+                       DIV_ROUND_UP(pco_ref_get_bits(move->src[0]), 32U);
          bool clobbered = false;
          for (struct list_head *n = move->link.next;
               n != &move->parent_block->instrs;
@@ -1503,7 +1506,10 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
                break;
             }
             pco_foreach_instr_dest_vreg (pdest, scan) {
-               if (pdest->val == move->src[0].val) {
+               unsigned dw = MAX2(pco_ref_get_chans(*pdest), 1U) *
+                             DIV_ROUND_UP(pco_ref_get_bits(*pdest), 32U);
+               if (move->src[0].val < pdest->val + dw &&
+                   pdest->val < move->src[0].val + sw) {
                   clobbered = true;
                   break;
                }

@@ -10632,11 +10632,13 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
             NIR_PASS(_, nir, nir_opt_cse);
       }
       if (volcanic && !internal && nir->info.stage == MESA_SHADER_FRAGMENT &&
-          ctx->dev_info->ident.device_id == 0x71244812) {
-         /* On device 0x71244812, pck.scale.u8888 (PIPE_FORMAT_R8G8B8A8_UNORM)
-          * maps all NaN bit patterns (qNaN/nqNaN/sNaN) to byte 0x00, identical
-          * to +0.0f. Drop redundant bcsel(fneu(a, a), +0.0f, a) NaN guards
-          * directly feeding vec2/3/4 -> pack_pco(R8G8B8A8_UNORM).
+          (ctx->dev_info->ident.device_id == 0x71244812 ||
+           ctx->dev_info->ident.device_id == 0x70244810)) {
+         /* On devices 0x71244812 and 0x70244810, pck.scale.u8888
+          * (PIPE_FORMAT_R8G8B8A8_UNORM) maps all NaN bit patterns
+          * (qNaN/nqNaN/sNaN) to byte 0x00, identical to +0.0f. Drop redundant
+          * bcsel(fneu(a, a), +0.0f, a) NaN guards directly feeding
+          * vec2/3/4 -> pack_pco(R8G8B8A8_UNORM).
           */
          bool packed_nan_folded = false;
          nir_foreach_function_impl (impl_p, nir) {
