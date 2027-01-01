@@ -10396,6 +10396,75 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
          if (folded)
             NIR_PASS(_, nir, nir_opt_cse);
       }
+      if (volcanic && !internal && nir->info.stage == MESA_SHADER_FRAGMENT &&
+          ctx->dev_info->ident.device_id == 0x71244812) {
+         /* On device 0x71244812, pck.scale.u8888 (PIPE_FORMAT_R8G8B8A8_UNORM)
+          * maps all NaN bit patterns (qNaN/nqNaN/sNaN) to byte 0x00, identical
+          * to +0.0f. Drop redundant bcsel(fneu(a, a), +0.0f, a) NaN guards
+          * directly feeding vec2/3/4 -> pack_pco(R8G8B8A8_UNORM).
+          */
+         bool packed_nan_folded = false;
+         nir_foreach_function_impl (impl_p, nir) {
+            nir_foreach_block (blk_p, impl_p) {
+               nir_foreach_instr (ins_p, blk_p) {
+                  if (ins_p->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *ii = nir_instr_as_intrinsic(ins_p);
+                  if (ii->intrinsic != nir_intrinsic_pack_pco ||
+                      nir_intrinsic_format(ii) != PIPE_FORMAT_R8G8B8A8_UNORM)
+                     continue;
+                  nir_instr *si = nir_def_instr(ii->src[0].ssa);
+                  if (si->type != nir_instr_type_alu)
+                     continue;
+                  nir_alu_instr *va = nir_instr_as_alu(si);
+                  if (va->op != nir_op_vec2 && va->op != nir_op_vec3 &&
+                      va->op != nir_op_vec4)
+                     continue;
+                  unsigned nc = nir_op_infos[va->op].num_inputs;
+                  for (unsigned c = 0; c < nc; c++) {
+                     nir_instr *ci = nir_def_instr(va->src[c].src.ssa);
+                     if (ci->type != nir_instr_type_alu)
+                        continue;
+                     nir_alu_instr *ba = nir_instr_as_alu(ci);
+                     if (ba->op != nir_op_bcsel ||
+                         ba->def.num_components != 1 ||
+                         ba->def.bit_size != 32 ||
+                         va->src[c].swizzle[0] != 0)
+                        continue;
+                     nir_instr *fi = nir_def_instr(ba->src[0].src.ssa);
+                     if (fi->type != nir_instr_type_alu)
+                        continue;
+                     nir_alu_instr *ca = nir_instr_as_alu(fi);
+                     if (ca->op != nir_op_fneu ||
+                         ca->def.num_components != 1 ||
+                         ba->src[0].swizzle[0] != 0)
+                        continue;
+                     nir_def *ad = ca->src[0].src.ssa;
+                     unsigned asw = ca->src[0].swizzle[0];
+                     if (ad->bit_size != 32 ||
+                         ca->src[1].src.ssa != ad ||
+                         ca->src[1].swizzle[0] != asw)
+                        continue;
+                     if (ba->src[2].src.ssa != ad ||
+                         ba->src[2].swizzle[0] != asw)
+                        continue;
+                     nir_instr *ti = nir_def_instr(ba->src[1].src.ssa);
+                     if (ti->type != nir_instr_type_load_const)
+                        continue;
+                     uint32_t tu =
+                        nir_instr_as_load_const(ti)->value[ba->src[1].swizzle[0]].u32;
+                     if (tu != 0x00000000U)
+                        continue;
+                     nir_src_rewrite(&va->src[c].src, ad);
+                     va->src[c].swizzle[0] = asw;
+                     packed_nan_folded = true;
+                  }
+               }
+            }
+         }
+         if (packed_nan_folded)
+            NIR_PASS(_, nir, nir_opt_dce);
+      }
       if (volcanic_compute) {
          NIR_PASS(_, nir, pco_nir_opt_volcanic_int);
          if (volcanic_cse_dynamic_shift_masks(nir))

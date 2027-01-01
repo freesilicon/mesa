@@ -4,6 +4,10 @@
 import argparse
 import sys
 import math
+import struct
+
+def f32(x):
+   return struct.unpack('<f', struct.pack('<f', x))[0]
 
 a = 'a'
 b = 'b'
@@ -161,6 +165,13 @@ opt_volcanic_minmax.extend([
     ('fmul', ('fmin(preserve_nan_inf_sz)', a, 1.0), b)),
    (('bcsel@32', ('fneu', a, a), '#b(const_finite_not_negzero)', ('fadd', ('fmax', a, 0.0), b)),
     ('fadd', ('fmax(preserve_nan_inf)', a, 0.0), b)),
+   # When a NaN-guard select around fsat(a) multiplies/ffmas by a constant that
+   # equals the NaN fallback value at a=1.0, replace fsat(a) with explicit
+   # fmax(fmin(a, 1.0), 0.0) so NaN returns 1.0 without a predicate compare.
+   (('bcsel@32', ('fneu', a, a), '#b(const_finite_not_negzero)', ('fmul', ('fsat', a), b)),
+    ('fmul', ('fmax(preserve_nan_inf)', ('fmin(preserve_nan_inf)', a, 1.0), 0.0), b)),
+   (('bcsel@32', ('fneu', a, a), 1.0, ('ffma', ('fsat', a), f32(0.6), f32(0.4))),
+    ('ffma', ('fmax(preserve_nan_inf)', ('fmin(preserve_nan_inf)', a, 1.0), 0.0), f32(0.6), f32(0.4))),
 ])
 
 # Fold clamp(a, +0.0, 1.0) into fsat after the NaN checks are removed so

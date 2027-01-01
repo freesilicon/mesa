@@ -72,7 +72,8 @@ void pco_process_ir(pco_ctx *ctx, pco_shader *shader)
       PCO_PASS(_, shader, pco_volcanic_opt_reuse_consts);
 
    if (ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC &&
-       ctx->dev_info->ident.device_id == 0x71244812) {
+       (ctx->dev_info->ident.device_id == 0x71244812 ||
+        ctx->dev_info->ident.device_id == 0x70244810)) {
       progress = false;
       PCO_PASS(progress, shader, pco_volcanic_opt_ffrc);
       if (progress)

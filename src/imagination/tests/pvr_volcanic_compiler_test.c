@@ -23264,6 +23264,8 @@ static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 static void test_volcanic_compact_binary(pco_ctx *ctx, bool short_branches);
 static void test_volcanic_ffrc(pco_ctx *dxt_ctx, pco_ctx *cxtp_ctx);
 static void test_volcanic_redundant_mbyp_elim(pco_ctx *ctx);
+static void test_volcanic_copyprop_dead_mbyps(pco_ctx *ctx);
+static void test_volcanic_w94_nan_guards(pco_ctx *dxt_ctx, pco_ctx *csf4_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23517,6 +23519,8 @@ int main(void)
       test_volcanic_compact_binary(csf4_ctx, false);
       test_volcanic_ffrc(volcanic_ctx, csf4_ctx);
       test_volcanic_redundant_mbyp_elim(volcanic_ctx);
+      test_volcanic_copyprop_dead_mbyps(volcanic_ctx);
+      test_volcanic_w94_nan_guards(volcanic_ctx, csf4_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -37824,6 +37828,10 @@ test_volcanic_post_ra_mbyp(pco_ctx *ctx)
 
       b2.cursor = pco_cursor_after_block(epi);
       pco_fadd(&b2, t0, t8, t9);
+      pco_fadd(&b2, t0, t0, t3);
+      pco_fadd(&b2, t0, t0, t6);
+      pco_fadd(&b2, t0, t0, t4);
+      pco_fadd(&b2, t0, t0, t10);
       b2.cursor = pco_cursor_after_block(after);
       pco_mbyp(&b2, t11, t0, .end = true);
 
@@ -40857,7 +40865,7 @@ test_volcanic_ffrc(pco_ctx *dxt_ctx, pco_ctx *cxtp_ctx)
               dec.src2.bank == PCO_VOLCANIC_BANK_SC && dec.src2.index == 0U,
               "FFRC decode round-trip matches");
 
-   /* 2. End-to-end single-use ffract fusion vs multi-use fflr vs unverified 0x70244810. */
+   /* 2. End-to-end single-use ffract fusion vs multi-use fflr vs verified 0x70244810. */
    for (unsigned tc = 0U; tc < 4U; tc++) {
       void *mem_ctx = ralloc_context(NULL);
       pco_ctx *ctx = (tc == 3U) ? cxtp_ctx : dxt_ctx;
@@ -40898,7 +40906,7 @@ test_volcanic_ffrc(pco_ctx *dxt_ctx, pco_ctx *cxtp_ctx)
       else if (tc == 2U)
          test_check(ffrc_cnt == 1U, "fround_even fuses single-use even_temp ffract into 1 FFRC on 0x71244812");
       else
-         test_check(ffrc_cnt == 0U, "0x70244810 emits 0 FFRC until verified");
+         test_check(ffrc_cnt == 1U, "0x70244810 emits 1 FFRC after 18/18 verification");
       ralloc_free(mem_ctx);
    }
 
@@ -40968,6 +40976,11 @@ test_volcanic_redundant_mbyp_elim(pco_ctx *ctx)
    pco_mbyp(&b, pco_ref_hwreg_idx_from(0, r4), r0);
    pco_mbyp(&b, r2, vsc1); /* must stay */
 
+   /* 9. Canonical imm(0) / vsc0 equivalence: movi32 r3, 0 then mbyp r3, vsc0 is dropped. */
+   pco_ref vsc0 = pco_ref_hwreg(0, PCO_REG_CLASS_VOLCANIC_CONST);
+   pco_movi32(&b, r3, pco_ref_imm32(0U));
+   pco_mbyp(&b, r3, vsc0); /* redundant with movi32 r3, 0 -> deleted */
+
    pco_post_ra_legalize(shader);
 
    unsigned mbyps = 0, movi32s = 0;
@@ -40980,9 +40993,161 @@ test_volcanic_redundant_mbyp_elim(pco_ctx *ctx)
       }
    }
    /* Kept mbyps: 3 from (1-4) + 1 (set r2=vsc1) + 2 (r7=vsc1 before/after 64-bit)
-    * + 1 (idx dst) + 1 (r2=vsc1 after idx) = 8. Dropped: 3. */
-   test_check(mbyps == 8U, "redundant mbyp elim keeps 8 essential mbyps and drops 3");
-   test_check(movi32s == 1U, "redundant movi32 elim keeps 1 movi32 and drops 1");
+    * + 1 (idx dst) + 1 (r2=vsc1 after idx) = 8. Dropped: 4 (incl. canon vsc0). */
+   test_check(mbyps == 8U, "redundant mbyp elim keeps 8 essential mbyps and drops 4");
+   test_check(movi32s == 2U, "redundant movi32 elim keeps 2 movi32s and drops 1");
    ralloc_free(shader->nir);
    printf("PASS: volcanic_redundant_mbyp_elim\n");
+}
+
+static void
+test_volcanic_copyprop_dead_mbyps(pco_ctx *ctx)
+{
+   pco_builder b = volcanic_schedule_test_builder(ctx, "copyprop_dead_mbyps");
+   pco_shader *shader = b.func->parent_shader;
+   pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+   pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+   pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+   pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+   pco_ref r6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+
+   /* 1. Forward r2 -> r0 across fadd and kill r2: mbyp deleted, fadd reads r0. */
+   pco_mbyp(&b, r2, r0);
+   pco_instr *use1 = pco_fadd(&b, r3, r2, r1);
+   pco_fadd(&b, r2, r4, r5); /* kills r2 */
+
+   /* 2. Negative: src r0 clobbered by LD burst r0..r3 while r2 is used after -> keep mbyp. */
+   pco_mbyp(&b, r2, r0);
+   pco_ld(&b, r0, pco_ref_drc(0), pco_ref_imm8(4), r4);
+   pco_wdf(&b, pco_ref_drc(0));
+   pco_instr *use2 = pco_fadd(&b, r5, r2, r1);
+
+   /* 3. Negative: pending async LD to r0 before mbyp -> keep mbyp. */
+   pco_ld(&b, r0, pco_ref_drc(0), pco_ref_imm8(2), r4);
+   pco_mbyp(&b, r6, r0);
+   pco_wdf(&b, pco_ref_drc(0));
+   pco_fadd(&b, r3, r6, r1);
+
+   /* 4. Negative: r2 live-out (end of block) -> keep mbyp. */
+   pco_mbyp(&b, r2, r0);
+   /* No kill of r2; Wait - single block with no succs has live_out=0, so make it
+    * live via an explicit multi-chan SMP read of r2..r3. */
+   pco_instr *smp = pco_instr_create(b.func, 1, 6);
+   smp->op = PCO_OP_SMP;
+   smp->dest[0] = r4;
+   smp->src[0] = pco_ref_drc(0);
+   smp->src[1] = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4);
+   smp->src[2] = pco_ref_hwreg_vec(2, PCO_REG_CLASS_TEMP, 2);
+   smp->src[3] = pco_ref_hwreg_vec(4, PCO_REG_CLASS_SHARED, 4);
+   smp->src[4] = pco_ref_null();
+   smp->src[5] = pco_ref_imm8(1);
+   pco_builder_insert_instr(&b, smp);
+
+   pco_post_ra_legalize(shader);
+
+   unsigned mbyps = 0;
+   pco_foreach_block_in_func (blk, b.func) {
+      pco_foreach_instr_in_block (in, blk) {
+         if (in->op == PCO_OP_MBYP)
+            mbyps++;
+      }
+   }
+   test_check(use1->src[0].val == 0U, "copyprop rewrites safe TEMP use from r2 to r0");
+   test_check(use2->src[0].val == 2U, "copyprop skips when LD burst clobbers src");
+   test_check(mbyps == 3U, "copyprop drops 1 dead mbyp and keeps 3 unsafe mbyps");
+   ralloc_free(shader->nir);
+   printf("PASS: volcanic_copyprop_dead_mbyps\n");
+}
+
+static void
+test_volcanic_w94_nan_guards(pco_ctx *dxt_ctx, pco_ctx *csf4_ctx)
+{
+   /* 1. fsat NaN-guard folds in pco_nir_opt_volcanic_minmax. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(dxt_ctx),
+                                                     "w94_fsat_nan_guards");
+      nir_def *a = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                  .base = 0, .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+      nir_def *isnan_a = nir_fneu(&b, a, a);
+      nir_def *r1 = nir_bcsel(&b, isnan_a, nir_imm_float(&b, 0.4f),
+                              nir_fmul_imm(&b, nir_fsat(&b, a), 0.4f));
+      nir_def *r2 = nir_bcsel(&b, isnan_a, nir_imm_float(&b, 1.0f),
+                              nir_ffma(&b, nir_fsat(&b, a),
+                                       nir_imm_float(&b, 0.6f),
+                                       nir_imm_float(&b, 0.4f)));
+      nir_store_output(&b, nir_vec2(&b, r1, r2), nir_imm_int(&b, 0),
+                       .base = 0, .write_mask = 3,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+      nir_opt_cse(b.shader);
+      pco_nir_opt_volcanic_minmax(b.shader);
+      nir_opt_dce(b.shader);
+      unsigned bcsels = 0, fneus = 0;
+      nir_foreach_function_impl (impl, b.shader) {
+         nir_foreach_block (blk, impl) {
+            nir_foreach_instr (in, blk) {
+               if (in->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *a_in = nir_instr_as_alu(in);
+               if (a_in->op == nir_op_bcsel)
+                  bcsels++;
+               if (a_in->op == nir_op_fneu)
+                  fneus++;
+            }
+         }
+      }
+      test_check(bcsels == 0U && fneus == 0U,
+                 "fsat const NaN-guard folds remove both bcsel+fneu pairs");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. R8G8B8A8_UNORM pack_pco NaN-guard elision gated strictly to 0x71244812. */
+   for (unsigned tc = 0U; tc < 3U; tc++) {
+      pco_ctx *ctx = (tc == 2U) ? csf4_ctx : dxt_ctx;
+      enum pipe_format fmt = (tc == 1U) ? PIPE_FORMAT_R16G16B16A16_FLOAT
+                                        : PIPE_FORMAT_R8G8B8A8_UNORM;
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "w94_pack_nan");
+      b.shader->info.internal = false;
+      nir_def *x = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                  .base = 0, .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+      nir_def *g = nir_bcsel(&b, nir_fneu(&b, x, x), nir_imm_float(&b, 0.0f), x);
+      nir_def *packed = nir_pack_pco(&b, nir_vec4(&b, g, g, g, nir_imm_float(&b, 1.0f)),
+                                     .format = fmt);
+      nir_store_output(&b, packed, nir_imm_int(&b, 0),
+                       .base = 0, .write_mask = 1,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+      pco_data d = { 0 };
+      pco_postprocess_nir(ctx, b.shader, &d);
+      unsigned bcsels = 0, fneus = 0;
+      nir_foreach_function_impl (impl, b.shader) {
+         nir_foreach_block (blk, impl) {
+            nir_foreach_instr (in, blk) {
+               if (in->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *a_in = nir_instr_as_alu(in);
+               if (a_in->op == nir_op_bcsel)
+                  bcsels++;
+               if (a_in->op == nir_op_fneu)
+                  fneus++;
+            }
+         }
+      }
+      if (tc == 0U)
+         test_check(bcsels == 0U && fneus == 0U,
+                    "R8G8B8A8_UNORM pack_pco drops bcsel+fneu NaN guard on 0x71244812");
+      else if (tc == 1U)
+         test_check(bcsels == 1U && fneus == 1U,
+                    "R16G16B16A16_FLOAT pack_pco keeps bcsel+fneu NaN guard");
+      else
+         test_check(bcsels == 1U && fneus == 1U,
+                    "R8G8B8A8_UNORM pack_pco keeps bcsel+fneu NaN guard on unverified 0x70244810");
+      ralloc_free(b.shader);
+      ralloc_free(mem_ctx);
+   }
+   printf("PASS: volcanic_w94_nan_guards\n");
 }
