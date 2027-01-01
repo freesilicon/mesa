@@ -64156,6 +64156,131 @@ run_twiddle_vec_and_copy3d_128b_child(void)
       assert(fences >= 1U);
    }
 
+   /* 3c. Coalescing contiguous non-overlapping regions in CmdCopyBuffer2. */
+   {
+      struct pvr_device *d = drv_cb->device;
+      const uint32_t cached_sh_code = drv_cb->shared_load_code_offsets[0];
+      const uint64_t nop_code = d->nop_program.pds.code_offset;
+
+      /* Two contiguous 64B regions promote to 1x COPY_1D_128B dispatch. */
+      const VkBufferCopy regs_promo[2] = {
+         { .srcOffset = 0U, .dstOffset = 0U, .size = 64U },
+         { .srcOffset = 64U, .dstOffset = 64U, .size = 64U },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBuffer(cb, src_buf, dst_buf, 2U, regs_promo);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      struct pvr_volcanic_sub_cmd *co_sc =
+         list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(co_sc->dispatch_count == 1U);
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+      assert(co_sc->prof_geom_hash[0] == PVR_KICK_HASH_COPY_1D_128B);
+      assert(co_sc->prof_xfer_bytes == 128U);
+#endif
+      const uint32_t *cw = (const uint32_t *)co_sc->control_stream.start;
+      const uint32_t cndw = (uint32_t)((const uint8_t *)co_sc->control_stream.next -
+                                       (const uint8_t *)co_sc->control_stream.start) / 4U;
+      unsigned co_sh_loads = 0U;
+      for (uint32_t off = 0U; off + 8U <= cndw; off += 8U) {
+         const struct VOLCANIC_CDMCTRL_KERNEL0 k0 =
+            pvr_csb_unpack(&cw[off], CDMCTRL_KERNEL0);
+         if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_STREAM_LINK)
+            break;
+         if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL_EXT &&
+             k0.event_object_present)
+            break;
+         const struct VOLCANIC_CDMCTRL_KERNEL1 k1 =
+            pvr_csb_unpack(&cw[off + 1U], CDMCTRL_KERNEL1);
+         const struct VOLCANIC_CDMCTRL_KERNEL2 k2 =
+            pvr_csb_unpack(&cw[off + 2U], CDMCTRL_KERNEL2);
+         if (k0.block_type == VOLCANIC_CDMCTRL_BLOCK_TYPE_COMPUTE_KERNEL &&
+             k1.usc_common_shared && k2.code_addr.addr != nop_code) {
+            assert(k2.code_addr.addr == cached_sh_code);
+            co_sh_loads++;
+         }
+      }
+      assert(co_sh_loads == 1U);
+
+      /* Intervening zero-size region does not block coalescing. */
+      const VkBufferCopy regs_zero[5] = {
+         { .srcOffset = 0U, .dstOffset = 0U, .size = 256U },
+         { .srcOffset = 256U, .dstOffset = 256U, .size = 256U },
+         { .srcOffset = 0U, .dstOffset = 0U, .size = 0U },
+         { .srcOffset = 512U, .dstOffset = 512U, .size = 256U },
+         { .srcOffset = 768U, .dstOffset = 768U, .size = 256U },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBuffer(cb, src_buf, dst_buf, 5U, regs_zero);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      co_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(co_sc->dispatch_count == 1U);
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+      assert(co_sc->prof_xfer_bytes == 1024U);
+#endif
+
+      /* Non-contiguous regions remain two dispatches. */
+      const VkBufferCopy regs_gap[2] = {
+         { .srcOffset = 0U, .dstOffset = 0U, .size = 256U },
+         { .srcOffset = 512U, .dstOffset = 512U, .size = 256U },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBuffer(cb, src_buf, dst_buf, 2U, regs_gap);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      co_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(co_sc->dispatch_count == 2U);
+
+      /* Same-BO: contiguous disjoint regions coalesce to 1 dispatch. */
+      const VkBufferCopy regs_same_disj[2] = {
+         { .srcOffset = 0U, .dstOffset = 1024U, .size = 256U },
+         { .srcOffset = 256U, .dstOffset = 1280U, .size = 256U },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBuffer(cb, src_buf, src_buf, 2U, regs_same_disj);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      co_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(co_sc->dispatch_count == 1U);
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+      assert(co_sc->prof_xfer_bytes == 512U);
+#endif
+
+      /* Same-BO: contiguous regions whose merged range overlaps stay split. */
+      const VkBufferCopy regs_same_ovl[2] = {
+         { .srcOffset = 0U, .dstOffset = 256U, .size = 256U },
+         { .srcOffset = 256U, .dstOffset = 512U, .size = 256U },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBuffer(cb, src_buf, src_buf, 2U, regs_same_ovl);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      co_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(co_sc->dispatch_count == 2U);
+
+      /* Same-BO: non-overlapping pending flushes cleanly before overlapping region. */
+      const VkBufferCopy regs_flush_ovl[2] = {
+         { .srcOffset = 0U, .dstOffset = 1024U, .size = 256U },
+         { .srcOffset = 256U, .dstOffset = 384U, .size = 256U },
+      };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      p_vkCmdCopyBuffer(cb, src_buf, src_buf, 2U, regs_flush_ovl);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      co_sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(co_sc->type == PVR_SUB_CMD_TYPE_COMPUTE);
+      assert(co_sc->dispatch_count == 1U);
+      struct pvr_volcanic_sub_cmd *xfer_sc =
+         list_last_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(xfer_sc != co_sc);
+      assert(xfer_sc->type == PVR_SUB_CMD_TYPE_TRANSFER);
+      assert(xfer_sc->transfer_ops.size > 0U);
+#ifdef PVR_VOLCANIC_DIAG_TELEMETRY
+      assert(co_sc->prof_xfer_bytes == 256U);
+#endif
+   }
+
    /* 4. COPY_3D_128B: row_bytes=300 (75*4), rows=4, 2 layers, row_pitch=320. */
    assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
    assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
