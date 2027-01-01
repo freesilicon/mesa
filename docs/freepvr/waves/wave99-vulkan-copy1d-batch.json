@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave99-vulkan-copy1d-batch",
+  "target_sha": "fa49028321cf1ea289477fc3bfded4e69162db3a",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-cmdcopybuffer2-contiguous-coalesce",
+      "title": "Coalesce consecutive contiguous non-overlapping regions in CmdCopyBuffer2()",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:CmdCopyBuffer2",
+      "attribution": "Merges consecutive contiguous VkBufferCopy2 regions inside CmdCopyBuffer2() into a single pvr_volcanic_emit_gpu_linear_copy() dispatch, guarding offset/size/BO-offset additions with __builtin_add_overflow and checking full merged-range non-overlap when src and dst share a BO. Preserves zero-size skipping, flushes pending GPU copies before any overlapping fallback region or loop exit, promotes contiguous sub-128B regions (such as adjacent 64B copies) to COPY_1D_128B, and eliminates N-1 DOUTD kicks, primary kernel kicks, and shared-register/PDS uploads. Verified by drm-shim test 3c (45/45 imagination suite PASS) and on DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=40, real p95 of 8 run medians): c64x512 3.8701 -> 0.5772 ms (-85.08%, p95 4.2209 -> 0.6251 ms, 6.70x), c256x512 2.3106 -> 0.6589 ms (-71.48%, p95 2.3583 -> 0.6971 ms, 3.51x), c4096x256 1.2793 -> 1.0503 ms (-17.90%, p95 1.3736 -> 1.0916 ms, 1.22x), c25600x1 control 0.6946 -> 0.6060 ms (-12.75%, p95 0.7488 -> 0.6461 ms). Byte-exact output parity on all 4/4 cases.",
+      "independent": true
+    },
+    {
+      "id": "h2-tess-chunk-plan-exact-bytes",
+      "title": "Use exact total-patch bytes plus per-chunk fixed floors in HW-indirect tess chunk planning",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_tess_hw_indirect_chunk_plan",
+      "attribution": "Replaces chunks * max_chunk_bytes over-counting of partial tail chunks with overflow-checked prims_per_inst * batch_insts * per_patch_bytes plus per-chunk fixed floors (draw_cmd header, 3x64B floor, and prefix block buffer when max_patches exceeds PVR_VOLCANIC_TESS_PREFIX_THRESHOLD). Preserves the 12-chunk and 160 MiB caps and max_chunk_bytes overflow check. Verified with host imagination suite 45/45 PASS, Android ARM64 LL-NDK build, fmt 1432 cases byte-exact (32468864 B, guard-bytes-changed 0), fsgap 6/6 diff=0.000 max=0.000, probe_w84 98/98 DIFF=0, smoke FBCDC=0/1 PASS and w95_fbcdc_probe PASS on both DXT-48-1536 (0x71244812) and CXTP-48-1536 (0x70244810) with zero faults.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit fa49028321cf1ea289477fc3bfded4e69162db3a touching src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Multi-region buffer copy dispatch overhead in CmdCopyBuffer2 (c256x512, 512x256B x 8 = 1 MiB)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=40, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 2.3106,
+      "candidate_median": 0.6589,
+      "baseline_tail": 2.3583,
+      "candidate_tail": 0.6971,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 28.5 C / skin 31.92 C / max_soc 55.0 C, post battery 28.6 C / skin 34.72 C / max_soc 55.0 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 28.5 C / skin 31.92 C / max_soc 55.0 C, post battery 28.6 C / skin 34.72 C / max_soc 55.0 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
