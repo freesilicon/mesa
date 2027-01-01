@@ -1674,7 +1674,9 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       struct pvr_volcanic_cmd_draw_caches *caches = cmd_buffer->caches;
       if (caches) {
          caches->last_fs_desc_tmpl = NULL;
+         caches->prev_fs_desc_tmpl = NULL;
          caches->last_vs_desc_tmpl = NULL;
+         caches->prev_vs_desc_tmpl = NULL;
          caches->last_cs_sh_tmpl = NULL;
          struct pvr_volcanic_cmd_tex_caches *tex = caches->tex;
          if (tex) {
@@ -1751,6 +1753,8 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
                caches->recorded_bo_cache[i].valid_gen = 0U;
             for (uint32_t i = 0U; i < PVR_VOLCANIC_RECORDED_PIPE_CACHE_SIZE; i++)
                caches->recorded_pipe_cache[i].valid_gen = 0U;
+            for (uint32_t i = 0U; i < ARRAY_SIZE(caches->gfx_read_memo); i++)
+               caches->gfx_read_memo[i].valid_gen = 0U;
          }
       }
       cmd_buffer->cache_gen = 1U;
@@ -4343,6 +4347,48 @@ pvr_volcanic_sub_cmd_record_gfx_reads(
       return;
    }
 
+   /* Fast memo: within a single sub-command, gfx_read_addrs[] only grows
+    * monotonically and is fully determined by (pipe, bound sets & update_gens)
+    * for the non-UBO sets referenced by the pipeline.
+    */
+   uint32_t memo_used_mask = 0U;
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      const bool fs_used = pipe->graphics.fs_desc_set_used[s] &&
+                           pipe->graphics.fs_non_ubo_bindings[s] != 0ULL;
+      const bool vs_used = pipe->graphics.vs_uses_non_ubo_desc &&
+                           pipe->graphics.vs_non_ubo_bindings[s] != 0ULL;
+      if (fs_used || vs_used)
+         memo_used_mask |= BITFIELD_BIT(s);
+   }
+   if (!memo_used_mask)
+      return;
+
+   struct pvr_volcanic_cmd_draw_caches *caches = cmd->caches;
+   const uint32_t gen = cmd->cache_gen;
+   if (likely(caches && gen != 0U && sub->draw_count > 1U)) {
+      for (uint32_t m = 0U; m < ARRAY_SIZE(caches->gfx_read_memo); m++) {
+         const struct pvr_volcanic_cmd_draw_caches *cc = caches;
+         if (cc->gfx_read_memo[m].valid_gen != gen ||
+             cc->gfx_read_memo[m].sub != sub ||
+             cc->gfx_read_memo[m].pipe != pipe ||
+             cc->gfx_read_memo[m].used_mask != memo_used_mask)
+            continue;
+         bool hit = true;
+         uint32_t mask = memo_used_mask;
+         while (mask) {
+            const uint32_t s = u_bit_scan(&mask);
+            const struct pvr_descriptor_set *set = cmd->draw.gfx_desc_sets[s];
+            if (cc->gfx_read_memo[m].sets[s] != set ||
+                !set || cc->gfx_read_memo[m].gens[s] != set->update_gen) {
+               hit = false;
+               break;
+            }
+         }
+         if (hit)
+            return;
+      }
+   }
+
    /* pvr_volcanic_gather_pre_rast_hazard_info() scans VS/TCS/TES/GS before
     * tess/GS lowering and preserves vs_non_ubo_bindings for is_tess/has_gs
     * pipelines, failing closed to PVR_VOLCANIC_VS_NON_UBO_UNKNOWN on any
@@ -4351,11 +4397,11 @@ pvr_volcanic_sub_cmd_record_gfx_reads(
     * unused by any stage).
     */
    for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      if (!(memo_used_mask & BITFIELD_BIT(s)))
+         continue;
       const bool fs_used = pipe->graphics.fs_desc_set_used[s];
       const bool vs_used = pipe->graphics.vs_uses_non_ubo_desc &&
                            pipe->graphics.vs_non_ubo_bindings[s] != 0ULL;
-      if (!fs_used && !vs_used)
-         continue;
 
       uint64_t used_mask = 0ULL;
       bool check_all_bindings = false;
@@ -4441,6 +4487,29 @@ pvr_volcanic_sub_cmd_record_gfx_reads(
                return;
          }
       }
+   }
+
+   if (likely(caches && gen != 0U && !sub->gfx_read_unknown)) {
+      uint32_t slot = caches->gfx_read_memo_next++ &
+                      (ARRAY_SIZE(caches->gfx_read_memo) - 1U);
+      for (uint32_t m = 0U; m < ARRAY_SIZE(caches->gfx_read_memo); m++) {
+         if (caches->gfx_read_memo[m].valid_gen != gen ||
+             caches->gfx_read_memo[m].sub != sub) {
+            slot = m;
+            break;
+         }
+      }
+      caches->gfx_read_memo[slot].sub = sub;
+      caches->gfx_read_memo[slot].pipe = pipe;
+      caches->gfx_read_memo[slot].used_mask = memo_used_mask;
+      uint32_t mask = memo_used_mask;
+      while (mask) {
+         const uint32_t s = u_bit_scan(&mask);
+         const struct pvr_descriptor_set *set = cmd->draw.gfx_desc_sets[s];
+         caches->gfx_read_memo[slot].sets[s] = set;
+         caches->gfx_read_memo[slot].gens[s] = set ? set->update_gen : 0U;
+      }
+      caches->gfx_read_memo[slot].valid_gen = gen;
    }
 }
 
@@ -16165,6 +16234,8 @@ pvr_volcanic_build_stage_sh_pds_slow(
    uint32_t *sh_cache_next = &stage->sh_cache_next;
    struct pvr_volcanic_stage_desc_template **last_tmpl =
       fragment ? &caches->last_fs_desc_tmpl : &caches->last_vs_desc_tmpl;
+   struct pvr_volcanic_stage_desc_template **prev_tmpl =
+      fragment ? &caches->prev_fs_desc_tmpl : &caches->prev_vs_desc_tmpl;
    struct pvr_volcanic_compute_pds_prog local_prog;
    struct pvr_volcanic_compute_pds_prog *out_prog =
       prog_out ? prog_out : &local_prog;
@@ -16735,7 +16806,10 @@ done:
       tmpl->data_offset = sh_data_offset;
       tmpl->data_dw = out_prog->data_size_dw;
       tmpl->valid_gen = cmd_buffer->cache_gen;
-      *last_tmpl = tmpl;
+      if (*last_tmpl != tmpl) {
+         *prev_tmpl = *last_tmpl;
+         *last_tmpl = tmpl;
+      }
    }
    *code_off_out = PVR_DEV_ADDR(sh_code_offset);
    *data_off_out = PVR_DEV_ADDR(sh_data_offset);
@@ -16768,6 +16842,10 @@ static bool pvr_volcanic_build_stage_sh_pds(
       caches ? (fragment ? &caches->last_fs_desc_tmpl
                          : &caches->last_vs_desc_tmpl)
              : NULL;
+   struct pvr_volcanic_stage_desc_template **prev_tmpl =
+      caches ? (fragment ? &caches->prev_fs_desc_tmpl
+                         : &caches->prev_vs_desc_tmpl)
+             : NULL;
    const uint32_t push_const_count =
       fragment ? pipe->graphics.fs_push_const_count
                : pipe->graphics.vs_push_const_count;
@@ -16782,10 +16860,13 @@ static bool pvr_volcanic_build_stage_sh_pds(
    uint32_t tmpl_bucket = 0U;
    struct pvr_volcanic_cmd_stage_caches *stage = NULL;
    if (likely(last_tmpl)) {
-      struct pvr_volcanic_stage_desc_template *mru = *last_tmpl;
-      if (likely(mru && mru->valid_gen == cmd_buffer->cache_gen &&
-                 mru->pipe == pipe && mru->fast_mru_ok &&
-                 (!mru->pipe_has_xfb || !cmd_buffer->xfb.active))) {
+      for (uint32_t m = 0U; m < 2U; m++) {
+         struct pvr_volcanic_stage_desc_template *mru =
+            (m == 0U) ? *last_tmpl : *prev_tmpl;
+         if (!mru || mru->valid_gen != cmd_buffer->cache_gen ||
+             mru->pipe != pipe || !mru->fast_mru_ok ||
+             (mru->pipe_has_xfb && cmd_buffer->xfb.active))
+            continue;
          bool sys_ok = true;
          if (fragment) {
             if (unlikely(pipe->graphics.fs_front_face_op_count &&
@@ -16810,7 +16891,7 @@ static bool pvr_volcanic_build_stage_sh_pds(
             }
          }
          if (likely(sys_ok)) {
-            mru_checked = true;
+            mru_checked = (m == 0U);
             bool ok = true;
             uint32_t mask = mru->used_mask;
             while (mask) {
@@ -16825,6 +16906,10 @@ static bool pvr_volcanic_build_stage_sh_pds(
                }
             }
             if (ok) {
+               if (m == 1U) {
+                  *prev_tmpl = *last_tmpl;
+                  *last_tmpl = mru;
+               }
                if ((!push_const_count || mru->push_gen == stage_push_gen) &&
                    pvr_volcanic_tmpl_dyn_gens_match(mru, &cmd_buffer->draw)) {
                   if (prog_out) {
@@ -16855,6 +16940,8 @@ static bool pvr_volcanic_build_stage_sh_pds(
    caches = cmd_buffer->caches;
    last_tmpl = fragment ? &caches->last_fs_desc_tmpl
                         : &caches->last_vs_desc_tmpl;
+   prev_tmpl = fragment ? &caches->prev_fs_desc_tmpl
+                        : &caches->prev_vs_desc_tmpl;
    const bool *desc_set_used =
       fragment ? pipe->graphics.fs_desc_set_used
                : pipe->graphics.vs_desc_set_used;
@@ -17140,7 +17227,10 @@ push_only_hit:;
                                                    total_sh_dw, used_mask,
                                                    &scratch_key, cand)) {
                   tmpl = cand;
-                  *last_tmpl = cand;
+                  if (*last_tmpl != cand) {
+                     *prev_tmpl = *last_tmpl;
+                     *last_tmpl = cand;
+                  }
                   break;
                }
             }
