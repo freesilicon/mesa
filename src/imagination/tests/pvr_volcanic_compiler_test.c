@@ -23286,6 +23286,7 @@ static void test_volcanic_w111_batch_samples_and_preamble(pco_ctx *volcanic_ctx)
 static void test_volcanic_w112_defer_wait_and_cs_samples(pco_ctx *volcanic_ctx);
 static void test_volcanic_w113_defer_wait_and_cs_samples(pco_ctx *volcanic_ctx);
 static void test_volcanic_w114_cs_war_enc_swap_and_br_next(pco_ctx *volcanic_ctx);
+static void test_volcanic_w115_int_swap_alg_and_fcompact(pco_ctx *volcanic_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23561,6 +23562,7 @@ int main(void)
       test_volcanic_w112_defer_wait_and_cs_samples(volcanic_ctx);
       test_volcanic_w113_defer_wait_and_cs_samples(volcanic_ctx);
       test_volcanic_w114_cs_war_enc_swap_and_br_next(volcanic_ctx);
+      test_volcanic_w115_int_swap_alg_and_fcompact(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -44842,4 +44844,194 @@ test_volcanic_w114_cs_war_enc_swap_and_br_next(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_w114_cs_war_enc_swap_and_br_next\n");
+}
+
+static void
+test_volcanic_w115_int_swap_alg_and_fcompact(pco_ctx *volcanic_ctx)
+{
+   /* 1) vemit_int() regression (W202 P0): 32-bit INT.MAD computes
+    * src0 * src2 + src1 and must NEVER swap (src0, src1).
+    * Test both through pco_encode_ir() with high TEMP in src0 and low TEMP
+    * in src1 (addend), and INT.MUL with src1 == SC[0].
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(
+         volcanic_ctx, "w115_int_mad_no_src01_swap");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref dst = pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP);
+      pco_ref a = pco_ref_hwreg(70U, PCO_REG_CLASS_TEMP);
+      pco_ref c = pco_ref_hwreg(2U, PCO_REG_CLASS_TEMP);
+      pco_ref mul_dst = pco_ref_hwreg(4U, PCO_REG_CLASS_TEMP);
+      pco_ref m_src = pco_ref_hwreg(72U, PCO_REG_CLASS_TEMP);
+      /* IMAD: dst = r70 * 7 + r2 (SC[59] == 7); src0=r70 (high), src1=r2 (low). */
+      pco_imadd32(&b, dst, a, pco_ref_imm32(7U), c, pco_ref_null());
+      /* IMUL: mul_dst = r72 * 7 (src1 must remain SC[0]). */
+      pco_imul32(&b, mul_dst, m_src, pco_ref_imm32(7U), pco_ref_null());
+      shader->data.common.temps = 73U;
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w115 int mad/mul regression encodes");
+
+      const uint32_t *words = pco_shader_binary_data(shader);
+      const unsigned nwords = pco_shader_binary_size(shader) / 4U;
+      bool saw_mad = false, saw_mul = false;
+      for (unsigned pos = 0; pos < nwords;) {
+         unsigned len = pco_volcanic_packet_len(words + pos, nwords - pos);
+         test_check(len > 0U, "w115 valid packet length");
+         struct pco_volcanic_int iv;
+         if (pco_volcanic_decode_int(words + pos, len, &iv, NULL) &&
+             iv.op == PCO_VOLCANIC_INT_TEST_NONE &&
+             iv.alu_mode == PCO_VOLCANIC_INT_MODE_ALU) {
+            /* USC_INT_TEMP_WITH_SRC2_TEMP must never be violated. */
+            if (iv.src2.bank == PCO_VOLCANIC_BANK_TEMP) {
+               test_check(iv.src0.bank != PCO_VOLCANIC_BANK_TEMP,
+                          "w115 INT src2=TEMP must not pair with src0=TEMP");
+               if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_MAD)
+                  test_check(iv.src1.bank != PCO_VOLCANIC_BANK_TEMP,
+                             "w115 INT MAD src2=TEMP must not pair with src1=TEMP");
+            }
+            if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_MAD &&
+                iv.dst0.bank == PCO_VOLCANIC_BANK_TEMP && iv.dst0.index == 1U) {
+               saw_mad = true;
+               test_check(iv.src1.bank == PCO_VOLCANIC_BANK_TEMP &&
+                          iv.src1.index == 2U,
+                          "w115 INT.MAD must keep addend r2 in src1 (no src0/src1 swap)");
+               bool ok_sc = (iv.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                             iv.src0.index == 59U &&
+                             iv.src2.bank == PCO_VOLCANIC_BANK_TEMP &&
+                             iv.src2.index == 70U) ||
+                            (iv.src2.bank == PCO_VOLCANIC_BANK_SC &&
+                             iv.src2.index == 59U &&
+                             iv.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                             iv.src0.index == 70U);
+               test_check(ok_sc,
+                          "w115 INT.MAD must preserve {r70, SC[59]=7} across (src0, src2)");
+            } else if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_MUL &&
+                       iv.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                       iv.dst0.index == 4U) {
+               saw_mul = true;
+               test_check(iv.src1.bank == PCO_VOLCANIC_BANK_SC &&
+                          iv.src1.index == 0U,
+                          "w115 INT.MUL must keep SC[0] in src1");
+            }
+         }
+         pos += len;
+      }
+      test_check(saw_mad && saw_mul, "w115 saw both INT.MAD and INT.MUL packets");
+      ralloc_free(shader->nir);
+   }
+
+   /* 2) pco_nir_opt_volcanic_minmax folds fmax(fmin(nonneg, b), 0.0) -> fmin
+    * for fexp2, fabs, and x*x.
+    */
+   for (unsigned tc = 0; tc < 3; tc++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_nir_options(), "w115_minmax_nonneg_%u", tc);
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *x = nir_load_global_2x32(&b, 1, 32, nir_imm_ivec2(&b, 0x60000, 0),
+                                        .align_mul = 4);
+      nir_def *nn = tc == 0 ? nir_fexp2(&b, x)
+                  : tc == 1 ? nir_fabs(&b, x)
+                            : nir_fmul(&b, x, x);
+      nir_def *res = nir_fmax(&b, nir_fmin(&b, nn, nir_imm_float(&b, 1.0f)),
+                              nir_imm_float(&b, 0.0f));
+      nir_store_global_2x32(&b, res, nir_imm_ivec2(&b, 0x70000, 0),
+                            .write_mask = 1, .align_mul = 4);
+      test_check(pco_nir_opt_volcanic_minmax(b.shader),
+                 "w115 minmax folds fmax(fmin(nonneg, 1.0), 0.0)");
+      nir_opt_dce(b.shader);
+      bool has_fmax = false, has_fmin = false;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (in, blk) {
+            if (in->type == nir_instr_type_alu) {
+               nir_op op = nir_instr_as_alu(in)->op;
+               if (op == nir_op_fmax) has_fmax = true;
+               if (op == nir_op_fmin) has_fmin = true;
+            }
+         }
+      }
+      test_check(!has_fmax && has_fmin,
+                 "w115 nonneg fmax(fmin, 0) leaves fmin without fmax");
+      ralloc_free(b.shader);
+   }
+
+   /* 3) fold_volcanic_shift_mask_shift folds ((x >> 10) & 7) << 4 to
+    * (x >> 6) & 0x70 while refusing to widen 0xfff -> 0x1ffe0.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_nir_options(), "w115_shift_mask_shift");
+      nir_def *x = nir_load_global_2x32(&b, 1, 32, nir_imm_ivec2(&b, 0x60000, 0),
+                                        .align_mul = 4);
+      nir_def *narrow = nir_ishl_imm(&b, nir_iand_imm(&b, nir_ushr_imm(&b, x, 10), 7), 4);
+      nir_def *wide = nir_ishl_imm(&b, nir_iand_imm(&b, nir_ushr_imm(&b, x, 13), 0xfff), 5);
+      nir_store_global_2x32(&b, narrow, nir_imm_ivec2(&b, 0x70000, 0),
+                            .write_mask = 1, .align_mul = 4);
+      nir_store_global_2x32(&b, wide, nir_imm_ivec2(&b, 0x70004, 0),
+                            .write_mask = 1, .align_mul = 4);
+      pco_data data = { 0 };
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      bool saw_0x70 = false, saw_0x1ffe0 = false, saw_0xfff = false;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (in, blk) {
+            if (in->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *a = nir_instr_as_alu(in);
+            if (a->op == nir_op_iand && nir_src_is_const(a->src[1].src)) {
+               uint32_t m = nir_src_comp_as_uint(a->src[1].src, a->src[1].swizzle[0]);
+               if (m == 0x70U) saw_0x70 = true;
+               if (m == 0x1ffe0U) saw_0x1ffe0 = true;
+               if (m == 0xfffU) saw_0xfff = true;
+            }
+         }
+      }
+      test_check(saw_0x70 && !saw_0x1ffe0 && saw_0xfff,
+                 "w115 shift-mask-shift folds 0x70 and skips widening 0xfff->0x1ffe0");
+      ralloc_free(b.shader);
+   }
+
+   /* 4) vcompact_fop mixed F16_LO/F32 FADD (src0, src2) swap moves src2_abs
+    * from Word 2 to src0_abs in Word 1 (3dw -> 2dw) and preserves formats.
+    */
+   {
+      struct pco_volcanic_fop f = {
+         .op = PCO_VOLCANIC_FOP_FADD,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_0,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1U),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2U),
+         .src2_abs = true,
+         .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src0_fmt = PCO_VOLCANIC_FOP_FMT_F16_LO,
+         .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+      };
+      uint32_t w[4];
+      unsigned l0 = pco_volcanic_encode_fop(&f, w);
+      SWAP(f.src0, f.src2);
+      SWAP(f.src0_fmt, f.src2_fmt);
+      SWAP(f.src0_neg, f.src2_neg);
+      SWAP(f.src0_abs, f.src2_abs);
+      SWAP(f.src0_flr, f.src2_flr);
+      unsigned l1 = pco_volcanic_encode_fop(&f, w);
+      test_check(l0 == 3U && l1 == 2U,
+                 "w115 mixed F16_LO/F32 FADD swap shrinks 3dw -> 2dw");
+      struct pco_volcanic_fop dec;
+      test_check(pco_volcanic_decode_fop(w, l1, &dec, NULL) &&
+                 dec.op == PCO_VOLCANIC_FOP_FADD &&
+                 dec.src0_fmt == PCO_VOLCANIC_FOP_FMT_F32 &&
+                 dec.src2_fmt == PCO_VOLCANIC_FOP_FMT_F16_LO &&
+                 dec.src0_abs && !dec.src2_abs &&
+                 dec.src0.bank == PCO_VOLCANIC_BANK_TEMP && dec.src0.index == 2U &&
+                 dec.src2.bank == PCO_VOLCANIC_BANK_TEMP && dec.src2.index == 1U,
+                 "w115 mixed F16_LO/F32 FADD swapped packet round-trips");
+   }
+
+   printf("PASS: volcanic_w115_int_swap_alg_and_fcompact\n");
 }

@@ -5099,11 +5099,16 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
          return false;
       i.src1 = tmp;
    }
+   /* Compact 3+ dword 32-bit ISA_INT encodings without changing semantics:
+    * - ADD commutes (src0, src1).
+    * - MUL (src0 * src2) and MAD (src0 * src2 + src1) commute (src0, src2);
+    *   never swap (src0, src1) on MUL/MAD. Respect USC_INT_TEMP_WITH_SRC2_TEMP
+    *   so swapping never places a TEMP into src2 alongside another TEMP in
+    *   src0 or (for MAD) src1.
+    */
    if (i.op == PCO_VOLCANIC_INT_TEST_NONE &&
        i.alu_mode == PCO_VOLCANIC_INT_MODE_ALU &&
-       (i.res_fmt == PCO_VOLCANIC_INT_ALU_ADD ||
-        i.res_fmt == PCO_VOLCANIC_INT_ALU_MUL ||
-        i.res_fmt == PCO_VOLCANIC_INT_ALU_MAD) &&
+       i.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
        (i.dst_fmt == PCO_VOLCANIC_INT_FMT_U32 ||
         i.dst_fmt == PCO_VOLCANIC_INT_FMT_S32) &&
        i.src0_fmt == i.src1_fmt &&
@@ -5127,6 +5132,36 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
          unsigned swap_len = pco_volcanic_encode_int(&probe, probe_w);
          if (swap_len >= 2U && swap_len < orig_len)
             SWAP(i.src0, i.src1);
+      }
+   } else if (i.op == PCO_VOLCANIC_INT_TEST_NONE &&
+              i.alu_mode == PCO_VOLCANIC_INT_MODE_ALU &&
+              (i.res_fmt == PCO_VOLCANIC_INT_ALU_MUL ||
+               i.res_fmt == PCO_VOLCANIC_INT_ALU_MAD) &&
+              (i.dst_fmt == PCO_VOLCANIC_INT_FMT_U32 ||
+               i.dst_fmt == PCO_VOLCANIC_INT_FMT_S32) &&
+              i.src0_fmt == i.src2_fmt &&
+              (i.src0_fmt == PCO_VOLCANIC_INT_FMT_U32 ||
+               i.src0_fmt == PCO_VOLCANIC_INT_FMT_S32) &&
+              i.dest_mask && !i.pred_out_en && !i.sat && !i.carry_sel &&
+              i.movc == 0U && i.sub_mode == 0U &&
+              !i.src0_neg && !i.src2_neg && !i.src0_abs && !i.src2_abs &&
+              i.src0_elem == 0U && i.src2_elem == 0U &&
+              i.src0.bank != PCO_VOLCANIC_BANK_SH &&
+              i.src2.bank != PCO_VOLCANIC_BANK_SH &&
+              !(i.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                (i.src2.bank == PCO_VOLCANIC_BANK_TEMP ||
+                 (i.res_fmt == PCO_VOLCANIC_INT_ALU_MAD &&
+                  i.src1.bank == PCO_VOLCANIC_BANK_TEMP)))) {
+      struct pco_volcanic_int probe = i;
+      probe.sf = PCO_VOLCANIC_SF_NONE;
+      probe.fence_wait = 0U;
+      uint32_t probe_w[4];
+      unsigned orig_len = pco_volcanic_encode_int(&probe, probe_w);
+      if (orig_len >= 3U) {
+         SWAP(probe.src0, probe.src2);
+         unsigned swap_len = pco_volcanic_encode_int(&probe, probe_w);
+         if (swap_len >= 2U && swap_len < orig_len)
+            SWAP(i.src0, i.src2);
       }
    }
    bool prod = vemit_reg_needs_wf(i.dst0) || i.pred_out_en ||
@@ -5236,9 +5271,9 @@ static bool vemit_bit(struct vemit_ctx *vc, struct pco_volcanic_bit b)
     *  1) Rewrite NOT (XNOR with 0 -> lut=0x9999, always 4 dwords because
     *     bit38_lut_bits[0] lives in Word 3) as XOR with SC[36] (0xffffffff ->
     *     lut=0x6666, 2-3 dwords).
-    *  2) For symmetric 2-input LUTs, swap (src0, src1) when the swapped order
-    *     elides trailing word(s) (src0 bits 4..6 live in Word 1 whereas src1
-    *     bits 4..7 spill into Words 2..3).
+    *  2) For any 2-input LUT, swap (src0, src1) and permute the truth table
+    *     when the swapped order elides trailing word(s) (src0 bits 4..6 live
+    *     in Word 1 whereas src1 bits 4..7 spill into Words 2..3).
     */
    if (b.mask_en && b.mask_mode == 0U && b.tst_op0 == 2U && b.src_sel == 3U &&
        b.sft1_mode == 0U && b.sft2_mode == 0U && b.sh_c == 0U && !b.cnt_en &&
@@ -18029,17 +18064,22 @@ static unsigned vcompact_fop(uint32_t words[4], unsigned len)
 
    if (f.op == PCO_VOLCANIC_FOP_FMUL || f.op == PCO_VOLCANIC_FOP_FMAD) {
       /* src1 has no modifiers. src0_neg negates the product either way. */
-      if (f.src0_abs || f.src0_flr || f.src0_fmt != PCO_VOLCANIC_FOP_FMT_F32 ||
-          f.src1_fmt != PCO_VOLCANIC_FOP_FMT_F32 ||
+      if (f.src0_abs || f.src0_flr || f.dst0_fmt != PCO_VOLCANIC_FOP_FMT_F32 ||
+          f.src0_fmt == PCO_VOLCANIC_FOP_FMT_F16X2 ||
+          f.src1_fmt == PCO_VOLCANIC_FOP_FMT_F16X2 ||
+          (f.op == PCO_VOLCANIC_FOP_FMAD && f.src2_fmt != PCO_VOLCANIC_FOP_FMT_F32) ||
           f.src0.bank == PCO_VOLCANIC_BANK_SH || f.src1.bank == PCO_VOLCANIC_BANK_SH)
          return best;
       SWAP(f.src0, f.src1);
+      SWAP(f.src0_fmt, f.src1_fmt);
    } else if (f.op == PCO_VOLCANIC_FOP_FADD) {
-      if (f.src0_fmt != PCO_VOLCANIC_FOP_FMT_F32 ||
-          f.src2_fmt != PCO_VOLCANIC_FOP_FMT_F32 ||
+      if (f.dst0_fmt != PCO_VOLCANIC_FOP_FMT_F32 ||
+          f.src0_fmt == PCO_VOLCANIC_FOP_FMT_F16X2 ||
+          f.src2_fmt == PCO_VOLCANIC_FOP_FMT_F16X2 ||
           f.src0.bank == PCO_VOLCANIC_BANK_SH || f.src2.bank == PCO_VOLCANIC_BANK_SH)
          return best;
       SWAP(f.src0, f.src2);
+      SWAP(f.src0_fmt, f.src2_fmt);
       SWAP(f.src0_neg, f.src2_neg);
       SWAP(f.src0_abs, f.src2_abs);
       SWAP(f.src0_flr, f.src2_flr);
