@@ -1538,8 +1538,6 @@ struct pvr_volcanic_sub_cmd {
    bool has_storage_image_write;
    bool written_images_overflow;
    uint8_t written_image_count;
-   uint64_t written_image_addrs[8];
-   uint64_t written_image_ends[8];
    bool cdm_terminated;
    struct util_dynarray transfer_ops;
    struct util_dynarray indirect_draws;
@@ -1746,6 +1744,9 @@ struct pvr_volcanic_sub_cmd {
    const struct pvr_query_pool *last_clean_occ_pool;
    uint32_t last_clean_occ_query;
    uint32_t last_clean_desc_mask;
+   const struct pvr_descriptor_set *last_clean_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t last_clean_desc_gens[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t last_clean_dyn_offset_gens[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t last_clean_max_safe_vtx_offset;
    int64_t last_clean_raw_vtx_offset;
    uint32_t last_clean_raw_first_instance;
@@ -1806,6 +1807,8 @@ struct pvr_volcanic_sub_cmd {
    /* Cold scratch arrays kept at the end so alloc_sub_cmd() only zeroes the
     * prefix below. Every array here is guarded by its length or valid flag.
     */
+   uint64_t written_image_addrs[8];
+   uint64_t written_image_ends[8];
    uint32_t eot_usc_words[PVR_VOLCANIC_EOT_USC_MAX_DW];
    uint32_t bgnd_usc_words[PVR_VOLCANIC_BGND_USC_MAX_DW];
    uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
@@ -1819,9 +1822,6 @@ struct pvr_volcanic_sub_cmd {
    uint64_t gfx_read_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
    uint64_t copy_barrier_addrs[8];
    uint64_t copy_barrier_ends[8];
-   const struct pvr_descriptor_set *last_clean_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
-   uint32_t last_clean_desc_gens[PVR_MAX_DESCRIPTOR_SETS];
-   uint32_t last_clean_dyn_offset_gens[PVR_MAX_DESCRIPTOR_SETS];
 };
 
 struct pvr_volcanic_vertex_binding_state {
@@ -2335,10 +2335,9 @@ struct pvr_volcanic_cmd_vbo_caches {
 #define PVR_VOLCANIC_DRAW_MRU_MAX_PPP_DWORDS 32U
 
 struct pvr_volcanic_draw_mru_entry {
+   /* Hot lookup key packed contiguously with zero alignment holes. */
    uint32_t valid_gen;
    uint32_t mru_gen;
-   uint32_t ppp_ver;
-   uint32_t delta_from_ver;
    const struct pvr_volcanic_sub_cmd *sub;
    const struct pvr_volcanic_pipeline *pipe;
    const struct pvr_query_pool *occ_pool;
@@ -2347,6 +2346,14 @@ struct pvr_volcanic_draw_mru_entry {
    uint32_t vs_push_gen;
    uint32_t fs_push_gen;
    uint32_t desc_mask;
+   uint32_t max_safe_vtx_offset;
+   int64_t raw_vtx_offset;
+   uint32_t raw_first_instance;
+   uint32_t instance;
+   uint32_t draw_id;
+   uint32_t ppp_ver;
+   uint32_t delta_from_ver;
+   uint32_t sample_mask;
    uint8_t dyn_set_mask;
    uint8_t ppp_count;
    uint8_t ppp_pds_idx;
@@ -2371,39 +2378,36 @@ struct pvr_volcanic_draw_mru_entry {
    uint32_t desc_gens[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t dyn_offset_gens[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t dyn_offsets[PVR_VOLCANIC_TMPL_FAST_DYN_MAX];
-   uint32_t max_safe_vtx_offset;
-   int64_t raw_vtx_offset;
-   uint32_t raw_first_instance;
-   uint32_t instance;
-   uint32_t draw_id;
-   uint32_t topology;
-   uint32_t fb_w;
-   uint32_t fb_h;
-   uint32_t ppp_delta_hdr;
-   uint32_t ppp_words[PVR_VOLCANIC_DRAW_MRU_MAX_PPP_DWORDS];
+   /* Emit payload packed with all 64-bit fields grouped before 32-bit fields
+    * so sizeof(struct pvr_volcanic_draw_mru_entry) == 512 (exact 1 << 9).
+    */
    uint64_t sc_rect;
    uint64_t vp_rect;
-   uint32_t sample_mask;
    uint64_t ps_entry[2];
    uint64_t ps_entry_va;
    uint64_t fs_pds_blob_off;
    uint64_t fs_tex_pds_code;
    uint64_t fs_tex_pds_data;
-   uint32_t fs_tex_pds_dw;
    uint64_t fs_coeff_off;
-   uint32_t fs_usc_bytes;
    uint64_t vs_sh_qws[3];
    uint64_t vs_sh_code;
    uint64_t vs_sh_data;
-   uint32_t vs_sh_data_dw;
    uint64_t vs_qws[3];
+   uint64_t vs_pds_code_addr;
+   uint64_t vs_pds_data_addr;
+   uint32_t topology;
+   uint32_t fb_w;
+   uint32_t fb_h;
+   uint32_t ppp_delta_hdr;
+   uint32_t fs_tex_pds_dw;
+   uint32_t fs_usc_bytes;
+   uint32_t vs_sh_data_dw;
    uint32_t vs_vtxins;
    uint32_t vs_vtxouts;
    uint32_t flat_vertex;
    uint32_t vs_pds_data_size;
    uint32_t vs_pds_temp_size;
-   uint64_t vs_pds_code_addr;
-   uint64_t vs_pds_data_addr;
+   uint32_t ppp_words[PVR_VOLCANIC_DRAW_MRU_MAX_PPP_DWORDS];
 };
 
 #define PVR_VOLCANIC_RP_PBE_ISP_USC_CACHE_DW 64U

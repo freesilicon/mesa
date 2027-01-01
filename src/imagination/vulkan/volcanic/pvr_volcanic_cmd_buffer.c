@@ -2986,7 +2986,7 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
    struct pvr_volcanic_sub_cmd *sub_cmd;
 
    const size_t zero_bytes =
-      offsetof(struct pvr_volcanic_sub_cmd, eot_usc_words);
+      offsetof(struct pvr_volcanic_sub_cmd, written_image_addrs);
 
    if (!list_is_empty(&cmd_buffer->free_sub_cmds)) {
       sub_cmd = list_first_entry(&cmd_buffer->free_sub_cmds,
@@ -3010,15 +3010,7 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
    sub_cmd->type = type;
    sub_cmd->simultaneous_use =
       (cmd_buffer->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0U;
-   sub_cmd->transfer_ops = UTIL_DYNARRAY_INIT;
-   sub_cmd->shmem_patches = UTIL_DYNARRAY_INIT;
-   sub_cmd->indirect_draws = UTIL_DYNARRAY_INIT;
-   sub_cmd->query_ops = UTIL_DYNARRAY_INIT;
-   sub_cmd->pre_timestamp_ops = UTIL_DYNARRAY_INIT;
-   sub_cmd->post_timestamp_ops = UTIL_DYNARRAY_INIT;
-   sub_cmd->tess_resets = UTIL_DYNARRAY_INIT;
-   sub_cmd->tess_batch_ops = UTIL_DYNARRAY_INIT;
-   sub_cmd->written_imported_bos = UTIL_DYNARRAY_INIT;
+   /* All util_dynarray members are already zeroed by memset(0, zero_bytes). */
    sub_cmd->wait_lanes = cmd_buffer->wait_lanes_pending;
    sub_cmd->wait_gfx_geom_safe = cmd_buffer->wait_gfx_geom_safe_pending;
    cmd_buffer->wait_lanes_pending = 0U;
@@ -12852,7 +12844,7 @@ pvr_volcanic_setup_eot(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          struct pvr_volcanic_compute_pds_prog pds = { 0 };
          pvr_volcanic_emit_eot_pds(&device->pdevice->dev_info, exec_off, temps,
                                    &pds);
-         assert(pds.code_size_dw == 0U && pds.data_size_dw > 0U);
+         assert(pds.code_size_dw == 1U && pds.data_size_dw > 0U);
          const size_t data_bytes = PVR_DW_TO_BYTES(pds.data_size_dw);
          const size_t data_aligned = ALIGN_POT(data_bytes, 16U);
 
@@ -18454,12 +18446,13 @@ pvr_volcanic_draw_mru_dyn_offsets_match(
    const struct pvr_volcanic_draw_mru_entry *e,
    const struct pvr_volcanic_draw_state *draw)
 {
-   if (likely(e->dyn_offset_count == 1U && util_is_power_of_two_nonzero(e->dyn_set_mask))) {
-      const uint32_t s = ffs(e->dyn_set_mask) - 1U;
+   const uint32_t smask = e->dyn_set_mask;
+   if (likely(e->dyn_offset_count == 1U && smask && !(smask & (smask - 1U)))) {
+      const uint32_t s = (uint32_t)__builtin_ctz(smask);
       return draw->gfx_dynamic_offsets[s][0] == e->dyn_offsets[0];
    }
    uint32_t idx = 0U;
-   uint32_t mask = e->dyn_set_mask;
+   uint32_t mask = smask;
    while (mask) {
       const uint32_t s = u_bit_scan(&mask);
       const struct pvr_descriptor_set *set = e->desc_sets[s];
@@ -18472,6 +18465,87 @@ pvr_volcanic_draw_mru_dyn_offsets_match(
       }
    }
    return idx == e->dyn_offset_count;
+}
+
+static __attribute__((noinline)) bool
+pvr_volcanic_draw_mru_upload_arg_desc_fallback(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   bool indexed,
+   uint32_t arg_desc_count,
+   pvr_dev_addr_t *arg_desc_addr_out)
+{
+   uint64_t arg_desc[2] = { 0 };
+   if (indexed)
+      pvr_volcanic_dce_indexed_arg_desc(arg_desc);
+   else
+      arg_desc[0] = pvr_volcanic_dce_non_indexed_arg_desc();
+   return pvr_volcanic_cmd_upload_shared_fast(cmd_buffer,
+                                              arg_desc_count * sizeof(uint64_t),
+                                              arg_desc,
+                                              arg_desc_addr_out);
+}
+
+static __attribute__((noinline)) bool
+pvr_volcanic_draw_mru_emit_ppp_miss(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   const struct pvr_volcanic_sub_cmd *sub_cmd,
+   struct pvr_volcanic_draw_mru_entry *entry,
+   bool prev_valid,
+   uint8_t prev_slot,
+   uint32_t prev_ver,
+   uint8_t hit_slot,
+   bool *emit_ppp_out,
+   uint32_t *emit_ppp_count_out,
+   bool *delta_pds_only_out,
+   pvr_dev_addr_t *ppp_addr_out)
+{
+   uint32_t delta_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
+   const uint32_t emit_ppp_count =
+      pvr_volcanic_ppp_update(entry->ppp_words,
+                              entry->ppp_count,
+                              sub_cmd->last_ppp_words,
+                              sub_cmd->last_ppp_count,
+                              delta_words);
+   bool emit_ppp = false;
+   bool delta_pds_only = false;
+   pvr_dev_addr_t ppp_addr = PVR_DEV_ADDR_INVALID;
+   if (emit_ppp_count != 0U) {
+      const uint32_t *update =
+         (emit_ppp_count == entry->ppp_count) ? entry->ppp_words : delta_words;
+      if (!pvr_volcanic_cmd_upload_shared_fast(cmd_buffer,
+                                               PVR_DW_TO_BYTES(emit_ppp_count),
+                                               update,
+                                               &ppp_addr))
+         return false;
+      emit_ppp = true;
+      delta_pds_only =
+         (emit_ppp_count == 3U &&
+          entry->ppp_count == sub_cmd->last_ppp_count &&
+          entry->ppp_pds_idx + 1U < entry->ppp_count &&
+          delta_words[0] == entry->ppp_delta_hdr);
+   }
+   if (prev_valid && prev_slot != hit_slot) {
+      entry->delta_valid = true;
+      entry->delta_from_slot = prev_slot;
+      entry->delta_from_ver = prev_ver;
+      entry->delta_addr = ppp_addr;
+      entry->delta_count = (uint8_t)emit_ppp_count;
+      entry->delta_pds_only = delta_pds_only;
+   }
+   *emit_ppp_out = emit_ppp;
+   *emit_ppp_count_out = emit_ppp_count;
+   *delta_pds_only_out = delta_pds_only;
+   *ppp_addr_out = ppp_addr;
+   return true;
+}
+
+static __attribute__((noinline)) void
+pvr_volcanic_draw_mru_copy_ppp_words_full(struct pvr_volcanic_sub_cmd *sub_cmd,
+                                          const struct pvr_volcanic_draw_mru_entry *entry)
+{
+   memcpy(sub_cmd->last_ppp_words, entry->ppp_words,
+          entry->ppp_count * sizeof(uint32_t));
+   sub_cmd->last_ppp_count = entry->ppp_count;
 }
 
 static __attribute__((noinline)) void
@@ -18647,19 +18721,48 @@ pvr_volcanic_try_emit_draw_mru(
       fi = dr->first_instance;
    }
 
+   STATIC_ASSERT((PVR_VOLCANIC_DRAW_MRU_ENTRIES &
+                  (PVR_VOLCANIC_DRAW_MRU_ENTRIES - 1U)) == 0U);
+   STATIC_ASSERT(sizeof(struct pvr_volcanic_draw_mru_entry) == 512U);
    struct pvr_volcanic_cmd_gfx_caches *gfx = cmd_buffer->caches->gfx;
+   struct pvr_volcanic_draw_mru_entry *const mru_base = gfx->draw_mru;
+   const uint8_t prev_slot = gfx->draw_mru_last_slot;
+   const uint32_t prev_ver = gfx->draw_mru_last_ver;
+   const struct pvr_volcanic_draw_mru_entry *prev_e =
+      (prev_slot < PVR_VOLCANIC_DRAW_MRU_ENTRIES) ? &mru_base[prev_slot] : NULL;
+   const bool prev_valid =
+      prev_e != NULL &&
+      prev_ver != 0U &&
+      prev_e->sub == sub_cmd &&
+      prev_e->ppp_ver == prev_ver &&
+      prev_e->mru_gen == mru_gen &&
+      prev_e->valid_gen == cache_gen;
+   uint32_t start_slot = 0U;
+   if (prev_valid && prev_e->pipe != pipe && prev_e->delta_valid &&
+       prev_e->delta_from_slot < PVR_VOLCANIC_DRAW_MRU_ENTRIES) {
+      start_slot = prev_e->delta_from_slot;
+   }
+
+   const uint32_t vbo_gen = cmd_buffer->draw.vertex_bindings_gen;
+   const struct pvr_query_pool *occ_pool = cmd_buffer->draw.occlusion_pool;
+   const uint32_t occ_query = cmd_buffer->draw.occlusion_query;
+   const uint32_t vs_push_gen = cmd_buffer->draw.vs_push_const_gen;
+   const uint32_t fs_push_gen = cmd_buffer->draw.fs_push_const_gen;
+
    struct pvr_volcanic_draw_mru_entry *entry = NULL;
    uint8_t hit_slot = UINT8_MAX;
-   for (uint32_t i = 0U; i < PVR_VOLCANIC_DRAW_MRU_ENTRIES; i++) {
-      struct pvr_volcanic_draw_mru_entry *e = &gfx->draw_mru[i];
+   for (uint32_t step = 0U; step < PVR_VOLCANIC_DRAW_MRU_ENTRIES; step++) {
+      const uint32_t i =
+         (start_slot + step) & (PVR_VOLCANIC_DRAW_MRU_ENTRIES - 1U);
+      struct pvr_volcanic_draw_mru_entry *e = mru_base + i;
       if (e->mru_gen != mru_gen || e->valid_gen != cache_gen ||
           e->sub != sub_cmd || e->pipe != pipe ||
-          e->vbo_gen != cmd_buffer->draw.vertex_bindings_gen ||
-          e->occ_pool != cmd_buffer->draw.occlusion_pool ||
-          e->occ_query != cmd_buffer->draw.occlusion_query)
+          e->vbo_gen != vbo_gen ||
+          e->occ_pool != occ_pool ||
+          e->occ_query != occ_query)
          continue;
-      if ((e->has_vs_push && e->vs_push_gen != cmd_buffer->draw.vs_push_const_gen) ||
-          (e->has_fs_push && e->fs_push_gen != cmd_buffer->draw.fs_push_const_gen))
+      if ((e->has_vs_push && e->vs_push_gen != vs_push_gen) ||
+          (e->has_fs_push && e->fs_push_gen != fs_push_gen))
          continue;
       if (!(e->raw_vtx_offset == vtx_off ||
             (e->has_safe_vtx_range && vtx_off >= 0 &&
@@ -18671,8 +18774,8 @@ pvr_volcanic_try_emit_draw_mru(
       bool desc_ok = true;
       bool dyn_gen_diff = false;
       uint32_t dmask = e->desc_mask;
-      if (likely(util_is_power_of_two_nonzero(dmask))) {
-         const uint32_t s = ffs(dmask) - 1U;
+      if (likely(dmask && !(dmask & (dmask - 1U)))) {
+         const uint32_t s = (uint32_t)__builtin_ctz(dmask);
          const struct pvr_descriptor_set *set = cmd_buffer->draw.gfx_desc_sets[s];
          if (set != e->desc_sets[s] ||
              (set && set->update_gen != e->desc_gens[s]))
@@ -18707,22 +18810,14 @@ pvr_volcanic_try_emit_draw_mru(
 
    pvr_dev_addr_t arg_desc_addr = PVR_DEV_ADDR_INVALID;
    const uint32_t arg_desc_count = indexed ? 2U : 1U;
-   if (device->volcanic.dce_arg_desc_bo &&
-       device->volcanic.dce_arg_desc_bo->vma) {
+   if (likely(device->volcanic.dce_arg_desc_bo &&
+              device->volcanic.dce_arg_desc_bo->vma)) {
       arg_desc_addr = PVR_DEV_ADDR_OFFSET(
          device->volcanic.dce_arg_desc_bo->vma->dev_addr,
          indexed ? 16U : 0U);
-   } else {
-      uint64_t arg_desc[2] = { 0 };
-      if (indexed)
-         pvr_volcanic_dce_indexed_arg_desc(arg_desc);
-      else
-         arg_desc[0] = pvr_volcanic_dce_non_indexed_arg_desc();
-      if (!pvr_volcanic_cmd_upload_shared_fast(cmd_buffer,
-                                               arg_desc_count * sizeof(uint64_t),
-                                               arg_desc,
-                                               &arg_desc_addr))
-         return true;
+   } else if (!pvr_volcanic_draw_mru_upload_arg_desc_fallback(
+                 cmd_buffer, indexed, arg_desc_count, &arg_desc_addr)) {
+      return true;
    }
    pvr_dev_addr_t dd_addr = PVR_DEV_ADDR_INVALID;
    if (!pvr_volcanic_resolve_draw_data_addr(cmd_buffer, indexed,
@@ -18734,59 +18829,26 @@ pvr_volcanic_try_emit_draw_mru(
    bool delta_pds_only = false;
    uint32_t emit_ppp_count = 0U;
    pvr_dev_addr_t ppp_addr = PVR_DEV_ADDR_INVALID;
-   const uint8_t prev_slot = gfx->draw_mru_last_slot;
-   const uint32_t prev_ver = gfx->draw_mru_last_ver;
-   const bool prev_valid =
-      prev_slot < PVR_VOLCANIC_DRAW_MRU_ENTRIES &&
-      prev_ver != 0U &&
-      gfx->draw_mru[prev_slot].sub == sub_cmd &&
-      gfx->draw_mru[prev_slot].ppp_ver == prev_ver &&
-      gfx->draw_mru[prev_slot].mru_gen == mru_gen &&
-      gfx->draw_mru[prev_slot].valid_gen == cache_gen;
    if (prev_valid && prev_slot == hit_slot) {
       /* Self-transition: sub_cmd->last_ppp_words already matches entry->ppp_words.
        * Preserve any cached cross-entry transition delta.
        */
       emit_ppp = false;
       emit_ppp_count = 0U;
-   } else if (prev_valid &&
-              entry->delta_valid &&
-              entry->delta_from_slot == prev_slot &&
-              entry->delta_from_ver == prev_ver) {
+   } else if (likely(prev_valid &&
+                     entry->delta_valid &&
+                     entry->delta_from_slot == prev_slot &&
+                     entry->delta_from_ver == prev_ver)) {
       emit_ppp_count = entry->delta_count;
       ppp_addr = entry->delta_addr;
       emit_ppp = emit_ppp_count != 0U;
       delta_pds_only = entry->delta_pds_only;
-   } else {
-      uint32_t delta_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
-      emit_ppp_count = pvr_volcanic_ppp_update(entry->ppp_words,
-                                               entry->ppp_count,
-                                               sub_cmd->last_ppp_words,
-                                               sub_cmd->last_ppp_count,
-                                               delta_words);
-      if (emit_ppp_count != 0U) {
-         const uint32_t *update =
-            (emit_ppp_count == entry->ppp_count) ? entry->ppp_words : delta_words;
-         if (!pvr_volcanic_cmd_upload_shared_fast(cmd_buffer,
-                                                  PVR_DW_TO_BYTES(emit_ppp_count),
-                                                  update,
-                                                  &ppp_addr))
-            return true;
-         emit_ppp = true;
-         delta_pds_only =
-            (emit_ppp_count == 3U &&
-             entry->ppp_count == sub_cmd->last_ppp_count &&
-             entry->ppp_pds_idx + 1U < entry->ppp_count &&
-             delta_words[0] == entry->ppp_delta_hdr);
-      }
-      if (prev_valid && prev_slot != hit_slot) {
-         entry->delta_valid = true;
-         entry->delta_from_slot = prev_slot;
-         entry->delta_from_ver = prev_ver;
-         entry->delta_addr = ppp_addr;
-         entry->delta_count = (uint8_t)emit_ppp_count;
-         entry->delta_pds_only = delta_pds_only;
-      }
+   } else if (!pvr_volcanic_draw_mru_emit_ppp_miss(cmd_buffer, sub_cmd, entry,
+                                                   prev_valid, prev_slot,
+                                                   prev_ver, hit_slot,
+                                                   &emit_ppp, &emit_ppp_count,
+                                                   &delta_pds_only, &ppp_addr)) {
+      return true;
    }
 
    const bool emit_user_sc = (sub_cmd->last_sc_rects[0] != entry->sc_rect);
@@ -18825,10 +18887,9 @@ pvr_volcanic_try_emit_draw_mru(
    const uint32_t cut_index =
       use_cut_index ? pvr_volcanic_restart_index(cmd_buffer->draw.index_type) : 0U;
 
-   pvr_csb_set_relocation_mark(&sub_cmd->control_stream);
-   uint64_t *dst =
-      pvr_volcanic_csb_alloc_dwords_fast(&sub_cmd->control_stream,
-                                         total_qws * 2U);
+   struct pvr_csb *const csb = &sub_cmd->control_stream;
+   pvr_csb_set_relocation_mark(csb);
+   uint64_t *dst = pvr_volcanic_csb_alloc_dwords_fast(csb, total_qws * 2U);
    if (dst) {
       uint32_t q = 0U;
       if (emit_scissor) {
@@ -18873,9 +18934,7 @@ pvr_volcanic_try_emit_draw_mru(
             sub_cmd->last_ppp_words[pi] = entry->ppp_words[pi];
             sub_cmd->last_ppp_words[pi + 1U] = entry->ppp_words[pi + 1U];
          } else {
-            memcpy(sub_cmd->last_ppp_words, entry->ppp_words,
-                   entry->ppp_count * sizeof(uint32_t));
-            sub_cmd->last_ppp_count = entry->ppp_count;
+            pvr_volcanic_draw_mru_copy_ppp_words_full(sub_cmd, entry);
          }
       }
       if (emit_shader) {
@@ -18934,8 +18993,8 @@ pvr_volcanic_try_emit_draw_mru(
       sub_cmd->last_clean_sc_fast_ok = false;
 
       uint32_t dmask = entry->desc_mask;
-      if (likely(util_is_power_of_two_nonzero(dmask))) {
-         const uint32_t s = ffs(dmask) - 1U;
+      if (likely(dmask && !(dmask & (dmask - 1U)))) {
+         const uint32_t s = (uint32_t)__builtin_ctz(dmask);
          const uint32_t cur_dyn_gen = cmd_buffer->draw.dyn_offset_gen[s];
          sub_cmd->last_clean_desc_sets[s] = entry->desc_sets[s];
          sub_cmd->last_clean_desc_gens[s] = entry->desc_gens[s];
@@ -18977,9 +19036,9 @@ pvr_volcanic_try_emit_draw_mru(
       gfx->draw_mru_last_ver = entry->ppp_ver;
       sub_cmd->draw_count++;
    } else {
-      cmd_buffer->status = pvr_csb_get_status(&sub_cmd->control_stream);
+      cmd_buffer->status = pvr_csb_get_status(csb);
    }
-   pvr_csb_clear_relocation_mark(&sub_cmd->control_stream);
+   pvr_csb_clear_relocation_mark(csb);
    return true;
 }
 
@@ -19049,15 +19108,26 @@ static void pvr_volcanic_emit_dce_draw_common(
       }
       if (clean_ok) {
          uint32_t dmask = sub_cmd->last_clean_desc_mask;
-         while (dmask) {
-            const uint32_t s = u_bit_scan(&dmask);
+         if (likely(dmask && !(dmask & (dmask - 1U)))) {
+            const uint32_t s = (uint32_t)__builtin_ctz(dmask);
             const struct pvr_descriptor_set *set =
                cmd_buffer->draw.gfx_desc_sets[s];
             if (set != sub_cmd->last_clean_desc_sets[s] ||
                 (set && set->update_gen != sub_cmd->last_clean_desc_gens[s]) ||
                 cmd_buffer->draw.dyn_offset_gen[s] != sub_cmd->last_clean_dyn_offset_gens[s]) {
                clean_ok = false;
-               break;
+            }
+         } else {
+            while (dmask) {
+               const uint32_t s = u_bit_scan(&dmask);
+               const struct pvr_descriptor_set *set =
+                  cmd_buffer->draw.gfx_desc_sets[s];
+               if (set != sub_cmd->last_clean_desc_sets[s] ||
+                   (set && set->update_gen != sub_cmd->last_clean_desc_gens[s]) ||
+                   cmd_buffer->draw.dyn_offset_gen[s] != sub_cmd->last_clean_dyn_offset_gens[s]) {
+                  clean_ok = false;
+                  break;
+               }
             }
          }
       }
@@ -21215,10 +21285,9 @@ vbo_pds_done:;
       (emit_ppp ? 1U : 0U) +
       (emit_shader ? 3U : 0U) + (emit_vs_sh ? 3U : 0U) +
       (emit_draw ? draw_qw_count : 0U);
-   pvr_csb_set_relocation_mark(&sub_cmd->control_stream);
-   uint64_t *dst =
-      pvr_volcanic_csb_alloc_dwords_fast(&sub_cmd->control_stream,
-                                         total_qws * 2U);
+   struct pvr_csb *const csb = &sub_cmd->control_stream;
+   pvr_csb_set_relocation_mark(csb);
+   uint64_t *dst = pvr_volcanic_csb_alloc_dwords_fast(csb, total_qws * 2U);
    if (dst) {
       uint32_t q = 0U;
       if (emit_scissor) {
