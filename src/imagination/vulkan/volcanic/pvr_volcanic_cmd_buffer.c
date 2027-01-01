@@ -10464,12 +10464,12 @@ void PVR_PER_ARCH(CmdCopyBuffer2)(VkCommandBuffer commandBuffer,
       if (reg->size == 0U)
          continue;
 
+      uint64_t sbo_r = 0ULL, dbo_r = 0ULL;
       const bool overlap =
          same_bo &&
-         pvr_volcanic_ranges_overlap(src_bo_off + reg->srcOffset,
-                                     reg->size,
-                                     dst_bo_off + reg->dstOffset,
-                                     reg->size);
+         (__builtin_add_overflow(src_bo_off, reg->srcOffset, &sbo_r) ||
+          __builtin_add_overflow(dst_bo_off, reg->dstOffset, &dbo_r) ||
+          pvr_volcanic_ranges_overlap(sbo_r, reg->size, dbo_r, reg->size));
       if (overlap) {
          if (has_pending) {
             if (pvr_volcanic_emit_gpu_linear_copy(
@@ -10810,6 +10810,477 @@ static bool copy_buffer_to_3d_image(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    return true;
 }
 
+static bool pvr_volcanic_buf_img_region_layout(
+   const struct pvr_image *img,
+   const VkBufferImageCopy2 *r,
+   uint32_t *bw_out,
+   uint32_t *bh_out,
+   uint32_t *bytes_out,
+   uint32_t *w_blk_out,
+   uint32_t *h_blk_out,
+   uint32_t *b_width_out,
+   uint32_t *b_height_out,
+   uint64_t *row_pitch_out,
+   uint64_t *depth_pitch_out,
+   uint64_t *row_bytes_out,
+   VkExtent3D *mip_ext_out)
+{
+   const VkImageSubresourceLayers *sub = &r->imageSubresource;
+   if (r->pNext || r->imageExtent.width == 0U || r->imageExtent.height == 0U ||
+       r->imageExtent.depth != 1U || r->imageOffset.x < 0 ||
+       r->imageOffset.y < 0 || r->imageOffset.z < 0 ||
+       sub->layerCount == 0U || sub->layerCount == VK_REMAINING_ARRAY_LAYERS ||
+       sub->mipLevel >= img->vk.mip_levels ||
+       sub->mipLevel >= ARRAY_SIZE(img->planes[0].mip_levels) ||
+       sub->baseArrayLayer >= img->vk.array_layers ||
+       sub->layerCount > img->vk.array_layers - sub->baseArrayLayer ||
+       !(sub->aspectMask & img->vk.aspects) ||
+       !util_is_power_of_two_nonzero(sub->aspectMask) ||
+       (vk_format_has_depth(img->vk.format) &&
+        vk_format_has_stencil(img->vk.format)))
+      return false;
+
+   const VkFormat fmt = vk_format_get_aspect_format(img->vk.format,
+                                                    sub->aspectMask);
+   if (fmt == VK_FORMAT_UNDEFINED)
+      return false;
+   const uint32_t bw = vk_format_get_blockwidth(fmt);
+   const uint32_t bh = vk_format_get_blockheight(fmt);
+   const uint32_t bytes = vk_format_get_blocksize(fmt);
+   if (!bw || !bh || !bytes ||
+       ((uint32_t)r->imageOffset.x % bw) != 0U ||
+       ((uint32_t)r->imageOffset.y % bh) != 0U)
+      return false;
+
+   if (img->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
+       bytes != 4U && bytes != 8U && bytes != 16U)
+      return false;
+
+   const VkExtent3D mip_ext = vk_image_mip_level_extent(&img->vk, sub->mipLevel);
+   if ((uint32_t)r->imageOffset.x > mip_ext.width ||
+       r->imageExtent.width > mip_ext.width - (uint32_t)r->imageOffset.x ||
+       (uint32_t)r->imageOffset.y > mip_ext.height ||
+       r->imageExtent.height > mip_ext.height - (uint32_t)r->imageOffset.y ||
+       (uint32_t)r->imageOffset.z >= mip_ext.depth)
+      return false;
+
+   const uint32_t w_blk = (uint32_t)DIV_ROUND_UP((uint64_t)r->imageExtent.width, bw);
+   const uint32_t h_blk = (uint32_t)DIV_ROUND_UP((uint64_t)r->imageExtent.height, bh);
+   const uint32_t b_width =
+      r->bufferRowLength
+         ? (uint32_t)DIV_ROUND_UP((uint64_t)r->bufferRowLength, bw)
+         : w_blk;
+   const uint32_t b_height =
+      r->bufferImageHeight
+         ? (uint32_t)DIV_ROUND_UP((uint64_t)r->bufferImageHeight, bh)
+         : h_blk;
+   if (b_width < w_blk || b_height < h_blk)
+      return false;
+
+   uint64_t row_pitch = 0ULL;
+   uint64_t depth_pitch = 0ULL;
+   uint64_t row_bytes = 0ULL;
+   if (__builtin_mul_overflow((uint64_t)b_width, (uint64_t)bytes, &row_pitch) ||
+       __builtin_mul_overflow(row_pitch, (uint64_t)b_height, &depth_pitch) ||
+       __builtin_mul_overflow((uint64_t)w_blk, (uint64_t)bytes, &row_bytes))
+      return false;
+
+   *bw_out = bw;
+   *bh_out = bh;
+   *bytes_out = bytes;
+   *w_blk_out = w_blk;
+   *h_blk_out = h_blk;
+   *b_width_out = b_width;
+   *b_height_out = b_height;
+   *row_pitch_out = row_pitch;
+   *depth_pitch_out = depth_pitch;
+   *row_bytes_out = row_bytes;
+   *mip_ext_out = mip_ext;
+   return true;
+}
+
+static bool pvr_volcanic_buf_img_region_fits_disjoint(
+   const struct pvr_buffer *buf,
+   const struct pvr_image *img,
+   uint64_t buf_size,
+   const VkBufferImageCopy2 *r)
+{
+   uint32_t bw, bh, bytes, w_blk, h_blk, b_width, b_height;
+   uint64_t row_pitch, depth_pitch, row_bytes;
+   VkExtent3D mip_ext;
+   if (!pvr_volcanic_buf_img_region_layout(img, r, &bw, &bh, &bytes,
+                                           &w_blk, &h_blk, &b_width, &b_height,
+                                           &row_pitch, &depth_pitch, &row_bytes,
+                                           &mip_ext))
+      return false;
+
+   uint64_t last_row = 0ULL, buf_span = 0ULL, tmp = 0ULL;
+   if (__builtin_mul_overflow((uint64_t)(h_blk - 1U), row_pitch, &last_row) ||
+       __builtin_add_overflow(last_row, row_bytes, &last_row) ||
+       __builtin_mul_overflow((uint64_t)(r->imageSubresource.layerCount - 1U),
+                              depth_pitch, &tmp) ||
+       __builtin_add_overflow(tmp, last_row, &buf_span) ||
+       !pvr_volcanic_range_fits(r->bufferOffset, buf_span, buf_size))
+      return false;
+
+   if (img->memlayout == PVR_MEMLAYOUT_TWIDDLED) {
+      if (row_pitch > UINT32_MAX || depth_pitch > UINT32_MAX)
+         return false;
+      if (buf->vma->bo == img->vma->bo) {
+         uint64_t bbo = 0ULL;
+         if (__builtin_add_overflow(buf->vma->bo_offset, r->bufferOffset, &bbo) ||
+             pvr_volcanic_ranges_overlap(bbo, buf_span,
+                                         img->vma->bo_offset, img->total_size))
+            return false;
+      }
+      return true;
+   }
+
+   struct pvr_volcanic_linear_image_info isurf;
+   if (!pvr_volcanic_linear_image_surface(img, &r->imageSubresource, &isurf))
+      return false;
+   const VkExtent3D ext_blk = { w_blk, h_blk, 1U };
+   VkOffset3D origin;
+   if (!pvr_volcanic_linear_image_origin(&isurf, r->imageOffset, ext_blk, &origin))
+      return false;
+
+   if (buf->vma->bo == img->vma->bo) {
+      uint64_t img_off = 0ULL, img_span = 0ULL, t0 = 0ULL, t1 = 0ULL;
+      uint64_t bbo = 0ULL, ibo = 0ULL;
+      if (__builtin_mul_overflow((uint64_t)origin.z, isurf.depth_pitch, &t0) ||
+          __builtin_mul_overflow((uint64_t)origin.y, isurf.row_pitch, &t1) ||
+          __builtin_add_overflow(t0, t1, &img_off) ||
+          __builtin_mul_overflow((uint64_t)origin.x, (uint64_t)isurf.bytes, &t0) ||
+          __builtin_add_overflow(img_off, t0, &img_off) ||
+          __builtin_mul_overflow((uint64_t)(isurf.layers - 1U),
+                                 isurf.layer_pitch, &t0) ||
+          __builtin_mul_overflow((uint64_t)(h_blk - 1U), isurf.row_pitch, &t1) ||
+          __builtin_add_overflow(t0, t1, &img_span) ||
+          __builtin_add_overflow(img_span, row_bytes, &img_span) ||
+          __builtin_add_overflow(buf->vma->bo_offset, r->bufferOffset, &bbo) ||
+          __builtin_add_overflow(isurf.base_bo_offset, img_off, &ibo) ||
+          pvr_volcanic_ranges_overlap(bbo, buf_span, ibo, img_span))
+         return false;
+   }
+   return true;
+}
+
+static bool pvr_volcanic_try_coalesce_buf_img_region(
+   const struct pvr_buffer *buf,
+   const struct pvr_image *img,
+   uint64_t buf_size,
+   VkBufferImageCopy2 *pending,
+   const VkBufferImageCopy2 *cur)
+{
+   if (pending->imageSubresource.aspectMask != cur->imageSubresource.aspectMask ||
+       pending->imageSubresource.mipLevel != cur->imageSubresource.mipLevel ||
+       pending->imageOffset.z != cur->imageOffset.z)
+      return false;
+
+   uint32_t bw, bh, bytes, pw, ph, p_bw, p_bh, cw, ch, c_bw, c_bh;
+   uint64_t p_rp, p_dp, p_rb, c_rp, c_dp, c_rb;
+   VkExtent3D mip_ext;
+   if (!pvr_volcanic_buf_img_region_layout(img, pending, &bw, &bh, &bytes,
+                                           &pw, &ph, &p_bw, &p_bh,
+                                           &p_rp, &p_dp, &p_rb, &mip_ext) ||
+       !pvr_volcanic_buf_img_region_layout(img, cur, &bw, &bh, &bytes,
+                                           &cw, &ch, &c_bw, &c_bh,
+                                           &c_rp, &c_dp, &c_rb, &mip_ext))
+      return false;
+
+   VkBufferImageCopy2 merged = *pending;
+   uint64_t next_buf = 0ULL;
+   uint64_t step = 0ULL;
+   bool can_merge = false;
+
+   /* 1. Contiguous array layers (linear and twiddled). */
+   if (pending->imageOffset.x == cur->imageOffset.x &&
+       pending->imageOffset.y == cur->imageOffset.y &&
+       pending->imageExtent.width == cur->imageExtent.width &&
+       pending->imageExtent.height == cur->imageExtent.height &&
+       p_bw == c_bw && p_bh == c_bh) {
+      uint32_t next_layer = 0U, merged_layers = 0U;
+      if (!__builtin_add_overflow(pending->imageSubresource.baseArrayLayer,
+                                  pending->imageSubresource.layerCount,
+                                  &next_layer) &&
+          next_layer == cur->imageSubresource.baseArrayLayer &&
+          !__builtin_add_overflow(pending->imageSubresource.layerCount,
+                                  cur->imageSubresource.layerCount,
+                                  &merged_layers) &&
+          merged_layers <= 65535U &&
+          !__builtin_mul_overflow((uint64_t)pending->imageSubresource.layerCount,
+                                  p_dp, &step) &&
+          !__builtin_add_overflow(pending->bufferOffset, step, &next_buf) &&
+          next_buf == cur->bufferOffset) {
+         merged.imageSubresource.layerCount = merged_layers;
+         can_merge = true;
+      }
+   }
+
+   /* 2. Contiguous Y-strips (single layer, linear and twiddled). */
+   if (!can_merge &&
+       pending->imageSubresource.layerCount == 1U &&
+       cur->imageSubresource.layerCount == 1U &&
+       pending->imageSubresource.baseArrayLayer ==
+          cur->imageSubresource.baseArrayLayer &&
+       pending->imageOffset.x == cur->imageOffset.x &&
+       pending->imageExtent.width == cur->imageExtent.width &&
+       p_bw == c_bw &&
+       (pending->imageExtent.height % bh) == 0U) {
+      uint32_t next_y = 0U, merged_h = 0U;
+      if (!__builtin_add_overflow((uint32_t)pending->imageOffset.y,
+                                  pending->imageExtent.height, &next_y) &&
+          next_y == (uint32_t)cur->imageOffset.y &&
+          !__builtin_add_overflow(pending->imageExtent.height,
+                                  cur->imageExtent.height, &merged_h) &&
+          !__builtin_mul_overflow((uint64_t)ph, p_rp, &step) &&
+          !__builtin_add_overflow(pending->bufferOffset, step, &next_buf) &&
+          next_buf == cur->bufferOffset) {
+         merged.imageExtent.height = merged_h;
+         merged.bufferImageHeight = 0U;
+         can_merge = true;
+      }
+   }
+
+   /* 3. Contiguous X-strips (single block-row, single layer, linear only). */
+   if (!can_merge &&
+       img->memlayout == PVR_MEMLAYOUT_LINEAR &&
+       pending->imageSubresource.layerCount == 1U &&
+       cur->imageSubresource.layerCount == 1U &&
+       pending->imageSubresource.baseArrayLayer ==
+          cur->imageSubresource.baseArrayLayer &&
+       ph == 1U && ch == 1U &&
+       pending->imageOffset.y == cur->imageOffset.y &&
+       pending->imageExtent.height == cur->imageExtent.height &&
+       (pending->imageExtent.width % bw) == 0U) {
+      uint32_t next_x = 0U, merged_w = 0U;
+      if (!__builtin_add_overflow((uint32_t)pending->imageOffset.x,
+                                  pending->imageExtent.width, &next_x) &&
+          next_x == (uint32_t)cur->imageOffset.x &&
+          !__builtin_add_overflow(pending->imageExtent.width,
+                                  cur->imageExtent.width, &merged_w) &&
+          !__builtin_add_overflow(pending->bufferOffset, p_rb, &next_buf) &&
+          next_buf == cur->bufferOffset) {
+         merged.imageExtent.width = merged_w;
+         merged.bufferRowLength = 0U;
+         merged.bufferImageHeight = 0U;
+         can_merge = true;
+      }
+   }
+
+   if (!can_merge ||
+       !pvr_volcanic_buf_img_region_fits_disjoint(buf, img, buf_size, &merged))
+      return false;
+
+   *pending = merged;
+   return true;
+}
+
+static bool pvr_volcanic_emit_buf_img_region(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   VkBuffer bufferHandle,
+   VkImage imageHandle,
+   struct pvr_buffer *buf,
+   struct pvr_image *img,
+   bool gpu_xfer_en,
+   bool gpu_base_ok,
+   bool gpu_ok,
+   uint64_t buf_size,
+   bool to_image,
+   bool track_b2i_rej,
+   const VkBufferImageCopy2 *r)
+{
+   bool handled = false;
+   uint64_t b2i_rej = 0U;
+   uint64_t *rej_ptr = track_b2i_rej ? &b2i_rej : NULL;
+
+   if (gpu_base_ok && img->fbcdc.bound) {
+      handled = to_image
+                   ? pvr_volcanic_try_gpu_fbcdc_b2i(cmd_buffer, buf, img, r)
+                   : pvr_volcanic_try_gpu_fbcdc_i2b(cmd_buffer, buf, img, r);
+      if (!handled && track_b2i_rej)
+         b2i_rej |= PVR_DIAG_B2I_REJ_PATH_FBCDC;
+   } else if (to_image && img && img->has_bptc_shadow && gpu_xfer_en) {
+      handled = pvr_volcanic_try_gpu_bptc_b2i(cmd_buffer, buf, img, r, rej_ptr);
+   } else if (gpu_base_ok &&
+              img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+      handled = pvr_volcanic_try_gpu_d32s8_b2i(cmd_buffer, buf, img, r, to_image, rej_ptr);
+   } else if (gpu_base_ok && img->memlayout == PVR_MEMLAYOUT_TWIDDLED) {
+      handled = pvr_volcanic_try_gpu_twiddle_b2i(cmd_buffer, buf, img, r, to_image, rej_ptr);
+   } else if (to_image && gpu_base_ok && img->memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
+      handled = copy_buffer_to_3d_image(cmd_buffer, buf, img, r, rej_ptr);
+   } else if (track_b2i_rej) {
+      if (!gpu_xfer_en)
+         b2i_rej |= PVR_DIAG_B2I_REJ_GPU_DISABLED;
+      else if (!gpu_base_ok)
+         b2i_rej |= PVR_DIAG_B2I_REJ_NO_BO_OR_MSAA;
+      else if (img->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
+         b2i_rej |= PVR_DIAG_B2I_REJ_3DTWIDDLED;
+      else if (!gpu_ok)
+         b2i_rej |= PVR_DIAG_B2I_REJ_OTHER;
+   }
+
+   if (!handled && gpu_ok) {
+      struct pvr_volcanic_linear_image_info isurf;
+      if (pvr_volcanic_linear_image_surface(img, &r->imageSubresource, &isurf)) {
+         const VkExtent3D extent = {
+            DIV_ROUND_UP((uint64_t)r->imageExtent.width, isurf.bw),
+            DIV_ROUND_UP((uint64_t)r->imageExtent.height, isurf.bh),
+            r->imageExtent.depth,
+         };
+         VkOffset3D origin;
+         const uint32_t b_width =
+            r->bufferRowLength
+               ? DIV_ROUND_UP((uint64_t)r->bufferRowLength, isurf.bw)
+               : extent.width;
+         const uint32_t b_height =
+            r->bufferImageHeight
+               ? DIV_ROUND_UP((uint64_t)r->bufferImageHeight, isurf.bh)
+               : extent.height;
+         const bool aspect_pow2 =
+            util_is_power_of_two_nonzero(r->imageSubresource.aspectMask);
+         const VkFormat buf_fmt =
+            aspect_pow2
+               ? vk_format_get_aspect_format(img->vk.format,
+                                             r->imageSubresource.aspectMask)
+               : VK_FORMAT_UNDEFINED;
+         const unsigned buf_bytes =
+            buf_fmt != VK_FORMAT_UNDEFINED ? vk_format_get_blocksize(buf_fmt)
+                                           : 0U;
+         const uint64_t buf_row_pitch = (uint64_t)b_width * buf_bytes;
+         uint64_t buf_depth_pitch = 0U;
+         uint64_t buf_layer_pitch = 0U;
+         const bool dims_ok =
+            extent.width > 0U && extent.height > 0U && extent.depth > 0U &&
+            pvr_volcanic_linear_image_origin(&isurf,
+                                             r->imageOffset,
+                                             extent,
+                                             &origin) &&
+            aspect_pow2 &&
+            !(vk_format_has_depth(img->vk.format) &&
+              vk_format_has_stencil(img->vk.format)) &&
+            buf_bytes == isurf.bytes &&
+            b_width >= extent.width && b_height >= extent.height &&
+            !__builtin_mul_overflow(buf_row_pitch, b_height, &buf_depth_pitch) &&
+            !__builtin_mul_overflow(buf_depth_pitch, extent.depth, &buf_layer_pitch);
+
+         if (dims_ok) {
+            const uint64_t row_bytes = (uint64_t)extent.width * isurf.bytes;
+            const uint64_t last_row_end =
+               (uint64_t)(extent.height - 1U) * buf_row_pitch + row_bytes;
+            const uint64_t last_layer_end =
+               (uint64_t)(extent.depth - 1U) * buf_depth_pitch + last_row_end;
+            const bool buf_fits =
+               pvr_volcanic_range_fits(r->bufferOffset, last_layer_end, buf_size) &&
+               isurf.layers - 1U <=
+                  (buf_size - r->bufferOffset - last_layer_end) / buf_layer_pitch;
+
+            if (buf_fits) {
+               const uint64_t img_off_in_sub =
+                  (uint64_t)origin.z * isurf.depth_pitch +
+                  (uint64_t)origin.y * isurf.row_pitch +
+                  (uint64_t)origin.x * isurf.bytes;
+               const uint64_t img_span =
+                  (uint64_t)(isurf.layers - 1U) * isurf.layer_pitch +
+                  (uint64_t)(extent.depth - 1U) * isurf.depth_pitch +
+                  (uint64_t)(extent.height - 1U) * isurf.row_pitch + row_bytes;
+               const uint64_t buf_span =
+                  (uint64_t)(isurf.layers - 1U) * buf_layer_pitch +
+                  last_layer_end;
+               const bool overlap =
+                  buf->vma->bo == img->vma->bo &&
+                  pvr_volcanic_ranges_overlap(
+                     buf->vma->bo_offset + r->bufferOffset,
+                     buf_span,
+                     isurf.base_bo_offset + img_off_in_sub,
+                     img_span);
+
+               if (!overlap) {
+                  const uint64_t buf_base_va =
+                     buf->dev_addr.addr + r->bufferOffset;
+                  const uint64_t img_base_va = isurf.base_va + img_off_in_sub;
+                  VkResult res = VK_SUCCESS;
+                  if (extent.depth == 1U) {
+                     res = pvr_volcanic_emit_gpu_strided_copy(
+                        cmd_buffer,
+                        to_image ? buf_base_va : img_base_va,
+                        to_image ? buf_row_pitch : isurf.row_pitch,
+                        to_image ? buf_layer_pitch : isurf.layer_pitch,
+                        to_image ? img_base_va : buf_base_va,
+                        to_image ? isurf.row_pitch : buf_row_pitch,
+                        to_image ? isurf.layer_pitch : buf_layer_pitch,
+                        row_bytes,
+                        extent.height,
+                        isurf.layers);
+                  } else {
+                     for (uint32_t layer = 0U;
+                          layer < isurf.layers && res == VK_SUCCESS;
+                          layer++) {
+                        const uint64_t b_va =
+                           buf_base_va + (uint64_t)layer * buf_layer_pitch;
+                        const uint64_t i_va =
+                           img_base_va + (uint64_t)layer * isurf.layer_pitch;
+                        res = pvr_volcanic_emit_gpu_strided_copy(
+                           cmd_buffer,
+                           to_image ? b_va : i_va,
+                           to_image ? buf_row_pitch : isurf.row_pitch,
+                           to_image ? buf_depth_pitch : isurf.depth_pitch,
+                           to_image ? i_va : b_va,
+                           to_image ? isurf.row_pitch : buf_row_pitch,
+                           to_image ? isurf.depth_pitch : buf_depth_pitch,
+                           row_bytes,
+                           extent.height,
+                           extent.depth);
+                     }
+                  }
+                  if (res != VK_SUCCESS)
+                     return false;
+                  handled = true;
+               } else if (track_b2i_rej) {
+                  b2i_rej |= PVR_DIAG_B2I_REJ_LIN_OVERLAP;
+               }
+            } else if (track_b2i_rej) {
+               b2i_rej |= PVR_DIAG_B2I_REJ_LIN_BUF_FITS;
+            }
+         } else if (track_b2i_rej) {
+            b2i_rej |= PVR_DIAG_B2I_REJ_LIN_DIMS;
+         }
+      } else if (track_b2i_rej) {
+         b2i_rej |= PVR_DIAG_B2I_REJ_LIN_SURFACE;
+      }
+   }
+
+   if (handled) {
+      /* Linear and twiddle copies use CDM. GPU render paths already
+       * track the attachment store; CPU fallbacks complete inline.
+       */
+      if (to_image)
+         mark_image_copy_dst(cmd_buffer->current_sub_cmd, img);
+      else
+         pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, buf->vma);
+
+      if (cmd_buffer->current_sub_cmd &&
+          cmd_buffer->current_sub_cmd->wait_idle_after &&
+          pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer) != VK_SUCCESS)
+         return false;
+   } else {
+      if (to_image) {
+         if (track_b2i_rej)
+            PVR_DIAG_B2I_REJ_ADD(b2i_rej ? b2i_rej : PVR_DIAG_B2I_REJ_OTHER);
+         pvr_volcanic_record_copy_buffer_to_image_region(cmd_buffer,
+                                                         bufferHandle,
+                                                         imageHandle,
+                                                         r);
+      } else {
+         pvr_volcanic_record_copy_image_to_buffer_region(cmd_buffer,
+                                                         imageHandle,
+                                                         bufferHandle,
+                                                         r);
+      }
+   }
+   return true;
+}
+
 static void pvr_volcanic_cmd_copy_buffer_image(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    VkBuffer bufferHandle,
@@ -10849,202 +11320,52 @@ static void pvr_volcanic_cmd_copy_buffer_image(
       buf->vma->bo_offset <= buf->vma->bo->size;
    const bool gpu_ok = gpu_base_ok && !img->fbcdc.bound &&
                        img->memlayout == PVR_MEMLAYOUT_LINEAR;
+   const bool can_coalesce_img =
+      gpu_base_ok && !img->fbcdc.bound &&
+      img->vk.format != VK_FORMAT_D32_SFLOAT_S8_UINT &&
+      (img->memlayout == PVR_MEMLAYOUT_LINEAR ||
+       (img->memlayout == PVR_MEMLAYOUT_TWIDDLED &&
+        img->vk.image_type == VK_IMAGE_TYPE_2D));
 
    const uint64_t buf_size =
-      gpu_ok ? MIN2(buf->vma->bo->size - buf->vma->bo_offset, buf->vk.size)
-             : 0ULL;
+      can_coalesce_img ? MIN2(buf->vma->bo->size - buf->vma->bo_offset, buf->vk.size)
+                       : 0ULL;
    const bool track_b2i_rej = to_image && PVR_DIAG_ENABLED();
 
+   bool has_pending = false;
+   VkBufferImageCopy2 pending = { 0 };
    for (uint32_t i = 0U; i < regionCount; i++) {
       const VkBufferImageCopy2 *r = &pRegions[i];
-      bool handled = false;
-      uint64_t b2i_rej = 0U;
-      uint64_t *rej_ptr = track_b2i_rej ? &b2i_rej : NULL;
-
-      if (gpu_base_ok && img->fbcdc.bound) {
-         handled = to_image
-                      ? pvr_volcanic_try_gpu_fbcdc_b2i(cmd_buffer, buf, img, r)
-                      : pvr_volcanic_try_gpu_fbcdc_i2b(cmd_buffer, buf, img, r);
-         if (!handled && track_b2i_rej)
-            b2i_rej |= PVR_DIAG_B2I_REJ_PATH_FBCDC;
-      } else if (to_image && img && img->has_bptc_shadow && gpu_xfer_en) {
-         handled = pvr_volcanic_try_gpu_bptc_b2i(cmd_buffer, buf, img, r, rej_ptr);
-      } else if (gpu_base_ok &&
-                 img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-         handled = pvr_volcanic_try_gpu_d32s8_b2i(cmd_buffer, buf, img, r, to_image, rej_ptr);
-      } else if (gpu_base_ok && img->memlayout == PVR_MEMLAYOUT_TWIDDLED) {
-         handled = pvr_volcanic_try_gpu_twiddle_b2i(cmd_buffer, buf, img, r, to_image, rej_ptr);
-      } else if (to_image && gpu_base_ok && img->memlayout == PVR_MEMLAYOUT_3DTWIDDLED) {
-         handled = copy_buffer_to_3d_image(cmd_buffer, buf, img, r, rej_ptr);
-      } else if (track_b2i_rej) {
-         if (!gpu_xfer_en)
-            b2i_rej |= PVR_DIAG_B2I_REJ_GPU_DISABLED;
-         else if (!gpu_base_ok)
-            b2i_rej |= PVR_DIAG_B2I_REJ_NO_BO_OR_MSAA;
-         else if (img->memlayout == PVR_MEMLAYOUT_3DTWIDDLED)
-            b2i_rej |= PVR_DIAG_B2I_REJ_3DTWIDDLED;
-         else if (!gpu_ok)
-            b2i_rej |= PVR_DIAG_B2I_REJ_OTHER;
-      }
-
-      if (!handled && gpu_ok) {
-         struct pvr_volcanic_linear_image_info isurf;
-         if (pvr_volcanic_linear_image_surface(img, &r->imageSubresource, &isurf)) {
-            const VkExtent3D extent = {
-               DIV_ROUND_UP((uint64_t)r->imageExtent.width, isurf.bw),
-               DIV_ROUND_UP((uint64_t)r->imageExtent.height, isurf.bh),
-               r->imageExtent.depth,
-            };
-            VkOffset3D origin;
-            const uint32_t b_width =
-               r->bufferRowLength
-                  ? DIV_ROUND_UP((uint64_t)r->bufferRowLength, isurf.bw)
-                  : extent.width;
-            const uint32_t b_height =
-               r->bufferImageHeight
-                  ? DIV_ROUND_UP((uint64_t)r->bufferImageHeight, isurf.bh)
-                  : extent.height;
-            const bool aspect_pow2 =
-               util_is_power_of_two_nonzero(r->imageSubresource.aspectMask);
-            const VkFormat buf_fmt =
-               aspect_pow2
-                  ? vk_format_get_aspect_format(img->vk.format,
-                                                r->imageSubresource.aspectMask)
-                  : VK_FORMAT_UNDEFINED;
-            const unsigned buf_bytes =
-               buf_fmt != VK_FORMAT_UNDEFINED ? vk_format_get_blocksize(buf_fmt)
-                                              : 0U;
-            const uint64_t buf_row_pitch = (uint64_t)b_width * buf_bytes;
-            uint64_t buf_depth_pitch = 0U;
-            uint64_t buf_layer_pitch = 0U;
-            const bool dims_ok =
-               extent.width > 0U && extent.height > 0U && extent.depth > 0U &&
-               pvr_volcanic_linear_image_origin(&isurf,
-                                                r->imageOffset,
-                                                extent,
-                                                &origin) &&
-               aspect_pow2 &&
-               !(vk_format_has_depth(img->vk.format) &&
-                 vk_format_has_stencil(img->vk.format)) &&
-               buf_bytes == isurf.bytes &&
-               b_width >= extent.width && b_height >= extent.height &&
-               !__builtin_mul_overflow(buf_row_pitch, b_height, &buf_depth_pitch) &&
-               !__builtin_mul_overflow(buf_depth_pitch, extent.depth, &buf_layer_pitch);
-
-            if (dims_ok) {
-               const uint64_t row_bytes = (uint64_t)extent.width * isurf.bytes;
-               const uint64_t last_row_end =
-                  (uint64_t)(extent.height - 1U) * buf_row_pitch + row_bytes;
-               const uint64_t last_layer_end =
-                  (uint64_t)(extent.depth - 1U) * buf_depth_pitch + last_row_end;
-               const bool buf_fits =
-                  pvr_volcanic_range_fits(r->bufferOffset, last_layer_end, buf_size) &&
-                  isurf.layers - 1U <=
-                     (buf_size - r->bufferOffset - last_layer_end) / buf_layer_pitch;
-
-               if (buf_fits) {
-                  const uint64_t img_off_in_sub =
-                     (uint64_t)origin.z * isurf.depth_pitch +
-                     (uint64_t)origin.y * isurf.row_pitch +
-                     (uint64_t)origin.x * isurf.bytes;
-                  const uint64_t img_span =
-                     (uint64_t)(isurf.layers - 1U) * isurf.layer_pitch +
-                     (uint64_t)(extent.depth - 1U) * isurf.depth_pitch +
-                     (uint64_t)(extent.height - 1U) * isurf.row_pitch + row_bytes;
-                  const uint64_t buf_span =
-                     (uint64_t)(isurf.layers - 1U) * buf_layer_pitch +
-                     last_layer_end;
-                  const bool overlap =
-                     buf->vma->bo == img->vma->bo &&
-                     pvr_volcanic_ranges_overlap(
-                        buf->vma->bo_offset + r->bufferOffset,
-                        buf_span,
-                        isurf.base_bo_offset + img_off_in_sub,
-                        img_span);
-
-                  if (!overlap) {
-                     const uint64_t buf_base_va =
-                        buf->dev_addr.addr + r->bufferOffset;
-                     const uint64_t img_base_va = isurf.base_va + img_off_in_sub;
-                     VkResult res = VK_SUCCESS;
-                     if (extent.depth == 1U) {
-                        res = pvr_volcanic_emit_gpu_strided_copy(
-                           cmd_buffer,
-                           to_image ? buf_base_va : img_base_va,
-                           to_image ? buf_row_pitch : isurf.row_pitch,
-                           to_image ? buf_layer_pitch : isurf.layer_pitch,
-                           to_image ? img_base_va : buf_base_va,
-                           to_image ? isurf.row_pitch : buf_row_pitch,
-                           to_image ? isurf.layer_pitch : buf_layer_pitch,
-                           row_bytes,
-                           extent.height,
-                           isurf.layers);
-                     } else {
-                        for (uint32_t layer = 0U;
-                             layer < isurf.layers && res == VK_SUCCESS;
-                             layer++) {
-                           const uint64_t b_va =
-                              buf_base_va + (uint64_t)layer * buf_layer_pitch;
-                           const uint64_t i_va =
-                              img_base_va + (uint64_t)layer * isurf.layer_pitch;
-                           res = pvr_volcanic_emit_gpu_strided_copy(
-                              cmd_buffer,
-                              to_image ? b_va : i_va,
-                              to_image ? buf_row_pitch : isurf.row_pitch,
-                              to_image ? buf_depth_pitch : isurf.depth_pitch,
-                              to_image ? i_va : b_va,
-                              to_image ? isurf.row_pitch : buf_row_pitch,
-                              to_image ? isurf.depth_pitch : buf_depth_pitch,
-                              row_bytes,
-                              extent.height,
-                              extent.depth);
-                        }
-                     }
-                     if (res != VK_SUCCESS)
-                        return;
-                     handled = true;
-                  } else if (track_b2i_rej) {
-                     b2i_rej |= PVR_DIAG_B2I_REJ_LIN_OVERLAP;
-                  }
-               } else if (track_b2i_rej) {
-                  b2i_rej |= PVR_DIAG_B2I_REJ_LIN_BUF_FITS;
-               }
-            } else if (track_b2i_rej) {
-               b2i_rej |= PVR_DIAG_B2I_REJ_LIN_DIMS;
-            }
-         } else if (track_b2i_rej) {
-            b2i_rej |= PVR_DIAG_B2I_REJ_LIN_SURFACE;
-         }
-      }
-
-      if (handled) {
-         /* Linear and twiddle copies use CDM. GPU render paths already
-          * track the attachment store; CPU fallbacks complete inline.
-          */
-         if (to_image)
-            mark_image_copy_dst(cmd_buffer->current_sub_cmd, img);
-         else
-            pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, buf->vma);
-
-         if (cmd_buffer->current_sub_cmd &&
-             cmd_buffer->current_sub_cmd->wait_idle_after &&
-             pvr_volcanic_cmd_buffer_end_sub_cmd(cmd_buffer) != VK_SUCCESS)
+      if (has_pending) {
+         if (pvr_volcanic_try_coalesce_buf_img_region(buf, img, buf_size,
+                                                      &pending, r))
+            continue;
+         if (!pvr_volcanic_emit_buf_img_region(cmd_buffer, bufferHandle,
+                                               imageHandle, buf, img,
+                                               gpu_xfer_en, gpu_base_ok,
+                                               gpu_ok, buf_size, to_image,
+                                               track_b2i_rej, &pending))
             return;
-      } else {
-         if (to_image) {
-            if (track_b2i_rej)
-               PVR_DIAG_B2I_REJ_ADD(b2i_rej ? b2i_rej : PVR_DIAG_B2I_REJ_OTHER);
-            pvr_volcanic_record_copy_buffer_to_image_region(cmd_buffer,
-                                                            bufferHandle,
-                                                            imageHandle,
-                                                            r);
-         } else {
-            pvr_volcanic_record_copy_image_to_buffer_region(cmd_buffer,
-                                                            imageHandle,
-                                                            bufferHandle,
-                                                            r);
-         }
+         has_pending = false;
       }
+      if (can_coalesce_img &&
+          pvr_volcanic_buf_img_region_fits_disjoint(buf, img, buf_size, r)) {
+         pending = *r;
+         has_pending = true;
+         continue;
+      }
+      if (!pvr_volcanic_emit_buf_img_region(cmd_buffer, bufferHandle,
+                                            imageHandle, buf, img,
+                                            gpu_xfer_en, gpu_base_ok,
+                                            gpu_ok, buf_size, to_image,
+                                            track_b2i_rej, r))
+         return;
+   }
+   if (has_pending) {
+      pvr_volcanic_emit_buf_img_region(cmd_buffer, bufferHandle, imageHandle,
+                                       buf, img, gpu_xfer_en, gpu_base_ok,
+                                       gpu_ok, buf_size, to_image,
+                                       track_b2i_rej, &pending);
    }
 }
 
@@ -11082,6 +11403,336 @@ void PVR_PER_ARCH(CmdCopyImageToBuffer2)(
                                       pCopyImageToBufferInfo->pRegions,
                                       false);
    cmd_buffer->prof_origin = 0U;
+}
+
+static bool pvr_volcanic_linear_img_copy_fits_disjoint(
+   const struct pvr_image *src_img,
+   const struct pvr_image *dst_img,
+   const VkImageCopy2 *r)
+{
+   if (r->pNext || r->extent.width == 0U || r->extent.height == 0U ||
+       r->extent.depth == 0U ||
+       r->srcSubresource.layerCount == 0U ||
+       r->srcSubresource.layerCount == VK_REMAINING_ARRAY_LAYERS ||
+       r->dstSubresource.layerCount == 0U ||
+       r->dstSubresource.layerCount == VK_REMAINING_ARRAY_LAYERS)
+      return false;
+
+   struct pvr_volcanic_linear_image_info s, d;
+   if (!pvr_volcanic_linear_image_surface(src_img, &r->srcSubresource, &s) ||
+       !pvr_volcanic_linear_image_surface(dst_img, &r->dstSubresource, &d) ||
+       s.bytes != d.bytes || s.bw != d.bw || s.bh != d.bh)
+      return false;
+
+   const VkExtent3D extent = {
+      (uint32_t)DIV_ROUND_UP((uint64_t)r->extent.width, s.bw),
+      (uint32_t)DIV_ROUND_UP((uint64_t)r->extent.height, s.bh),
+      1U,
+   };
+   const bool src_3d = src_img->vk.image_type == VK_IMAGE_TYPE_3D;
+   const bool dst_3d = dst_img->vk.image_type == VK_IMAGE_TYPE_3D;
+   const uint32_t slices =
+      (src_3d || dst_3d) ? r->extent.depth : MIN2(s.layers, d.layers);
+   VkOffset3D so, doff;
+   if (extent.width == 0U || extent.height == 0U || slices == 0U ||
+       !pvr_volcanic_linear_image_origin(&s, r->srcOffset, extent, &so) ||
+       !pvr_volcanic_linear_image_origin(&d, r->dstOffset, extent, &doff) ||
+       slices > (src_3d ? s.extent.depth - (uint32_t)so.z : s.layers) ||
+       slices > (dst_3d ? d.extent.depth - (uint32_t)doff.z : d.layers))
+      return false;
+
+   if (src_img->vma->bo == dst_img->vma->bo) {
+      const uint64_t src_slice_pitch = src_3d ? s.depth_pitch : s.layer_pitch;
+      const uint64_t dst_slice_pitch = dst_3d ? d.depth_pitch : d.layer_pitch;
+      uint64_t row_bytes = 0ULL, src_off = 0ULL, dst_off = 0ULL;
+      uint64_t src_span = 0ULL, dst_span = 0ULL, t0 = 0ULL, t1 = 0ULL;
+      uint64_t sbo = 0ULL, dbo = 0ULL;
+      if (__builtin_mul_overflow((uint64_t)extent.width, (uint64_t)s.bytes, &row_bytes) ||
+          __builtin_mul_overflow((uint64_t)so.z, s.depth_pitch, &t0) ||
+          __builtin_mul_overflow((uint64_t)so.y, s.row_pitch, &t1) ||
+          __builtin_add_overflow(t0, t1, &src_off) ||
+          __builtin_mul_overflow((uint64_t)so.x, (uint64_t)s.bytes, &t0) ||
+          __builtin_add_overflow(src_off, t0, &src_off) ||
+          __builtin_mul_overflow((uint64_t)doff.z, d.depth_pitch, &t0) ||
+          __builtin_mul_overflow((uint64_t)doff.y, d.row_pitch, &t1) ||
+          __builtin_add_overflow(t0, t1, &dst_off) ||
+          __builtin_mul_overflow((uint64_t)doff.x, (uint64_t)d.bytes, &t0) ||
+          __builtin_add_overflow(dst_off, t0, &dst_off) ||
+          __builtin_mul_overflow((uint64_t)(src_img->vk.samples - 1U), s.sample_pitch, &t0) ||
+          __builtin_mul_overflow((uint64_t)(slices - 1U), src_slice_pitch, &t1) ||
+          __builtin_add_overflow(t0, t1, &src_span) ||
+          __builtin_mul_overflow((uint64_t)(extent.height - 1U), s.row_pitch, &t0) ||
+          __builtin_add_overflow(src_span, t0, &src_span) ||
+          __builtin_add_overflow(src_span, row_bytes, &src_span) ||
+          __builtin_mul_overflow((uint64_t)(dst_img->vk.samples - 1U), d.sample_pitch, &t0) ||
+          __builtin_mul_overflow((uint64_t)(slices - 1U), dst_slice_pitch, &t1) ||
+          __builtin_add_overflow(t0, t1, &dst_span) ||
+          __builtin_mul_overflow((uint64_t)(extent.height - 1U), d.row_pitch, &t0) ||
+          __builtin_add_overflow(dst_span, t0, &dst_span) ||
+          __builtin_add_overflow(dst_span, row_bytes, &dst_span) ||
+          __builtin_add_overflow(s.base_bo_offset, src_off, &sbo) ||
+          __builtin_add_overflow(d.base_bo_offset, dst_off, &dbo) ||
+          pvr_volcanic_ranges_overlap(sbo, src_span, dbo, dst_span))
+         return false;
+   }
+   return true;
+}
+
+static bool pvr_volcanic_try_coalesce_image_region(
+   const struct pvr_image *src_img,
+   const struct pvr_image *dst_img,
+   VkImageCopy2 *pending,
+   const VkImageCopy2 *cur)
+{
+   if (pending->pNext || cur->pNext ||
+       pending->srcSubresource.aspectMask != cur->srcSubresource.aspectMask ||
+       pending->srcSubresource.mipLevel != cur->srcSubresource.mipLevel ||
+       pending->dstSubresource.aspectMask != cur->dstSubresource.aspectMask ||
+       pending->dstSubresource.mipLevel != cur->dstSubresource.mipLevel)
+      return false;
+
+   struct pvr_volcanic_linear_image_info s, d;
+   if (!pvr_volcanic_linear_image_surface(src_img, &pending->srcSubresource, &s) ||
+       !pvr_volcanic_linear_image_surface(dst_img, &pending->dstSubresource, &d) ||
+       s.bytes != d.bytes || s.bw != d.bw || s.bh != d.bh)
+      return false;
+
+   const bool src_3d = src_img->vk.image_type == VK_IMAGE_TYPE_3D;
+   const bool dst_3d = dst_img->vk.image_type == VK_IMAGE_TYPE_3D;
+   VkImageCopy2 merged = *pending;
+   bool can_merge = false;
+
+   /* 1. Contiguous array layers (2D/1D images). */
+   if (!src_3d && !dst_3d &&
+       pending->extent.depth == 1U && cur->extent.depth == 1U &&
+       pending->srcOffset.x == cur->srcOffset.x &&
+       pending->srcOffset.y == cur->srcOffset.y &&
+       pending->srcOffset.z == cur->srcOffset.z &&
+       pending->dstOffset.x == cur->dstOffset.x &&
+       pending->dstOffset.y == cur->dstOffset.y &&
+       pending->dstOffset.z == cur->dstOffset.z &&
+       pending->extent.width == cur->extent.width &&
+       pending->extent.height == cur->extent.height &&
+       pending->srcSubresource.layerCount == pending->dstSubresource.layerCount &&
+       cur->srcSubresource.layerCount == cur->dstSubresource.layerCount) {
+      uint32_t next_s = 0U, next_d = 0U, merged_ls = 0U, merged_ld = 0U;
+      if (!__builtin_add_overflow(pending->srcSubresource.baseArrayLayer,
+                                  pending->srcSubresource.layerCount, &next_s) &&
+          !__builtin_add_overflow(pending->dstSubresource.baseArrayLayer,
+                                  pending->dstSubresource.layerCount, &next_d) &&
+          next_s == cur->srcSubresource.baseArrayLayer &&
+          next_d == cur->dstSubresource.baseArrayLayer &&
+          !__builtin_add_overflow(pending->srcSubresource.layerCount,
+                                  cur->srcSubresource.layerCount, &merged_ls) &&
+          !__builtin_add_overflow(pending->dstSubresource.layerCount,
+                                  cur->dstSubresource.layerCount, &merged_ld)) {
+         merged.srcSubresource.layerCount = merged_ls;
+         merged.dstSubresource.layerCount = merged_ld;
+         can_merge = true;
+      }
+   }
+
+   /* 2. Contiguous Z slices (3D to 3D). */
+   if (!can_merge && src_3d && dst_3d &&
+       pending->srcOffset.x == cur->srcOffset.x &&
+       pending->srcOffset.y == cur->srcOffset.y &&
+       pending->dstOffset.x == cur->dstOffset.x &&
+       pending->dstOffset.y == cur->dstOffset.y &&
+       pending->extent.width == cur->extent.width &&
+       pending->extent.height == cur->extent.height) {
+      uint32_t next_sz = 0U, next_dz = 0U, merged_d = 0U;
+      if (pending->srcOffset.z >= 0 && pending->dstOffset.z >= 0 &&
+          !__builtin_add_overflow((uint32_t)pending->srcOffset.z,
+                                  pending->extent.depth, &next_sz) &&
+          !__builtin_add_overflow((uint32_t)pending->dstOffset.z,
+                                  pending->extent.depth, &next_dz) &&
+          next_sz == (uint32_t)cur->srcOffset.z &&
+          next_dz == (uint32_t)cur->dstOffset.z &&
+          !__builtin_add_overflow(pending->extent.depth,
+                                  cur->extent.depth, &merged_d)) {
+         merged.extent.depth = merged_d;
+         can_merge = true;
+      }
+   }
+
+   /* 3. Contiguous Y-strips (single layer/slice). */
+   if (!can_merge &&
+       pending->extent.depth == 1U && cur->extent.depth == 1U &&
+       pending->srcSubresource.layerCount == 1U &&
+       cur->srcSubresource.layerCount == 1U &&
+       pending->dstSubresource.layerCount == 1U &&
+       cur->dstSubresource.layerCount == 1U &&
+       pending->srcSubresource.baseArrayLayer ==
+          cur->srcSubresource.baseArrayLayer &&
+       pending->dstSubresource.baseArrayLayer ==
+          cur->dstSubresource.baseArrayLayer &&
+       pending->srcOffset.x == cur->srcOffset.x &&
+       pending->srcOffset.z == cur->srcOffset.z &&
+       pending->dstOffset.x == cur->dstOffset.x &&
+       pending->dstOffset.z == cur->dstOffset.z &&
+       pending->extent.width == cur->extent.width &&
+       (pending->extent.height % s.bh) == 0U &&
+       pending->srcOffset.y >= 0 && pending->dstOffset.y >= 0) {
+      uint32_t next_sy = 0U, next_dy = 0U, merged_h = 0U;
+      if (!__builtin_add_overflow((uint32_t)pending->srcOffset.y,
+                                  pending->extent.height, &next_sy) &&
+          !__builtin_add_overflow((uint32_t)pending->dstOffset.y,
+                                  pending->extent.height, &next_dy) &&
+          next_sy == (uint32_t)cur->srcOffset.y &&
+          next_dy == (uint32_t)cur->dstOffset.y &&
+          !__builtin_add_overflow(pending->extent.height,
+                                  cur->extent.height, &merged_h)) {
+         merged.extent.height = merged_h;
+         can_merge = true;
+      }
+   }
+
+   /* 4. Contiguous X-strips (single block-row, single layer/slice). */
+   if (!can_merge &&
+       pending->extent.depth == 1U && cur->extent.depth == 1U &&
+       pending->srcSubresource.layerCount == 1U &&
+       cur->srcSubresource.layerCount == 1U &&
+       pending->dstSubresource.layerCount == 1U &&
+       cur->dstSubresource.layerCount == 1U &&
+       pending->srcSubresource.baseArrayLayer ==
+          cur->srcSubresource.baseArrayLayer &&
+       pending->dstSubresource.baseArrayLayer ==
+          cur->dstSubresource.baseArrayLayer &&
+       DIV_ROUND_UP((uint64_t)pending->extent.height, s.bh) == 1U &&
+       DIV_ROUND_UP((uint64_t)cur->extent.height, s.bh) == 1U &&
+       pending->extent.height == cur->extent.height &&
+       pending->srcOffset.y == cur->srcOffset.y &&
+       pending->srcOffset.z == cur->srcOffset.z &&
+       pending->dstOffset.y == cur->dstOffset.y &&
+       pending->dstOffset.z == cur->dstOffset.z &&
+       (pending->extent.width % s.bw) == 0U &&
+       pending->srcOffset.x >= 0 && pending->dstOffset.x >= 0) {
+      uint32_t next_sx = 0U, next_dx = 0U, merged_w = 0U;
+      if (!__builtin_add_overflow((uint32_t)pending->srcOffset.x,
+                                  pending->extent.width, &next_sx) &&
+          !__builtin_add_overflow((uint32_t)pending->dstOffset.x,
+                                  pending->extent.width, &next_dx) &&
+          next_sx == (uint32_t)cur->srcOffset.x &&
+          next_dx == (uint32_t)cur->dstOffset.x &&
+          !__builtin_add_overflow(pending->extent.width,
+                                  cur->extent.width, &merged_w)) {
+         merged.extent.width = merged_w;
+         can_merge = true;
+      }
+   }
+
+   if (!can_merge ||
+       !pvr_volcanic_linear_img_copy_fits_disjoint(src_img, dst_img, &merged))
+      return false;
+
+   *pending = merged;
+   return true;
+}
+
+static bool pvr_volcanic_emit_image_region(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   VkImage srcImage,
+   VkImage dstImage,
+   struct pvr_image *src_img,
+   struct pvr_image *dst_img,
+   bool gpu_img_ok,
+   bool gpu_base_ok,
+   bool gpu_ok,
+   const VkImageCopy2 *r)
+{
+   bool handled = false;
+
+   if (gpu_img_ok && dst_img->has_bptc_shadow) {
+      handled = pvr_volcanic_try_gpu_bptc_i2i(cmd_buffer, src_img, dst_img, r);
+   } else if (gpu_base_ok &&
+              (src_img->fbcdc.bound || dst_img->fbcdc.bound)) {
+      handled = pvr_volcanic_try_gpu_fbcdc_i2i(cmd_buffer, src_img, dst_img, r);
+   } else if (gpu_base_ok &&
+              (src_img->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
+               dst_img->memlayout == PVR_MEMLAYOUT_TWIDDLED)) {
+      handled = pvr_volcanic_try_gpu_twiddle_i2i(cmd_buffer, src_img, dst_img, r);
+   }
+
+   if (!handled && gpu_ok) {
+      struct pvr_volcanic_linear_image_info s, d;
+      if (pvr_volcanic_linear_image_surface(src_img, &r->srcSubresource, &s) &&
+          pvr_volcanic_linear_image_surface(dst_img, &r->dstSubresource, &d) &&
+          s.bytes == d.bytes && s.bw == d.bw && s.bh == d.bh) {
+         const VkExtent3D extent = {
+            DIV_ROUND_UP((uint64_t)r->extent.width, s.bw),
+            DIV_ROUND_UP((uint64_t)r->extent.height, s.bh),
+            1U,
+         };
+         const bool src_3d = src_img->vk.image_type == VK_IMAGE_TYPE_3D;
+         const bool dst_3d = dst_img->vk.image_type == VK_IMAGE_TYPE_3D;
+         const uint32_t slices =
+            (src_3d || dst_3d) ? r->extent.depth : MIN2(s.layers, d.layers);
+         VkOffset3D so, doff;
+
+         if (extent.width > 0U && extent.height > 0U && slices > 0U &&
+             pvr_volcanic_linear_image_origin(&s, r->srcOffset, extent, &so) &&
+             pvr_volcanic_linear_image_origin(&d, r->dstOffset, extent, &doff) &&
+             slices <= (src_3d ? s.extent.depth - (uint32_t)so.z : s.layers) &&
+             slices <= (dst_3d ? d.extent.depth - (uint32_t)doff.z : d.layers)) {
+            const uint64_t row_bytes = (uint64_t)extent.width * s.bytes;
+            const uint64_t src_slice_pitch = src_3d ? s.depth_pitch : s.layer_pitch;
+            const uint64_t dst_slice_pitch = dst_3d ? d.depth_pitch : d.layer_pitch;
+            const uint64_t src_off =
+               (uint64_t)so.z * s.depth_pitch +
+               (uint64_t)so.y * s.row_pitch + (uint64_t)so.x * s.bytes;
+            const uint64_t dst_off =
+               (uint64_t)doff.z * d.depth_pitch +
+               (uint64_t)doff.y * d.row_pitch + (uint64_t)doff.x * d.bytes;
+            const uint64_t src_span =
+               (uint64_t)(src_img->vk.samples - 1U) * s.sample_pitch +
+               (uint64_t)(slices - 1U) * src_slice_pitch +
+               (uint64_t)(extent.height - 1U) * s.row_pitch + row_bytes;
+            const uint64_t dst_span =
+               (uint64_t)(dst_img->vk.samples - 1U) * d.sample_pitch +
+               (uint64_t)(slices - 1U) * dst_slice_pitch +
+               (uint64_t)(extent.height - 1U) * d.row_pitch + row_bytes;
+            const bool overlap =
+               src_img->vma->bo == dst_img->vma->bo &&
+               pvr_volcanic_ranges_overlap(s.base_bo_offset + src_off,
+                                           src_span,
+                                           d.base_bo_offset + dst_off,
+                                           dst_span);
+
+            if (!overlap) {
+               for (unsigned sample = 0U; sample < src_img->vk.samples; sample++) {
+                  if (pvr_volcanic_emit_gpu_strided_copy(
+                         cmd_buffer,
+                         s.base_va + (uint64_t)sample * s.sample_pitch + src_off,
+                         s.row_pitch,
+                         src_slice_pitch,
+                         d.base_va + (uint64_t)sample * d.sample_pitch + dst_off,
+                         d.row_pitch,
+                         dst_slice_pitch,
+                         row_bytes,
+                         extent.height,
+                         slices) != VK_SUCCESS)
+                     return false;
+               }
+               handled = true;
+            }
+         }
+      }
+   }
+
+   if (!handled && gpu_base_ok &&
+       !src_img->fbcdc.bound && !dst_img->fbcdc.bound &&
+       src_img->vk.format == dst_img->vk.format &&
+       (src_img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+        src_img->vk.format == VK_FORMAT_D24_UNORM_S8_UINT)) {
+      handled = pvr_volcanic_try_gpu_packed_ds_i2i(cmd_buffer, src_img, dst_img, r);
+   }
+
+   if (handled) {
+      mark_image_copy_dst(cmd_buffer->current_sub_cmd, dst_img);
+   } else {
+      pvr_volcanic_record_copy_image_region(cmd_buffer, srcImage, dstImage, r);
+   }
+   return true;
 }
 
 void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
@@ -11125,103 +11776,47 @@ void PVR_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer,
       src_img->memlayout == PVR_MEMLAYOUT_LINEAR &&
       dst_img->memlayout == PVR_MEMLAYOUT_LINEAR;
 
+   bool has_pending = false;
+   VkImageCopy2 pending = { 0 };
    for (uint32_t i = 0U; i < pCopyImageInfo->regionCount; i++) {
       const VkImageCopy2 *r = &pCopyImageInfo->pRegions[i];
-      bool handled = false;
-
-      if (gpu_img_ok && dst_img->has_bptc_shadow) {
-         handled = pvr_volcanic_try_gpu_bptc_i2i(cmd_buffer, src_img, dst_img, r);
-      } else if (gpu_base_ok &&
-                 (src_img->fbcdc.bound || dst_img->fbcdc.bound)) {
-         handled = pvr_volcanic_try_gpu_fbcdc_i2i(cmd_buffer, src_img, dst_img, r);
-      } else if (gpu_base_ok &&
-                 (src_img->memlayout == PVR_MEMLAYOUT_TWIDDLED ||
-                  dst_img->memlayout == PVR_MEMLAYOUT_TWIDDLED)) {
-         handled = pvr_volcanic_try_gpu_twiddle_i2i(cmd_buffer, src_img, dst_img, r);
-      }
-
-      if (!handled && gpu_ok) {
-         struct pvr_volcanic_linear_image_info s, d;
-         if (pvr_volcanic_linear_image_surface(src_img, &r->srcSubresource, &s) &&
-             pvr_volcanic_linear_image_surface(dst_img, &r->dstSubresource, &d) &&
-             s.bytes == d.bytes && s.bw == d.bw && s.bh == d.bh) {
-            const VkExtent3D extent = {
-               DIV_ROUND_UP((uint64_t)r->extent.width, s.bw),
-               DIV_ROUND_UP((uint64_t)r->extent.height, s.bh),
-               1U,
-            };
-            const bool src_3d = src_img->vk.image_type == VK_IMAGE_TYPE_3D;
-            const bool dst_3d = dst_img->vk.image_type == VK_IMAGE_TYPE_3D;
-            const uint32_t slices =
-               (src_3d || dst_3d) ? r->extent.depth : MIN2(s.layers, d.layers);
-            VkOffset3D so, doff;
-
-            if (extent.width > 0U && extent.height > 0U && slices > 0U &&
-                pvr_volcanic_linear_image_origin(&s, r->srcOffset, extent, &so) &&
-                pvr_volcanic_linear_image_origin(&d, r->dstOffset, extent, &doff) &&
-                slices <= (src_3d ? s.extent.depth - (uint32_t)so.z : s.layers) &&
-                slices <= (dst_3d ? d.extent.depth - (uint32_t)doff.z : d.layers)) {
-               const uint64_t row_bytes = (uint64_t)extent.width * s.bytes;
-               const uint64_t src_slice_pitch = src_3d ? s.depth_pitch : s.layer_pitch;
-               const uint64_t dst_slice_pitch = dst_3d ? d.depth_pitch : d.layer_pitch;
-               const uint64_t src_off =
-                  (uint64_t)so.z * s.depth_pitch +
-                  (uint64_t)so.y * s.row_pitch + (uint64_t)so.x * s.bytes;
-               const uint64_t dst_off =
-                  (uint64_t)doff.z * d.depth_pitch +
-                  (uint64_t)doff.y * d.row_pitch + (uint64_t)doff.x * d.bytes;
-               const uint64_t src_span =
-                  (uint64_t)(src_img->vk.samples - 1U) * s.sample_pitch +
-                  (uint64_t)(slices - 1U) * src_slice_pitch +
-                  (uint64_t)(extent.height - 1U) * s.row_pitch + row_bytes;
-               const uint64_t dst_span =
-                  (uint64_t)(dst_img->vk.samples - 1U) * d.sample_pitch +
-                  (uint64_t)(slices - 1U) * dst_slice_pitch +
-                  (uint64_t)(extent.height - 1U) * d.row_pitch + row_bytes;
-               const bool overlap =
-                  src_img->vma->bo == dst_img->vma->bo &&
-                  pvr_volcanic_ranges_overlap(s.base_bo_offset + src_off,
-                                              src_span,
-                                              d.base_bo_offset + dst_off,
-                                              dst_span);
-
-               if (!overlap) {
-                  for (unsigned sample = 0U; sample < src_img->vk.samples; sample++) {
-                     if (pvr_volcanic_emit_gpu_strided_copy(
-                            cmd_buffer,
-                            s.base_va + (uint64_t)sample * s.sample_pitch + src_off,
-                            s.row_pitch,
-                            src_slice_pitch,
-                            d.base_va + (uint64_t)sample * d.sample_pitch + dst_off,
-                            d.row_pitch,
-                            dst_slice_pitch,
-                            row_bytes,
-                            extent.height,
-                            slices) != VK_SUCCESS)
-                        return;
-                  }
-                  handled = true;
-               }
-            }
+      if (has_pending) {
+         if (pvr_volcanic_try_coalesce_image_region(src_img, dst_img,
+                                                    &pending, r))
+            continue;
+         if (!pvr_volcanic_emit_image_region(cmd_buffer,
+                                             pCopyImageInfo->srcImage,
+                                             pCopyImageInfo->dstImage,
+                                             src_img, dst_img,
+                                             gpu_img_ok, gpu_base_ok, gpu_ok,
+                                             &pending)) {
+            cmd_buffer->prof_origin = 0U;
+            return;
          }
+         has_pending = false;
       }
-
-      if (!handled && gpu_base_ok &&
-          !src_img->fbcdc.bound && !dst_img->fbcdc.bound &&
-          src_img->vk.format == dst_img->vk.format &&
-          (src_img->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
-           src_img->vk.format == VK_FORMAT_D24_UNORM_S8_UINT)) {
-         handled = pvr_volcanic_try_gpu_packed_ds_i2i(cmd_buffer, src_img, dst_img, r);
+      if (gpu_ok &&
+          pvr_volcanic_linear_img_copy_fits_disjoint(src_img, dst_img, r)) {
+         pending = *r;
+         has_pending = true;
+         continue;
       }
-
-      if (handled) {
-         mark_image_copy_dst(cmd_buffer->current_sub_cmd, dst_img);
-      } else {
-         pvr_volcanic_record_copy_image_region(cmd_buffer,
-                                               pCopyImageInfo->srcImage,
-                                               pCopyImageInfo->dstImage,
-                                               r);
+      if (!pvr_volcanic_emit_image_region(cmd_buffer,
+                                          pCopyImageInfo->srcImage,
+                                          pCopyImageInfo->dstImage,
+                                          src_img, dst_img,
+                                          gpu_img_ok, gpu_base_ok, gpu_ok, r)) {
+         cmd_buffer->prof_origin = 0U;
+         return;
       }
+   }
+   if (has_pending) {
+      pvr_volcanic_emit_image_region(cmd_buffer,
+                                     pCopyImageInfo->srcImage,
+                                     pCopyImageInfo->dstImage,
+                                     src_img, dst_img,
+                                     gpu_img_ok, gpu_base_ok, gpu_ok,
+                                     &pending);
    }
    cmd_buffer->prof_origin = 0U;
 }
@@ -22234,12 +22829,23 @@ pvr_volcanic_tess_hw_indirect_chunk_plan(const struct pvr_volcanic_cmd_buffer *c
    uint64_t max_chunk_bytes = 0ULL;
    uint64_t total_patches = 0ULL;
    uint64_t total_bytes = 0ULL;
+   /* draw_cmd (64B) plus worst-case 64B floor/alignment padding from
+    * pvr_volcanic_alloc_tess_{uncached,gpu}() for patch_desc, patch_buf,
+    * coord, and optional tes_vbo / ibo. vs_scratch is always a multiple of
+    * 128B when enabled.
+    */
    uint64_t fixed_per_chunk =
-      sizeof(struct pvr_volcanic_tess_draw_cmd) + 192ULL;
+      sizeof(struct pvr_volcanic_tess_draw_cmd) + 3ULL * 64ULL;
+   if (!pipe->graphics.tess_eval_vs)
+      fixed_per_chunk += 64ULL;
+   if (!pipe->graphics.tess_point_mode)
+      fixed_per_chunk += 64ULL;
    if (max_patches > PVR_VOLCANIC_TESS_PREFIX_THRESHOLD) {
-      fixed_per_chunk +=
-         (uint64_t)DIV_ROUND_UP(max_patches,
-                                PVR_VOLCANIC_TESS_PREFIX_BLOCK_PATCHES) * 16ULL;
+      const uint32_t prefix_blocks =
+         DIV_ROUND_UP(max_patches, PVR_VOLCANIC_TESS_PREFIX_BLOCK_PATCHES);
+      if (prefix_blocks <= 65536U)
+         fixed_per_chunk +=
+            ALIGN_POT(MAX2((uint64_t)prefix_blocks * 16ULL, 64ULL), 64ULL);
    }
    uint64_t fixed_bytes = 0ULL;
    if (__builtin_mul_overflow((uint64_t)max_patches, per_patch_bytes,
