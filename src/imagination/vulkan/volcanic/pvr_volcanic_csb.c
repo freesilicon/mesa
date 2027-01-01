@@ -1978,6 +1978,10 @@ uint32_t pvr_volcanic_ppp_update(const uint32_t *words,
    if (prev_count != count || words[0] != prev[0])
       return count;
 
+   if (count <= 1U ||
+       memcmp(words + 1U, prev + 1U, (count - 1U) * sizeof(*words)) == 0)
+      return 0U;
+
    /* Emit a partial TA_STATE_HEADER carrying only the sections whose packed
     * words changed. Equal lengths alone don't imply equal layouts, so require
     * matching headers above.

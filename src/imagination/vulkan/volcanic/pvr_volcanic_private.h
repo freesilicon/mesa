@@ -1738,6 +1738,19 @@ struct pvr_volcanic_sub_cmd {
    bool last_clean_primitive_restart;
    bool last_clean_generate_prim_id;
    uint32_t last_clean_topology;
+   bool last_clean_sc_fast_ok;
+   bool last_clean_is_tri;
+   bool last_clean_rasterizer_discard;
+   bool last_clean_cull_all_tris;
+   uint8_t last_clean_rc_idx;
+   uint32_t last_clean_rc_delta_hdr;
+   uint32_t last_clean_fb_w;
+   uint32_t last_clean_fb_h;
+   uint16_t last_clean_vp_min_x;
+   uint16_t last_clean_vp_max_x;
+   uint16_t last_clean_vp_min_y;
+   uint16_t last_clean_vp_max_y;
+   VkRect2D last_clean_area;
 
    /* The kick writes an imported/exported BO (attachment or CDM destination). */
    bool writes_external_bo;
@@ -1831,6 +1844,8 @@ struct pvr_volcanic_deferred_rt {
 
 struct pvr_volcanic_upload_chunk {
    struct pvr_suballoc_bo *bo;
+   void *map_base;
+   uint32_t bo_size;
    uint32_t next_offset;
 };
 

@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave107-vulkan-ta-cpu-zls",
+  "target_sha": "c0d1adf255c04531d164f662a6ac1e69e52d9ce8",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-ta-scissor-only-fast-path-and-inline-upload",
+      "title": "Add out-of-line TA scissor-only fast path, always-inline shared upload bump, and PPP exact-match short-circuit",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_try_emit_scissor_only_fast,pvr_volcanic_cmd_upload_shared_fast,pvr_volcanic_resolve_draw_data_addr",
+      "attribution": "Caches map_base and bo_size on pvr_volcanic_upload_chunk (maintained across arena alloc and command-buffer resets) and adds always-inline pvr_volcanic_cmd_upload_shared_fast() for 16-byte aligned bumps into shared_regs_upload without heap dispatch or out-of-line pvr_bo_suballoc_get_map_addr() calls. Deduplicates indexed and non-indexed draw-data resolution into an always-inline 1-entry MRU check with out-of-line hash-probe/upload slow paths while keeping cmd_gfx_caches at 64/32 (<= 20480 B). Adds out-of-line pvr_volcanic_try_emit_scissor_only_fast() on the clean-gen path when only MESA_VK_DYNAMIC_VP_SCISSORS is dirty (skipping full PPP pack/diff, FS/VS SH PDS, PS entry, and VBO PDS checks), plus an exact-match memcmp short-circuit in pvr_volcanic_ppp_update(). Verified by check_wave107_ta_cpu_fast() on 70.3.2448.1042 and 71.2.2448.1212, exact hash parity across DXT-48-1536 and CXTP-48-1536, and 8-round ABBA on DXT-48-1536 (FBCDC=0, 4x fwd+rev, warmup=4, reps=25, real p95 of 8 run medians, battery 31.1->31.2 C): sc_churn_cross_tile rec 16.207->15.580 ms (-3.87%, p95 16.820->16.296 ms; e2e 23.517->22.937 ms -2.47%, p95 24.065->23.482 ms), draw_data_200 rec 3.883->3.767 ms (-3.00%, p95 3.957->3.852 ms; e2e 5.641->5.529 ms -1.98%), indexed_160 rec 4.012->4.012 ms (+0.02%, p95 4.209->4.127 ms; e2e 14.535->14.557 ms +0.15%), sc_churn_same_tile rec 14.333->14.465 ms (+0.92%, p95 14.789->14.683 ms; e2e 18.624->18.715 ms +0.49%), sc_noop_reset rec 7.017->7.218 ms (+2.87%; e2e 26.637->26.610 ms -0.10%), ctrl_same_state rec 6.783->6.870 ms (+1.29%; e2e 26.507->26.386 ms -0.46%). Note: always_inline shrunk pvr_volcanic_emit_dce_draw_common from 0x6a00 to 0x6290 bytes.",
+      "independent": true
+    },
+    {
+      "id": "h2-w185-audit-tess-has-gs-and-zls-elision-gate",
+      "title": "Fix W185 (#666) audit P1 (tess_has_gs) and P2 (elide_noop_zls gate on fullscreen D/S load elision)",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_emit_dce_draw_common,pvr_volcanic_try_elide_fullscreen_loads",
+      "attribution": "P1: checks (pipe->graphics.has_gs || pipe->graphics.tess_has_gs) when resolving topology and is_polygon_topo so tess+GS pipelines use gs_output_topology instead of PATCH_LIST. P2: gates want_depth and want_stencil in pvr_volcanic_try_elide_fullscreen_loads() on cmd->device->volcanic.elide_noop_zls so PVR_VOLCANIC_ZLS_ELISION=0 cannot desync depth_load/stencil_load from zloaden=1. Verified by 45/45 host imagination tests (MALLOC_PERTURB_=10) and 4/4 dual-phone smoke FBCDC=0/1.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit c0d1adf255c04531d164f662a6ac1e69e52d9ce8 touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "2048-draw cross-tile dynamic scissor churn CPU recording loop (256x256 RGBA8, 4 rotating quadrant scissors)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=4, reps=25, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 16.207,
+      "candidate_median": 15.580,
+      "baseline_tail": 16.820,
+      "candidate_tail": 16.296,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 31.1 C / post battery 31.2 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 31.1 C / post battery 31.2 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
