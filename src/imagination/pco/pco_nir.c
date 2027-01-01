@@ -10456,6 +10456,126 @@ volcanic_vec_all_uses_are_u8888_pack(const nir_alu_instr *va)
 }
 
 static bool
+volcanic_alu_const_f32(const nir_alu_src *src, float *f_out)
+{
+   if (!nir_src_is_const(src->src))
+      return false;
+   uint32_t u = nir_src_comp_as_uint(src->src, src->swizzle[0]);
+   if (u == 0x80000000U)
+      return false;
+   float f;
+   memcpy(&f, &u, sizeof(f));
+   if (!isfinite(f))
+      return false;
+   *f_out = f;
+   return true;
+}
+
+/* Collapse redundant 3-op nested float32 clamps (exact for IEEE-754 including
+ * NaN under Volcanic FMOVC semantics, excluding -0.0 constants):
+ *   fmin(fmax(fmin(x, a), b), c) -> fmax(fmin(x, c), b)   for b <= c <= a
+ *   fmax(fmin(fmax(x, a), b), c) -> fmin(fmax(x, c), b)   for a <= c <= b
+ */
+static bool
+fold_volcanic_nested_clamps_instr(nir_builder *b, nir_instr *instr, void *unused)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *outer = nir_instr_as_alu(instr);
+   if ((outer->op != nir_op_fmin && outer->op != nir_op_fmax) ||
+       outer->def.num_components != 1 || outer->def.bit_size != 32)
+      return false;
+
+   const nir_op mid_op = (outer->op == nir_op_fmin) ? nir_op_fmax : nir_op_fmin;
+   const nir_op inner_op = outer->op;
+
+   int oc = -1;
+   float c = 0.0f;
+   for (unsigned k = 0U; k < 2U; k++) {
+      if (volcanic_alu_const_f32(&outer->src[k], &c)) {
+         oc = (int)k;
+         break;
+      }
+   }
+   if (oc < 0)
+      return false;
+   nir_alu_src *mid_src = &outer->src[1 - oc];
+   if (mid_src->swizzle[0] != 0)
+      return false;
+   nir_instr *mid_i = nir_def_instr(mid_src->src.ssa);
+   if (mid_i->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *mid = nir_instr_as_alu(mid_i);
+   if (mid->op != mid_op || mid->def.num_components != 1 ||
+       mid->def.bit_size != 32 || !list_is_singular(&mid->def.uses))
+      return false;
+
+   int mb = -1;
+   float bv = 0.0f;
+   for (unsigned k = 0U; k < 2U; k++) {
+      if (volcanic_alu_const_f32(&mid->src[k], &bv)) {
+         mb = (int)k;
+         break;
+      }
+   }
+   if (mb < 0)
+      return false;
+   nir_alu_src *in_src = &mid->src[1 - mb];
+   if (in_src->swizzle[0] != 0)
+      return false;
+   nir_instr *in_i = nir_def_instr(in_src->src.ssa);
+   if (in_i->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *inner = nir_instr_as_alu(in_i);
+   if (inner->op != inner_op || inner->def.num_components != 1 ||
+       inner->def.bit_size != 32 || !list_is_singular(&inner->def.uses))
+      return false;
+
+   int ia = -1;
+   float av = 0.0f;
+   for (unsigned k = 0U; k < 2U; k++) {
+      if (volcanic_alu_const_f32(&inner->src[k], &av)) {
+         ia = (int)k;
+         break;
+      }
+   }
+   if (ia < 0)
+      return false;
+
+   if (outer->op == nir_op_fmin) {
+      if (!(bv <= c && c <= av))
+         return false;
+   } else {
+      if (!(av <= c && c <= bv))
+         return false;
+   }
+
+   nir_alu_src *x = &inner->src[1 - ia];
+   unsigned ctrl = outer->fp_math_ctrl | mid->fp_math_ctrl | inner->fp_math_ctrl |
+                   nir_fp_preserve_nan | nir_fp_preserve_inf;
+   b->cursor = nir_before_instr(instr);
+   nir_def *xd = nir_channel(b, x->src.ssa, x->swizzle[0]);
+   nir_def *cd = nir_imm_float(b, c);
+   nir_def *bd = nir_imm_float(b, bv);
+   nir_def *t1 = (outer->op == nir_op_fmin) ? nir_fmin(b, xd, cd)
+                                            : nir_fmax(b, xd, cd);
+   nir_def_as_alu(t1)->fp_math_ctrl = ctrl;
+   nir_def *t2 = (outer->op == nir_op_fmin) ? nir_fmax(b, t1, bd)
+                                            : nir_fmin(b, t1, bd);
+   nir_def_as_alu(t2)->fp_math_ctrl = ctrl;
+   nir_def_rewrite_uses(&outer->def, t2);
+   nir_instr_remove(instr);
+   return true;
+}
+
+static bool
+fold_volcanic_nested_clamps(nir_shader *nir)
+{
+   return nir_shader_instructions_pass(nir, fold_volcanic_nested_clamps_instr,
+                                       nir_metadata_control_flow, NULL);
+}
+
+static bool
 fold_volcanic_shift_mask_shift_instr(nir_builder *b, nir_instr *instr, void *unused)
 {
    if (instr->type != nir_instr_type_alu)
@@ -10827,8 +10947,10 @@ void pco_postprocess_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
       }
       if (volcanic) {
          bool sms_folded = false;
+         bool clamp_folded = false;
          NIR_PASS(sms_folded, nir, fold_volcanic_shift_mask_shift);
-         if (sms_folded)
+         NIR_PASS(clamp_folded, nir, fold_volcanic_nested_clamps);
+         if (sms_folded || clamp_folded)
             NIR_PASS(_, nir, nir_opt_dce);
       }
       if (volcanic && !internal && nir->info.stage == MESA_SHADER_FRAGMENT &&

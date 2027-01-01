@@ -116,6 +116,23 @@ bool pco_volcanic_sc_lookup_u8(uint32_t val, uint16_t *sc_idx_out, uint8_t *elem
    return false;
 }
 
+static bool pco_volcanic_sc_lookup_s8_neg_b0(uint32_t val, uint16_t *sc_idx_out)
+{
+   if (val == 0U || val > 127U)
+      return false;
+   const uint32_t neg_b = (256U - val) & 0xffU;
+   for (unsigned i = 0U; i < PCO_VOLCANIC_SC_COUNT; ++i) {
+      if (i == 115U)
+         continue;
+      if ((pco_volcanic_sc_table[i] & 0xffU) == neg_b) {
+         if (sc_idx_out)
+            *sc_idx_out = (uint16_t)i;
+         return true;
+      }
+   }
+   return false;
+}
+
 bool pco_volcanic_sc_lookup_f16(uint32_t f32_val, uint16_t *sc_idx_out,
                                 enum pco_volcanic_fop_fmt *fmt_out)
 {
@@ -1954,7 +1971,7 @@ bool pco_volcanic_decode_itr(const uint32_t *words,
 
 
 /* =========================================================================
- * 10b. ISA_SMP (0x3e, always 3 dwords) — [V-PROBE:smp_texelfetch_const_lod] + [V-HW:hw_smp_int_lod]
+ * 10b. ISA_SMP (0x3e, 2..3 dwords) — [V-PROBE:smp_texelfetch_const_lod] + [V-HW:hw_smp_int_lod]
  * ========================================================================= */
 
 static const struct vslot_range smp_base_ranges[] = {
@@ -2046,7 +2063,7 @@ unsigned pco_volcanic_encode_smp(const struct pco_volcanic_smp *in,
    for (unsigned i = 0; i < 3U; i++)
       vbit_set(w, smp_smpoff_bits[i].word, smp_smpoff_bits[i].bit, in->smp_off[i]);
 
-   return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_SMP, w, 3U, out);
+   return pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_SMP, w, 2U, out);
 }
 
 bool pco_volcanic_decode_smp(const uint32_t *words,
@@ -18126,8 +18143,10 @@ static unsigned vcompact_fop(uint32_t words[4], unsigned len)
       bool has_nz_sc = false;
       const struct pco_volcanic_reg sc_ops[2] = { f.src0, f.src2 };
       const enum pco_volcanic_fop_fmt sc_fmts[2] = { f.src0_fmt, f.src2_fmt };
+      const bool sc_flr[2] = { f.src0_flr, f.src2_flr };
       for (unsigned k = 0U; k < 2U; ++k) {
-         if (sc_ops[k].bank == PCO_VOLCANIC_BANK_SC &&
+         if (!sc_flr[k] &&
+             sc_ops[k].bank == PCO_VOLCANIC_BANK_SC &&
              sc_fmts[k] == PCO_VOLCANIC_FOP_FMT_F32) {
             uint32_t u = pco_volcanic_sc_table[sc_ops[k].index];
             uint32_t mag = u & 0x7fffffffU;
@@ -18153,17 +18172,89 @@ static unsigned vcompact_fop(uint32_t words[4], unsigned len)
    return alt_len;
 }
 
+static bool vcompact_int_try_s8_neg(struct pco_volcanic_reg *reg,
+                                    enum pco_volcanic_int_fmt *fmt,
+                                    uint8_t *elem, bool *neg, bool abs_flag)
+{
+   if (reg->bank != PCO_VOLCANIC_BANK_SC ||
+       *fmt != PCO_VOLCANIC_INT_FMT_U8 ||
+       *elem == 0U || *neg || abs_flag)
+      return false;
+   uint32_t val = (pco_volcanic_sc_table[reg->index] >> (*elem * 8U)) & 0xffU;
+   uint16_t neg_sc = 0U;
+   if (!pco_volcanic_sc_lookup_s8_neg_b0(val, &neg_sc))
+      return false;
+   *reg = pco_vreg(PCO_VOLCANIC_BANK_SC, neg_sc);
+   *fmt = PCO_VOLCANIC_INT_FMT_S8;
+   *elem = 0U;
+   *neg = true;
+   return true;
+}
+
 static unsigned vcompact_int(uint32_t words[4], unsigned len)
 {
    uint32_t w[4], alt[4];
    if (!pco_volcanic_unpack_words(words, len, NULL, w, NULL))
       return 0;
-   const unsigned best = pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_INT, w, 1, words);
+   unsigned best = pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_INT, w, 1, words);
    struct pco_volcanic_int i;
    if (best <= 1U || !pco_volcanic_decode_int(words, best, &i, NULL))
       return best;
    if (i.alu_mode != PCO_VOLCANIC_INT_MODE_ALU || i.movc != 0U || i.sub_mode != 0U)
       return best;
+
+   /* Rewrite U8 SC byte-lane 1..3 constants to negated S8 byte-lane 0 SC when
+    * available: src0_neg/src1_neg live in Word 2 (eliminating Word 3).
+    */
+   if (best == 4U && i.op == PCO_VOLCANIC_INT_TEST_NONE &&
+       (i.res_fmt == PCO_VOLCANIC_INT_ALU_ADD ||
+        i.res_fmt == PCO_VOLCANIC_INT_ALU_MUL ||
+        i.res_fmt == PCO_VOLCANIC_INT_ALU_MAD) &&
+       i.dst_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+       i.dest_mask && !i.pred_out_en && !i.sat && !i.carry_sel) {
+      struct pco_volcanic_int s8 = i;
+      bool s8_changed = false;
+      if (vcompact_int_try_s8_neg(&s8.src0, &s8.src0_fmt, &s8.src0_elem,
+                                  &s8.src0_neg, s8.src0_abs))
+         s8_changed = true;
+      if (s8.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+          vcompact_int_try_s8_neg(&s8.src1, &s8.src1_fmt, &s8.src1_elem,
+                                  &s8.src1_neg, s8.src1_abs))
+         s8_changed = true;
+      if (s8_changed) {
+         const unsigned s8_len = pco_volcanic_encode_int(&s8, alt);
+         if (s8_len && s8_len < best) {
+            memcpy(words, alt, s8_len * sizeof(*words));
+            best = s8_len;
+            i = s8;
+         }
+      }
+      if (best == 4U &&
+          (i.res_fmt == PCO_VOLCANIC_INT_ALU_MUL ||
+           i.res_fmt == PCO_VOLCANIC_INT_ALU_MAD) &&
+          i.src0.bank != PCO_VOLCANIC_BANK_SH &&
+          i.src2.bank != PCO_VOLCANIC_BANK_SH &&
+          !(i.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+            i.src2.bank == PCO_VOLCANIC_BANK_SC) &&
+          !(i.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+            (i.src2.bank == PCO_VOLCANIC_BANK_TEMP ||
+             i.src1.bank == PCO_VOLCANIC_BANK_TEMP))) {
+         struct pco_volcanic_int sw = i;
+         if (vcompact_int_try_s8_neg(&sw.src2, &sw.src2_fmt, &sw.src2_elem,
+                                     &sw.src2_neg, sw.src2_abs)) {
+            SWAP(sw.src0, sw.src2);
+            SWAP(sw.src0_fmt, sw.src2_fmt);
+            SWAP(sw.src0_neg, sw.src2_neg);
+            SWAP(sw.src0_abs, sw.src2_abs);
+            SWAP(sw.src0_elem, sw.src2_elem);
+            const unsigned sw_len = pco_volcanic_encode_int(&sw, alt);
+            if (sw_len && sw_len < best) {
+               memcpy(words, alt, sw_len * sizeof(*words));
+               return sw_len;
+            }
+         }
+      }
+   }
 
    if (i.op == PCO_VOLCANIC_INT_TEST_NONE &&
        i.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
@@ -18235,7 +18326,7 @@ static unsigned vcompact_bit(uint32_t words[4], unsigned len)
    uint32_t w[4], alt[4];
    if (!pco_volcanic_unpack_words(words, len, NULL, w, NULL))
       return 0;
-   const unsigned best = pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_BIT_LUT16, w, 1, words);
+   unsigned best = pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_BIT_LUT16, w, 1, words);
    struct pco_volcanic_bit b;
    if (best <= 1U || !pco_volcanic_decode_bit(words, best, &b, NULL))
       return best;
