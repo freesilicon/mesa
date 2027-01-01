@@ -1328,6 +1328,14 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    bool release_resources)
 {
+   if (cmd_buffer->submit_bo_manifest) {
+      pvr_volcanic_bo_manifest_unref(cmd_buffer->device,
+                                     cmd_buffer->submit_bo_manifest);
+      cmd_buffer->submit_bo_manifest = NULL;
+   }
+   cmd_buffer->submit_bo_cache_valid = false;
+   cmd_buffer->submit_bo_cache_has_gpu_work = false;
+
    list_for_each_entry_safe (struct pvr_volcanic_sub_cmd,
                              sub_cmd,
                              &cmd_buffer->sub_cmds,
@@ -1546,17 +1554,10 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       memset(&cmd_buffer->xfb_query, 0, sizeof(cmd_buffer->xfb_query));
    util_dynarray_fini(&cmd_buffer->xfb_counter_writes);
    util_dynarray_fini(&cmd_buffer->xfb_query_writes);
-   if (release_resources) {
+   if (release_resources)
       util_dynarray_fini(&cmd_buffer->compute_pipeline_bos);
-      util_dynarray_fini(&cmd_buffer->submit_cached_bos);
-      util_dynarray_fini(&cmd_buffer->submit_cached_rts);
-   } else {
+   else
       util_dynarray_clear(&cmd_buffer->compute_pipeline_bos);
-      util_dynarray_clear(&cmd_buffer->submit_cached_bos);
-      util_dynarray_clear(&cmd_buffer->submit_cached_rts);
-   }
-   cmd_buffer->submit_bo_cache_valid = false;
-   cmd_buffer->submit_bo_cache_has_gpu_work = false;
    cmd_buffer->draw.index_buffer = NULL;
    cmd_buffer->draw.index_buffer_va = PVR_DEV_ADDR_INVALID;
    cmd_buffer->draw.index_buffer_size = 0U;
@@ -19222,9 +19223,43 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
 
    const struct pvr_image_view *color_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS] = { NULL };
    VkFormat color_formats[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS] = { VK_FORMAT_UNDEFINED };
-   unsigned ccount = MIN2(sp->color_attachment_count, PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+   const uint32_t *pass_colors =
+      sp->has_onchip_ia_merge ? sp->union_color_attachments : sp->color_attachments;
+   unsigned ccount =
+      MIN2(sp->has_onchip_ia_merge ? sp->union_color_attachment_count
+                                   : sp->color_attachment_count,
+           PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+   sub->clear_value_count = ccount;
+
+   uint32_t slot_resolved_mask = 0U;
+   for (unsigned c = 0; c < sp->color_attachment_count; ++c) {
+      const unsigned resolve = sp->resolve_attachments[c];
+      if (resolve == VK_ATTACHMENT_UNUSED ||
+          sp->color_attachments[c] == VK_ATTACHMENT_UNUSED)
+         continue;
+      const int8_t u = sp->color_to_union_slot[c];
+      if (u < 0 || (unsigned)u >= ccount)
+         continue;
+      sub->has_resolve_attachment = true;
+      cmd->resolve_mask |= BITFIELD_BIT((unsigned)u);
+      cmd->resolve_views[u] = cmd->attachments[resolve].view;
+      cmd->attachments[resolve].used_views |= view;
+      slot_resolved_mask |= BITFIELD_BIT((unsigned)u);
+   }
+   for (unsigned c = 0; c < last_sp->color_attachment_count; ++c) {
+      const unsigned last_resolve = last_sp->resolve_attachments[c];
+      if (last_resolve == VK_ATTACHMENT_UNUSED ||
+          last_sp->color_attachments[c] == VK_ATTACHMENT_UNUSED)
+         continue;
+      const int8_t u = last_sp->color_to_union_slot[c];
+      if (u < 0 || (unsigned)u >= ccount)
+         continue;
+      sub->has_resolve_attachment = true;
+      slot_resolved_mask |= BITFIELD_BIT((unsigned)u);
+   }
+
    for (unsigned i = 0; i < ccount; ++i) {
-      unsigned index = sp->color_attachments[i];
+      unsigned index = pass_colors[i];
       if (index == VK_ATTACHMENT_UNUSED) {
          color_formats[i] = VK_FORMAT_UNDEFINED;
          continue;
@@ -19241,20 +19276,9 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
          sub->clear_values[i] = state->clear;
       }
       state->used_views |= view;
-      const unsigned resolve = sp->resolve_attachments[i];
-      const unsigned last_resolve = last_sp->resolve_attachments[i];
-      if (resolve != VK_ATTACHMENT_UNUSED) {
-         sub->has_resolve_attachment = true;
-         cmd->resolve_mask |= BITFIELD_BIT(i);
-         cmd->resolve_views[i] = cmd->attachments[resolve].view;
-         cmd->attachments[resolve].used_views |= view;
-      } else if (last_resolve != VK_ATTACHMENT_UNUSED) {
-         sub->has_resolve_attachment = true;
-      }
       if (att->store_op == VK_ATTACHMENT_STORE_OP_STORE ||
           att->last_subpass >= next_unmerged ||
-          resolve != VK_ATTACHMENT_UNUSED ||
-          last_resolve != VK_ATTACHMENT_UNUSED) {
+          (slot_resolved_mask & BITFIELD_BIT(i))) {
          sub->color_store_mask |= BITFIELD_BIT(i);
          pvr_volcanic_sub_cmd_mark_external_write(sub, state->view);
       }
@@ -20076,8 +20100,11 @@ void PVR_PER_ARCH(CmdNextSubpass2)(VkCommandBuffer commandBuffer,
          if (resolve == VK_ATTACHMENT_UNUSED ||
              next_sp->color_attachments[i] == VK_ATTACHMENT_UNUSED)
             continue;
-         cmd->resolve_mask |= BITFIELD_BIT(i);
-         cmd->resolve_views[i] = cmd->attachments[resolve].view;
+         const int8_t u = next_sp->color_to_union_slot[i];
+         if (u < 0 || (unsigned)u >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+            continue;
+         cmd->resolve_mask |= BITFIELD_BIT((unsigned)u);
+         cmd->resolve_views[u] = cmd->attachments[resolve].view;
          cmd->attachments[resolve].used_views |= view_bits;
          for (struct pvr_volcanic_sub_cmd *s = cmd->current_sub_cmd; s;
               s = s->next_view)
@@ -26328,13 +26355,48 @@ void PVR_PER_ARCH(CmdClearAttachments)(VkCommandBuffer commandBuffer,
    if (!attachmentCount || !pAttachments || !rectCount || !pRects)
       return;
    pvr_volcanic_invalidate_draw_clean(cmd);
+   VkClearAttachment remapped_buf[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS + 2U];
+   VkClearAttachment *remapped_heap = NULL;
+   const VkClearAttachment *clear_atts = pAttachments;
+   if (cmd->render_pass && !cmd->in_dynamic_rendering &&
+       cmd->subpass_idx < cmd->render_pass->subpass_count &&
+       cmd->render_pass->subpasses[cmd->subpass_idx].has_onchip_ia_merge) {
+      const struct pvr_volcanic_subpass *sp =
+         &cmd->render_pass->subpasses[cmd->subpass_idx];
+      VkClearAttachment *dst =
+         attachmentCount <= ARRAY_SIZE(remapped_buf)
+            ? remapped_buf
+            : vk_alloc(&cmd->device->vk.alloc,
+                       attachmentCount * sizeof(*dst),
+                       8U,
+                       VK_SYSTEM_ALLOCATION_SCOPE_COMMAND);
+      if (!dst) {
+         cmd->status = vk_error(cmd->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      if (dst != remapped_buf)
+         remapped_heap = dst;
+      for (uint32_t a = 0U; a < attachmentCount; a++) {
+         dst[a] = pAttachments[a];
+         if (dst[a].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+            const uint32_t c = dst[a].colorAttachment;
+            if (c < sp->color_attachment_count &&
+                sp->color_to_union_slot[c] >= 0)
+               dst[a].colorAttachment = (uint32_t)sp->color_to_union_slot[c];
+            else
+               dst[a].colorAttachment = VK_ATTACHMENT_UNUSED;
+         }
+      }
+      clear_atts = dst;
+   }
    for (struct pvr_volcanic_sub_cmd *sub = ensure_graphics_sub_cmd(cmd); sub;
         sub = sub->next_view) {
-      if (!try_load_op_clear(cmd, sub, attachmentCount, pAttachments, rectCount,
+      if (!try_load_op_clear(cmd, sub, attachmentCount, clear_atts, rectCount,
                              pRects))
-         clear_view(cmd, sub, attachmentCount, pAttachments, rectCount, pRects,
+         clear_view(cmd, sub, attachmentCount, clear_atts, rectCount, pRects,
                     false);
    }
+   vk_free(&cmd->device->vk.alloc, remapped_heap);
 }
 
 static struct pvr_volcanic_query_op *

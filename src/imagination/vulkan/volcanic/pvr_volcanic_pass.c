@@ -791,9 +791,17 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          sp->input_attachment_count = sp_desc->inputAttachmentCount;
          for (uint32_t i = 0; i < sp->input_attachment_count; i++) {
             const uint32_t index = sp_desc->pInputAttachments[i].attachment;
+            if (i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+               sp->input_attachments[i] = index;
             if (index != VK_ATTACHMENT_UNUSED)
                pass->attachments[index].last_subpass = s;
          }
+         for (uint32_t c = 0; c < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; c++) {
+            sp->color_to_union_slot[c] = (int8_t)c;
+            sp->input_to_union_slot[c] = -1;
+         }
+         sp->union_color_attachment_count = 0U;
+         sp->has_onchip_ia_merge = false;
          sp->merges_with_prev = false;
       }
 
@@ -801,65 +809,280 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
        * Volcanic on-chip TBDR hardware render pass without splitting into a
        * separate 3D kick + DRAM PBE/ZLS round-trip.
        */
+      uint32_t group_start = 0U;
+      uint32_t group_union_count =
+         MIN2(pass->subpasses[0].color_attachment_count,
+              PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+      uint32_t group_union_atts[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+      for (uint32_t c = 0U; c < group_union_count; c++)
+         group_union_atts[c] = pass->subpasses[0].color_attachments[c];
+      bool group_is_ia_merged = false;
+
       for (uint32_t s = 1U; s < pass->subpass_count; s++) {
          struct pvr_volcanic_subpass *sp = &pass->subpasses[s];
          const struct pvr_volcanic_subpass *prev = &pass->subpasses[s - 1U];
+         bool can_merge = false;
+         bool use_ia_merge = false;
+         uint32_t cand_union_count = 0U;
+         uint32_t cand_union_atts[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+         int8_t cand_in_slot[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+         memset(cand_in_slot, -1, sizeof(cand_in_slot));
+
          /* A resolve must see precisely the samples at this subpass boundary.
           * The final subpass of a merged chain may carry resolves so
           * end_render_with_resolves runs once from final tile state; a
           * resolve-bearing subpass never merges forward.
           */
-         if (prev->ds_resolve_aspects ||
-             sp->view_mask != prev->view_mask ||
-             sp->input_attachment_count > 0U ||
-             sp->color_attachment_count != prev->color_attachment_count ||
-             sp->depth_stencil_attachment != prev->depth_stencil_attachment)
-            continue;
-         bool same_colors = true;
-         for (uint32_t c = 0U; c < sp->color_attachment_count; c++) {
-            if (sp->color_attachments[c] != prev->color_attachments[c] ||
-                prev->resolve_attachments[c] != VK_ATTACHMENT_UNUSED) {
-               same_colors = false;
+         bool prev_has_resolve = prev->ds_resolve_aspects != 0;
+         for (uint32_t c = 0U; c < prev->color_attachment_count; c++) {
+            if (prev->resolve_attachments[c] != VK_ATTACHMENT_UNUSED) {
+               prev_has_resolve = true;
                break;
             }
          }
-         if (!same_colors)
-            continue;
 
-         bool deps_mergeable = true;
-         for (uint32_t d = 0U; d < pCreateInfo->dependencyCount; d++) {
-            const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[d];
-            if (dep->dstSubpass != s || dep->srcSubpass == VK_SUBPASS_EXTERNAL ||
-                dep->srcSubpass >= s)
-               continue;
-            const VkMemoryBarrier2 *mb =
-               vk_find_struct_const(dep->pNext, MEMORY_BARRIER_2);
-            const VkPipelineStageFlags2 src =
-               mb ? mb->srcStageMask : (VkPipelineStageFlags2)dep->srcStageMask;
-            const VkPipelineStageFlags2 dst =
-               mb ? mb->dstStageMask : (VkPipelineStageFlags2)dep->dstStageMask;
-            const VkAccessFlags2 dst_acc =
-               mb ? mb->dstAccessMask : (VkAccessFlags2)dep->dstAccessMask;
-            const VkPipelineStageFlags2 tile_stages =
-               VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
-               VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-               VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-               VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
-            const VkAccessFlags2 tile_acc =
-               VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            if ((src & ~tile_stages) != 0ULL ||
-                (dst & ~tile_stages) != 0ULL ||
-                (dst_acc & ~tile_acc) != 0ULL) {
-               deps_mergeable = false;
-               break;
+         if (!prev_has_resolve &&
+             sp->view_mask == prev->view_mask &&
+             sp->depth_stencil_attachment == prev->depth_stencil_attachment) {
+            bool same_colors =
+               sp->color_attachment_count == prev->color_attachment_count;
+            if (same_colors) {
+               for (uint32_t c = 0U; c < sp->color_attachment_count; c++) {
+                  if (sp->color_attachments[c] != prev->color_attachments[c]) {
+                     same_colors = false;
+                     break;
+                  }
+               }
+            }
+
+            const bool try_ia_merge =
+               sp->input_attachment_count > 0U || group_is_ia_merged;
+            if (!try_ia_merge && same_colors) {
+               bool deps_mergeable = true;
+               for (uint32_t d = 0U; d < pCreateInfo->dependencyCount; d++) {
+                  const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[d];
+                  if (dep->dstSubpass != s || dep->srcSubpass == VK_SUBPASS_EXTERNAL ||
+                      dep->srcSubpass >= s)
+                     continue;
+                  const VkMemoryBarrier2 *mb =
+                     vk_find_struct_const(dep->pNext, MEMORY_BARRIER_2);
+                  const VkPipelineStageFlags2 src =
+                     mb ? mb->srcStageMask : (VkPipelineStageFlags2)dep->srcStageMask;
+                  const VkPipelineStageFlags2 dst =
+                     mb ? mb->dstStageMask : (VkPipelineStageFlags2)dep->dstStageMask;
+                  const VkAccessFlags2 dst_acc =
+                     mb ? mb->dstAccessMask : (VkAccessFlags2)dep->dstAccessMask;
+                  const VkPipelineStageFlags2 tile_stages =
+                     VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+                     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+                  const VkAccessFlags2 tile_acc =
+                     VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                  if ((src & ~tile_stages) != 0ULL ||
+                      (dst & ~tile_stages) != 0ULL ||
+                      (dst_acc & ~tile_acc) != 0ULL) {
+                     deps_mergeable = false;
+                     break;
+                  }
+               }
+               can_merge = deps_mergeable;
+            } else if (try_ia_merge &&
+                       pass->max_samples == VK_SAMPLE_COUNT_1_BIT &&
+                       sp->input_attachment_count <= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS &&
+                       s <= 32U) {
+               /* Tile-local on-chip PIXOUT input-attachment merge (v1):
+                * MSAA=1, color-only input attachments produced in this group,
+                * BY_REGION tile-local dependencies, union fits in on-chip PIXOUT
+                * with zero tile buffer spill.
+                */
+               bool ia_ok = true;
+               cand_union_count = 0U;
+               for (uint32_t u = 0U; u < group_union_count; u++) {
+                  if (group_union_atts[u] == VK_ATTACHMENT_UNUSED)
+                     continue;
+                  bool dup = false;
+                  for (uint32_t k = 0U; k < cand_union_count; k++) {
+                     if (cand_union_atts[k] == group_union_atts[u]) {
+                        dup = true;
+                        break;
+                     }
+                  }
+                  if (!dup)
+                     cand_union_atts[cand_union_count++] = group_union_atts[u];
+               }
+
+               uint32_t required_src_mask = 0U;
+               for (uint32_t i = 0U; i < sp->input_attachment_count; i++) {
+                  const uint32_t idx = sp->input_attachments[i];
+                  if (idx == VK_ATTACHMENT_UNUSED)
+                     continue;
+                  if (idx >= pass->attachment_count ||
+                      idx == sp->depth_stencil_attachment ||
+                      vk_format_is_depth_or_stencil(pass->attachments[idx].format)) {
+                     ia_ok = false;
+                     break;
+                  }
+                  int8_t found_u = -1;
+                  for (uint32_t u = 0U; u < cand_union_count; u++) {
+                     if (cand_union_atts[u] == idx) {
+                        found_u = (int8_t)u;
+                        break;
+                     }
+                  }
+                  if (found_u < 0) {
+                     ia_ok = false;
+                     break;
+                  }
+                  cand_in_slot[i] = found_u;
+                  int32_t prod = -1;
+                  for (uint32_t p = s; p > group_start; p--) {
+                     const struct pvr_volcanic_subpass *psp = &pass->subpasses[p - 1U];
+                     for (uint32_t c = 0U; c < psp->color_attachment_count; c++) {
+                        if (psp->color_attachments[c] == idx) {
+                           prod = (int32_t)(p - 1U);
+                           break;
+                        }
+                     }
+                     if (prod >= 0)
+                        break;
+                  }
+                  if (prod < 0) {
+                     ia_ok = false;
+                     break;
+                  }
+                  required_src_mask |= BITFIELD_BIT((uint32_t)prod);
+               }
+
+               if (ia_ok) {
+                  for (uint32_t c = 0U; c < sp->color_attachment_count; c++) {
+                     const uint32_t idx = sp->color_attachments[c];
+                     if (idx == VK_ATTACHMENT_UNUSED)
+                        continue;
+                     bool dup = false;
+                     for (uint32_t u = 0U; u < cand_union_count; u++) {
+                        if (cand_union_atts[u] == idx) {
+                           dup = true;
+                           break;
+                        }
+                     }
+                     if (!dup) {
+                        if (cand_union_count >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS) {
+                           ia_ok = false;
+                           break;
+                        }
+                        cand_union_atts[cand_union_count++] = idx;
+                     }
+                  }
+               }
+
+               if (ia_ok) {
+                  VkFormat union_fmts[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS] = { 0 };
+                  for (uint32_t u = 0U; u < cand_union_count; u++)
+                     union_fmts[u] = pass->attachments[cand_union_atts[u]].format;
+                  struct pvr_volcanic_mrt_layout mrt;
+                  pvr_volcanic_alloc_mrt_layout(&device->pdevice->dev_info,
+                                                union_fmts,
+                                                cand_union_count,
+                                                &mrt);
+                  if (mrt.num_tile_buffers > 0U)
+                     ia_ok = false;
+               }
+
+               if (ia_ok) {
+                  const VkPipelineStageFlags2 tile_stages =
+                     VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+                     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+                  const VkAccessFlags2 tile_src_acc =
+                     VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                  const VkAccessFlags2 tile_dst_acc =
+                     tile_src_acc | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+                  uint32_t covered_src_mask = 0U;
+                  for (uint32_t d = 0U; d < pCreateInfo->dependencyCount; d++) {
+                     const VkSubpassDependency2 *dep = &pCreateInfo->pDependencies[d];
+                     if (dep->dstSubpass != s || dep->srcSubpass == VK_SUBPASS_EXTERNAL ||
+                         dep->srcSubpass >= s)
+                        continue;
+                     const VkMemoryBarrier2 *mb =
+                        vk_find_struct_const(dep->pNext, MEMORY_BARRIER_2);
+                     const VkPipelineStageFlags2 src =
+                        mb ? mb->srcStageMask : (VkPipelineStageFlags2)dep->srcStageMask;
+                     const VkPipelineStageFlags2 dst =
+                        mb ? mb->dstStageMask : (VkPipelineStageFlags2)dep->dstStageMask;
+                     const VkAccessFlags2 src_acc =
+                        mb ? mb->srcAccessMask : (VkAccessFlags2)dep->srcAccessMask;
+                     const VkAccessFlags2 dst_acc =
+                        mb ? mb->dstAccessMask : (VkAccessFlags2)dep->dstAccessMask;
+                     if (!(dep->dependencyFlags & VK_DEPENDENCY_BY_REGION_BIT) ||
+                         (src & ~tile_stages) != 0ULL ||
+                         (dst & ~tile_stages) != 0ULL ||
+                         (src_acc & ~tile_src_acc) != 0ULL ||
+                         (dst_acc & ~tile_dst_acc) != 0ULL) {
+                        ia_ok = false;
+                        break;
+                     }
+                     covered_src_mask |= BITFIELD_BIT(dep->srcSubpass);
+                  }
+                  if ((required_src_mask & ~covered_src_mask) != 0U)
+                     ia_ok = false;
+               }
+
+               if (ia_ok) {
+                  can_merge = true;
+                  use_ia_merge = true;
+               }
             }
          }
-         sp->merges_with_prev = deps_mergeable;
+
+         if (can_merge) {
+            sp->merges_with_prev = true;
+            if (use_ia_merge) {
+               group_is_ia_merged = true;
+               group_union_count = cand_union_count;
+               memcpy(group_union_atts, cand_union_atts,
+                      cand_union_count * sizeof(cand_union_atts[0]));
+               memcpy(sp->input_to_union_slot, cand_in_slot,
+                      sizeof(cand_in_slot));
+               for (uint32_t g = group_start; g <= s; g++) {
+                  struct pvr_volcanic_subpass *gsp = &pass->subpasses[g];
+                  gsp->has_onchip_ia_merge = true;
+                  gsp->union_color_attachment_count = group_union_count;
+                  memcpy(gsp->union_color_attachments, group_union_atts,
+                         group_union_count * sizeof(group_union_atts[0]));
+                  for (uint32_t c = 0U; c < gsp->color_attachment_count; c++) {
+                     const uint32_t idx = gsp->color_attachments[c];
+                     gsp->color_to_union_slot[c] = -1;
+                     if (idx == VK_ATTACHMENT_UNUSED)
+                        continue;
+                     for (uint32_t u = 0U; u < group_union_count; u++) {
+                        if (group_union_atts[u] == idx) {
+                           gsp->color_to_union_slot[c] = (int8_t)u;
+                           break;
+                        }
+                     }
+                  }
+               }
+            }
+         } else {
+            group_start = s;
+            group_is_ia_merged = false;
+            group_union_count = MIN2(sp->color_attachment_count,
+                                     PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+            for (uint32_t c = 0U; c < group_union_count; c++)
+               group_union_atts[c] = sp->color_attachments[c];
+         }
       }
    }
 
