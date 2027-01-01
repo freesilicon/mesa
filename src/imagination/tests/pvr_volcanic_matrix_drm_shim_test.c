@@ -1682,8 +1682,11 @@ static void test_64_bgobjdepth_and_clear_attachments(
          p_vkCmdClearAttachments(ccb, 1U, &ds_ca, 1U, &ds_cr);
          struct pvr_volcanic_cmd_buffer *drv = pvr_volcanic_cmd_buffer_from_handle(ccb);
          assert(drv->current_sub_cmd &&
-                drv->current_sub_cmd->any_draw_writes_depth &&
-                drv->current_sub_cmd->any_draw_writes_stencil &&
+                drv->current_sub_cmd->draw_count == 0U &&
+                drv->current_sub_cmd->depth_clear &&
+                drv->current_sub_cmd->stencil_clear &&
+                drv->current_sub_cmd->ds_clear_value.depth == 0.75f &&
+                drv->current_sub_cmd->ds_clear_value.stencil == 0x33U &&
                 drv->current_sub_cmd->depth_store &&
                 drv->current_sub_cmd->stencil_store);
          p_vkCmdEndRenderPass(ccb);

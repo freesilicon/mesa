@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave85-vulkan-render-splits-clears",
+  "target_sha": "f518e11f67312234e4d7a0f84d6c893348f6761a",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-shader-write-barrier-split",
+      "title": "Split a dynamic render at a shader-write barrier only if the render may have written memory",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:dynamic_barrier_needs_split,render_may_write_memory,graphics_may_write_memory",
+      "attribution": "Barriers that only name shader writes stored and reloaded all attachments even if no shader of the render writes memory. Fails closed for indirect, transform feedback, geometry and tessellation work, jobs that ended for other reasons, and resumed renders; attachment dependencies still split. Measured on DXT-48-1536, unlocked clock, GPU kept busy with 3 frames in flight (4 rounds x fwd+rev = 8 paired runs, one process per case, warmup=60, reps=100, batch=4): bar_1080_rgba8_d32_x4 0.9924 -> 0.3509 ms (-64.6%, p95 -51.7%, 8/8), bar_1080_rgba8_d32_x8 2.0014 -> 0.4668 ms (-76.7%, p95 -69.0%, 8/8), bar_1080_rgba16f_d32_x8 2.6790 -> 0.6429 ms (-76.0%, p95 -69.7%, 8/8), bar_720_rgba8_d32_x8 1.1511 -> 0.2387 ms (-79.3%, p95 -50.8%, 8/8). Unchanged controls: ctl_nobar_1080_x8 0.4670 -> 0.4683 ms (+0.3%, p95 -9.2%, 2/8), ctl_write_1080_x8 2.0273 -> 2.0283 ms (+0.0%, p95 +0.6%, 2/8), ctl_partial_1080_rgba8_d32_CD 0.7791 -> 0.7789 ms (-0.0%, p95 -2.7%, 3/8).",
+      "independent": true
+    },
+    {
+      "id": "h2-timestamp-render-merge",
+      "title": "Keep merging compatible dynamic renders across timestamps",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:CmdWriteTimestamp2,emit_deferred_timestamps,flush_deferred_render",
+      "attribution": "A timestamp between two renders to the same attachments closed the first one. It now waits for the job that both end up in, in recording order. Measured on DXT-48-1536, unlocked clock, GPU kept busy with 3 frames in flight (4 rounds x fwd+rev = 8 paired runs, one process per case, warmup=60, reps=100, batch=4): ts_1080_rgba8_d32_x8 1.5123 -> 0.4656 ms (-69.2%, p95 -81.0%, 8/8), ts_720_rgba8_d32_x4 0.4422 -> 0.1658 ms (-62.5%, p95 -62.7%, 8/8). Unchanged controls: ctl_nobar_1080_x8 0.4670 -> 0.4683 ms (+0.3%, p95 -9.2%, 2/8), ctl_write_1080_x8 2.0273 -> 2.0283 ms (+0.0%, p95 +0.6%, 2/8), ctl_partial_1080_rgba8_d32_CD 0.7791 -> 0.7789 ms (-0.0%, p95 -2.7%, 3/8).",
+      "independent": true
+    },
+    {
+      "id": "h3-clear-attachments-load-op",
+      "title": "Turn a full vkCmdClearAttachments before the first draw into a load-op clear",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:try_load_op_clear,CmdClearAttachments",
+      "attribution": "Saves the clear draw and the load of the attachments it overwrites. The gain needs a depth attachment: color-only clears are close to neutral, with a p95 that is noise (it changed sign between two runs). Measured on DXT-48-1536, unlocked clock, GPU kept busy with 3 frames in flight (4 rounds x fwd+rev = 8 paired runs, one process per case, warmup=60, reps=100, batch=4): clr_1080_rgba8_C 0.2293 -> 0.2139 ms (-6.7%, p95 +38.0%, 7/8), clr_1080_rgba16f_C 0.3847 -> 0.3686 ms (-4.2%, p95 +9.2%, 8/8), clr_1080_rgba8_d24s8_CDS 0.7751 -> 0.3765 ms (-51.4%, p95 -48.0%, 8/8), clr_1080_rgba8_d32_CD 0.7763 -> 0.3761 ms (-51.6%, p95 -41.4%, 8/8), clr_1080_rgba16f_d32_CD 0.9883 -> 0.5290 ms (-46.5%, p95 -44.9%, 8/8), clr_1080_rgba8_d32_D 0.8692 -> 0.6755 ms (-22.3%, p95 -21.1%, 8/8), clr_720_rgba8_d32_CD 0.3679 -> 0.1915 ms (-47.9%, p95 -40.1%, 8/8), clr_loadclear_1080_rgba8_d32_CD 0.3901 -> 0.3768 ms (-3.4%, p95 +11.5%, 8/8). Unchanged controls: ctl_nobar_1080_x8 0.4670 -> 0.4683 ms (+0.3%, p95 -9.2%, 2/8), ctl_write_1080_x8 2.0273 -> 2.0283 ms (+0.0%, p95 +0.6%, 2/8), ctl_partial_1080_rgba8_d32_CD 0.7791 -> 0.7789 ms (-0.0%, p95 -2.7%, 3/8).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit f518e11f67312234e4d7a0f84d6c893348f6761a touching src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c, src/imagination/vulkan/volcanic/pvr_volcanic_private.h, src/imagination/tests/pvr_volcanic_drm_shim_test.c, and src/imagination/tests/pvr_volcanic_matrix_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "attachment store and reload of a 1920x1080 RGBA8 + D32 render at 8 barriers for shader writes that never happen (h1_bar_1080_rgba8_d32_x8)",
+    "silicon_profile": "DXT-48-1536, unlocked clock, GPU kept busy with 3 frames in flight (4 rounds x fwd+rev = 8 paired runs, one process per case, warmup=60, reps=100, batch=4)",
+    "matched_frame_time_ms": {
+      "baseline_median": 2.0014,
+      "candidate_median": 0.4668,
+      "baseline_tail": 2.1151,
+      "candidate_tail": 0.6558,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved; GPU clock sampled at 1089-1094 MHz in h1_bar_1080_rgba8_d32_x4",
+      "candidate": "ABBA interleaved; GPU clock sampled at 1094 MHz in h1_bar_1080_rgba8_d32_x4",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

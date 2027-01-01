@@ -2405,6 +2405,12 @@ struct pvr_volcanic_cmd_buffer {
     * commands of secondary command buffers are replayed.
     */
    uint8_t dyn_defer_block;
+   /* An earlier job of the current dynamic render may have written memory from
+    * a shader, without a wait before the geometry of the open job.
+    */
+   bool render_mem_write_pending;
+   /* struct pvr_volcanic_query_op, to write once the deferred render ends. */
+   struct util_dynarray deferred_timestamps;
    bool geom_wait_frag_pending;
    bool geom_hazard_check_pending;
    /* Fragment writes still in flight for geom_hazard_check_pending draws.

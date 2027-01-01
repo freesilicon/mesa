@@ -10798,7 +10798,9 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
       }
    }
 
-   /* 8. CmdClearAttachments depth/stencil-only clears mark DS writes and keep ZLS store. */
+   /* 8. CmdClearAttachments depth/stencil-only clears become load-op clears and
+    * keep the ZLS store, along with the load of the other aspect.
+    */
    {
       LOAD_DEV(vkCmdClearAttachments);
       const VkClearRect cr = { .rect = { { 0, 0 }, { 256, 256 } }, .layerCount = 1 };
@@ -10877,9 +10879,10 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
       struct pvr_volcanic_cmd_buffer *drv_d = pvr_volcanic_cmd_buffer_from_handle(cb_d);
       struct pvr_volcanic_sub_cmd *sub_d =
          list_first_entry(&drv_d->sub_cmds, struct pvr_volcanic_sub_cmd, link);
-      assert(sub_d->draw_count == 1U && sub_d->any_draw_writes_depth);
+      assert(sub_d->draw_count == 0U && sub_d->depth_clear &&
+             !sub_d->stencil_clear);
       const struct zls_elision_expect exp_clear_d =
-         { true, true, true, true, true, true };
+         { false, true, true, true, true, true };
       assert_zls_sub_cmd(sub_d, &exp_clear_d);
       p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb_d);
 
@@ -10896,8 +10899,11 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
       struct pvr_volcanic_cmd_buffer *drv_s = pvr_volcanic_cmd_buffer_from_handle(cb_s);
       struct pvr_volcanic_sub_cmd *sub_s =
          list_first_entry(&drv_s->sub_cmds, struct pvr_volcanic_sub_cmd, link);
-      assert(sub_s->draw_count == 1U && sub_s->any_draw_writes_stencil);
-      assert_zls_sub_cmd(sub_s, &exp_clear_d);
+      assert(sub_s->draw_count == 0U && sub_s->stencil_clear &&
+             !sub_s->depth_clear);
+      const struct zls_elision_expect exp_clear_s =
+         { true, true, false, true, true, true };
+      assert_zls_sub_cmd(sub_s, &exp_clear_s);
       p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb_s);
 
       p_vkDestroyFramebuffer(device, fb_dc_store, NULL);
@@ -48592,6 +48598,7 @@ static void check_dynamic_render_smart_barrier_split(void)
    LOAD_DEV(vkCmdSetViewport);
    LOAD_DEV(vkCmdSetScissor);
    LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCmdClearAttachments);
    LOAD_DEV(vkCreateShaderModule);
    LOAD_DEV(vkDestroyShaderModule);
    LOAD_DEV(vkCreatePipelineLayout);
@@ -48990,7 +48997,15 @@ static void check_dynamic_render_smart_barrier_split(void)
         VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT },
    };
 
-   for (unsigned i = 0U; i < ARRAY_SIZE(split_cases); i++) {
+   struct pvr_volcanic_pipeline *split_pipe = pvr_volcanic_pipeline_from_handle(pipe);
+   assert(!split_pipe->graphics.fs_writes_memory);
+   for (unsigned n = 0U; n < 2U * ARRAY_SIZE(split_cases); n++) {
+      /* A barrier for shader writes only has to split if there were any. */
+      const unsigned i = n / 2U;
+      const bool writes = n & 1U;
+      const bool shader_only =
+         split_cases[i].src_stage == VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      split_pipe->graphics.fs_writes_memory = writes;
       assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
       assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
       p_vkCmdBeginRendering(cb, &ri);
@@ -49043,6 +49058,15 @@ static void check_dynamic_render_smart_barrier_split(void)
             .bufferMemoryBarrierCount = 1U, .pBufferMemoryBarriers = &b,
          });
       }
+      if (shader_only && !writes) {
+         assert(drv->current_sub_cmd != NULL);
+         assert(drv->current_sub_cmd->color_store_mask == 0U);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         p_vkCmdEndRendering(cb);
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+         assert(count_gfx_sub_cmds(drv) == 1U);
+         continue;
+      }
       assert(drv->current_sub_cmd == NULL);
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       p_vkCmdEndRendering(cb);
@@ -49053,6 +49077,113 @@ static void check_dynamic_render_smart_barrier_split(void)
       assert(first->color_store_mask == 1U);
       assert(first->depth_store);
    }
+
+   split_pipe->graphics.fs_writes_memory = false;
+
+   /* 2b. A write also counts if its job has ended since, unless a barrier did
+    *     that, or if it was in the part of the render before a suspend.
+    */
+   const VkDependencyInfo shader_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1U,
+      .pMemoryBarriers = &(VkMemoryBarrier2){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      },
+   };
+   for (unsigned resume = 0U; resume < 2U; resume++) {
+      VkRenderingInfo part = ri;
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      if (resume)
+         part.flags = VK_RENDERING_RESUMING_BIT;
+      p_vkCmdBeginRendering(cb, &part);
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+      if (!resume) {
+         /* As if a job with writes was ended by too many tessellated draws. */
+         assert(!drv->render_mem_write_pending);
+         drv->render_mem_write_pending = true;
+      }
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(!drv->current_sub_cmd->has_mem_write);
+      p_vkCmdPipelineBarrier2(cb, &shader_dep);
+      assert(drv->current_sub_cmd == NULL && drv->geom_wait_frag_pending);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      p_vkCmdPipelineBarrier2(cb, &shader_dep);
+      assert(drv->current_sub_cmd != NULL);
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   }
+
+   /* 2c. Clears of the whole render area before the first draw become load-op
+    *     clears, without loading what they overwrite. All others are drawn.
+    */
+   VkRenderingAttachmentInfo load_col = col_att, load_ds = ds_att;
+   load_col.loadOp = load_ds.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+   load_col.storeOp = load_ds.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+   VkRenderingInfo load_ri = ri;
+   load_ri.pColorAttachments = &load_col;
+   load_ri.pDepthAttachment = &load_ds;
+   struct pvr_image *clear_img = pvr_image_from_handle(color_img);
+   const struct pvr_volcanic_fbcdc_image saved_fbcdc = clear_img->fbcdc;
+   const VkClearAttachment clears[2] = {
+      { .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+        .clearValue.color.float32 = { 1.0f, 0.5f, 0.25f, 0.0f } },
+      { .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+        .clearValue.depthStencil = { 0.625f, 0U } },
+   };
+   enum { FULL, COLOR, DEPTH, AREA, PART, TWO_RECTS, DRAWN, BLOCKS, NUM_CLEARS };
+   for (unsigned i = 0U; i < NUM_CLEARS; i++) {
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+      load_ri.renderArea = (i == AREA || i == BLOCKS)
+                              ? (VkRect2D){ { 4, 4 }, { 32U, 32U } } : sc;
+      if (i == BLOCKS) {
+         /* Only recorded, never submitted. */
+         clear_img->fbcdc.tile_shape = VOLCANIC_PBESTATE_FBC_MODE_DIRECT_8X8;
+         clear_img->fbcdc.encoded_addr = PVR_DEV_ADDR(UINT64_C(0x800010000000));
+         clear_img->fbcdc.store_w = clear_img->fbcdc.store_h = 8;
+         clear_img->fbcdc.bound = true;
+      }
+      p_vkCmdBeginRendering(cb, &load_ri);
+      if (i == DRAWN) {
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+         p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+         p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      }
+      const VkClearRect rects[2] = {
+         { .rect = i == PART ? (VkRect2D){ { 0, 0 }, { 63U, 64U } }
+                             : load_ri.renderArea, .layerCount = 1U },
+         { .rect = { { 0, 0 }, { 8U, 8U } }, .layerCount = 1U },
+      };
+      p_vkCmdClearAttachments(cb, i == COLOR || i == DEPTH ? 1U : 2U,
+                              &clears[i == DEPTH], i == TWO_RECTS ? 2U : 1U, rects);
+      const struct pvr_volcanic_sub_cmd *sub = drv->current_sub_cmd;
+      const bool load_op = i <= AREA;
+      const bool color = load_op && i != DEPTH, depth = load_op && i != COLOR;
+      assert(sub->color_clear_mask == color && sub->color_load_mask == !color);
+      assert(sub->depth_clear == depth && sub->depth_load == !depth);
+      assert(sub->color_store_mask == 1U && sub->depth_store);
+      assert(sub->has_inline_clear == !load_op);
+      if (load_op) {
+         assert(sub->draw_count == 0U);
+         assert(!sub->control_stream.deferred_cs_mem.size);
+         assert(!color || !memcmp(&sub->clear_values[0], &clears[0].clearValue,
+                                  sizeof(clears[0].clearValue)));
+         assert(!depth || sub->ds_clear_value.depth == 0.625f);
+         assert(sub->hw_color_clear_active == (color && i != AREA));
+      }
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(count_gfx_sub_cmds(drv) == 1U);
+   }
+   clear_img->fbcdc = saved_fbcdc;
 
    /* 3. Clear-only pass: benign barrier stays unsplit; active RAW splits. */
    assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
@@ -55292,6 +55423,9 @@ static void check_dynamic_render_end_coalescing(void)
    LOAD_DEV(vkGetBufferMemoryRequirements);
    LOAD_DEV(vkBindBufferMemory);
    LOAD_DEV(vkCreateEvent);
+   LOAD_DEV(vkCreateQueryPool);
+   LOAD_DEV(vkDestroyQueryPool);
+   LOAD_DEV(vkCmdWriteTimestamp2);
    LOAD_DEV(vkDestroyEvent);
    LOAD_DEV(vkCreateRenderPass);
    LOAD_DEV(vkDestroyRenderPass);
@@ -55605,6 +55739,46 @@ static void check_dynamic_render_end_coalescing(void)
          COALESCE_DRAW();                                              \
       p_vkCmdEndRendering(cb);                                         \
    } while (0)
+
+   /* 0. Timestamps between instances don't end the job. They are written after
+    *    it, in order, by the same query job that would have followed it.
+    */
+   VkQueryPool ts_pool = VK_NULL_HANDLE;
+   assert(p_vkCreateQueryPool(device, &(VkQueryPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP,
+      .queryCount = 4U,
+   }, NULL, &ts_pool) == VK_SUCCESS);
+   for (unsigned merge = 0U; merge < 2U; merge++) {
+      const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      COALESCE_RESTART();
+      COALESCE_PASS(&ri1, true);
+      const struct pvr_volcanic_sub_cmd *ts_sub = drv->current_sub_cmd;
+      p_vkCmdWriteTimestamp2(cb, all, ts_pool, 0U);
+      assert(drv->dyn_defer.pending && drv->current_sub_cmd == ts_sub);
+      if (merge) {
+         p_vkCmdBeginRendering(cb, &ri2);
+         COALESCE_DRAW();
+         p_vkCmdWriteTimestamp2(cb, all, ts_pool, 1U);
+         p_vkCmdEndRendering(cb);
+         p_vkCmdWriteTimestamp2(cb, all, ts_pool, 2U);
+         assert(drv->current_sub_cmd == ts_sub && ts_sub->draw_count == 2U);
+      }
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(count_gfx_sub_cmds(drv) == 1U);
+      assert(!drv->deferred_timestamps.size);
+      assert(!ts_sub->pre_timestamp_ops.size && !ts_sub->post_timestamp_ops.size);
+      const struct pvr_volcanic_sub_cmd *ts_query =
+         list_last_entry(&drv->sub_cmds, struct pvr_volcanic_sub_cmd, link);
+      assert(ts_query->type == PVR_SUB_CMD_TYPE_QUERY);
+      uint32_t ts_count = 0U;
+      util_dynarray_foreach (&ts_query->query_ops, struct pvr_volcanic_query_op, op) {
+         assert(op->kind == PVR_VOLCANIC_QUERY_OP_WRITE_TIMESTAMP);
+         assert(op->first_query == ts_count++);
+      }
+      assert(ts_count == (merge ? 3U : 1U));
+   }
+   p_vkDestroyQueryPool(device, ts_pool, NULL);
 
    /* 1. CLEAR + draw, then LOAD + draw: one job, no store/load in between.
     *    The first instance's clear and the second's stores are kept.
