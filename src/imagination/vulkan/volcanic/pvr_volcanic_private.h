@@ -2331,6 +2331,81 @@ struct pvr_volcanic_cmd_vbo_caches {
    uint32_t vbo_pds_cache_next;
 };
 
+#define PVR_VOLCANIC_DRAW_MRU_ENTRIES 4U
+#define PVR_VOLCANIC_DRAW_MRU_MAX_PPP_DWORDS 32U
+
+struct pvr_volcanic_draw_mru_entry {
+   uint32_t valid_gen;
+   uint32_t mru_gen;
+   uint32_t ppp_ver;
+   uint32_t delta_from_ver;
+   const struct pvr_volcanic_sub_cmd *sub;
+   const struct pvr_volcanic_pipeline *pipe;
+   const struct pvr_query_pool *occ_pool;
+   uint32_t occ_query;
+   uint32_t vbo_gen;
+   uint32_t vs_push_gen;
+   uint32_t fs_push_gen;
+   uint32_t desc_mask;
+   uint8_t dyn_set_mask;
+   uint8_t ppp_count;
+   uint8_t ppp_pds_idx;
+   uint8_t delta_from_slot;
+   uint8_t delta_count;
+   uint8_t dyn_offset_count;
+   bool has_vs_sh : 1;
+   bool has_fs_pds : 1;
+   bool has_ds : 1;
+   bool has_vs_push : 1;
+   bool has_fs_push : 1;
+   bool dyn_offsets_valid : 1;
+   bool has_safe_vtx_range : 1;
+   bool ignore_first_instance : 1;
+   bool has_draw_id : 1;
+   bool primitive_restart : 1;
+   bool generate_prim_id : 1;
+   bool delta_valid : 1;
+   bool delta_pds_only : 1;
+   pvr_dev_addr_t delta_addr;
+   const struct pvr_descriptor_set *desc_sets[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t desc_gens[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t dyn_offset_gens[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t dyn_offsets[PVR_VOLCANIC_TMPL_FAST_DYN_MAX];
+   uint32_t max_safe_vtx_offset;
+   int64_t raw_vtx_offset;
+   uint32_t raw_first_instance;
+   uint32_t instance;
+   uint32_t draw_id;
+   uint32_t topology;
+   uint32_t fb_w;
+   uint32_t fb_h;
+   uint32_t ppp_delta_hdr;
+   uint32_t ppp_words[PVR_VOLCANIC_DRAW_MRU_MAX_PPP_DWORDS];
+   uint64_t sc_rect;
+   uint64_t vp_rect;
+   uint32_t sample_mask;
+   uint64_t ps_entry[2];
+   uint64_t ps_entry_va;
+   uint64_t fs_pds_blob_off;
+   uint64_t fs_tex_pds_code;
+   uint64_t fs_tex_pds_data;
+   uint32_t fs_tex_pds_dw;
+   uint64_t fs_coeff_off;
+   uint32_t fs_usc_bytes;
+   uint64_t vs_sh_qws[3];
+   uint64_t vs_sh_code;
+   uint64_t vs_sh_data;
+   uint32_t vs_sh_data_dw;
+   uint64_t vs_qws[3];
+   uint32_t vs_vtxins;
+   uint32_t vs_vtxouts;
+   uint32_t flat_vertex;
+   uint32_t vs_pds_data_size;
+   uint32_t vs_pds_temp_size;
+   uint64_t vs_pds_code_addr;
+   uint64_t vs_pds_data_addr;
+};
+
 struct pvr_volcanic_cmd_gfx_caches {
    struct pvr_volcanic_bgnd_load_pds_cache_entry
       bgnd_load_pds_cache[PVR_VOLCANIC_BGND_LOAD_PDS_CACHE_SIZE];
@@ -2343,6 +2418,11 @@ struct pvr_volcanic_cmd_gfx_caches {
    struct pvr_volcanic_dce_non_indexed_draw_data last_non_indexed_draw;
    pvr_dev_addr_t last_non_indexed_draw_addr;
    uint32_t last_non_indexed_draw_valid_gen;
+   struct pvr_volcanic_draw_mru_entry draw_mru[PVR_VOLCANIC_DRAW_MRU_ENTRIES];
+   uint32_t draw_mru_ppp_ver_next;
+   uint32_t draw_mru_last_ver;
+   uint8_t draw_mru_last_slot;
+   uint8_t draw_mru_next;
 };
 
 struct pvr_volcanic_cmd_tex_caches {
@@ -2646,6 +2726,8 @@ struct pvr_volcanic_cmd_buffer {
    uint32_t vertex_bindings_gen_next;
    uint32_t draw_state_clean_gen;
    uint32_t draw_state_clean_gen_next;
+   uint32_t draw_mru_gen;
+   uint32_t draw_mru_gen_next;
    struct pvr_volcanic_cmd_draw_caches *caches;
    uint32_t reset_dirty_flags;
 

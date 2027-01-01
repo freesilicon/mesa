@@ -8985,7 +8985,8 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    }
    const uint32_t other_queues = ~BITFIELD_BIT(queue - device->queues);
    bool cached_needs_moves =
-      fbcdc_table && pvr_volcanic_fbcdc_storage_needs_moves(device, submit);
+      !has_fbcdc_shadow && fbcdc_table &&
+      pvr_volcanic_fbcdc_storage_needs_moves(device, submit);
    for (bool idle_queues = has_fbcdc_shadow;; idle_queues = true) {
       if (idle_queues || cached_needs_moves) {
          simple_mtx_lock(&fbcdc_table->storage_submit_mtx);

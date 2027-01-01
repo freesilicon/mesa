@@ -66801,6 +66801,7 @@ run_sh_cache_512_and_push_const_pool_child(void)
          }
          const uint32_t pre_n = sh_cache_count_entries(cmd, p_bc);
          tmpl->dyn_offsets_valid = false;
+         cmd->draw_mru_gen = 0U;
          cmd->draw.dyn_offset_gen[0]++;
          p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_dyn, 0U, 1U, &ds_dyn, 1U, &dyn3);
          p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
@@ -66823,6 +66824,7 @@ run_sh_cache_512_and_push_const_pool_child(void)
       sc_hit->code_off = PVR_DEV_ADDR(sentinel_code);
       const uint32_t pre_hit = sh_cache_count_entries(cmd, p_bc);
       tmpl->dyn_offsets_valid = false;
+      cmd->draw_mru_gen = 0U;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_dyn, 0U, 1U, &ds_dyn, 1U, &dyn3);
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
@@ -66835,6 +66837,7 @@ run_sh_cache_512_and_push_const_pool_child(void)
       tmpl->words[static_dw] ^= 0x0f0f0f0fU;
       tmpl->static_gen = ++cmd->caches->sh_tmpl_static_gen_next;
       tmpl->dyn_offsets_valid = false;
+      cmd->draw_mru_gen = 0U;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_dyn, 0U, 1U, &ds_dyn, 1U, &dyn3);
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
@@ -69095,6 +69098,7 @@ run_dyn_patches_presort_and_merge_child(void)
    const uint32_t sentinel = 0x71c0ffeeU;
    sc4->code_off = PVR_DEV_ADDR(sentinel);
    t4->dyn_offsets_valid = false;
+   cmd->draw_mru_gen = 0U;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(t4->code_offset == sentinel);
@@ -69118,6 +69122,7 @@ run_dyn_patches_presort_and_merge_child(void)
       memcpy(sc4->words + adj_starts[k], pc_vals, (size_t)pc_dw * 4U);
       sc4->code_off = PVR_DEV_ADDR(sentinel);
       t4->dyn_offsets_valid = false;
+      cmd->draw_mru_gen = 0U;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t4->code_offset == sentinel);
@@ -69138,6 +69143,7 @@ run_dyn_patches_presort_and_merge_child(void)
       sc4->words[ovl] = pc_vals[0];
       sc4->code_off = PVR_DEV_ADDR(sentinel);
       t4->dyn_offsets_valid = false;
+      cmd->draw_mru_gen = 0U;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t4->code_offset != sentinel);
@@ -69150,6 +69156,7 @@ run_dyn_patches_presort_and_merge_child(void)
    sc4->code_off = PVR_DEV_ADDR(sentinel);
    t4->dyn_patches_sorted_valid = false;
    t4->dyn_offsets_valid = false;
+   cmd->draw_mru_gen = 0U;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(t4->code_offset == sentinel);
@@ -69174,6 +69181,7 @@ run_dyn_patches_presort_and_merge_child(void)
    const uint32_t saved_codem = scm->code_off.addr;
    scm->code_off = PVR_DEV_ADDR(sentinel);
    tm->dyn_offsets_valid = false;
+   cmd->draw_mru_gen = 0U;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(tm->code_offset == sentinel);
@@ -69193,6 +69201,7 @@ run_dyn_patches_presort_and_merge_child(void)
    const uint32_t saved_coden = scn->code_off.addr;
    scn->code_off = PVR_DEV_ADDR(sentinel);
    tn->dyn_offsets_valid = false;
+   cmd->draw_mru_gen = 0U;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(tn->code_offset == sentinel);
@@ -69216,6 +69225,7 @@ run_dyn_patches_presort_and_merge_child(void)
    const uint32_t saved_code32 = sc32->code_off.addr;
    sc32->code_off = PVR_DEV_ADDR(sentinel);
    t32->dyn_offsets_valid = false;
+   cmd->draw_mru_gen = 0U;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(t32->code_offset == sentinel);
@@ -69240,6 +69250,7 @@ run_dyn_patches_presort_and_merge_child(void)
    const uint32_t saved_code33 = sc33->code_off.addr;
    sc33->code_off = PVR_DEV_ADDR(sentinel);
    t33->dyn_offsets_valid = false;
+   cmd->draw_mru_gen = 0U;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(t33->code_offset == sentinel);
@@ -70423,6 +70434,7 @@ run_per_stage_push_and_dyn_set_gen_child(void)
    p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_both, 1U, 1U, &ds1, 1U, &d1_alt);
    p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_both, 1U, 1U, &ds1, 1U, &d1);
    assert(cmd->draw.dyn_offset_gen[1] > saved_dyn_gen_a3);
+   cmd->draw_mru_gen = 0U;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(fs_tmpl->code_offset == sentinel);
    assert(fs_tmpl->dyn_gens[1] == cmd->draw.dyn_offset_gen[1]);
@@ -70433,6 +70445,28 @@ run_per_stage_push_and_dyn_set_gen_child(void)
    p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_both, 1U, 1U, &ds1, 1U, &d1);
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(fs_tmpl->code_offset == saved_fs_code_a3);
+
+   /* (a4) Wave 114: draw_mru populates on full PPP emit, survives
+    * CmdBindDescriptorSets2KHR/dyn_offset_gen round-trips, and invalidates on
+    * push constant changes. */
+   cmd->draw_state_clean_gen = 0U;
+   cmd->current_sub_cmd->last_ppp_cache_valid = false;
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   assert(cmd->draw_mru_gen != 0U && cmd->caches && cmd->caches->gfx);
+   const uint32_t mru_gen_a4 = cmd->draw_mru_gen;
+   const uint32_t saved_fs_code_a4 = fs_tmpl->code_offset;
+   fs_tmpl->code_offset = sentinel;
+   p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_both, 1U, 1U, &ds1, 1U, &d1_alt);
+   p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_both, 1U, 1U, &ds1, 1U, &d1);
+   assert(cmd->draw_mru_gen == mru_gen_a4);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   assert(fs_tmpl->code_offset == sentinel);
+   fs_tmpl->code_offset = saved_fs_code_a4;
+   const uint32_t fs_c_a4[4] = { 0xcccc0003U, 0U, 0U, 0U };
+   p_vkCmdPushConstants(cb, pl_both, VK_SHADER_STAGE_FRAGMENT_BIT, 16U, sizeof(fs_c_a4), fs_c_a4);
+   assert(cmd->draw_mru_gen == 0U);
+   p_vkCmdPushConstants(cb, pl_both, VK_SHADER_STAGE_FRAGMENT_BIT, 16U, sizeof(fs_b), fs_b);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
 
    /* (c) Unrecognized / ALL / ALL_GRAPHICS / 0 stageFlags fail closed and bump both. */
    const VkShaderStageFlags fail_closed_flags[] = {
@@ -73336,6 +73370,7 @@ run_sh_cache_static_skip_child(void)
        * mutated static word, and re-uploads exact unmutated bytes. */
       sc0->tmpl_static_gen = 0ULL;
       t0->dyn_offsets_valid = false;
+      cmd->draw_mru_gen = 0U;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t0->code_offset != sentinel);
@@ -73347,6 +73382,7 @@ run_sh_cache_static_skip_child(void)
       sc0->code_off = PVR_DEV_ADDR(sentinel);
       sc0->tmpl_static_gen = 0ULL;
       t0->dyn_offsets_valid = false;
+      cmd->draw_mru_gen = 0U;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t0->code_offset == sentinel);
@@ -73358,12 +73394,14 @@ run_sh_cache_static_skip_child(void)
       sc0->tmpl_static_gen = 0ULL;
       sc0->words[static_idx] = orig_static ^ 0x55aa55aaU;
       t0->dyn_offsets_valid = false;
+      cmd->draw_mru_gen = 0U;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t0->code_offset != sentinel);
       sc0->words[static_idx] = orig_static;
       sc0->code_off = PVR_DEV_ADDR(sentinel);
       t0->dyn_offsets_valid = false;
+      cmd->draw_mru_gen = 0U;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t0->code_offset == sentinel);
@@ -73384,6 +73422,7 @@ run_sh_cache_static_skip_child(void)
    sc0->words[dp_off] = orig_dp ^ 0x00010000U;
    sc0->code_off = PVR_DEV_ADDR(sentinel);
    t0->dyn_offsets_valid = false;
+   cmd->draw_mru_gen = 0U;
    cmd->draw.dyn_offset_gen[0]++;
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
    assert(t0->code_offset != sentinel);
@@ -73395,6 +73434,7 @@ run_sh_cache_static_skip_child(void)
       sc0->words[pc_start] = orig_pcw ^ 0x00000001U;
       sc0->code_off = PVR_DEV_ADDR(sentinel);
       t0->dyn_offsets_valid = false;
+      cmd->draw_mru_gen = 0U;
       cmd->draw.dyn_offset_gen[0]++;
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       assert(t0->code_offset != sentinel);
