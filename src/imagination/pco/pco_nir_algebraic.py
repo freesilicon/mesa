@@ -187,11 +187,24 @@ opt_volcanic_minmax.append((
 # Non-negative producers (fexp2, fabs, a*a) can never be negative or -0.0, and
 # for NaN fmin(NaN, b) returns b >= +0.0 on Volcanic FMOVC, so the outer
 # fmax(..., 0.0) is bit-exact redundant for all IEEE-754 float32 inputs.
-for nonneg in (('fexp2', a), ('fabs', a), ('fmul', a, a)):
+for nonneg_s, nonneg_r in (
+   (('fexp2', a), ('fexp2', a)),
+   (('fabs', a), ('fabs', a)),
+   (('fmul', a, a), ('fmul', a, a)),
+   (('fsat', a), ('fsat', a)),
+   (('fmax', a, '#c(const_finite_nonneg)'), ('fmax(preserve_nan_inf)', a, c)),
+):
    opt_volcanic_minmax.append((
-      ('fmax@32', ('fmin', nonneg, '#b(const_finite_nonneg)'), 0.0),
-      ('fmin(preserve_nan_inf)', nonneg, b),
+      ('fmax@32', ('fmin', nonneg_s, '#b(const_finite_nonneg)'), 0.0),
+      ('fmin(preserve_nan_inf)', nonneg_r, b),
    ))
+
+opt_volcanic_minmax.extend([
+   (('bcsel@32', ('fneu', a, a), 0.0, ('fmin', ('fsat', a), '#b(const_finite_nonneg)')),
+    ('fmin(preserve_nan_inf)', ('fsat', a), b)),
+   (('ior@32', ('iand', a, b), ('iand', ('inot', a), 'c')),
+    ('bitfield_select', a, b, 'c')),
+])
 
 # Share the workgroup and lane bases across accesses with different constant
 # displacements. Run after imad formation to retain the common base.

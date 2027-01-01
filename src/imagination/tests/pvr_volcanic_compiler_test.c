@@ -5793,16 +5793,14 @@ static void test_volcanic_isa_roundtrip_vectors(void)
          .lod_mode = 3U,
       };
       uint32_t smp_out[4] = { 0 };
-      assert(pco_volcanic_encode_smp(&smp_in, smp_out) == 3U);
-      assert(smp_out[0] == 0x3384343eU && smp_out[1] == 0x42400010U &&
-             smp_out[2] == 0x800c0100U);
+      assert(pco_volcanic_encode_smp(&smp_in, smp_out) == 2U);
+      assert(smp_out[0] == 0x3384343eU && smp_out[1] == 0xc2400010U);
       assert(((smp_out[1] >> 30) & 1U) == 1U); /* W1[30]=1 fcnorm */
       assert(((smp_out[1] >> 22) & 3U) == 1U); /* W1[23:22]=1 2D */
       assert(((smp_out[0] >> 23) & 1U) == 1U && ((smp_out[1] >> 25) & 1U) == 1U); /* lodm=3 NORMAL */
       assert(((smp_out[0] >> 13) & 1U) == 1U && ((smp_out[0] >> 29) & 1U) == 1U); /* chan=3 RGBA */
-      assert(((smp_out[2] >> 18) & 7U) == 3U); /* W2[20:18]=3 NONE */
       struct pco_volcanic_smp smp_dec;
-      assert(pco_volcanic_decode_smp(smp_out, 3U, &smp_dec, &dlen) && dlen == 3U);
+      assert(pco_volcanic_decode_smp(smp_out, 2U, &smp_dec, &dlen) && dlen == 2U);
       assert(smp_dec.cc == PCO_VOLCANIC_CC_EXEC_MASK && smp_dec.sf == PCO_VOLCANIC_SF_1);
       assert(smp_dec.fence_wait == 1U && smp_dec.fence_set == 0U);
       assert(smp_dec.dmn == 1U && smp_dec.lodm == 3U && smp_dec.chan == 3U &&
@@ -5813,9 +5811,8 @@ static void test_volcanic_isa_roundtrip_vectors(void)
       assert(smp_dec.dst.bank == PCO_VOLCANIC_BANK_TEMP && smp_dec.dst.index == 8U);
       assert(smp_dec.lod.bank == PCO_VOLCANIC_BANK_NONE && smp_dec.lod_mode == 3U);
       uint32_t smp_rt[4] = { 0 };
-      assert(pco_volcanic_encode_smp(&smp_dec, smp_rt) == 3U);
-      assert(smp_rt[0] == smp_out[0] && smp_rt[1] == smp_out[1] &&
-             smp_rt[2] == smp_out[2]);
+      assert(pco_volcanic_encode_smp(&smp_dec, smp_rt) == 2U);
+      assert(smp_rt[0] == smp_out[0] && smp_rt[1] == smp_out[1]);
 
       /* Verify SMP LOD bank bits W0[25:24] (00=SH0..255, 01=SLOT, 10=SH256..511,
        * 11=NONE) so SH>=256 and SLOT do not cross-decode on Volcanic hardware.
@@ -5841,10 +5838,11 @@ static void test_volcanic_isa_roundtrip_vectors(void)
          lin.lodm = (lod_cases[li].bank == PCO_VOLCANIC_BANK_NONE) ? 3U : 1U;
          lin.lod = pco_vreg(lod_cases[li].bank, lod_cases[li].index);
          uint32_t lw[4] = { 0 };
-         assert(pco_volcanic_encode_smp(&lin, lw) == 3U);
+         const unsigned lenc = pco_volcanic_encode_smp(&lin, lw);
+         assert(lenc == ((lod_cases[li].index & 0x80U) ? 3U : 2U));
          assert(((lw[0] >> 24) & 3U) == lod_cases[li].expect_lod_mode);
          struct pco_volcanic_smp ldec;
-         assert(pco_volcanic_decode_smp(lw, 3U, &ldec, &dlen) && dlen == 3U);
+         assert(pco_volcanic_decode_smp(lw, lenc, &ldec, &dlen) && dlen == lenc);
          assert(ldec.lod.bank == lod_cases[li].bank);
          assert(ldec.lod.index == lod_cases[li].index);
          assert(ldec.lod_mode == lod_cases[li].expect_lod_mode);
@@ -5932,15 +5930,15 @@ static void test_volcanic_isa_roundtrip_vectors(void)
          smp_d0.fence_wait = 0U;
          smp_d0.fence_set = 0U;
          uint32_t d0_out[4] = { 0 };
-         assert(pco_volcanic_encode_smp(&smp_d0, d0_out) == 3U);
+         assert(pco_volcanic_encode_smp(&smp_d0, d0_out) == 2U);
          assert(((d0_out[0] >> 28) & 1U) == 1U); /* sf=D0 */
          assert(((d0_out[1] >> 5) & 1U) == 0U);  /* dfw=0, no self-wait */
          struct pco_volcanic_smp d0_dec;
-         assert(pco_volcanic_decode_smp(d0_out, 3U, &d0_dec, &dlen) &&
+         assert(pco_volcanic_decode_smp(d0_out, 2U, &d0_dec, &dlen) &&
                 d0_dec.fence_set == 0U);
          /* Discriminator: fence_set=1 would set W1[5] (the deadlock). */
          smp_d0.fence_set = 1U;
-         assert(pco_volcanic_encode_smp(&smp_d0, d0_out) == 3U);
+         assert(pco_volcanic_encode_smp(&smp_d0, d0_out) == 2U);
          assert(((d0_out[1] >> 5) & 1U) == 1U);
 
          uint32_t ctrl_out[4] = { 0 };
@@ -18893,11 +18891,12 @@ static void test_volcanic_dxvk_smp_alphatst_cov(pco_ctx *ctx)
             .lod = pco_vreg_none(),
          };
          uint32_t words[4] = { 0 };
-         test_check(pco_volcanic_encode_smp(&in, words) == 3U,
+         const unsigned exp_len = (in.array || in.pplod) ? 3U : 2U;
+         test_check(pco_volcanic_encode_smp(&in, words) == exp_len,
                     "encode ISA_SMP 1D/2D/3D + lodm");
          struct pco_volcanic_smp dec = { 0 };
          unsigned len = 0U;
-         test_check(pco_volcanic_decode_smp(words, 3U, &dec, &len) && len == 3U,
+         test_check(pco_volcanic_decode_smp(words, exp_len, &dec, &len) && len == exp_len,
                     "decode ISA_SMP round-trip");
          test_check(dec.dmn == dmn && dec.lodm == lodm &&
                        dec.array == in.array,
@@ -19483,10 +19482,11 @@ static void test_volcanic_descriptor_indexing(pco_ctx *volcanic_ctx)
       uint32_t enc[4] = { 0 };
       uint32_t rt[4] = { 0 };
       unsigned dlen = 0U;
-      test_check(pco_volcanic_encode_smp(&smp, enc) == 3U,
+      unsigned slen = pco_volcanic_encode_smp(&smp, enc);
+      test_check(slen == 2U || slen == 3U,
                  "volcanic SMP encode with dynamic img_base/smp_base bank");
       struct pco_volcanic_smp dec = { 0 };
-      test_check(pco_volcanic_decode_smp(enc, 3U, &dec, &dlen) && dlen == 3U,
+      test_check(pco_volcanic_decode_smp(enc, slen, &dec, &dlen) && dlen == slen,
                  "volcanic SMP decode with dynamic img_base/smp_base bank");
       test_check(dec.img_base.bank == smp.img_base.bank &&
                     dec.img_base.index == smp.img_base.index,
@@ -19494,8 +19494,8 @@ static void test_volcanic_descriptor_indexing(pco_ctx *volcanic_ctx)
       test_check(dec.smp_base.bank == smp.smp_base.bank &&
                     dec.smp_base.index == smp.smp_base.index,
                  "volcanic SMP smp_base bank/index round-trip");
-      test_check(pco_volcanic_encode_smp(&dec, rt) == 3U &&
-                    rt[0] == enc[0] && rt[1] == enc[1] && rt[2] == enc[2],
+      test_check(pco_volcanic_encode_smp(&dec, rt) == slen &&
+                    memcmp(rt, enc, slen * sizeof(uint32_t)) == 0,
                  "volcanic SMP dynamic bank re-encode exact");
    }
 
@@ -20701,11 +20701,12 @@ static void test_volcanic_pck_prog_and_smp_wrt(pco_ctx *volcanic_ctx)
             .lod = pco_vreg_none(),
          };
          uint32_t words[4] = { 0 };
-         test_check(pco_volcanic_encode_smp(&in, words) == 3U,
+         const unsigned exp_len = 3U; /* CC_ALWAYS clears W2[8] vs default EXEC_MASK */
+         test_check(pco_volcanic_encode_smp(&in, words) == exp_len,
                     "encode ISA_SMP sb_mode");
          struct pco_volcanic_smp dec = { 0 };
          unsigned len = 0U;
-         test_check(pco_volcanic_decode_smp(words, 3U, &dec, &len) && len == 3U,
+         test_check(pco_volcanic_decode_smp(words, exp_len, &dec, &len) && len == exp_len,
                     "decode ISA_SMP sb_mode");
          test_check(dec.sb_mode == sb_modes[i],
                     "ISA_SMP sb_mode round-trip preserved");
@@ -23288,6 +23289,7 @@ static void test_volcanic_w113_defer_wait_and_cs_samples(pco_ctx *volcanic_ctx);
 static void test_volcanic_w114_cs_war_enc_swap_and_br_next(pco_ctx *volcanic_ctx);
 static void test_volcanic_w115_int_swap_alg_and_fcompact(pco_ctx *volcanic_ctx);
 static void test_volcanic_w116_vcompact_and_d0_rename(pco_ctx *volcanic_ctx);
+static void test_volcanic_w117_smp2dw_s8neg_alg(pco_ctx *volcanic_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23565,6 +23567,7 @@ int main(void)
       test_volcanic_w114_cs_war_enc_swap_and_br_next(volcanic_ctx);
       test_volcanic_w115_int_swap_alg_and_fcompact(volcanic_ctx);
       test_volcanic_w116_vcompact_and_d0_rename(volcanic_ctx);
+      test_volcanic_w117_smp2dw_s8neg_alg(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -32793,11 +32796,12 @@ static void test_volcanic_smp_narrow_components(pco_ctx *ctx)
          .lod = pco_vreg_none(),
       };
       uint32_t words[4] = { 0 };
-      test_check(pco_volcanic_encode_smp(&in, words) == 3U, "encode narrowed smp");
+      const unsigned exp_len = (in.nncoords || in.pplod || in.proj || in.array || in.dref || in.sb_mode != 3U) ? 3U : 2U;
+      test_check(pco_volcanic_encode_smp(&in, words) == exp_len, "encode narrowed smp");
       struct pco_volcanic_smp dec = { 0 };
       unsigned len = 0U;
-      test_check(pco_volcanic_decode_smp(words, 3U, &dec, &len) &&
-                 len == 3U && dec.chan == comps - 1U,
+      test_check(pco_volcanic_decode_smp(words, exp_len, &dec, &len) &&
+                 len == exp_len && dec.chan == comps - 1U,
                  "decode narrowed smp chan");
    }
 
@@ -45254,4 +45258,152 @@ test_volcanic_w116_vcompact_and_d0_rename(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_w116_vcompact_and_d0_rename\n");
+}
+
+static void
+test_volcanic_w117_smp2dw_s8neg_alg(pco_ctx *volcanic_ctx)
+{
+   /* 1. Default-W2 ISA_SMP (W2 == 0x000c0100U) elides to 2 dwords and
+    * round-trips identically; non-default sb_mode/pplod keeps 3 dwords.
+    */
+   {
+      struct pco_volcanic_smp smp = {
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_1,
+         .fence_wait = 0U,
+         .fence_set = 0U,
+         .dmn = 1U,
+         .lodm = 3U,
+         .chan = 3U,
+         .sb_mode = 3U,
+         .fcnorm = true,
+         .img_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 0U),
+         .smp_base = pco_vreg(PCO_VOLCANIC_BANK_SH, 8U),
+         .coord = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 4U),
+         .dst = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 8U),
+         .lod = pco_vreg_none(),
+         .lod_mode = 3U,
+      };
+      uint32_t w[4] = { 0 };
+      test_check(pco_volcanic_encode_smp(&smp, w) == 2U,
+                 "w117 default-W2 SMP elides to 2 dwords");
+      struct pco_volcanic_smp dec = { 0 };
+      unsigned len = 0U;
+      test_check(pco_volcanic_decode_smp(w, 2U, &dec, &len) && len == 2U &&
+                 dec.sb_mode == 3U && dec.dmn == 1U && dec.lodm == 3U &&
+                 dec.chan == 3U && dec.fcnorm && dec.sf == PCO_VOLCANIC_SF_1 &&
+                 dec.cc == PCO_VOLCANIC_CC_EXEC_MASK,
+                 "w117 2-dw SMP decodes with default W2");
+      smp.pplod = true;
+      test_check(pco_volcanic_encode_smp(&smp, w) == 3U,
+                 "w117 non-default W2 SMP stays 3 dwords");
+   }
+
+   /* 2. vcompact_fop() FMOVC must NOT swap when the sole non-zero SC has flr
+    * set (floor(0.5f) == +0.0f would break signed-zero tie-breaking).
+    */
+   {
+      struct pco_volcanic_fop f = {
+         .op = PCO_VOLCANIC_FOP_FMOVC,
+         .cc = PCO_VOLCANIC_CC_ALWAYS,
+         .sf = PCO_VOLCANIC_SF_NONE,
+         .tst_type = 2U, /* FMIN_TEST */
+         .cmp_mode = 1U,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 42U), /* 0.5f */
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1U),
+         .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src0_flr = true,
+      };
+      uint32_t w[4] = { 0 };
+      unsigned len = pco_volcanic_encode_fop(&f, w);
+      test_check(len >= 2U, "w117 FMOVC flr encodes");
+      struct pco_volcanic_fop df = { 0 };
+      test_check(pco_volcanic_decode_fop(w, len, &df, NULL) && df.src0_flr &&
+                 df.src0.bank == PCO_VOLCANIC_BANK_SC && df.src0.index == 42U,
+                 "w117 FMOVC flr preserves SC[42] in src0");
+   }
+
+   /* 3. INT.ADD with U8 SC val=80 (byte lane 3) compacts to S8 SC[31].b0 (-80)
+    * with neg=true (Word 3 -> Word 2).
+    */
+   {
+      uint16_t sc_u8 = 0U;
+      uint8_t elem = 0U;
+      test_check(pco_volcanic_sc_lookup_u8(80U, &sc_u8, &elem) && elem == 3U,
+                 "w117 U8=80 uses byte lane 3");
+      test_check((pco_volcanic_sc_table[31U] & 0xffU) == 0xb0U,
+                 "w117 SC[31].b0 is S8(-80)");
+      struct pco_volcanic_int orig = {
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .cc = PCO_VOLCANIC_CC_ALWAYS,
+         .sf = PCO_VOLCANIC_SF_NONE,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .dest_mask = true,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, sc_u8),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1U),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src0_elem = elem,
+      };
+      uint32_t w4[4] = { 0 }, w3[4] = { 0 };
+      test_check(pco_volcanic_encode_int(&orig, w4) == 4U,
+                 "w117 U8=80 .b3 INT.ADD encodes to 4 dwords");
+      orig.src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 31U);
+      orig.src0_fmt = PCO_VOLCANIC_INT_FMT_S8;
+      orig.src0_elem = 0U;
+      orig.src0_neg = true;
+      test_check(pco_volcanic_encode_int(&orig, w3) == 3U,
+                 "w117 S8=-80 .b0 neg INT.ADD compacts to 3 dwords");
+   }
+
+   /* 4. Nested clamp + Volcanic-wide bitfield_select NIR folds. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "w117_alg_clamp");
+      nir_def *x = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                  .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+      nir_def *m1 = nir_fmin(&b, x, nir_imm_float(&b, 1.0f));
+      nir_def *m2 = nir_fmax(&b, m1, nir_imm_float(&b, 0.0f));
+      nir_def *m3 = nir_fmin(&b, m2, nir_imm_float(&b, 0.99999f));
+      nir_def *fs = nir_fmax(&b, nir_fmin(&b, nir_fsat(&b, x), nir_imm_float(&b, 0.5f)),
+                             nir_imm_float(&b, 0.0f));
+      nir_def *res = nir_fadd(&b, m3, fs);
+      nir_store_output(&b, res, nir_imm_int(&b, 0),
+                       .write_mask = 1,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+      pco_data data = { 0 };
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      unsigned fmin_cnt = 0U, fmax_cnt = 0U;
+      nir_foreach_function_impl (impl, b.shader) {
+         nir_foreach_block (blk, impl) {
+            nir_foreach_instr (instr, blk) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_fmin)
+                  fmin_cnt++;
+               else if (alu->op == nir_op_fmax)
+                  fmax_cnt++;
+            }
+         }
+      }
+      test_check(fmin_cnt == 2U && fmax_cnt == 1U,
+                 "w117 nested clamp (3->2) + fmax(fmin(fsat),0) (3->2) folded");
+      ralloc_free(b.shader);
+   }
+
+   printf("PASS: volcanic_w117_smp2dw_s8neg_alg\n");
 }
