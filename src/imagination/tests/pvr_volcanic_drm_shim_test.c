@@ -74132,6 +74132,420 @@ check_sh_dma_preamble_pds(const char *bvnc, bool enable_preamble)
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static int
+run_wave86_zls_clean_draw_copy_barrier_child(void)
+{
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_3,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+   LOAD_INST(vkGetPhysicalDeviceMemoryProperties);
+
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) == VK_SUCCESS);
+
+   float prio = 1.0f;
+   VkPhysicalDeviceVulkan13Features feat13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .synchronization2 = VK_TRUE,
+      .dynamicRendering = VK_TRUE,
+   };
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &feat13,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U,
+         .queueCount = 1U,
+         .pQueuePriorities = &prio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkCreateBuffer);
+   LOAD_DEV(vkDestroyBuffer);
+   LOAD_DEV(vkGetBufferMemoryRequirements);
+   LOAD_DEV(vkBindBufferMemory);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+   LOAD_DEV(vkCmdClearDepthStencilImage);
+   LOAD_DEV(vkCmdCopyBufferToImage);
+   LOAD_DEV(vkCmdPipelineBarrier2);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdSetViewport);
+   LOAD_DEV(vkCmdSetScissor);
+   LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkDestroyPipeline);
+
+   VkCommandPool pool = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+   }, NULL, &pool) == VK_SUCCESS);
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+   struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+
+   VkPhysicalDeviceMemoryProperties mp;
+   p_vkGetPhysicalDeviceMemoryProperties(pdev, &mp);
+   (void)mp;
+
+   /* H2: 64x64x7 D16_UNORM / S8_UINT unaligned 1x1 mip (m=6) clear routes
+    * to CPU transfer op AFTER aligned GPU passes, and setup_sub_cmd_zls skips
+    * unaligned bases without corrupting mip 5.
+    */
+   const struct { VkFormat fmt; VkImageAspectFlags asp; } ds_cases[2] = {
+      { VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT },
+      { VK_FORMAT_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT },
+   };
+   for (unsigned i = 0U; i < 2U; i++) {
+      VkImage im = VK_NULL_HANDLE;
+      VkDeviceMemory mem = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = ds_cases[i].fmt,
+         .extent = { 64U, 64U, 1U },
+         .mipLevels = 7U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT,
+      }, NULL, &im) == VK_SUCCESS);
+      VkMemoryRequirements mr;
+      p_vkGetImageMemoryRequirements(device, im, &mr);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = mr.size,
+         .memoryTypeIndex = 0U,
+      }, NULL, &mem) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, im, mem, 0U) == VK_SUCCESS);
+
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      VkClearDepthStencilValue cv = { .depth = 0.5f, .stencil = 0x33U };
+      VkImageSubresourceRange sr = { ds_cases[i].asp, 0U, 7U, 0U, 1U };
+      p_vkCmdClearDepthStencilImage(cb, im, VK_IMAGE_LAYOUT_GENERAL, &cv, 1U, &sr);
+      unsigned gpu_zls_subs = 0U, cpu_m6_ops = 0U;
+      bool saw_cpu_after_gpu = false;
+      list_for_each_entry (struct pvr_volcanic_sub_cmd, s, &cmd->sub_cmds, link) {
+         if (s->type == PVR_SUB_CMD_TYPE_GRAPHICS && s->zls_configured) {
+            assert((s->isp_zload_store_base.addr & 0xfU) == 0U ||
+                   !s->has_depth_buffer);
+            assert((s->isp_stencil_load_store_base.addr & 0xfU) == 0U ||
+                   !s->has_stencil_buffer);
+            gpu_zls_subs++;
+         } else if (s->type == PVR_SUB_CMD_TYPE_TRANSFER) {
+            util_dynarray_foreach (&s->transfer_ops, struct pvr_volcanic_transfer_op, op) {
+               if (op->kind == PVR_VOLCANIC_TRANSFER_OP_CLEAR_DEPTH_STENCIL_IMAGE &&
+                   op->clear_range.baseMipLevel == 6U &&
+                   op->clear_range.levelCount == 1U) {
+                  cpu_m6_ops++;
+                  if (gpu_zls_subs == 6U)
+                     saw_cpu_after_gpu = true;
+               }
+            }
+         }
+      }
+      assert(gpu_zls_subs == 6U);
+      assert(cpu_m6_ops == 1U);
+      assert(saw_cpu_after_gpu);
+
+      /* Direct render to unaligned mip 6 skips ZLS rather than truncating addr. */
+      VkImageView iv6 = VK_NULL_HANDLE;
+      assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = im,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = ds_cases[i].fmt,
+         .subresourceRange = { ds_cases[i].asp, 6U, 1U, 0U, 1U },
+      }, NULL, &iv6) == VK_SUCCESS);
+      VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = iv6,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue = { .depthStencil = cv },
+      };
+      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 0, 0 }, { 1U, 1U } },
+         .layerCount = 1U,
+         .pDepthAttachment = (ds_cases[i].asp & VK_IMAGE_ASPECT_DEPTH_BIT) ? &att : NULL,
+         .pStencilAttachment = (ds_cases[i].asp & VK_IMAGE_ASPECT_STENCIL_BIT) ? &att : NULL,
+      });
+      assert(cmd->current_sub_cmd && !cmd->current_sub_cmd->zls_configured);
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      p_vkDestroyImageView(device, iv6, NULL);
+      p_vkDestroyImage(device, im, NULL);
+      p_vkFreeMemory(device, mem, NULL);
+   }
+
+   /* H3a: draw_state_clean_gen fast path emits only DCE_DRAW on identical
+    * consecutive draws and invalidates on scissor/barrier changes.
+    */
+   uint32_t spv_buf[2048];
+   uint32_t vs_sz = build_sh_cache_test_vs_spv(spv_buf, ARRAY_SIZE(spv_buf));
+   VkShaderModule vs_mod = VK_NULL_HANDLE, fs_mod = VK_NULL_HANDLE;
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = vs_sz, .pCode = spv_buf,
+   }, NULL, &vs_mod) == VK_SUCCESS);
+   uint32_t fs_sz = build_sh_cache_test_fs_spv(spv_buf, ARRAY_SIZE(spv_buf),
+                                               0U, 0U, 0U, 0x13579bdfU);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = fs_sz, .pCode = spv_buf,
+   }, NULL, &fs_mod) == VK_SUCCESS);
+   VkPipelineLayout pl = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+   }, NULL, &pl) == VK_SUCCESS);
+   VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+   VkPipeline pipe = VK_NULL_HANDLE;
+   VkPipelineShaderStageCreateInfo stages[2] = {
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_mod, .pName = "main" },
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+   };
+   VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+   VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xfU };
+   assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &(VkPipelineRenderingCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+         .colorAttachmentCount = 1U, .pColorAttachmentFormats = &cfmt,
+      },
+      .stageCount = 2U, .pStages = stages,
+      .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      },
+      .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      },
+      .pViewportState = &(VkPipelineViewportStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+         .viewportCount = 1U, .scissorCount = 1U,
+      },
+      .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+         .lineWidth = 1.0f,
+      },
+      .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+         .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+      },
+      .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+         .attachmentCount = 1U, .pAttachments = &cba,
+      },
+      .pDynamicState = &(VkPipelineDynamicStateCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+         .dynamicStateCount = 2U, .pDynamicStates = dyn_states,
+      },
+      .layout = pl,
+   }, NULL, &pipe) == VK_SUCCESS);
+
+   VkImage rt = VK_NULL_HANDLE;
+   VkDeviceMemory rt_mem = VK_NULL_HANDLE;
+   VkImageView rt_iv = VK_NULL_HANDLE;
+   create_bound_test_image(p_vkCreateImage, p_vkGetImageMemoryRequirements,
+                           p_vkAllocateMemory, p_vkBindImageMemory,
+                           p_vkCreateImageView, device, 0U, cfmt,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, 1U, &rt, &rt_mem, &rt_iv);
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   VkRenderingAttachmentInfo ca = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = rt_iv, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 64U, 64U } }, .layerCount = 1U,
+      .colorAttachmentCount = 1U, .pColorAttachments = &ca,
+   });
+   struct pvr_volcanic_sub_cmd *rsub = cmd->current_sub_cmd;
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   VkViewport vp = { 0, 0, 64, 64, 0, 1 };
+   VkRect2D sc = { { 0, 0 }, { 64U, 64U } };
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   assert(rsub->last_clean_draw_gen != 0U);
+   assert(cmd->draw_state_clean_gen == rsub->last_clean_draw_gen);
+   const uint32_t ppp1 = rsub->ppp_state_count;
+   const uint32_t sc1 = rsub->scissor_emit_count;
+   const uint32_t gen1 = cmd->draw_state_clean_gen;
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   assert(rsub->draw_count == 2U);
+   assert(rsub->ppp_state_count == ppp1);
+   assert(rsub->scissor_emit_count == sc1);
+   assert(cmd->draw_state_clean_gen == gen1);
+   VkRect2D sc2 = { { 0, 0 }, { 16U, 16U } };
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc2);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   assert(rsub->scissor_emit_count > sc1);
+   p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+   });
+   assert(cmd->draw_state_clean_gen == 0U);
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   /* H3b: COPY -> COPY barrier skips split for provably disjoint images and
+    * splits for aliasing images on CSF5.
+    */
+   VkImage img_b = VK_NULL_HANDLE;
+   VkDeviceMemory img_b_mem = VK_NULL_HANDLE;
+   VkImageView img_b_iv = VK_NULL_HANDLE;
+   create_bound_test_image(p_vkCreateImage, p_vkGetImageMemoryRequirements,
+                           p_vkAllocateMemory, p_vkBindImageMemory,
+                           p_vkCreateImageView, device, 0U, cfmt,
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, 1U, &img_b, &img_b_mem, &img_b_iv);
+   VkBuffer buf = VK_NULL_HANDLE;
+   VkDeviceMemory buf_mem = VK_NULL_HANDLE;
+   assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 64U * 64U * 4U,
+      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+   }, NULL, &buf) == VK_SUCCESS);
+   VkMemoryRequirements bmr;
+   p_vkGetBufferMemoryRequirements(device, buf, &bmr);
+   assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = bmr.size, .memoryTypeIndex = 0U,
+   }, NULL, &buf_mem) == VK_SUCCESS);
+   assert(p_vkBindBufferMemory(device, buf, buf_mem, 0U) == VK_SUCCESS);
+
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   VkBufferImageCopy reg = {
+      .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+      .imageExtent = { 64U, 64U, 1U },
+   };
+   p_vkCmdCopyBufferToImage(cb, buf, rt, VK_IMAGE_LAYOUT_GENERAL, 1U, &reg);
+   struct pvr_volcanic_sub_cmd *csub = cmd->current_sub_cmd;
+   assert(csub && csub->type == PVR_SUB_CMD_TYPE_COMPUTE && csub->has_transfer_dispatch);
+   VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .image = rt,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+   };
+   p_vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1U, .pImageMemoryBarriers = &ib,
+   });
+   assert(csub->copy_to_copy_barrier && !csub->copy_barrier_overflow);
+   assert(csub->copy_barrier_count == 1U);
+   /* Disjoint image B must stay in the same sub-command. */
+   p_vkCmdCopyBufferToImage(cb, buf, img_b, VK_IMAGE_LAYOUT_GENERAL, 1U, &reg);
+   assert(cmd->current_sub_cmd == csub);
+   /* Aliasing image rt must split into a new sub-command. */
+   p_vkCmdCopyBufferToImage(cb, buf, rt, VK_IMAGE_LAYOUT_GENERAL, 1U, &reg);
+   assert(cmd->current_sub_cmd != csub);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   p_vkDestroyBuffer(device, buf, NULL);
+   p_vkFreeMemory(device, buf_mem, NULL);
+   p_vkDestroyImageView(device, img_b_iv, NULL);
+   p_vkDestroyImage(device, img_b, NULL);
+   p_vkFreeMemory(device, img_b_mem, NULL);
+   p_vkDestroyImageView(device, rt_iv, NULL);
+   p_vkDestroyImage(device, rt, NULL);
+   p_vkFreeMemory(device, rt_mem, NULL);
+   p_vkDestroyPipeline(device, pipe, NULL);
+   p_vkDestroyPipelineLayout(device, pl, NULL);
+   p_vkDestroyShaderModule(device, fs_mod, NULL);
+   p_vkDestroyShaderModule(device, vs_mod, NULL);
+   p_vkDestroyCommandPool(device, pool, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   return 0;
+}
+
+static void
+check_wave86_zls_clean_draw_copy_barrier(const char *bvnc)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
+      assert(setenv("PVR_VOLCANIC_CPU_TRANSFER", "0", 1) == 0);
+      assert(setenv("PVR_TEST_WAVE86_CHILD", "1", 1) == 0);
+      execv("/proc/self/exe", (char *[]){ "/proc/self/exe", NULL });
+      _exit(127);
+   }
+   int status = 0;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(void)
 {
    /* Keep negative cache-corruption tests from poisoning the shared host
@@ -74152,6 +74566,8 @@ int main(void)
       return run_cs_sh_tmpl_cache_child();
    if (getenv("PVR_TEST_PREAMBLE_PDS_CHILD"))
       return run_sh_dma_preamble_pds_child();
+   if (getenv("PVR_TEST_WAVE86_CHILD"))
+      return run_wave86_zls_clean_draw_copy_barrier_child();
    if (getenv("PVR_TEST_TEX_COMBINED_CACHE_ASSOC_CHILD"))
       return run_tex_combined_cache_assoc_child();
 
@@ -74410,5 +74826,6 @@ int main(void)
    check_sh_dma_preamble_pds("70.3.2448.1042", true);
    check_sh_dma_preamble_pds("71.2.2448.1212", false);
    check_sh_dma_preamble_pds("71.2.2448.1212", true);
+   check_wave86_zls_clean_draw_copy_barrier("71.2.2448.1212");
    return 0;
 }

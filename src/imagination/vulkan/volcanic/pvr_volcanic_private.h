@@ -1452,6 +1452,8 @@ struct pvr_volcanic_sub_cmd {
     */
    bool wait_gfx_geom_safe;
    bool copy_to_copy_barrier;
+   bool copy_barrier_overflow;
+   uint8_t copy_barrier_count;
    /* A barrier made shader writes visible to copies. Only a dispatch that
     * uses nothing but buffers may still join the job.
     */
@@ -1671,6 +1673,23 @@ struct pvr_volcanic_sub_cmd {
    uint32_t last_ppp_fs_tex_pds_dw;
    uint64_t last_ppp_fs_coeff_off;
    uint32_t last_ppp_fs_usc_bytes;
+   uint32_t last_clean_draw_gen;
+   uint32_t last_clean_vbo_gen;
+   const struct pvr_volcanic_pipeline *last_clean_pipe;
+   const struct pvr_query_pool *last_clean_occ_pool;
+   uint32_t last_clean_occ_query;
+   uint32_t last_clean_desc_mask;
+   uint32_t last_clean_max_safe_vtx_offset;
+   int64_t last_clean_raw_vtx_offset;
+   uint32_t last_clean_raw_first_instance;
+   uint32_t last_clean_instance;
+   uint32_t last_clean_draw_id;
+   bool last_clean_has_safe_vtx_range;
+   bool last_clean_ignore_first_instance;
+   bool last_clean_has_draw_id;
+   bool last_clean_primitive_restart;
+   bool last_clean_generate_prim_id;
+   uint32_t last_clean_topology;
 
    /* The kick writes an imported/exported BO (attachment or CDM destination). */
    bool writes_external_bo;
@@ -1711,6 +1730,11 @@ struct pvr_volcanic_sub_cmd {
    uint64_t vs_read_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
    uint64_t gfx_read_addrs[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
    uint64_t gfx_read_ends[PVR_VOLCANIC_MAX_PENDING_FRAG_WRITES];
+   uint64_t copy_barrier_addrs[8];
+   uint64_t copy_barrier_ends[8];
+   const struct pvr_descriptor_set *last_clean_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t last_clean_desc_gens[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t last_clean_dyn_offset_gens[PVR_MAX_DESCRIPTOR_SETS];
 };
 
 struct pvr_volcanic_vertex_binding_state {
@@ -2497,6 +2521,8 @@ struct pvr_volcanic_cmd_buffer {
     */
    uint32_t push_const_gen_next;
    uint32_t vertex_bindings_gen_next;
+   uint32_t draw_state_clean_gen;
+   uint32_t draw_state_clean_gen_next;
    struct pvr_volcanic_cmd_draw_caches *caches;
    uint32_t reset_dirty_flags;
 

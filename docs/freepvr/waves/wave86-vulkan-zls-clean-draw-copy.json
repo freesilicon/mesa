@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave86-vulkan-zls-clean-draw-copy",
+  "target_sha": "2d1a9c6c3e85ebce9eae45043ce8b3dc16e390b8",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-unaligned-zls-mip-clear",
+      "title": "Route unaligned depth/stencil mips to CPU clear and guard ZLS base alignment",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c:pvr_volcanic_zls_mip_aligned,pvr_volcanic_try_gpu_clear_ds;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_setup_sub_cmd_zls",
+      "attribution": "ISP_ZLOAD_BASE and ISP_STENCIL_LOAD_BASE shift out bits [3:0]. Tightly packed twiddled 64x64 chains place mip 6 (1x1) at offset 10920 (D16, mod 16 = 8) and 5460 (S8, mod 16 = 4), causing GPU clears to truncate into mip 5 and leave mip 6 untouched. Running aligned mips on GPU first and unaligned mips on CPU afterward lifts the wave84 clear/blit verification suite on DXT-48-1536 (FBCDC=0) from 304/306 to 306/306 PASS with zero spill from mip 5 into mip 6 (d16_64x64 mip6 5a5a == 5a5a, s8_64x64 mip6 5a == 5a) and 0 differing hashes across 98 parity cases.",
+      "independent": true
+    },
+    {
+      "id": "h2-draw-state-clean-gen-fast-path",
+      "title": "Skip redundant draw state validation and emission via draw_state_clean_gen",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_invalidate_draw_clean,pvr_volcanic_emit_dce_draw_common",
+      "attribution": "When consecutive draws in the same sub-command share pipeline, dynamic state, descriptor sets/update_gens/dyn_offset_gens, vertex bindings, occlusion query, and draw parameters, emit only the DCE_DRAW packet. Bypasses bisect hooks, control-stream dumps, draw attribution, indirect draws, XFB, GS/tess, split-instance, and non-fast-MRU scratch/spill/meta templates. Measured on DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=20, reps=100): h3a_record_1000draws 0.2509 -> 0.1086 ms (-56.7%, p95 of 8 run medians 0.2533 -> 0.1264 ms, -50.1%, 8/8 wins).",
+      "independent": true
+    },
+    {
+      "id": "h3-disjoint-copy-barrier-gating",
+      "title": "Gate CSF5 copy_to_copy_barrier on transfer dispatches and track explicit barrier ranges",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_note_copy_barrier_range,copy_range_overlaps_barrier,begin_image_copy",
+      "attribution": "Previously any COPY -> COPY barrier after a compute dispatch armed copy_to_copy_barrier unconditionally and split subsequent image copies even when no transfer dispatch existed or barrier resources were provably disjoint. Now gates on has_transfer_dispatch and tracks up to 8 explicit image/buffer barrier ranges, failing closed on global barriers or overflow; disjoint copies stay in-stream while aliasing copies still split.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 2d1a9c6c3e85ebce9eae45043ce8b3dc16e390b8 touching src/imagination/vulkan/volcanic/pvr_volcanic_private.h, src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c, src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c, and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "CPU command-buffer draw recording overhead across 1000 consecutive identical draws (h3a_record_1000draws)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=20, reps=100, p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.2509,
+      "candidate_median": 0.1086,
+      "baseline_tail": 0.2533,
+      "candidate_tail": 0.1264,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

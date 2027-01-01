@@ -3122,6 +3122,43 @@ bool pvr_volcanic_try_gpu_clear_color(struct pvr_volcanic_cmd_buffer *cmd_buffer
    return true;
 }
 
+static bool
+pvr_volcanic_zls_mip_aligned(const struct pvr_image *img,
+                             uint32_t mip,
+                             uint32_t layer,
+                             uint32_t count)
+{
+   const VkImageSubresource res = {
+      .aspectMask = img->vk.aspects,
+      .mipLevel = mip,
+      .arrayLayer = layer,
+   };
+   VkSubresourceLayout layout = { 0 };
+   pvr_get_image_subresource_layout(img, &res, &layout);
+   const pvr_dev_addr_t ds_addr =
+      img->fbcdc.bound
+         ? PVR_DEV_ADDR_OFFSET(img->fbcdc.encoded_addr, layout.offset)
+         : PVR_DEV_ADDR_OFFSET(img->dev_addr, layout.offset);
+   if ((ds_addr.addr & 0xfU) != 0U)
+      return false;
+   if (count > 1U && (layout.arrayPitch & 0xfU) != 0U)
+      return false;
+   if (img->fbcdc.split_ds) {
+      const struct pvr_image_plane *stencil = &img->planes[1];
+      const uint64_t sls_off =
+         stencil->mip_levels[mip].offset + (uint64_t)layer * stencil->layer_size;
+      const pvr_dev_addr_t sls_addr =
+         img->fbcdc.bound
+            ? PVR_DEV_ADDR_OFFSET(img->fbcdc.stencil.encoded_addr, sls_off)
+            : PVR_DEV_ADDR_OFFSET(img->dev_addr, stencil->offset + sls_off);
+      if ((sls_addr.addr & 0xfU) != 0U)
+         return false;
+      if (count > 1U && (stencil->layer_size & 0xfU) != 0U)
+         return false;
+   }
+   return true;
+}
+
 bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
                                    VkImage imageHandle,
                                    const VkClearDepthStencilValue *pDepthStencil,
@@ -3152,11 +3189,35 @@ bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    VkDevice dev_h = pvr_device_to_handle(device);
    VkCommandBuffer cb_h = pvr_volcanic_cmd_buffer_to_handle(cmd_buffer);
 
+   /* ISP_ZLOAD_BASE / ISP_STENCIL_LOAD_BASE shift out bits [3:0]. Run aligned
+    * mips on GPU first, then emit CPU clear ops for any unaligned mips (such
+    * as 1x1 D16/S8 tails) afterward so a coarser mip's ZLS store cannot
+    * clobber them.
+    */
+   uint32_t unaligned_mip_mask = 0U;
+   bool any_gpu = false;
+   bool any_unaligned = false;
    for (uint32_t m = 0U; m < mips; m++) {
       const uint32_t mip = range->baseMipLevel + m;
       const VkExtent3D ext = vk_image_mip_level_extent(&img->vk, mip);
       const uint32_t pass_layers =
          pvr_volcanic_xfer_pass_layers(img, ext, layers);
+      bool mip_aligned = true;
+      for (uint32_t l = 0U; l < layers; l += pass_layers) {
+         const uint32_t count = MIN2(pass_layers, layers - l);
+         const uint32_t layer = range->baseArrayLayer + l;
+         if (!pvr_volcanic_zls_mip_aligned(img, mip, layer, count)) {
+            mip_aligned = false;
+            break;
+         }
+      }
+      if (!mip_aligned) {
+         if (m < 32U)
+            unaligned_mip_mask |= BITFIELD_BIT(m);
+         any_unaligned = true;
+         continue;
+      }
+      any_gpu = true;
       for (uint32_t l = 0U; l < layers; l += pass_layers) {
          const uint32_t count = MIN2(pass_layers, layers - l);
          const uint32_t layer = range->baseArrayLayer + l;
@@ -3206,6 +3267,30 @@ bool pvr_volcanic_try_gpu_clear_ds(struct pvr_volcanic_cmd_buffer *cmd_buffer,
          PVR_PER_ARCH(CmdBeginRendering)(cb_h, &ri);
          pvr_volcanic_cmd_end_rendering_now(cmd_buffer);
          PVR_PER_ARCH(DestroyImageView)(dev_h, iv, NULL);
+      }
+   }
+   if (any_unaligned) {
+      if (!any_gpu)
+         return false;
+      for (uint32_t m = 0U; m < mips; m++) {
+         const uint32_t mip = range->baseMipLevel + m;
+         const bool skip = m < 32U ? !(unaligned_mip_mask & BITFIELD_BIT(m))
+                                   : pvr_volcanic_zls_mip_aligned(img, mip,
+                                                                  range->baseArrayLayer,
+                                                                  1U);
+         if (skip)
+            continue;
+         struct pvr_volcanic_transfer_op *op =
+            pvr_volcanic_transfer_op_begin(cmd_buffer);
+         if (!op)
+            return true;
+         op->kind = PVR_VOLCANIC_TRANSFER_OP_CLEAR_DEPTH_STENCIL_IMAGE;
+         op->dst_image = imageHandle;
+         op->clear_ds = *pDepthStencil;
+         op->clear_range = *range;
+         op->clear_range.baseMipLevel = mip;
+         op->clear_range.levelCount = 1U;
+         transfer_mark_dst_image_external(cmd_buffer->current_sub_cmd, imageHandle);
       }
    }
    return true;
