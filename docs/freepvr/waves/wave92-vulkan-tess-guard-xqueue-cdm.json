@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave92-vulkan-tess-guard-xqueue-cdm",
+  "target_sha": "aaa93eb629df8033b9df4a09429b1f37af4319a4",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-xqueue-tess-guard-scope",
+      "title": "Scope cross-queue speculative tessellation guard drain to conflicting submits",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_tess_guard_conflicts_sub_cmd,pvr_volcanic_queue_resolve_tess_guards_for_submit,pvr_volcanic_driver_queue_submit",
+      "attribution": "Replaces the unconditional cross-queue tess guard drain in pvr_volcanic_driver_queue_submit() with pvr_volcanic_queue_resolve_tess_guards_for_submit(). Skips draining another queue when it has zero pending guards or when the incoming submit has no wait semaphores and no sub-command conflicts with any pending guard, while continuing to drain fail-closed on wait semaphores, same-CB resubmits across queues (via the new same_queue parameter), overlapping or unknown accesses, and side-effecting ops. All FBCDC storage_submit_mtx invariants remain unchanged. On DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians): h1_xqueue_tess_disj_16 22.4550 -> 4.1146 ms (-81.7%, p95 33.6595 -> 32.0886 ms, 6/8 wins) with host-side byte-exact parity (h1_q0.bin and h1_q1.bin: 1048576/1048576 bytes each, 0 differing). Host drm-shim tests verify empty and disjoint cross-queue submits defer while wait semaphores, same-CB resubmits, and overlapping attachment writes drain fail-closed.",
+      "independent": true
+    },
+    {
+      "id": "h2-narrow-tess-guard-conflicts",
+      "title": "Narrow false tess guard conflicts on WRITE_TIMESTAMP ops and unused UPDATE_AFTER_BIND sets",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_timestamp_ops_spec_safe;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_sub_cmd_record_gfx_reads;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_sub_cmd_is_guard_ordered,pvr_volcanic_driver_queue_submit",
+      "attribution": "Exposes pvr_volcanic_timestamp_ops_spec_safe() as a shared inline helper and introduces pvr_volcanic_sub_cmd_is_guard_ordered() so disjoint graphics passes carrying only WRITE_TIMESTAMP pre/post_timestamp_ops no longer force speculative tess guard drains (keeping lane-join ordered unchanged and keeping query_ops and non-timestamp ops fail-closed). Also removes check_all_sets = is_tess || has_gs from pvr_volcanic_sub_cmd_record_gfx_reads(), relying on pvr_volcanic_gather_pre_rast_hazard_info() which already scans VS/TCS/TES/GS before lowering and preserves vs_non_ubo_bindings, avoiding false gfx_read_unknown from unrelated UPDATE_AFTER_BIND or mutable descriptor sets. On DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians): h2_tess_ts_disj_16 57.3081 -> 54.0012 ms (-5.8%, p95 57.3831 -> 54.0205 ms, 8/8 wins) and h2_tess_uab_disj_16 17.3557 -> 15.7240 ms (-9.4%, p95 17.8887 -> 18.0468 ms, 7/8 wins), both with host-side byte-exact parity (h2_ts_out.bin and h2_uab_out.bin: 1048576/1048576 bytes each, 0 differing) and monotonic timestamps. Host drm-shim tests cover timestamp deferral, COPY_RESULTS fail-closed rejection, and unused UPDATE_AFTER_BIND descriptor sets on tess pipelines.",
+      "independent": true
+    },
+    {
+      "id": "h3-cdm-only-chain-and-tcs-intervals",
+      "title": "Preserve chained CDM-only fence flag and handle sound iand/ior/feq/fneu/ffract/b2f TCS intervals",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_submit_compute_sub_cmd_opts;src/imagination/vulkan/volcanic/pvr_volcanic_tess.c:pvr_tess_iv_ctx_push_cmp_into,pvr_tess_iv_ctx_push_cmp,pvr_tess_scalar_interval_ctx",
+      "attribution": "Preserves volcanic_wait_sync_is_cdm_only across chained gs_pre_compute submissions (captured after any lane join so no non-CDM work exists in wait_sync) to avoid false cdm_sync_is_fallback reports. Extends pvr_tess_iv_ctx_push_cmp() via recursive pvr_tess_iv_ctx_push_cmp_into() to handle iand (when true), ior (when false via De Morgan), feq (when true), and fneu (when false) while keeping requires_non_nan strictly fail-closed, and adds nir_op_b2f32, nir_op_b2f16, and finite-input nir_op_ffract to pvr_tess_scalar_interval_ctx() (keeping neg_min_only and s625_neg_branch_nan fail-closed at 64U). On DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians): h3_iand_clamp_16 12.6497 -> 10.1032 ms (-20.1%, p95 13.2942 -> 10.6364 ms, 8/8 wins) with host-side byte-exact parity (h3_iand_out.bin: 1048576/1048576 bytes, 0 differing). Host drm-shim tests cover chained gs_pre_compute volcanic_wait_sync_is_cdm_only preservation plus 7 new SPIR-V TCS shaders (w92_iand8=8, w92_ior_nan64=64, w92_ior_nonnan8=8, w92_feq4=4, w92_ffract7=7, w92_ffract_nan64=64, w92_b2f8=8).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit aaa93eb629df8033b9df4a09429b1f37af4319a4 touching src/imagination/vulkan/volcanic/pvr_volcanic_private.h, src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c, src/imagination/vulkan/volcanic/pvr_volcanic_queue.c, src/imagination/vulkan/volcanic/pvr_volcanic_tess.c, and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Speculative tessellation guard CPU wait and unbounded TCS interval fallback overhead (h3_iand_clamp_16)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 12.6497,
+      "candidate_median": 10.1032,
+      "baseline_tail": 13.2942,
+      "candidate_tail": 10.6364,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 34.3 C / skin 38.43 C, post battery 34.5 C / skin 40.56 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 34.3 C / skin 38.43 C, post battery 34.5 C / skin 40.56 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
