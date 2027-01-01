@@ -17159,7 +17159,8 @@ imadd64_unfolded:
          data_off++;
 
       struct pco_volcanic_reg tap_addr;
-      if (!vemit_get_temp_pair_align(vc, 2U, &tap_addr)) {
+      /* TAP and DMA.ST accept unaligned TEMP pairs on 0x70244810/0x71244812. */
+      if (!vemit_get_temp_pair_align(vc, 1U, &tap_addr)) {
          mesa_loge("pco-volcanic: smp.wrt failed to allocate even temp pair");
          return false;
       }

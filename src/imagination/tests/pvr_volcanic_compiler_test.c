@@ -23272,6 +23272,7 @@ static void test_volcanic_w97_pco_fixes_and_opts(pco_ctx *dxt_ctx, pco_ctx *csf4
 static void test_volcanic_w98_pco_fixes(pco_ctx *dxt_ctx);
 static void test_volcanic_w99_splat_and_pck_prog(pco_ctx *dxt_ctx);
 static void test_volcanic_w100_absneg_and_narrow_flags(pco_ctx *dxt_ctx);
+static void test_volcanic_w101_cs_imgstore_and_live_temps(pco_ctx *dxt_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23533,6 +23534,7 @@ int main(void)
       test_volcanic_w98_pco_fixes(volcanic_ctx);
       test_volcanic_w99_splat_and_pck_prog(volcanic_ctx);
       test_volcanic_w100_absneg_and_narrow_flags(volcanic_ctx);
+      test_volcanic_w101_cs_imgstore_and_live_temps(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -42171,4 +42173,312 @@ test_volcanic_w100_absneg_and_narrow_flags(pco_ctx *dxt_ctx)
    }
 
    printf("PASS: volcanic_w100_absneg_and_narrow_flags\n");
+}
+
+static void
+test_volcanic_w101_cs_imgstore_and_live_temps(pco_ctx *dxt_ctx)
+{
+   /* 1. CS imageStore full-pipeline regression across RGBA16F (exact #653
+    *    value pattern), RGBA8, RG16, and formatless float packs.
+    */
+   static const struct {
+      enum pipe_format fmt;
+      uint16_t expected_conv_fmt;
+      unsigned expected_pck_cnt;
+      unsigned expected_dma_bytes;
+      float vals[4];
+   } img_cases[] = {
+      { PIPE_FORMAT_R16G16B16A16_FLOAT, 14U, 2U, 8U, { 1.5f, -2.0f, 0.25f, 4.0f } },
+      { PIPE_FORMAT_R8G8B8A8_UNORM, 59U, 1U, 4U, { 0.25f, 0.25f, 0.25f, 0.25f } },
+      { PIPE_FORMAT_R16G16_FLOAT, 14U, 1U, 4U, { 0.5f, -1.0f, 0.0f, 1.0f } },
+      { PIPE_FORMAT_NONE, 0U, 21U, 0U, { 0.25f, 0.5f, 0.75f, 1.0f } },
+      { PIPE_FORMAT_NONE, 0U, 18U, 0U, { 0.25f, 0.25f, 0.25f, 0.25f } },
+   };
+   for (unsigned ci = 0U; ci < ARRAY_SIZE(img_cases); ci++) {
+      void *mem_ctx = ralloc_context(NULL);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(dxt_ctx), "w101_cs_imgstore");
+      b.shader->info.internal = false;
+      b.shader->info.writes_memory = true;
+      b.shader->info.workgroup_size[0] = 64U;
+      b.shader->info.workgroup_size[1] = 1U;
+      b.shader->info.workgroup_size[2] = 1U;
+
+      const struct glsl_type *img_type =
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT);
+      nir_variable *img_var =
+         nir_variable_create(b.shader, nir_var_image, img_type, "out_img");
+      img_var->data.descriptor_set = 0U;
+      img_var->data.binding = 0U;
+      img_var->data.image.format = img_cases[ci].fmt;
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *coord = nir_vec4(&b, lid, nir_imm_int(&b, 0),
+                                nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+      nir_def *val = nir_imm_vec4(&b, img_cases[ci].vals[0],
+                                  img_cases[ci].vals[1],
+                                  img_cases[ci].vals[2],
+                                  img_cases[ci].vals[3]);
+      nir_image_deref_store(&b, &nir_build_deref_var(&b, img_var)->def,
+                            coord, nir_imm_int(&b, 0), val,
+                            nir_imm_int(&b, 0),
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .src_type = nir_type_float32);
+
+      pco_binding_data bind0 = {
+         .used = true,
+         .stride = 32U,
+         .tex_slot_offset = ~0U,
+      };
+      pco_data data = { 0 };
+      data.common.desc_sets[0].used = true;
+      data.common.desc_sets[0].binding_count = 1U;
+      data.common.desc_sets[0].bindings = &bind0;
+      data.common.desc_sets[0].range = (pco_range){ .start = 0U, .count = 8U };
+      data.common.desc_sets[0].bindings[0].range =
+         (pco_range){ .start = 0U, .count = 8U, .stride = 8U };
+      data.common.shareds = 8U;
+      data.common.sys_vals[SYSTEM_VALUE_LOCAL_INVOCATION_INDEX] =
+         (pco_range){ .start = 0U, .count = 1U };
+      data.common.vtxins = 1U;
+      data.cs.workgroup_size[0] = 64U;
+      data.cs.workgroup_size[1] = 1U;
+      data.cs.workgroup_size[2] = 1U;
+
+      pco_preprocess_nir(dxt_ctx, b.shader, &data);
+      pco_lower_nir(dxt_ctx, b.shader, &data);
+      pco_postprocess_nir(dxt_ctx, b.shader, &data);
+
+      /* Ensure formatless i==0 split packs reuse write_data (4-ch) rather
+       * than introducing redundant 2-ch vec2 copies for size 2 and 4.
+       */
+      if (img_cases[ci].fmt == PIPE_FORMAT_NONE) {
+         unsigned vec2_pck_srcs = 0U;
+         nir_foreach_function_impl (impl, b.shader) {
+            nir_foreach_block (blk, impl) {
+               nir_foreach_instr (in, blk) {
+                  if (in->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(in);
+                  if (intr->intrinsic == nir_intrinsic_pck_prog_pco &&
+                      intr->src[0].ssa->num_components == 2U)
+                     vec2_pck_srcs++;
+               }
+            }
+         }
+         /* Only size=8 (F16F16/U1616/S1616 x 2 halves = 6) uses 2-ch srcs. */
+         test_check(vec2_pck_srcs <= 6U,
+                    "formatless split packs reuse 4-ch write_data for size 2/4 i==0");
+      }
+
+      pvr_volcanic_alloc_shader_constants(&data, MESA_SHADER_COMPUTE);
+
+      pco_shader *sh = pco_trans_nir(dxt_ctx, b.shader, &data, mem_ctx);
+      test_check(sh != NULL, "w101 CS imageStore trans_nir");
+      pco_process_ir(dxt_ctx, sh);
+      pco_encode_ir(dxt_ctx, sh);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "w101 CS imageStore encodes cleanly");
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned dw = pco_shader_binary_size(sh) / sizeof(*words);
+      validate_volcanic_binary_stream(words, dw, NULL, NULL, NULL, NULL, NULL);
+
+      unsigned pck_cnt = 0U;
+      bool saw_tap = false, saw_dma = false;
+      for (unsigned i = 0U, len; i < dw; i += len) {
+         len = pco_volcanic_packet_len(words + i, dw - i);
+         struct pco_volcanic_mov m;
+         struct pco_volcanic_tap t;
+         struct pco_volcanic_dma d;
+         if (pco_volcanic_decode_mov(words + i, len, &m, NULL) &&
+             m.idx_addr.bank == PCO_VOLCANIC_BANK_IMM &&
+             m.idx_addr.index != 0U) {
+            if (img_cases[ci].expected_conv_fmt)
+               test_check(m.idx_addr.index == img_cases[ci].expected_conv_fmt,
+                          "w101 CS imageStore conversion format matches");
+            pck_cnt++;
+            /* Active compute MOV(PCK) must arm D0/D1 fence under mov_wf. */
+            test_check(m.fence_set == 1U || m.fence_set == 2U,
+                       "w101 CS imageStore MOV(PCK) arms D0/D1 fence");
+         } else if (pco_volcanic_decode_tap(words + i, len, &t, NULL)) {
+            saw_tap = true;
+         } else if (pco_volcanic_decode_dma(words + i, len, &d, NULL) &&
+                    d.op == PCO_VOLCANIC_DMA_ST) {
+            saw_dma = true;
+            if (img_cases[ci].expected_dma_bytes)
+               test_check(d.burst_bytes.bank == PCO_VOLCANIC_BANK_IMM &&
+                          d.burst_bytes.index == img_cases[ci].expected_dma_bytes,
+                          "w101 CS imageStore DMA.ST byte count matches");
+         }
+      }
+      test_check(pck_cnt >= img_cases[ci].expected_pck_cnt && saw_tap && saw_dma,
+                 "w101 CS imageStore emits expected pck/tap/dma.st sequence");
+      ralloc_free(mem_ctx);
+   }
+
+   /* 2. Post-RA live_temps_mask preservation across all three mbyp passes:
+    *    - volcanic_elim_redundant_mbyps (including !mid->live_temps P2 fix)
+    *    - volcanic_fold_post_ra_mbyps (marks dst live, clears dead tmp)
+    *    - volcanic_copyprop_dead_mbyps (marks src live across rewritten span)
+    */
+   {
+      /* 2a. elim_redundant_mbyps with mid->live_temps == 0 (Wave 101 audit P2). */
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w101_elim_zero_lt");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r7 = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref vsc = pco_ref_hwreg(70, PCO_REG_CLASS_VOLCANIC_CONST);
+
+      pco_instr *def = pco_mbyp(&b, r7, vsc);
+      pco_instr *mid = pco_mbyp(&b, r0, pco_ref_imm32(0U));
+      pco_instr *dup = pco_mbyp(&b, r7, vsc);
+      pco_instr *use = pco_fadd(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), r7, r7);
+      def->live_temps = 10U;
+      def->live_temps_mask[0] = (1ULL << 7);
+      mid->live_temps = 0U;
+      mid->live_temps_mask[0] = 0ULL;
+      dup->live_temps = 10U;
+      dup->live_temps_mask[0] = (1ULL << 7);
+      use->live_temps = 10U;
+      use->live_temps_mask[0] = (1ULL << 7);
+
+      pco_post_ra_legalize(shader);
+      test_check(mid->live_temps == 0U &&
+                 (mid->live_temps_mask[0] & (1ULL << 7)) != 0ULL,
+                 "elim_redundant_mbyps sets r7 mask bit even when live_temps==0");
+      ralloc_free(shader->nir);
+   }
+   {
+      /* 2b. fold_post_ra_mbyps marks dst live and clears dead tmp on mid. */
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w101_fold_live");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+
+      pco_instr *def = pco_fadd(&b, r1, sh0, pco_ref_imm32(0x3f800000U));
+      pco_instr *mid = pco_mbyp(&b, r0, pco_ref_imm32(0U));
+      pco_instr *mv = pco_mbyp(&b, r5, r1);
+      pco_instr *use = pco_fadd(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), r5, r5);
+      def->live_temps = 8U;
+      def->live_temps_mask[0] = (1ULL << 1);
+      mid->live_temps = 8U;
+      mid->live_temps_mask[0] = (1ULL << 0) | (1ULL << 1);
+      mv->live_temps = 8U;
+      mv->live_temps_mask[0] = (1ULL << 1) | (1ULL << 5);
+      use->live_temps = 8U;
+      use->live_temps_mask[0] = (1ULL << 5);
+
+      pco_post_ra_legalize(shader);
+      test_check((mid->live_temps_mask[0] & (1ULL << 5)) != 0ULL &&
+                 (mid->live_temps_mask[0] & (1ULL << 1)) == 0ULL,
+                 "fold_post_ra_mbyps extends r5 and clears dead r1 on mid");
+      ralloc_free(shader->nir);
+   }
+   {
+      /* 2c. copyprop_dead_mbyps extends src (r7) across rewritten span. */
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w101_copyprop_live");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r7 = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref pout = pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT);
+
+      pco_instr *cp = pco_mbyp(&b, r1, r7);
+      pco_instr *mid = pco_mbyp(&b, r0, pco_ref_imm32(0U));
+      pco_instr *use = pco_fadd(&b, pout, r1, r1);
+      cp->live_temps = 10U;
+      cp->live_temps_mask[0] = (1ULL << 1) | (1ULL << 7);
+      mid->live_temps = 10U;
+      mid->live_temps_mask[0] = (1ULL << 0) | (1ULL << 1);
+      use->live_temps = 10U;
+      use->live_temps_mask[0] = (1ULL << 1);
+
+      pco_post_ra_legalize(shader);
+      test_check((mid->live_temps_mask[0] & (1ULL << 7)) != 0ULL &&
+                 (use->live_temps_mask[0] & (1ULL << 7)) != 0ULL,
+                 "copyprop_dead_mbyps extends r7 live_temps_mask through last use");
+      ralloc_free(shader->nir);
+   }
+
+   /* 3. vemit_mov_convert_ex D0/D1 fence + odd TEMP tap_addr reuse in compute
+    *    smp.wrt (r1..2 is the only dead pair below ra_temps=8).
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w101_odd_tap_fence");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_COMPUTE;
+      sh->data.common.shareds = 12U;
+      sh->data.common.temps = 8U;
+      sh->data.common.vtxins = 1U;
+      sh->data.cs.workgroup_size[0] = 64U;
+      sh->data.cs.workgroup_size[1] = 1U;
+      sh->data.cs.workgroup_size[2] = 1U;
+
+      pco_ref img_sh = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4U);
+      pco_ref smp_sh = pco_ref_hwreg_vec(4, PCO_REG_CLASS_SHARED, 4U);
+      pco_ref r1_2 = pco_ref_hwreg_vec(1, PCO_REG_CLASS_TEMP, 2U);
+      pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+      pco_ref coord_data = pco_ref_hwreg_vec(3, PCO_REG_CLASS_TEMP, 4U);
+
+      pco_instr *pck = pco_pck_prog(&b, r5, r1_2,
+                                    pco_ref_imm32(PCO_PCK_FORMAT_F16F16),
+                                    .rpt = 2U);
+      pco_instr *wrt = pco_smp_wrt(&b, pco_ref_drc(PCO_DRC_0), img_sh,
+                                   coord_data, smp_sh, pco_ref_null(),
+                                   pco_ref_imm8(2U),
+                                   .dim = PCO_DIM_2D,
+                                   .lod_mode = PCO_LOD_MODE_REPLACE,
+                                   .nncoords = true, .pplod = true, .end = true);
+      pck->live_temps = 8U;
+      pck->live_temps_mask[0] = 0xffULL;
+      /* r0 and r3..r7 busy; only odd pair r1..2 is free below ra_temps=8. */
+      wrt->live_temps = 8U;
+      wrt->live_temps_mask[0] = 0xf9ULL;
+
+      test_check(pco_encode_volcanic_shader(dxt_ctx, sh),
+                 "odd tap_addr + pck.prog compute shader encodes");
+      test_check(sh->data.common.temps == 8U,
+                 "smp.wrt reuses odd dead pair r1..2 without bumping temps");
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned dw = pco_shader_binary_size(sh) / sizeof(*words);
+      validate_volcanic_binary_stream(words, dw, NULL, NULL, NULL, NULL, NULL);
+
+      uint8_t pck_fence = 0U;
+      bool saw_wait_before_tap = false, saw_odd_tap = false;
+      for (unsigned i = 0U, len; i < dw; i += len) {
+         len = pco_volcanic_packet_len(words + i, dw - i);
+         struct pco_volcanic_mov m;
+         struct pco_volcanic_int iv;
+         struct pco_volcanic_tap t;
+         struct pco_volcanic_ctrl c;
+         if (pco_volcanic_decode_mov(words + i, len, &m, NULL) &&
+             m.idx_addr.bank == PCO_VOLCANIC_BANK_IMM &&
+             m.idx_addr.index == 14U) {
+            pck_fence = m.fence_set;
+         } else if (pck_fence &&
+                    pco_volcanic_decode_int(words + i, len, &iv, NULL) &&
+                    (iv.fence_wait & (1U << (pck_fence - 1U)))) {
+            saw_wait_before_tap = true;
+         } else if (pck_fence &&
+                    pco_volcanic_decode_ctrl(words + i, len, &c, NULL) &&
+                    (c.fence_wait & (1U << (pck_fence - 1U)))) {
+            saw_wait_before_tap = true;
+         } else if (pco_volcanic_decode_tap(words + i, len, &t, NULL)) {
+            if (pck_fence && (t.fence_wait & (1U << (pck_fence - 1U))))
+               saw_wait_before_tap = true;
+            if (t.dst.bank == PCO_VOLCANIC_BANK_TEMP && t.dst.index == 1U)
+               saw_odd_tap = true;
+         }
+      }
+      test_check(pck_fence == 1U || pck_fence == 2U,
+                 "compute pck.prog sets D0 or D1 fence");
+      test_check(saw_odd_tap, "smp.wrt TAP uses odd dead pair r1..2");
+      test_check(saw_wait_before_tap,
+                 "D0/D1 fence wait emitted before TAP reuses pck.prog source r1..2");
+      ralloc_free(sh->nir);
+   }
+
+   printf("PASS: volcanic_w101_cs_imgstore_and_live_temps\n");
 }
