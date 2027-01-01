@@ -19028,6 +19028,143 @@ static bool vloop_rotate(pco_loop *loop)
    return true;
 }
 
+/* Combine the last break of a rotated loop with its exit test:
+ *
+ *    if (hit) break; i++; if (!(i < n)) { idx = -1; break; }
+ *
+ * This updates the execution mask twice per iteration. Collect both conditions
+ * in P0 instead, and write the constants after the loop. They are for the lanes
+ * which fail the exit test there: lanes which broke passed it last, and didn't
+ * change its sources since.
+ */
+static bool vloop_merge_break(pco_loop *loop, pco_block *latch)
+{
+   pco_cf_node *tail_node = pco_cf_node_tail(&loop->body);
+   if (tail_node->type != PCO_CF_NODE_TYPE_BLOCK ||
+       tail_node->link.prev == &loop->body)
+      return false;
+   pco_block *tail = pco_cf_node_as_block(tail_node);
+   pco_cf_node *prev = list_entry(tail_node->link.prev, pco_cf_node, link);
+   if (prev->type != PCO_CF_NODE_TYPE_IF || !vloop_block_is_short_alu(tail))
+      return false;
+
+   /* Many other ops use P0 internally. */
+   pco_foreach_instr_in_block (in, tail) {
+      if (in->op != PCO_OP_IADD32 && in->op != PCO_OP_MBYP &&
+          in->op != PCO_OP_MOV && in->op != PCO_OP_MOVI32)
+         return false;
+   }
+
+   pco_if *pif = pco_cf_node_as_if(prev);
+   if (!pif->pred_exec || !list_is_singular(&pif->prologue) ||
+       !list_is_singular(&pif->then_body) || !list_is_empty(&pif->else_body))
+      return false;
+   pco_block *then = pco_cf_node_as_block(pco_cf_node_head(&pif->then_body));
+   pco_instr *brk = pco_first_instr(then);
+   if (list_length(&then->instrs) != 1U || brk->op != PCO_OP_CNDSM ||
+       pco_instr_get_cnd(brk) != PCO_CND_P0_TRUE)
+      return false;
+
+   /* Exit test, constants for the lanes failing it, CNDSM, BR. */
+   pco_instr *cmp = pco_first_instr(latch);
+   const pco_instr *back = pco_last_instr(latch);
+   if (!cmp || cmp->op != PCO_OP_BCMP || !vloop_instr_is_plain(cmp) ||
+       !pco_ref_is_pred(cmp->dest[0]) || cmp->dest[0].val != PCO_PRED_P0 ||
+       list_length(&latch->instrs) < 3U)
+      return false;
+   pco_instr *exit_brk = pco_prev_instr(pco_last_instr(latch));
+   if (exit_brk->op != PCO_OP_CNDSM ||
+       pco_instr_get_cnd(exit_brk) != PCO_CND_P0_FALSE ||
+       !pco_refs_are_equal(exit_brk->src[0], brk->src[0], true) ||
+       !pco_refs_are_equal(exit_brk->src[1], brk->src[1], true))
+      return false;
+
+   if (pco_instr_get_tst_type_main(cmp) != PCO_TST_TYPE_MAIN_S32 &&
+       pco_instr_get_tst_type_main(cmp) != PCO_TST_TYPE_MAIN_U32)
+      return false;
+   enum pco_tst_op_main inverse;
+   switch (pco_instr_get_tst_op_main(cmp)) {
+   case PCO_TST_OP_MAIN_LESS:
+      inverse = PCO_TST_OP_MAIN_GEQUAL;
+      break;
+   case PCO_TST_OP_MAIN_GEQUAL:
+      inverse = PCO_TST_OP_MAIN_LESS;
+      break;
+   case PCO_TST_OP_MAIN_EQUAL:
+      inverse = PCO_TST_OP_MAIN_NOTEQUAL;
+      break;
+   case PCO_TST_OP_MAIN_NOTEQUAL:
+      inverse = PCO_TST_OP_MAIN_EQUAL;
+      break;
+   default:
+      return false;
+   }
+
+   unsigned num_movs = 0U;
+   for (pco_instr *in = pco_next_instr(cmp); in != exit_brk;
+        in = pco_next_instr(in), ++num_movs) {
+      uint32_t val;
+      if ((in->op != PCO_OP_MBYP && in->op != PCO_OP_MOV &&
+           in->op != PCO_OP_MOVI32) ||
+          pco_instr_get_exec_cnd(in) != PCO_EXEC_CND_E1_Z0 ||
+          pco_instr_get_rpt(in) != 1U || !pco_ref_is_temp(in->dest[0]) ||
+          pco_ref_has_mods_set(in->src[0]) || !vref_const_val(in->src[0], &val))
+         return false;
+   }
+
+   for (unsigned s = 0U; s < cmp->num_srcs; ++s) {
+      uint32_t val;
+      const pco_ref src = cmp->src[s];
+      if (pco_ref_has_mods_set(src))
+         return false;
+      if (vref_const_val(src, &val) ||
+          (pco_ref_is_reg(src) &&
+           pco_ref_get_reg_class(src) == PCO_REG_CLASS_SHARED))
+         continue;
+      if (!pco_ref_is_temp(src))
+         return false;
+      /* Only the tail may change it, in the lanes which don't break. */
+      for (pco_block *block = pco_cf_node_as_block(back->target_cf_node);
+           block != tail; block = pco_next_block(block)) {
+         pco_foreach_instr_in_block (in, block) {
+            for (unsigned d = 0U; d < in->num_dests; ++d) {
+               const pco_ref dest = in->dest[d];
+               if (pco_ref_is_idx_reg(dest) ||
+                   (pco_ref_is_temp(dest) &&
+                    dest.val < src.val + pco_ref_get_chans(src) &&
+                    src.val < dest.val + pco_ref_get_chans(dest)))
+                  return false;
+            }
+         }
+      }
+   }
+
+   if (num_movs) {
+      pco_block *exit =
+         pco_cf_node_as_block(pco_cf_node_head(&loop->epilogue));
+      pco_instr *end = pco_last_instr(exit);
+      if (!end || end->op != PCO_OP_CNDEND)
+         return false;
+      pco_instr *copy = vloop_clone_instr(cmp);
+      copy->parent_block = exit;
+      list_addtail(&copy->link, &exit->instrs);
+      for (pco_instr *in = pco_next_instr(cmp), *next; in != exit_brk; in = next) {
+         next = pco_next_instr(in);
+         list_del(&in->link);
+         in->parent_block = exit;
+         list_addtail(&in->link, &exit->instrs);
+      }
+   }
+
+   pco_foreach_instr_in_block (in, tail)
+      pco_instr_set_exec_cnd(in, PCO_EXEC_CND_E1_Z0);
+   pco_instr_set_exec_cnd(cmp, PCO_EXEC_CND_E1_Z0);
+   pco_instr_set_tst_op_main(cmp, inverse);
+   pco_instr_set_cnd(exit_brk, PCO_CND_P0_TRUE);
+   pco_instr_delete(brk);
+   return true;
+}
+
 static bool vloop_opt(pco_loop *loop, bool counted)
 {
    if (!list_is_singular(&loop->interlogue) ||
@@ -19056,8 +19193,10 @@ static bool vloop_opt(pco_loop *loop, bool counted)
       return false;
 
    bool progress = vloop_drop_tail_branch(loop);
-   if (!counted)
-      progress |= vloop_rotate(loop);
+   if (!counted && vloop_rotate(loop)) {
+      vloop_merge_break(loop, latch);
+      progress = true;
+   }
    return progress;
 }
 
