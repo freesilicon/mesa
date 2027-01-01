@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave86-pco-fitr-cluster",
+  "target_sha": "e76781dc9cb2fd516970dcfc80be78d4ebac861c",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-fitr-cluster-w2",
+      "title": "Cluster nearby independent fragment FITR/FITRP ops for wait-fence sharing",
+      "change_ref": "src/imagination/pco/pco_schedule.c:schedule_volcanic_fitrs",
+      "attribution": "Fragment shaders scatter scalar FITR/FITRP ops with 1-2 intervening ALU/MOV ops, causing the wait-fence tail emitter to alternate W0/W1 instead of sharing one fence. Clustering independent FITRs separated by at most 2 ops changes 346/778 corpus fragment shaders (-440 bytes total, d0 4424->4423, 0 occupancy bucket increases, 0 spills). On DXT-48-1536 (8 paired runs, 48 reps): gta_d16be1d9 7.9665 -> 7.7431 ms (-2.80%, 5/8 pairs), w3_da53153c faster on 4/4 code alignments (20/24 pairs), w3_af00d4e5 -0.33% (7/8 pairs), and w3_c6dad1f2 faster on 4/4 alignments (14/24 pairs).",
+      "independent": true
+    },
+    {
+      "id": "h2-interp-mode-none-smooth",
+      "title": "Treat unlinked INTERP_MODE_NONE fragment inputs as INTERP_MODE_SMOOTH",
+      "change_ref": "src/imagination/pco/pco_trans_nir.c:trans_load_input_fs",
+      "attribution": "Matches pco_rev_link_nir() and pvr_arch_pipeline() so unlinked fragment shaders with INTERP_MODE_NONE do not hit UNREACHABLE() in debug/assert builds.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit e76781dc9cb2fd516970dcfc80be78d4ebac861c touching src/imagination/pco/pco_schedule.c, src/imagination/pco/pco_trans_nir.c, and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader gta_d16be1d9 (second slowest of the 11 measured game shaders; scattered FITR/FITRP ops prevent wait-fence sharing)",
+    "silicon_profile": "DXT-48-1536 (CSF5, unrooted, 4 rounds x fwd+rev = 8 paired runs, 48 reps; p95 is taken over the medians of the 8 runs)",
+    "matched_frame_time_ms": {
+      "baseline_median": 7.9665,
+      "candidate_median": 7.7431,
+      "baseline_tail": 8.3268,
+      "candidate_tail": 8.3334,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

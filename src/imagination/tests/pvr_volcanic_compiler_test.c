@@ -10708,6 +10708,107 @@ static void test_volcanic_fragment_global_writes(pco_ctx *ctx)
    ralloc_free(b.shader);
 }
 
+static void test_volcanic_fitr_cluster_and_interp_none(pco_ctx *volcanic_ctx)
+{
+   /* 1. Independent FITRs separated by <= 2 ops cluster back-to-back. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                      pco_ctx_nir_options(volcanic_ctx),
+                                                      "volcanic_fitr_cluster_2");
+      pco_shader *sh = pco_shader_create(volcanic_ctx, nb.shader, nb.shader);
+      pco_builder bld = volcanic_test_entrypoint(sh);
+      pco_func *fn = bld.func;
+      pco_block *b = pco_func_first_block(fn);
+      pco_ref c0 = pco_ref_hwreg_vec(0, PCO_REG_CLASS_COEFF, 3);
+      pco_ref c1 = pco_ref_hwreg_vec(3, PCO_REG_CLASS_COEFF, 3);
+      pco_ref f0 = pco_ref_new_ssa(fn, 32, 1);
+      pco_ref t0 = pco_ref_new_ssa(fn, 32, 1);
+      pco_ref f1 = pco_ref_new_ssa(fn, 32, 1);
+      pco_fitr(&bld, f0, pco_ref_drc(PCO_DRC_0), c0, pco_ref_imm32(1), .itr_mode = PCO_ITR_MODE_PIXEL);
+      pco_fadd(&bld, t0, pco_ref_hwreg(0, PCO_REG_CLASS_SHARED), pco_ref_hwreg(1, PCO_REG_CLASS_SHARED));
+      pco_fitr(&bld, f1, pco_ref_drc(PCO_DRC_0), c1, pco_ref_imm32(1), .itr_mode = PCO_ITR_MODE_PIXEL);
+      pco_schedule(sh);
+
+      unsigned pos[2] = { UINT_MAX, UINT_MAX }, idx = 0, fi = 0;
+      pco_foreach_instr_in_block (in, b) {
+         if (in->op == PCO_OP_WDF)
+            continue;
+         if (in->op == PCO_OP_FITR && fi < 2)
+            pos[fi++] = idx;
+         idx++;
+      }
+      test_check(fi == 2 && pos[1] == pos[0] + 1,
+                 "independent FITRs within 2 ops cluster adjacently");
+      ralloc_free(nb.shader);
+   }
+
+   /* 2. Independent FITRs separated by 3 ops stay unmerged. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                      pco_ctx_nir_options(volcanic_ctx),
+                                                      "volcanic_fitr_cluster_3");
+      pco_shader *sh = pco_shader_create(volcanic_ctx, nb.shader, nb.shader);
+      pco_builder bld = volcanic_test_entrypoint(sh);
+      pco_func *fn = bld.func;
+      pco_block *b = pco_func_first_block(fn);
+      pco_ref c0 = pco_ref_hwreg_vec(0, PCO_REG_CLASS_COEFF, 3);
+      pco_ref c1 = pco_ref_hwreg_vec(3, PCO_REG_CLASS_COEFF, 3);
+      pco_ref f0 = pco_ref_new_ssa(fn, 32, 1);
+      pco_ref f1 = pco_ref_new_ssa(fn, 32, 1);
+      pco_fitr(&bld, f0, pco_ref_drc(PCO_DRC_0), c0, pco_ref_imm32(1), .itr_mode = PCO_ITR_MODE_PIXEL);
+      for (unsigned k = 0; k < 3; k++)
+         pco_fadd(&bld, pco_ref_new_ssa(fn, 32, 1), pco_ref_hwreg(k, PCO_REG_CLASS_SHARED), pco_ref_hwreg(k + 1, PCO_REG_CLASS_SHARED));
+      pco_fitr(&bld, f1, pco_ref_drc(PCO_DRC_0), c1, pco_ref_imm32(1), .itr_mode = PCO_ITR_MODE_PIXEL);
+      pco_schedule(sh);
+
+      unsigned pos[2] = { UINT_MAX, UINT_MAX }, idx = 0, fi = 0;
+      pco_foreach_instr_in_block (in, b) {
+         if (in->op == PCO_OP_WDF)
+            continue;
+         if (in->op == PCO_OP_FITR && fi < 2)
+            pos[fi++] = idx;
+         idx++;
+      }
+      test_check(fi == 2 && pos[1] == pos[0] + 4,
+                 "FITRs separated by 3 ops are not hoisted across the span");
+      ralloc_free(nb.shader);
+   }
+
+   /* 3. Unlinked FS input with INTERP_MODE_NONE lowers as SMOOTH without aborting. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                      pco_ctx_nir_options(volcanic_ctx),
+                                                      "volcanic_interp_none_fs");
+      nir_variable *in_v = nir_variable_create(nb.shader, nir_var_shader_in,
+                                               glsl_float_type(), "v");
+      in_v->data.location = VARYING_SLOT_VAR0;
+      in_v->data.interpolation = INTERP_MODE_NONE;
+      nir_variable *out_c = nir_variable_create(nb.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "color");
+      out_c->data.location = FRAG_RESULT_DATA0;
+      nir_def *v = nir_load_var(&nb, in_v);
+      nir_store_var(&nb, out_c, nir_vec4(&nb, v, v, v, v), 0xf);
+
+      pco_data data = { 0 };
+      data.fs.z_replicate = ~0u;
+      data.fs.rasterization_samples = 1U;
+      data.fs.uses.w = true;
+      data.fs.varyings[VARYING_SLOT_VAR0] = (pco_range){ .start = 3, .count = 3 };
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.scalar_blend_const = true;
+      data.fs.blend_opts.rt[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      data.fs.blend_opts.rt[0].colormask = 0xfU;
+
+      pco_preprocess_nir(volcanic_ctx, nb.shader, &data);
+      pco_lower_nir(volcanic_ctx, nb.shader, &data);
+      pco_postprocess_nir(volcanic_ctx, nb.shader, &data);
+      pco_shader *sh = pco_trans_nir(volcanic_ctx, nb.shader, &data, NULL);
+      test_check(sh != NULL, "INTERP_MODE_NONE fragment input translates cleanly");
+      ralloc_free(sh);
+      ralloc_free(nb.shader);
+   }
+}
+
 static void test_volcanic_color_only_discard(pco_ctx *volcanic_ctx)
 {
    void *mem_ctx = ralloc_context(NULL);
@@ -23083,6 +23184,7 @@ int main(void)
    test_volcanic_sample_positions(volcanic_ctx);
    test_volcanic_msaa_no_isp_feedback(volcanic_ctx);
    test_volcanic_fragment_global_writes(volcanic_ctx);
+   test_volcanic_fitr_cluster_and_interp_none(volcanic_ctx);
    test_volcanic_color_only_discard(volcanic_ctx);
    test_volcanic_gpl_alpha(volcanic_ctx);
    test_volcanic_int_minmax_and_tiled_bounds(volcanic_ctx);
