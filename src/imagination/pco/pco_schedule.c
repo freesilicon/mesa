@@ -3070,15 +3070,36 @@ static bool schedule_volcanic_upck_batch(pco_shader *shader, unsigned max_k)
                /* Reorder: [all pre_first..pre_last] then [all unpcks] right before unpcks[0]. */
                /* Group pure single-op LOGICAL (sh0) before SHIFT+LOGICAL (sh2)
                 * so BIT_LUT16 wf_tail stays homogeneous per shift mode.
+                * Only split into two passes if no non-SHIFT entry depends on
+                * an earlier SHIFT entry.
                 */
+               bool two_pass = true;
+               for (unsigned j = 0; j < k && two_pass; ++j) {
+                  if (!pre_first[j] || pre_first[j]->op == PCO_OP_SHIFT)
+                     continue;
+                  for (unsigned i = 0; i < j && two_pass; ++i) {
+                     if (!pre_first[i] || pre_first[i]->op != PCO_OP_SHIFT)
+                        continue;
+                     for (pco_instr *c = pre_first[j]; c; c = pco_next_instr(c)) {
+                        if (instr_depends_on_range(c, pre_first[i], pre_last[i])) {
+                           two_pass = false;
+                           break;
+                        }
+                        if (c == pre_last[j])
+                           break;
+                     }
+                  }
+               }
                pco_instr *anchor = unpcks[0];
-               for (unsigned pass = 0; pass < 2U; ++pass) {
+               for (unsigned pass = 0; pass < (two_pass ? 2U : 1U); ++pass) {
                   for (unsigned j = 0; j < k; ++j) {
                      if (!pre_first[j])
                         continue;
-                     bool has_shift = (pre_first[j]->op == PCO_OP_SHIFT);
-                     if ((pass == 0U) == has_shift)
-                        continue;
+                     if (two_pass) {
+                        bool has_shift = (pre_first[j]->op == PCO_OP_SHIFT);
+                        if ((pass == 0U) == has_shift)
+                           continue;
+                     }
                      pco_instr *m = pre_first[j];
                      while (m) {
                         pco_instr *nxt = (m == pre_last[j]) ? NULL : pco_next_instr(m);
