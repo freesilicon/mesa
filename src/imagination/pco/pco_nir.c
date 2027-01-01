@@ -2762,7 +2762,7 @@ static const pco_binding_data *volcanic_load_binding(const nir_intrinsic_instr *
    return &ds->bindings[binding];
 }
 
-static bool volcanic_bounded_ubo(const nir_intrinsic_instr *intr,
+static bool volcanic_bounded_ubo(nir_intrinsic_instr *intr,
                                  const pco_common_data *common)
 {
    if (intr->intrinsic != nir_intrinsic_load_ubo || intr->def.bit_size != 32 ||
@@ -2775,15 +2775,20 @@ static bool volcanic_bounded_ubo(const nir_intrinsic_instr *intr,
    if (binding->ubo_sh_eligible)
       return true;
 
-   /* In-memory UBOs cannot be promoted to shared registers, but their
-    * aligned reads can still use predicated DMA instead of control flow.
+   /* In-memory UBOs (and read-only compute loads from storage descriptors)
+    * cannot be promoted to shared registers, but their aligned reads can
+    * still use predicated DMA instead of control flow.
     */
-
-   nir_function_impl *impl = nir_cf_node_get_function(&intr->instr.block->cf_node);
-   return (impl->function->shader->info.stage == MESA_SHADER_FRAGMENT ||
-           impl->function->shader->info.stage == MESA_SHADER_VERTEX) &&
-          binding->is_ubo && !binding->is_inline_ubo &&
-          binding->buffer_offset_is_zero;
+   const mesa_shader_stage stage =
+      nir_cf_node_get_function(&intr->instr.block->cf_node)
+         ->function->shader->info.stage;
+   return (stage == MESA_SHADER_FRAGMENT ||
+           stage == MESA_SHADER_VERTEX ||
+           stage == MESA_SHADER_COMPUTE) &&
+          !binding->is_inline_ubo &&
+          binding->buffer_offset_is_zero &&
+          (binding->is_ubo ||
+           (stage == MESA_SHADER_COMPUTE && nir_intrinsic_can_reorder(intr)));
 }
 
 /* A read-only dword of a storage buffer. */
@@ -3094,12 +3099,19 @@ static bool lower_volcanic_bounded_ubo_load(nir_builder *b,
 
 static bool lower_volcanic_bounded_ssbo_load(nir_builder *b,
                                             nir_intrinsic_instr *intr,
-                                            UNUSED void *data)
+                                            void *data)
 {
+   const pco_common_data *common = data;
    if (intr->intrinsic != nir_intrinsic_load_ssbo ||
        !util_is_power_of_two_nonzero(intr->def.num_components) ||
        nir_intrinsic_offset_shift(intr) != 0)
       return false;
+
+   if (common && common->robust_buffer_access) {
+      const pco_binding_data *binding = volcanic_load_binding(intr, common);
+      if (!binding || binding->is_inline_ubo || !binding->buffer_offset_is_zero)
+         return false;
+   }
 
    const unsigned align = nir_combined_align(nir_intrinsic_align_mul(intr),
                                               nir_intrinsic_align_offset(intr));
@@ -4517,14 +4529,15 @@ void pco_lower_nir(pco_ctx *ctx, nir_shader *nir, pco_data *data)
                      lower_volcanic_bounded_ubo_load,
                      nir_metadata_control_flow, &data->common);
          }
-         /* Keep branch-based bounds checks by default until the pre-zeroed
-          * predicated load sequence is exercised on hardware.
+         /* Use predicated pre-zeroed LD.BOUNDED for aligned compute SSBO loads
+          * (both tiled compute and robustBufferAccess=1).
           */
-         if (tiled_compute && !data->common.robust_buffer_access &&
-             debug_get_bool_option("PVR_VOLCANIC_LD_BOUNDED", false))
+         if ((tiled_compute ||
+              (robust_ssbos && nir->info.stage == MESA_SHADER_COMPUTE)) &&
+             debug_get_bool_option("PVR_VOLCANIC_LD_BOUNDED", true))
             NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                      lower_volcanic_bounded_ssbo_load,
-                     nir_metadata_control_flow, NULL);
+                     nir_metadata_control_flow, &data->common);
          NIR_PASS(_, nir, nir_lower_robust_access_predicated, robustness_filter,
                   &data->common);
       }

@@ -2627,6 +2627,8 @@ static bool volcanic_sh_ops_eq(const pco_instr *a, const pco_instr *b)
    if (a->op != b->op)
       return false;
    if (a->op == PCO_OP_IADD32) {
+      if (pco_instr_get_s(a) != pco_instr_get_s(b))
+         return false;
       return (volcanic_ref_exact_eq(a->src[0], b->src[0]) &&
               volcanic_ref_exact_eq(a->src[1], b->src[1])) ||
              (volcanic_ref_exact_eq(a->src[0], b->src[1]) &&
