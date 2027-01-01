@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave116-pco-compact-hoist",
+  "wave_kind": "performance",
+  "target_sha": "6eca9345c1cc289962d04083333896d3a6c87a0b",
+  "hypotheses": [
+    {
+      "id": "h1-vcompact-int-bit-fcomp-fmovc",
+      "title": "Extend post-fence vcompact() to INT, 2/3-input BIT_LUT16, FCOMP, and non-zero-SC FMOVC",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vcompact_int,vcompact_bit,vcompact_fop,vemit_int,vcompact_binary",
+      "attribution": "Adds post-fence vcompact_int() (trailing default-word elision plus safe swaps for 32-bit INT.ADD (src0,src1), INT.MUL/MAD (src0,src2) respecting USC_INT_TEMP_WITH_SRC2_TEMP and TEMP/SC rules, and INT.CMP EQ/NEQ/GT<->LT/GTE<->LTE), vcompact_bit() (2-input and 3-input unshifted BIT_LUT16 (src0,src1) nibble-permutation swap preserving in2 and in3), and extends vcompact_fop() to FCOMP and finite non-zero-SC FMOVC FMIN_TEST/FMAX_TEST (preserving signed-zero tie-breaking). Hardens vemit_int() MUL against src1.bank == TEMP alongside MAD. Isolated host measurement vs W204 (f503ff10): 778-FS corpus (DXT-48-1536 & CXTP-48-1536): changed=133/778, final -1248 B (2040688->2039440), all -2792 B, T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0, wf=+0, wa=+0; shrinks 468365d4 DXT -56 B / CXTP -52 B, light_16 CXTP -52 B / DXT -48 B, 03d3b3b0 DXT -44 B / CXTP -16 B, 2b206baa -24 B, taa/ao3_half -20 B, w3_af00d4e5/w3_da53153c/doom_18fc461d -16 B.",
+      "independent": true
+    },
+    {
+      "id": "h2-rename-wf-chain-cross-d0-drain",
+      "title": "Allow vemit_rename_wf_chain() to cross a plain pure D0-drain CTRL.NOP (fs=1, fw=0)",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_rename_wf_chain",
+      "attribution": "Permits W0<->W1 producer-chain renaming across a plain pure D0-drain CTRL.NOP (fence_set=1, fence_wait=0, bcc=0, imm=0, no side flags) when !d0_waited_wf1, because that packet retires prior async D0 ops and does not touch W0/W1. Adds -48 B final / -76 B all across 10 additional FS corpus shaders (bringing total 778-FS corpus DXT & CXTP to changed=143/778, final -1296 B [2040688->2039392], all -2868 B, T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0, wf=+4, wa=+4; single +4 B expansion on doom_7edf7ddf from 1-dw FOP expansion during W0->W1 rename) and cuts f93ab172 -12 B more (DXT -20 B / CXTP -16 B) and d83cb1b8 -4 B more (DXT -8 B / CXTP -4 B).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 116 PCO commit 6eca9345c1cc289962d04083333896d3a6c87a0b touching src/imagination/pco/pco_binary_volcanic.c and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "3-4 dword INT.ADD/MUL/MAD/CMP, 2/3-input BIT_LUT16, FCOMP/FMOVC packets left uncompacted after fence placement, plus W0->W1 chain rename blocked by pure D0-drain CTRL.NOP (fs=1, fw=0). Host measurements vs W204 (f503ff10): 778-FS corpus (DXT-48-1536 & CXTP-48-1536, RBA=1): changed=143/778, final -1296 B (2040688->2039392), all -2868 B, T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0, wf=+4, wa=+4. Hot shaders: 468365d4 DXT -56 B / CXTP -52 B, light_16 CXTP -52 B / DXT -48 B, 03d3b3b0 DXT -44 B / CXTP -16 B, 2b206baa -24 B, taa -20 B, ao3_half -20 B, f93ab172 DXT -20 B / CXTP -16 B, w3_af00d4e5/w3_da53153c/doom_18fc461d -16 B, d83cb1b8 DXT -8 B / CXTP -4 B.",
+    "silicon_profile": "Dual-phone silicon proof of W116 PCO ARM64 build (cand_final.so sha256 8a62cec3f3a6c81869dc0d8734432200c19fe5b2ffbb9501db970b14931c1278) vs W204 baseline (sha256 e5f63a6064d35d1b34dd1aae4ca593be31adaae3b4b27b6d398c40fe4d188419). CXTP-48-1536 (0x70244810, locked 1286 MHz, prime core pinned, HWR_START=17663 HWR_END=17663, VOTES_RESTORED=1286000000 1286000000): probe_w106_oob_txf 360/0 PASS; probe_w105_tail_vec 43778/0 PASS; probe_w104_ldbounded 130210/0 PASS; probe_w94_g0 0/24 x2 PASS; probe_w92_g0 0/160 x2 PASS; smoke FBCDC=0 & 1 PASS; fmt 1432 cases / 43 formats / DIFF_BYTES=0 (32468864 B); fsgap 6/6 diff=0.000 max=0.000; probe_w84 306/306 PASS (HASH 98/98 DIFF=0); comp 4/4 self=0.000 cross=0.000 max=0.000 written=100.0; gpu ok=True wedged=False degraded=False. DXT-48-1536 (0x71244812, unrooted, prime core pinned): identical 100% PASS across all probes (oob_txf 360/0, tail_vec 43778/0, ldbounded 130210/0, w94 0/24 x2, w92 0/160 x2, smoke FBCDC=0 & 1 PASS, fmt 1432 cases / 43 formats / DIFF_BYTES=0, fsgap 6/6 diff=0.000 max=0.000, w84 306/306 HASH 98/98 DIFF=0, comp 4/4 self=0.000 cross=0.000 max=0.000, gpu ok=True wedged=False degraded=False). 8-round ABBA (4 rounds x fwd+rev, p95 of 8 run medians): CXTP 1286 MHz locked light_16 14.4056->14.3822 ms (-0.16%, p95 14.9903->14.4592 ms [-3.54%], 6/8 wins), taa 2.9764->2.9314 ms (-1.51%, p95 2.9985->3.0994 ms, 5/8 wins), ao3_half 1.2197->1.2360 ms (+1.34%, p95 1.3171->1.3234 ms, 2/8 wins), bench_ubo_on_ssbo 1.8504->1.8620 ms (+0.62%, p95 1.8972->1.9078 ms, 3/8 wins), bench_ssbo_rba 1.4569->1.4760 ms (+1.31%, p95 1.4794->1.4929 ms, 1/8 wins). DXT unrooted light_16 26.2153->26.0882 ms (-0.48%, p95 26.8988->27.0874 ms, 7/8 wins), ao3_half 6.7083->5.9689 ms (-11.02%, p95 6.9319->6.8401 ms, 5/8 wins), taa 6.8595->6.9475 ms (+1.28%, p95 10.9738->10.5076 ms, 4/8 wins), bench_ubo_on_ssbo 3.8006->3.8086 ms (+0.21%, p95 4.1365->4.0702 ms, 5/8 wins), bench_ssbo_rba 2.0598->2.0648 ms (+0.25%, p95 2.1230->2.0918 ms, 4/8 wins). Host MALLOC_PERTURB_=10 pvr_volcanic_compiler_test: PASS (including volcanic_w116_vcompact_and_d0_rename).",
+    "matched_frame_time_ms": {
+      "baseline_median": 14.4056,
+      "candidate_median": 14.3822,
+      "baseline_tail": 14.9903,
+      "candidate_tail": 14.4592,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "0x70244810 locked 1286 MHz interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, prime core pinned)",
+      "candidate": "0x70244810 locked 1286 MHz interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, prime core pinned)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
