@@ -804,8 +804,12 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
       for (uint32_t s = 1U; s < pass->subpass_count; s++) {
          struct pvr_volcanic_subpass *sp = &pass->subpasses[s];
          const struct pvr_volcanic_subpass *prev = &pass->subpasses[s - 1U];
-         /* A resolve must see precisely the samples at this subpass boundary. */
-         if (sp->ds_resolve_aspects || prev->ds_resolve_aspects ||
+         /* A resolve must see precisely the samples at this subpass boundary.
+          * The final subpass of a merged chain may carry resolves so
+          * end_render_with_resolves runs once from final tile state; a
+          * resolve-bearing subpass never merges forward.
+          */
+         if (prev->ds_resolve_aspects ||
              sp->view_mask != prev->view_mask ||
              sp->input_attachment_count > 0U ||
              sp->color_attachment_count != prev->color_attachment_count ||
@@ -814,8 +818,7 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
          bool same_colors = true;
          for (uint32_t c = 0U; c < sp->color_attachment_count; c++) {
             if (sp->color_attachments[c] != prev->color_attachments[c] ||
-                prev->resolve_attachments[c] != VK_ATTACHMENT_UNUSED ||
-                sp->resolve_attachments[c] != VK_ATTACHMENT_UNUSED) {
+                prev->resolve_attachments[c] != VK_ATTACHMENT_UNUSED) {
                same_colors = false;
                break;
             }

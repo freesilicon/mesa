@@ -155,6 +155,7 @@ struct pvr_volcanic_gfx_cache_header {
    bool vs_has_viewport;
    bool vs_has_layer;
    bool vs_writes_memory;
+   bool pre_raster_writes_memory;
    bool vs_reads_global_mem;
    bool vs_uses_non_ubo_desc;
    uint64_t vs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
@@ -653,7 +654,8 @@ struct pvr_volcanic_cs_cache_wire_header {
 #define PVR_VOLCANIC_GFX_VS_FLAG_NON_UBO_DESC          (1U << 15)
 #define PVR_VOLCANIC_GFX_VS_FLAG_HAS_CONST_POOL        (1U << 16)
 #define PVR_VOLCANIC_GFX_VS_FLAG_HAS_PREAMBLE          (1U << 17)
-#define PVR_VOLCANIC_GFX_VS_FLAG_MASK                  0x3ffffU
+#define PVR_VOLCANIC_GFX_VS_FLAG_PRE_RAST_WRITES_MEM   (1U << 18)
+#define PVR_VOLCANIC_GFX_VS_FLAG_MASK                  0x7ffffU
 
 #define PVR_VOLCANIC_GFX_VS_RANGE_VIEW_INDEX           (1U << 0)
 #define PVR_VOLCANIC_GFX_VS_RANGE_XFB                  (1U << 1)
@@ -1360,6 +1362,8 @@ pvr_volcanic_serialize_gfx_cache_header(uint8_t *dst,
          vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_HAS_LAYER;
       if (hdr->vs_writes_memory)
          vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_WRITES_MEM;
+      if (hdr->pre_raster_writes_memory)
+         vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_PRE_RAST_WRITES_MEM;
       if (hdr->vs_reads_global_mem)
          vw.flags |= PVR_VOLCANIC_GFX_VS_FLAG_READS_GLOBAL_MEM;
       if (hdr->vs_uses_non_ubo_desc)
@@ -1711,6 +1715,8 @@ pvr_volcanic_deserialize_gfx_cache_entry(const uint8_t *data,
       hdr->vs_has_viewport = (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_VIEWPORT) != 0U;
       hdr->vs_has_layer = (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_HAS_LAYER) != 0U;
       hdr->vs_writes_memory = (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_WRITES_MEM) != 0U;
+      hdr->pre_raster_writes_memory =
+         (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_PRE_RAST_WRITES_MEM) != 0U;
       hdr->vs_reads_global_mem =
          (vw.flags & PVR_VOLCANIC_GFX_VS_FLAG_READS_GLOBAL_MEM) != 0U;
       hdr->vs_uses_non_ubo_desc =
@@ -5095,6 +5101,7 @@ static void
 pvr_volcanic_scan_pre_rast_nir_stage(const nir_shader *nir,
                                      const struct vk_pipeline_layout *layout,
                                      bool *writes_mem,
+                                     bool *pre_raster_writes_mem,
                                      bool *reads_global,
                                      bool *uses_non_ubo,
                                      uint64_t masks[PVR_MAX_DESCRIPTOR_SETS])
@@ -5103,6 +5110,8 @@ pvr_volcanic_scan_pre_rast_nir_stage(const nir_shader *nir,
       return;
 
    *writes_mem |= nir->info.writes_memory;
+   if (pre_raster_writes_mem && nir->info.stage != MESA_SHADER_VERTEX)
+      *pre_raster_writes_mem |= nir->info.writes_memory;
    *reads_global |= pvr_volcanic_nir_uses_global_mem(nir);
    if (nir->info.uses_bindless) {
       *uses_non_ubo = true;
@@ -5307,17 +5316,19 @@ pvr_volcanic_gather_pre_rast_hazard_info(
    const struct vk_pipeline_layout *layout)
 {
    bool writes_mem = false;
+   bool pre_raster_writes_mem = false;
    bool reads_global = false;
    bool uses_non_ubo = false;
    uint64_t masks[PVR_MAX_DESCRIPTOR_SETS] = { 0 };
 
    for (unsigned i = 0U; i < stage_count; i++) {
       pvr_volcanic_scan_pre_rast_nir_stage(stages[i], layout,
-                                           &writes_mem, &reads_global,
-                                           &uses_non_ubo, masks);
+                                           &writes_mem, &pre_raster_writes_mem,
+                                           &reads_global, &uses_non_ubo, masks);
    }
 
    pipeline->graphics.vs_writes_memory = writes_mem;
+   pipeline->graphics.pre_raster_writes_memory = pre_raster_writes_mem;
    pipeline->graphics.vs_reads_global_mem = reads_global;
    pipeline->graphics.vs_uses_non_ubo_desc = uses_non_ubo;
    memcpy(pipeline->graphics.vs_non_ubo_bindings, masks,
@@ -11313,6 +11324,8 @@ static VkResult pvr_volcanic_gpl_merge_library(
          dst->graphics.vs_has_viewport = src->graphics.vs_has_viewport;
          dst->graphics.vs_has_layer = src->graphics.vs_has_layer;
          dst->graphics.vs_writes_memory = src->graphics.vs_writes_memory;
+         dst->graphics.pre_raster_writes_memory =
+            src->graphics.pre_raster_writes_memory;
          dst->graphics.vs_reads_global_mem = src->graphics.vs_reads_global_mem;
          dst->graphics.vs_uses_non_ubo_desc = src->graphics.vs_uses_non_ubo_desc;
          memcpy(dst->graphics.vs_non_ubo_bindings, src->graphics.vs_non_ubo_bindings,
@@ -11607,6 +11620,7 @@ struct pvr_volcanic_gpl_vs_cache_hdr {
    bool vs_has_viewport;
    bool vs_has_layer;
    bool vs_writes_memory;
+   bool pre_raster_writes_memory;
    bool vs_reads_global_mem;
    bool vs_uses_non_ubo_desc;
    uint64_t vs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
@@ -11776,6 +11790,7 @@ pvr_volcanic_gpl_fill_vs_cache_hdr(
    hdr->vs_has_viewport = pipeline->graphics.vs_has_viewport;
    hdr->vs_has_layer = pipeline->graphics.vs_has_layer;
    hdr->vs_writes_memory = pipeline->graphics.vs_writes_memory;
+   hdr->pre_raster_writes_memory = pipeline->graphics.pre_raster_writes_memory;
    hdr->vs_reads_global_mem = pipeline->graphics.vs_reads_global_mem;
    hdr->vs_uses_non_ubo_desc = pipeline->graphics.vs_uses_non_ubo_desc;
    memcpy(hdr->vs_non_ubo_bindings, pipeline->graphics.vs_non_ubo_bindings,
@@ -11853,6 +11868,7 @@ pvr_volcanic_gpl_apply_vs_cache_hdr(
    pipeline->graphics.vs_has_viewport = hdr->vs_has_viewport;
    pipeline->graphics.vs_has_layer = hdr->vs_has_layer;
    pipeline->graphics.vs_writes_memory = hdr->vs_writes_memory;
+   pipeline->graphics.pre_raster_writes_memory = hdr->pre_raster_writes_memory;
    pipeline->graphics.vs_reads_global_mem = hdr->vs_reads_global_mem;
    pipeline->graphics.vs_uses_non_ubo_desc = hdr->vs_uses_non_ubo_desc;
    memcpy(pipeline->graphics.vs_non_ubo_bindings, hdr->vs_non_ubo_bindings,
@@ -15376,6 +15392,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
                      pipeline->graphics.vs_has_viewport = hdr->vs_has_viewport;
                      pipeline->graphics.vs_has_layer = hdr->vs_has_layer;
                      pipeline->graphics.vs_writes_memory = hdr->vs_writes_memory;
+                     pipeline->graphics.pre_raster_writes_memory =
+                        hdr->pre_raster_writes_memory;
                      pipeline->graphics.vs_reads_global_mem = hdr->vs_reads_global_mem;
                      pipeline->graphics.vs_uses_non_ubo_desc = hdr->vs_uses_non_ubo_desc;
                      memcpy(pipeline->graphics.vs_non_ubo_bindings,
@@ -16447,6 +16465,8 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
             gfx_hdr.vs_has_viewport = pipeline->graphics.vs_has_viewport;
             gfx_hdr.vs_has_layer = pipeline->graphics.vs_has_layer;
             gfx_hdr.vs_writes_memory = pipeline->graphics.vs_writes_memory;
+            gfx_hdr.pre_raster_writes_memory =
+               pipeline->graphics.pre_raster_writes_memory;
             gfx_hdr.vs_reads_global_mem = pipeline->graphics.vs_reads_global_mem;
             gfx_hdr.vs_uses_non_ubo_desc = pipeline->graphics.vs_uses_non_ubo_desc;
             memcpy(gfx_hdr.vs_non_ubo_bindings,
