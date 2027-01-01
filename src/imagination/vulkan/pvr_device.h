@@ -401,6 +401,15 @@ struct pvr_device {
 
       /* Opt-in host-side draw/dispatch/barrier attribution (NULL when off). */
       struct pvr_volcanic_draw_attr *draw_attr;
+
+      /* Atomic dirty flag for coalescing non-UAB descriptor write barriers
+       * on CPU-coherent Volcanic mappings until the next queue submit.
+       * Use explicit padding instead of _Alignas(64) so alignof(struct
+       * pvr_device) stays 8 for vk_zalloc2(..., 8, ...).
+       */
+      uint8_t desc_write_pending_pad0[64];
+      uint32_t desc_write_pending;
+      uint8_t desc_write_pending_pad1[60];
    } volcanic;
 
    /* Compute shaders for queries. */

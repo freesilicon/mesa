@@ -1214,6 +1214,7 @@ VkResult pvr_srv_winsys_create(const int render_fd,
     */
    srv_ws->base.features.supports_threaded_submit = false;
    srv_ws->base.features.volcanic_direct_kmd_info = true;
+   srv_ws->base.features.volcanic_cpu_coherent = srv_ws->abi->is_ddk25_plus;
 
    result = pvr_srv_memctx_init(srv_ws);
    if (result != VK_SUCCESS)

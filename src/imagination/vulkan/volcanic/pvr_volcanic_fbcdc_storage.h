@@ -80,6 +80,9 @@ void pvr_volcanic_fbcdc_storage_free_views(struct pvr_device *device,
 static inline bool
 pvr_volcanic_fbcdc_storage_has_moved(const struct pvr_image *image)
 {
+   /* Images without a storage_id can never have a storage shadow. */
+   if (likely(!image->fbcdc.storage_id))
+      return false;
    return __atomic_load_n(&image->fbcdc.home_since, __ATOMIC_ACQUIRE) &&
           __atomic_load_n(&image->fbcdc.home_until, __ATOMIC_ACQUIRE) ==
              UINT32_MAX;
