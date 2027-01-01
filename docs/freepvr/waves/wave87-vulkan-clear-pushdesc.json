@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave87-vulkan-clear-pushdesc",
+  "target_sha": "18998a48b786f6a111aece082c7b2e976687be11",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-clear-draw-program-cache",
+      "title": "Cache immutable clear-draw USC, PDS, vertex buffer, and DCE arg descriptor on pvr_device",
+      "change_ref": "src/imagination/vulkan/pvr_device.h:clear_cache;src/imagination/vulkan/volcanic/pvr_volcanic_device.c:clear_cache_mtx;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_clear_get_ds_fs,pvr_volcanic_clear_get_vs_usc,pvr_volcanic_clear_get_fs_vs_pds,pvr_volcanic_clear_get_arg_desc,clear_view",
+      "attribution": "clear_view previously re-uploaded FS USC/PDS/PS-table-entry, VS USC/PDS, fullscreen-triangle vertices, and the constant 8-byte non-indexed DCE arg descriptor on every inline clear draw. Caching the depth/stencil-only FS bundle, both VS USC variants (vertex_dw 4/5), non-layered VBO+VS-PDS pairs for clear_z=0.0 and 1.0, and the DCE arg descriptor on device->volcanic.clear_cache (plus routing color clear FS USC through pvr_volcanic_cmd_get_cached_usc) yields on DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=20, reps=100, real p95 of 8 run medians): h1_clear_ds_partial_200 0.1854 -> 0.0676 ms (-63.5%, p95 0.1867 -> 0.0789 ms, 8/8 wins), h1_clear_ds_multi_200 0.1370 -> 0.0662 ms (-51.7%, p95 0.1504 -> 0.0779 ms, 8/8 wins), h1_clear_ds_postdraw_200 0.1116 -> 0.0575 ms (-48.5%, p95 0.1120 -> 0.0577 ms, 8/8 wins), with exact host-side pixel parity (16384/16384 bytes, 0 differing).",
+      "independent": true
+    },
+    {
+      "id": "h2-push-descriptor-unchanged-dedupe",
+      "title": "Deduplicate unchanged descriptor writes and preserve push-set snapshots and clean-draw state",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_write_descriptor_set,pvr_volcanic_update_descriptor_set_with_template;src/imagination/vulkan/volcanic/pvr_volcanic_descriptor_set.c:pvr_volcanic_copy_changed,pvr_volcanic_zero_changed,pvr_volcanic_write_descriptor_set,pvr_volcanic_update_descriptor_set_with_template;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_push_set_prepare,pvr_volcanic_push_set_invalidate,CmdPushDescriptorSet2KHR,CmdPushDescriptorSetWithTemplate2KHR",
+      "attribution": "Previously every push descriptor call unconditionally bumped update_gen, dropped push_set->snapshot, invalidated dev_addr and tex_state_base_idx, and broke draw_state_clean_gen even when all written descriptor bytes, side arrays, and FBCDC refs were identical. Comparing final packed bytes before mutating and gating invalidation on real changes yields on DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=20, reps=100, real p95 of 8 run medians): h2_push_ubo_unchanged_1000 0.3587 -> 0.1234 ms (-65.6%, p95 0.3717 -> 0.1235 ms, 8/8 wins), h2_push_tmpl_unchanged_1000 0.3780 -> 0.1040 ms (-72.5%, p95 0.3864 -> 0.1045 ms, 8/8 wins), h2_push_tex_unchanged_1000 0.2501 -> 0.1637 ms (-34.6%, p95 0.2708 -> 0.1742 ms, 8/8 wins). Positive and negative mutation probes (UBO offset, template offset, image view, sampler border color) pass with 16384/16384 host-side parity bytes and 0 differing.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 18998a48b786f6a111aece082c7b2e976687be11 touching src/imagination/vulkan/pvr_device.h, src/imagination/vulkan/volcanic/pvr_volcanic_device.c, src/imagination/vulkan/volcanic/pvr_volcanic_private.h, src/imagination/vulkan/volcanic/pvr_volcanic_descriptor_set.c, src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c, and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "CPU command-buffer recording overhead for repeated unchanged template push-descriptor draws (h2_push_tmpl_unchanged_1000)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=20, reps=100, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.378,
+      "candidate_median": 0.104,
+      "baseline_tail": 0.3864,
+      "candidate_tail": 0.1045,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
