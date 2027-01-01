@@ -2201,12 +2201,19 @@ static void test_volcanic_pred_break_and_exit_hoist(pco_ctx *ctx)
 }
 
 /* Short loops test their exit condition at the end, and fall through the last
- * few instructions instead of branching over them.
+ * few instructions instead of branching over them. If nothing else needs P0, the
+ * last break and the exit test share one update of the execution mask.
  */
 static void test_volcanic_rotate_loop(pco_ctx *ctx)
 {
    enum {
-      ROTATE,
+      MERGE,
+      /* Only the lanes which fail the exit test get the constant. */
+      MERGE_CONST,
+      /* BCSEL writes P0. */
+      P0_IN_TAIL,
+      /* The lanes which break may fail the exit test after the loop. */
+      LIMIT_CHANGES,
       /* CTRL.BRLT has no exit test which could move. */
       COUNTED,
       /* The branches don't matter next to a large body. */
@@ -2217,7 +2224,7 @@ static void test_volcanic_rotate_loop(pco_ctx *ctx)
       MODE_COUNT,
    };
 
-   for (unsigned mode = ROTATE; mode < MODE_COUNT; ++mode) {
+   for (unsigned mode = MERGE; mode < MODE_COUNT; ++mode) {
       pco_builder b = volcanic_schedule_test_builder(ctx, "rotate_loop");
       pco_func *func = b.func;
       pco_shader *shader = func->parent_shader;
@@ -2265,6 +2272,8 @@ static void test_volcanic_rotate_loop(pco_ctx *ctx)
          breaks[i]->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
          list_addtail(&breaks[i]->cf_node.link, &exits[i]->then_body);
          b.cursor = pco_cursor_after_block(breaks[i]);
+         if (mode == MERGE_CONST && i == 0U)
+            pco_mbyp(&b, idx, pco_ref_hwreg(36U, PCO_REG_CLASS_VOLCANIC_CONST));
          pco_break(&b);
       }
 
@@ -2277,6 +2286,8 @@ static void test_volcanic_rotate_loop(pco_ctx *ctx)
       b.cursor = pco_cursor_after_block(body[1]);
       for (unsigned i = 0U; i < (mode == LARGE_BODY ? 40U : 1U); ++i)
          pco_fmul(&b, val, val, val);
+      if (mode == LIMIT_CHANGES)
+         pco_iadd32(&b, limit, limit, vsc33, pco_ref_null());
       exits[1]->predicate_compare =
          pco_bcmp(&b, pco_p0, val, sh0,
                   .tst_type_main = PCO_TST_TYPE_MAIN_F32,
@@ -2287,6 +2298,8 @@ static void test_volcanic_rotate_loop(pco_ctx *ctx)
          pco_ld(&b, val, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1),
                 pco_ref_hwreg_vec(2U, PCO_REG_CLASS_SHARED, 2U));
       pco_iadd32(&b, idx, idx, vsc33, pco_ref_null());
+      if (mode == P0_IN_TAIL)
+         pco_bcsel(&b, val, limit, val, idx);
 
       pco_block *after = pco_block_create(func);
       after->cf_node.parent = &func->cf_node;
@@ -2311,8 +2324,10 @@ static void test_volcanic_rotate_loop(pco_ctx *ctx)
       }
       pco_dce(shader);
 
-      const bool rotates = mode == ROTATE || mode == LOAD_IN_TAIL;
-      const bool drops = mode == ROTATE || mode == COUNTED;
+      const bool merges = mode == MERGE || mode == MERGE_CONST;
+      const bool rotates = merges || mode == P0_IN_TAIL ||
+                           mode == LIMIT_CHANGES || mode == LOAD_IN_TAIL;
+      const bool drops = rotates ? mode != LOAD_IN_TAIL : mode == COUNTED;
       test_check(pco_volcanic_opt_loops(shader) == (rotates || drops),
                  "rotate_loop progress");
 
@@ -2328,6 +2343,14 @@ static void test_volcanic_rotate_loop(pco_ctx *ctx)
          test_check(list_length(&latch->instrs) == 3U &&
                        cmp->op == PCO_OP_BCMP && exit->op == PCO_OP_CNDSM,
                     "the latch repeats the exit test");
+         test_check(pco_instr_get_exec_cnd(cmp) ==
+                          (merges ? PCO_EXEC_CND_E1_Z0 : PCO_EXEC_CND_E1_ZX) &&
+                       pco_instr_get_tst_op_main(cmp) ==
+                          (merges ? PCO_TST_OP_MAIN_GEQUAL
+                                  : PCO_TST_OP_MAIN_LESS) &&
+                       pco_instr_get_cnd(exit) ==
+                          (merges ? PCO_CND_P0_TRUE : PCO_CND_P0_FALSE),
+                    "only a merged exit test keeps P0 of the lanes which broke");
          test_check(back->target_cf_node == &body[1]->cf_node,
                     "the branch back skips the first exit test");
       } else {
@@ -2337,8 +2360,33 @@ static void test_volcanic_rotate_loop(pco_ctx *ctx)
       }
       test_check(pco_last_instr(breaks[0])->op == PCO_OP_BR,
                  "the first exit still branches");
-      test_check((pco_last_instr(breaks[1])->op == PCO_OP_BR) == !drops,
+      test_check(list_is_empty(&breaks[1]->instrs) == merges,
+                 "a merged break has no CNDSM of its own");
+      test_check(merges || (pco_last_instr(breaks[1])->op == PCO_OP_BR) == !drops,
                  "only a short ALU tail drops the branch over it");
+      pco_foreach_instr_in_block (in, body[2]) {
+         test_check(pco_instr_get_exec_cnd(in) ==
+                       (merges ? PCO_EXEC_CND_E1_Z0 : PCO_EXEC_CND_E1_ZX),
+                    "the tail skips the lanes of a merged break");
+      }
+
+      pco_block *epilogue =
+         pco_cf_node_as_block(pco_cf_node_head(&loop->epilogue));
+      if (mode == MERGE_CONST) {
+         pco_instr *end = pco_first_instr(epilogue);
+         pco_instr *cmp = pco_next_instr(end);
+         pco_instr *mov = pco_next_instr(cmp);
+         test_check(list_length(&epilogue->instrs) == 3U &&
+                       end->op == PCO_OP_CNDEND && cmp->op == PCO_OP_BCMP &&
+                       pco_instr_has_default_exec(cmp) &&
+                       pco_instr_get_tst_op_main(cmp) == PCO_TST_OP_MAIN_LESS &&
+                       mov->op == PCO_OP_MBYP &&
+                       pco_instr_get_exec_cnd(mov) == PCO_EXEC_CND_E1_Z0,
+                    "the exit constant moves behind the loop");
+      } else {
+         test_check(list_length(&epilogue->instrs) == 1U,
+                    "nothing else moves behind the loop");
+      }
 
       const enum pco_encode_status status =
          pco_encode_volcanic_shader(ctx, shader) ? PCO_ENCODE_STATUS_OK
