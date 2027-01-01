@@ -1,0 +1,67 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave96-pco-asan-ubsan-fsat-hardening",
+  "target_sha": "e852bbcd454d4cf30fb1aca957f015c707fddc60",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-schedule-cross-block-anchor-fix",
+      "title": "Guard pco_next_instr() reorder anchors at block boundaries in pco_schedule.c",
+      "change_ref": "src/imagination/pco/pco_schedule.c:volcanic_alu_run_sched",
+      "attribution": "Fixes the 4-byte ASan heap-buffer-overflow at pco_binary_volcanic.c:20805 in test_volcanic_robust_image_access2. When last is at the end of a block, pco_next_instr(last) returned the first instruction of the following block (an IF prologue), causing volcanic_alu_run_sched(), volcanic_fop_ilp_run(), and schedule_volcanic_upck_dma_cover() to move instructions across block boundaries with stale parent_block pointers, which made pco_prev_instr() dereference &block->instrs as a pco_instr. Also replaces pco_next_instr(unpcks[0]) with unpcks[0]->link.next in schedule_volcanic_upck_batch(). Zero binary delta on 778-FS corpus; ASan/UBSan clean under halt_on_error=1 on test_volcanic_robust_ubo and test_volcanic_w96_pco_fixes_and_opts.",
+      "independent": true
+    },
+    {
+      "id": "h2-trans-nir-ubsan-bounds",
+      "title": "Fix output_tile_buffers shift UB and conditional nir_intrinsic_flags() read in pco_trans_nir.c",
+      "change_ref": "src/imagination/pco/pco_trans_nir.c:trans_store_output_fs",
+      "attribution": "Fixes UBSan shift exponent 4294967292 in trans_store_output_fs() by checking location >= FRAG_RESULT_DATA0 and idx < sizeof(fs_data->output_tile_buffers) * 8U (matching the upper-bound guard in trans_load_output_fs()). Also fixes UBSan index -1 out-of-bounds read in lower_load_tex_smp_state_meta() by reading nir_intrinsic_flags(intr) only for load_smp_state_pco (smp && !meta), matching nir_intrinsics.py. Zero binary delta on 778-FS corpus; ASan/UBSan clean under halt_on_error=1.",
+      "independent": true
+    },
+    {
+      "id": "h3-hardening-vreg64-fp-math-ctrl",
+      "title": "Use dword-span interval overlap in multi-use pco_opt_vreg_mbyps and preserve fp_math_ctrl in fold_volcanic_fsat_nan_guards",
+      "change_ref": "src/imagination/pco/pco_opt.c:pco_opt_vreg_mbyps",
+      "attribution": "Addresses two P2 hardening items from Wave 95 (#646): uses full dword spans (chans * DIV_ROUND_UP(bits, 32U)) for interval overlap in multi-use pco_opt_vreg_mbyps() so 64-bit scalar vreg writes block forwarding overlapping high words, and preserves fp_math_ctrl (including exact/preserve flags) on reconstructed fadd/fmul/ffma in fold_volcanic_fsat_nan_guards() using nir_fadd/nir_fmul directly so identity shortcuts cannot drop flags. Zero binary delta on 778-FS corpus.",
+      "independent": true
+    },
+    {
+      "id": "h4-fsat-nan-guard-fold",
+      "title": "Fold surviving bcsel(fneu(a, a), +0.0f, fsat(expr)) NaN guards on Volcanic",
+      "change_ref": "src/imagination/pco/pco_nir.c:fold_volcanic_fsat_nan_guards",
+      "attribution": "On Volcanic, fsat(NaN) and fsat(+-0.0f) return +0.0f. Drops bcsel(fneu(a, a), +0.0f, fsat(expr)) when expr is scalar 32-bit fmul/fadd/ffma using a (or fmul using fsat(a)), because a == NaN guarantees expr yields NaN or +-0.0f which fsat maps to +0.0f. Isolated 778-FS corpus delta vs ac851dbd: 1/778 changed (w3_fa6d833f: 16860->16844 B, -16 B), final variant 2091252->2091236 B (-16 B), all variants 4895656->4895592 B (-64 B), temps +0, d0 +0, nop +0, bkt_up=0, bkt_dn=0, spill_up=0, bad=0. Corpus audits closed with no code change: cross-block single-use fflr->ffrc (0/778 hits); post-RA WDF sink/deletion bound (+1540 B regression on 63/778 FS shaders when WDF removed because post-RA mbyp passes check WDF fences, and Volcanic already emits WDF as 0 B); B8G8R8A8_UNORM already lowers to R8G8B8A8_UNORM in to_pbe_format(); R8G8B8A8_SRGB has 0 corpus hits (DXT-48-1536 Gate-0 probe passed 0/24 on both B8G8R8A8_UNORM and R8G8B8A8_SRGB with sRGB values 0.25->137, 0.50->188, 0.75->225). CXTP-48-1536 (0x70244810) remained busy with another workload and stays strictly gated.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit e852bbcd454d4cf30fb1aca957f015c707fddc60 touching src/imagination/pco/{pco_nir.c,pco_opt.c,pco_schedule.c,pco_trans_nir.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "ASan/UBSan safety fixes, #646 hardening, and surviving fsat NaN-guard select elision (778-FS corpus vs ac851dbd: 1/778 changed, w3_fa6d833f 16860->16844 B, -16 B; final variant 2091252->2091236 B, -16 B; all variants 4895656->4895592 B, -64 B; temps +0, d0 +0, nop +0, bkt_up=0, bkt_dn=0, spill_up=0, bad=0)",
+    "silicon_profile": "DXT-48-1536 (0x71244812, unrooted, 8 interleaved ABBA paired runs = 4 rounds x fwd+rev, 15 reps/run; real p95 over per-run medians). All 9 tested jobs max_diff=0.000: gta_697e3785 0.4042->0.3903 ms (-3.43%, p95 0.4443->0.4818 ms, 5/8 wins), doom_d7f26d55 7.5786->7.4821 ms (-1.27%, p95 8.7403->9.0736 ms, 6/8 wins), w3_cf8ff3c4 0.4966->0.4924 ms (-0.85%, p95 0.5299->0.5242 ms, 5/8 wins), doom_18fc461d 4.0641->4.0648 ms (+0.02%, p95 4.0907->4.1659 ms, 3/8 wins), w3_da53153c 4.0914->4.0953 ms (+0.10%, p95 4.1040->4.1074 ms, 3/8 wins), w3_36fb854d 0.4538->0.4588 ms (+1.10%, p95 0.4660->0.4653 ms, 4/8 wins), doom_81e5fa29 3.4207->3.4689 ms (+1.41%, p95 3.6309->3.6118 ms, 5/8 wins), w3_73086c0d 0.5690->0.5801 ms (+1.97%, p95 0.6257->0.6268 ms, 2/8 wins), w3_c6dad1f2 12.1504->12.5705 ms (+3.46%, p95 12.8094->13.3029 ms, 4/8 wins). Gate-0 probes on 0x71244812: R8G8B8A8_UNORM 0/24 x2, B8G8R8A8_UNORM 0/24 x2, R8G8B8A8_SRGB 0/24 x2 (sRGB conversion checked), probe_w92_g0 0/160 x2, smoke FBCDC=0 and FBCDC=1 PASS, fmt 1432/43 guard-bytes-changed 0 (host fmt_bin 32468864 B, 0 diff bytes), fsgap 6/6 diff=0.000, probe_w84 306/306 PASS (98/98 hash diff=0), comp 4/4 diff=0.000. Note: w3_fa6d833f returned NOINPUT in ABBA (input buffers absent from archive); CXTP-48-1536 (0x70244810) pack NaN-guard widening and post-#644 FFRC ABBA remain deferred while device is held by another workload.",
+    "matched_frame_time_ms": {
+      "baseline_median": 7.5786,
+      "candidate_median": 7.4821,
+      "baseline_tail": 8.7403,
+      "candidate_tail": 9.0736,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
