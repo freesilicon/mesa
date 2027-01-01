@@ -1,0 +1,67 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave105-pco-rba-block-merge",
+  "wave_kind": "performance",
+  "target_sha": "3842027500a218ff24988c6706b257da06e51775",
+  "hypotheses": [
+    {
+      "id": "h1-branchless-ld-block",
+      "title": "Lower PCO_OP_LD_BLOCK via branchless dynamic-burst DMA.LD(avail)",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_ld_block",
+      "attribution": "Replaces the per-block CNDST/CTRL.BR/CNDEND fallback diamond and duplicate DMA.LD in vemit_ld_block() with branchless avail = (offset < limit) ? min(limit - offset, dwords * 4) : 0, zero-fill dst[0..dwords-1], and one predicated DMA.LD(avail). Drops redundant avail &= ~3 (all callers guarantee 4B-aligned offset and limit = size & -4) and folds the dwords==3 clamp to a single predicated iadd32(8, 4). Cuts 468365d4 game mode 49876->44448 B (-5428 B, -10.9%) on CXTP and 50088->44588 B (-5500 B, -11.0%) on DXT, and cuts 53/778 FS jobs -20356 B final / -52828 B all variants (worst_final=-52 B, bkt_up=0, spill_up=0, bad=0).",
+      "independent": true
+    },
+    {
+      "id": "h2-general-cs-rba-block-merge",
+      "title": "Generalize volcanic_merge_block_loads() to general robustBufferAccess=1 compute shaders",
+      "change_ref": "src/imagination/pco/pco_nir.c:pco_lower_nir,volcanic_merge_block_loads",
+      "attribution": "Runs local-only volcanic_merge_block_loads() and nir_opt_cse after nir_lower_io_to_scalar for general robustBufferAccess=1 compute shaders while keeping cross-block merge retry gated on !volcanic_tight_ubo_budget() && pco_nir_is_volcanic_multi_slot_barrier(). On 2b206baa game mode cuts ig 1358->1249 (-109) and wdf 81->55 (-26, default=53); on d83cb1b8 cuts 11192->10940 B (-252 B) CXTP / 11348->11304 B (-44 B) DXT; on f93ab172 cuts 11408->11232 B (-176 B) CXTP. Keeps lower_volcanic_bounded_ssbo_load() compute-only after VS/FS A/B measured bkt_up=1, all_delta=+53724 B, bad=3 on the 778-FS corpus.",
+      "independent": true
+    },
+    {
+      "id": "h3-w182-audit-fixes",
+      "title": "Fix W182 P1/P2 audit findings in PCO lowering and scheduler",
+      "change_ref": "src/imagination/pco/pco_nir.c:volcanic_bounded_ubo,volcanic_instr_may_write_buffer,volcanic_block_ssbo,lower_volcanic_bounded_ssbo_load;src/imagination/pco/pco_schedule.c:pco_instr_blocks_ld_merge,pco_instr_writes_sh_pair",
+      "attribution": "Rejects ACCESS_COHERENT|ACCESS_VOLATILE in volcanic_bounded_ubo(), tracks per-block write_epoch in volcanic_merge_block_loads() so non-UBO load_ubo without ACCESS_NON_WRITEABLE never merges across buffer writes/syncs, enforces !is_inline_ubo && buffer_offset_is_zero in volcanic_block_ssbo(), extends volcanic_load_binding() guard to robust_ssbo_access in lower_volcanic_bounded_ssbo_load(), adds ST_REGBL/SPILL/FLUSH_DMA/SMP_DYNIDX/SMP_WRT_DYNIDX/BR_NEXT/BREAK/CONTINUE to pco_instr_blocks_ld_merge(), and treats indexed SHARED dest writes as clobbering in pco_instr_writes_sh_pair().",
+      "independent": true
+    },
+    {
+      "id": "h4-w105-compiler-tests",
+      "title": "Update LD_BLOCK/robust compiler tests and add Wave 105 regression tests",
+      "change_ref": "src/imagination/pco/pco_robust_test.c:test_ubo;src/imagination/tests/pvr_volcanic_compiler_test.c:test_volcanic_w105_rba_block_merge_and_audit_fixes",
+      "attribution": "Updates test_ubo, test_volcanic_block_loads, test_volcanic_ssbo_block_loads, test_volcanic_graphics_codegen_perf, test_volcanic_ld_block_slot_const, test_volcanic_ld_block_dyn_burst, test_volcanic_ld_block_guarded_span, VS/FS 12B batch tests, partial UBO block promotion, and 9a for general CS local block merge and branchless DMA.LD(avail). Adds test_volcanic_w105_rba_block_merge_and_audit_fixes() covering non-barrier CS block merge, write_epoch store_ssbo guard, robust_ssbo_access binding guard, and flush.dma/spill/idx-SH ld.buffer barriers.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 105 PCO commit 3842027500a218ff24988c6706b257da06e51775 touching src/imagination/pco/{pco_binary_volcanic.c,pco_nir.c,pco_robust_test.c,pco_schedule.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination/compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Target compute shaders vs 7d702b9d (game mode, robustBufferAccess=1): 468365d4 CXTP 49876->44448 B (-5428 B, -10.9%, ig 3027, wdf 185, T 72->73), DXT 50088->44588 B (-5500 B, -11.0%, ig 3081, wdf 190, T 75->76); 2b206baa CXTP 13656->13852 B (+196 B, ig 1358->1249 [-109], wdf 81->55 [-26]), DXT 13696->13892 B (+196 B, ig -109, wdf -26); d83cb1b8 CXTP 11192->10940 B (-252 B, ig 856->840, wdf 48->44), DXT 11348->11304 B (-44 B, ig 907->889, wdf 73->69); f93ab172 CXTP 11408->11232 B (-176 B, ig 864->851, wdf 50->46), DXT 11408->11488 B (+80 B, ig 918->902, wdf 75->71); 03d3b3b0 CXTP/DXT unchanged (22668 / 23156 B). default and uab modes byte-exact across all 5 targets. 778-FS corpus (DXT 71.2.2448.1212 and CXTP 70.3.2448.1042, robustBufferAccess=1): 53/778 changed (all 53 shrunk), final_delta=-20356 B (2086880->2066524), all_delta=-52828 B (4868244->4815416), worst_final=-52 B, worst_all=-52 B, temps=+2, spill=+0, scratch=+0, d0=-2, nop=-2, bkt_up=0, spill_up=0, bad=0. VS/FS lower_volcanic_bounded_ssbo_load() A/B rejected: bkt_up=1, all_delta=+53724 B, worst_final=+316 B, bad=3.",
+    "silicon_profile": "Dual-device verification on merged W183 (704342da) + Wave 105 PCO (38420275) ARM64 build (sha256 e47054a0ecb5e9a58dde2e8b460c871848710c3656ebd83884fbff4b47e9c377) vs W182 baseline (sha256 6e0f75ff62b35c39629e1ccf0579f6c14c7307411b7e131db28713127bf54db0). Partial-tail vec2/vec3(start=0,1)/vec4 robustBufferAccess probe (every byte range 0..68 const ubo/ssbo + 0..40 dynamic + nullDescriptor): 0x70244810 checks=43778 fails=0 PASS; 0x71244812 checks=43778 fails=0 PASS. probe_w104_ldbounded (OOB, nullDescriptor, unaligned 16-bit, coherent): 0x70244810 checks=130210 fails=0 PASS (HWR 17663->17663, +0); 0x71244812 checks=130210 fails=0 PASS. 0x70244810 (locked 1286 MHz, HWR +0): probe_w94_g0 0/24 x2, smoke FBCDC=0/1 PASS (verify_pixels=1, failures=0), fmt 1432/43 guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0), 8-round RBA ABBA (15 reps/run, real p95 over 8 run medians): bench_ssbo_rba 1.2413->0.9143 ms (-26.35%, p95 1.2470->1.1977 ms, 7/8 wins), bench_ubo_on_ssbo 1.2057->1.2046 ms (-0.09%, p95 1.2265->1.2326 ms, 5/8 wins). 0x71244812 (8 interleaved ABBA runs, 15 reps/run, real p95 over 8 run medians): probe_w94_g0 0/24 x2, probe_w92_g0 GATE0_BAD=0/160 x2, smoke FBCDC=0/1 PASS (verify_pixels=1, failures=0), fmt 1432/43 guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0), probe_w84 306/306 PASS (HASH 98/98 DIFF=0), fsgap 6/6 diff=0.000, comp 4/4 self=0.000 cross=0.000 max=0.000 written=100.0, bench_ssbo_rba 4.6308->2.6021 ms (-43.81%, p95 4.7234->2.6137 ms, 8/8 wins), bench_ubo_on_ssbo 3.8967->3.8861 ms (-0.27%, p95 4.2945->3.9899 ms, 5/8 wins). Host MALLOC_PERTURB_=10 meson test on merged W183+W105: 40/40 OK (0 fail, 0 skip, 0 timeout).",
+    "matched_frame_time_ms": {
+      "baseline_median": 4.6308,
+      "candidate_median": 2.6021,
+      "baseline_tail": 4.7234,
+      "candidate_tail": 2.6137,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted 0x71244812 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); 0x70244810 locked 1286 MHz",
+      "candidate": "unrooted 0x71244812 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); 0x70244810 locked 1286 MHz",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
