@@ -1336,6 +1336,15 @@ static bool volcanic_op_allows_direct_vreg_dest(enum pco_op op)
    }
 }
 
+static bool pco_vreg_spans_overlap(pco_ref a, pco_ref b)
+{
+   unsigned aw = MAX2(pco_ref_get_chans(a), 1U) *
+                 DIV_ROUND_UP(pco_ref_get_bits(a), 32U);
+   unsigned bw = MAX2(pco_ref_get_chans(b), 1U) *
+                 DIV_ROUND_UP(pco_ref_get_bits(b), 32U);
+   return a.val < b.val + bw && b.val < a.val + aw;
+}
+
 static bool pco_opt_vreg_mbyps(pco_shader *shader)
 {
    bool progress = false;
@@ -1415,8 +1424,6 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
             if (!mu_ok || !last_use || seen != use_count[id])
                continue;
 
-            unsigned sw = MAX2(pco_ref_get_chans(move->src[0]), 1U) *
-                          DIV_ROUND_UP(pco_ref_get_bits(move->src[0]), 32U);
             bool clobbered = false;
             for (struct list_head *n = move->link.next;
                  n != &move->parent_block->instrs;
@@ -1429,10 +1436,7 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
                   break;
                }
                pco_foreach_instr_dest_vreg (pdest, scan) {
-                  unsigned dw = MAX2(pco_ref_get_chans(*pdest), 1U) *
-                                DIV_ROUND_UP(pco_ref_get_bits(*pdest), 32U);
-                  if (move->src[0].val < pdest->val + dw &&
-                      pdest->val < move->src[0].val + sw) {
+                  if (pco_vreg_spans_overlap(move->src[0], *pdest)) {
                      clobbered = true;
                      break;
                   }
@@ -1492,8 +1496,6 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
              (pco_instr_has_olchk(use) && pco_instr_get_olchk(use)))
             continue;
 
-         unsigned sw = MAX2(pco_ref_get_chans(move->src[0]), 1U) *
-                       DIV_ROUND_UP(pco_ref_get_bits(move->src[0]), 32U);
          bool clobbered = false;
          for (struct list_head *n = move->link.next;
               n != &move->parent_block->instrs;
@@ -1506,10 +1508,7 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
                break;
             }
             pco_foreach_instr_dest_vreg (pdest, scan) {
-               unsigned dw = MAX2(pco_ref_get_chans(*pdest), 1U) *
-                             DIV_ROUND_UP(pco_ref_get_bits(*pdest), 32U);
-               if (move->src[0].val < pdest->val + dw &&
-                   pdest->val < move->src[0].val + sw) {
+               if (pco_vreg_spans_overlap(move->src[0], *pdest)) {
                   clobbered = true;
                   break;
                }
@@ -1533,6 +1532,7 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
              !pco_ref_is_ssa(store->src[0]) ||
              !pco_ref_is_scalar(store->dest[0]) ||
              !pco_ref_is_scalar(store->src[0]) ||
+             pco_ref_get_bits(store->dest[0]) != pco_ref_get_bits(store->src[0]) ||
              pco_ref_has_mods_set(store->src[0]) ||
              pco_instr_get_rpt(store) != 1 || pco_instr_get_olchk(store) ||
              pco_instr_get_atom(store) || pco_instr_get_end(store) ||
@@ -1567,7 +1567,7 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
                break;
             }
             pco_foreach_instr_dest_vreg (pdest, scan) {
-               if (pdest->val == store->dest[0].val) {
+               if (pco_vreg_spans_overlap(*pdest, store->dest[0])) {
                   conflict = true;
                   break;
                }
@@ -1575,7 +1575,7 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
             if (conflict)
                break;
             pco_foreach_instr_src_vreg (psrc, scan) {
-               if (psrc->val == store->dest[0].val) {
+               if (pco_vreg_spans_overlap(*psrc, store->dest[0])) {
                   conflict = true;
                   break;
                }

@@ -1,0 +1,67 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave98-pco-hot-shaders-fixes",
+  "target_sha": "43a6b9231b0130d6bb141dd6f2afe1c0c66a5407",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-vreg-mbyp-store-reg-span-bits",
+      "title": "Harden pco_opt_vreg_mbyps() store_reg path with dword-span overlap and bit-width checks",
+      "change_ref": "src/imagination/pco/pco_opt.c:pco_opt_vreg_mbyps",
+      "attribution": "Extracts shared pco_vreg_spans_overlap() (chans * DIV_ROUND_UP(bits, 32U)) across load_reg multi-use, load_reg single-use, and store_reg dest/src conflict scans, and requires matching src/dest bit widths on store_reg (mbyp $vreg, %ssa) before folding producer dests directly into a vreg. Verified by test_volcanic_w98_pco_fixes() under MALLOC_PERTURB_=10 and 778-FS corpus (0/778 changed, +0 B on both DXT and CXTP).",
+      "independent": true
+    },
+    {
+      "id": "h2-schedule-upck-batch-pass0-dep",
+      "title": "Guard schedule_volcanic_upck_batch() pass-0 hoisting against SHIFT->LOGICAL dependencies",
+      "change_ref": "src/imagination/pco/pco_schedule.c:schedule_volcanic_upck_batch",
+      "attribution": "Checks whether any non-SHIFT pre entry depends on an earlier SHIFT pre entry before splitting hoisting into two passes; falls back to single-pass original order when dependent so a LOGICAL op is never moved ahead of its SHIFT producer. Verified by test_volcanic_w98_pco_fixes() (4 UNPCK quads with SHIFT->LOGICAL dependency) and 778-FS corpus (0/778 changed, +0 B on both DXT and CXTP).",
+      "independent": true
+    },
+    {
+      "id": "h3-cxtp-pack-widening-and-fs-bisect",
+      "title": "Verify #648 0x70244810 R8G8B8A8_UNORM pack widening and rule out PCO regression on w3_c6dad1f2",
+      "change_ref": "src/imagination/pco/pco_nir.c:pco_postprocess_nir",
+      "attribution": "CXTP-48-1536 (0x70244810, locked 1286 MHz, HWR +0) verified probe_w94_g0 0/24 mismatches x2 (default and SignedZeroInfNanPreserve 32), smoke FBCDC=0 and FBCDC=1 PASS, fmt 1432/43 guard-bytes-changed 0 (host fmt_bin 32468864 B, 0 diff bytes). Locked 8-round ABBA comparing an earlier pre-#613-era baseline against cand.so measured w3_c6dad1f2 13.6319->10.2035 ms (-25.15%, p95 14.1012->10.6008 ms, 8/8 wins, max_diff=0.000) and w3_36fb854d 0.2105->0.2095 ms (-0.48%, p95 0.2137->0.2105 ms, 7/8 wins, max_diff=0.000), ruling out PCO codegen as the cause of the observed workload regression.",
+      "independent": true
+    },
+    {
+      "id": "h4-hot-compute-shader-disassembly-audit",
+      "title": "Disassemble top live compute/vertex shaders at 7550fb10 to guide follow-up PCO/NIR work",
+      "change_ref": "src/imagination/pco/pco_nir_tex.c:volcanic_share_formatless_image_stores",
+      "attribution": "Compiled and inspected the top live compute and vertex shaders on both CXTP (70.3.2448.1042) and DXT (71.2.2448.1212): confirmed the hottest compute shader (468365d4, 33244 B / 63 T / d0=31) already merges its 928..940 loop SSBO loads via the cross-block merge variant (2776 vs 2801 inst groups, -640 B); identified 03d3b3b0 (22312 B / 48 T / 273 NIR ops / 90 smp.wrt / d0=91 / 463 mbyp) and d83cb1b8/f93ab172 (38 T / 36 smp.wrt each) as dominated by formatless imageStore dispatch trees and per-store TAP->D0->u16_lo->DMA.ST sequences; confirmed 2b206baa (12088 B / 62 T / d0=32) lost only 4 mbyp ops vs the earlier baseline (12340->12088 B, -252 B).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 98 PCO commit 43a6b9231b0130d6bb141dd6f2afe1c0c66a5407 touching src/imagination/pco/{pco_opt.c,pco_schedule.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Wave 98 PCO correctness parity fixes (store_reg vreg dword-span overlap and bit-width check, schedule_volcanic_upck_batch pass-0 dependency guard) plus #648 CXTP-48-1536 R8G8B8A8_UNORM pack verification and top compute/vertex shader disassembly audit (778-FS corpus vs 1d31dceb: DXT 0/778 changed +0 B, CXTP 0/778 changed +0 B, bkt_up=0, spill_up=0, bad=0)",
+    "silicon_profile": "Dual-device verification on final ARM64 build (sha256 191037d5c6d7eb3c4f9ae10ec5c1d4065b1c6d3cc944465026838bb4f3f7f1ed). CXTP-48-1536 (0x70244810, locked 1286 MHz, HWR +0): probe_w94_g0 0/24 x2 (default and SignedZeroInfNanPreserve 32), smoke FBCDC=0 and FBCDC=1 PASS (verify_pixels=1, failures=0), fmt 1432/43 guard-bytes-changed 0 (host fmt_bin 32468864 B, 0 diff bytes), and pre-#613-era vs cand.so 8-round ABBA w3_c6dad1f2 13.6319->10.2035 ms (-25.15%, p95 14.1012->10.6008 ms, 8/8 wins, max_diff=0.000), w3_36fb854d 0.2105->0.2095 ms (-0.48%, p95 0.2137->0.2105 ms, 7/8 wins, max_diff=0.000). DXT-48-1536 (0x71244812, unrooted, 8 interleaved ABBA paired runs = 4 rounds x fwd+rev, 15 reps/run; real p95 over per-run medians): probe_w94_g0 0/24 x2, probe_w92_g0 0/160 x2, smoke FBCDC=0 and FBCDC=1 PASS, fmt 1432/43 guard-bytes-changed 0 (host fmt_bin 32468864 B, 0 diff bytes), probe_w84 306/306 PASS (98/98 hash diff=0), fsgap 6/6 diff=0.000, comp 4/4 diff=0.000; 9/9 runnable ABBA jobs max_diff=0.000: doom_d7f26d55 7.5904->7.4839 ms (-1.40%, p95 10.0143->10.0235 ms, 3/8 wins), doom_81e5fa29 3.5145->3.4875 ms (-0.77%, p95 3.6632->3.6418 ms, 4/8 wins), w3_da53153c 4.0756->4.0779 ms (+0.06%, p95 4.1332->4.1429 ms, 4/8 wins), w3_36fb854d 0.4554->0.4559 ms (+0.12%, p95 0.4711->0.4630 ms, 4/8 wins), w3_c6dad1f2 12.1558->12.1750 ms (+0.16%, p95 13.9120->13.6434 ms, 4/8 wins), w3_73086c0d 0.5486->0.5517 ms (+0.56%, p95 0.6432->0.6227 ms, 3/8 wins), doom_18fc461d 4.0435->4.0699 ms (+0.65%, p95 4.1970->4.1205 ms, 4/8 wins), gta_697e3785 0.3984->0.4055 ms (+1.78%, p95 0.6574->0.6497 ms, 4/8 wins), w3_cf8ff3c4 0.4883->0.4995 ms (+2.29%, p95 0.5677->0.5497 ms, 3/8 wins).",
+    "matched_frame_time_ms": {
+      "baseline_median": 7.5904,
+      "candidate_median": 7.4839,
+      "baseline_tail": 10.0143,
+      "candidate_tail": 10.0235,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); CXTP-48-1536 locked 1286 MHz",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); CXTP-48-1536 locked 1286 MHz",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

@@ -23269,6 +23269,7 @@ static void test_volcanic_w94_nan_guards(pco_ctx *dxt_ctx, pco_ctx *csf4_ctx);
 static void test_volcanic_w95_pco_fixes_and_opts(pco_ctx *dxt_ctx);
 static void test_volcanic_w96_pco_fixes_and_opts(pco_ctx *dxt_ctx);
 static void test_volcanic_w97_pco_fixes_and_opts(pco_ctx *dxt_ctx, pco_ctx *csf4_ctx);
+static void test_volcanic_w98_pco_fixes(pco_ctx *dxt_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23527,6 +23528,7 @@ int main(void)
       test_volcanic_w95_pco_fixes_and_opts(volcanic_ctx);
       test_volcanic_w96_pco_fixes_and_opts(volcanic_ctx);
       test_volcanic_w97_pco_fixes_and_opts(volcanic_ctx, csf4_ctx);
+      test_volcanic_w98_pco_fixes(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -41804,4 +41806,131 @@ test_volcanic_w97_pco_fixes_and_opts(pco_ctx *dxt_ctx, pco_ctx *csf4_ctx)
    }
 
    printf("PASS: volcanic_w97_pco_fixes_and_opts\n");
+}
+
+static void
+test_volcanic_w98_pco_fixes(pco_ctx *dxt_ctx)
+{
+   /* 1. store_reg path in pco_opt_vreg_mbyps() checks full dword spans and
+    *    matching src/dest bit widths before folding producer dest into vreg.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w98_store_vreg64");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+
+      /* Dest overlap: 64-bit write to v_lo overlaps store to v_hi. */
+      pco_ref v_lo = pco_ref_new_vreg(b.func);
+      pco_ref v_hi = pco_ref_new_vreg(b.func);
+      test_check(v_hi.val == v_lo.val + 1U, "contiguous vregs for store dest span");
+      pco_ref s0 = pco_ref_new_ssa32(b.func);
+      pco_instr *prod_d = pco_fadd(&b, s0, sh0, sh0);
+      pco_ref v_pair = v_lo;
+      v_pair.bits = PCO_BITS_64;
+      v_pair.chans = 1;
+      pco_mbyp(&b, v_pair, sh0);
+      pco_instr *st_d = pco_mbyp(&b, v_hi, s0);
+
+      /* Src overlap: 64-bit read from v_lo2 overlaps store to v_hi2. */
+      pco_ref v_lo2 = pco_ref_new_vreg(b.func);
+      pco_ref v_hi2 = pco_ref_new_vreg(b.func);
+      test_check(v_hi2.val == v_lo2.val + 1U, "contiguous vregs for store src span");
+      pco_ref s1 = pco_ref_new_ssa32(b.func);
+      pco_ref s_tmp = pco_ref_new_ssa(b.func, 64, 1);
+      pco_instr *prod_s = pco_fadd(&b, s1, sh0, sh0);
+      pco_ref v_pair2 = v_lo2;
+      v_pair2.bits = PCO_BITS_64;
+      v_pair2.chans = 1;
+      pco_mbyp(&b, s_tmp, v_pair2);
+      pco_instr *st_s = pco_mbyp(&b, v_hi2, s1);
+
+      /* Mismatched bit widths on store_reg must not fold. */
+      pco_ref v_b = pco_ref_new_vreg(b.func);
+      v_b.bits = PCO_BITS_16;
+      pco_ref s_b = pco_ref_new_ssa32(b.func);
+      pco_instr *prod_b = pco_fadd(&b, s_b, sh0, sh0);
+      pco_instr *st_b = pco_mbyp(&b, v_b, s_b);
+
+      /* Control case: disjoint 32-bit vreg store with matching width folds. */
+      pco_ref v_ok = pco_ref_new_vreg(b.func);
+      pco_ref v_other = pco_ref_new_vreg(b.func);
+      pco_ref s_ok = pco_ref_new_ssa32(b.func);
+      pco_instr *prod_ok = pco_fadd(&b, s_ok, sh0, sh0);
+      pco_mbyp(&b, v_other, sh0);
+      pco_mbyp(&b, v_ok, s_ok);
+
+      pco_opt(shader);
+      test_check(pco_ref_is_ssa(prod_d->dest[0]) && st_d->op == PCO_OP_MBYP,
+                 "store_reg 64-bit vreg write to v_lo blocks folding store to v_hi");
+      test_check(pco_ref_is_ssa(prod_s->dest[0]) && st_s->op == PCO_OP_MBYP,
+                 "store_reg 64-bit vreg read from v_lo2 blocks folding store to v_hi2");
+      test_check(pco_ref_is_ssa(prod_b->dest[0]) && st_b->op == PCO_OP_MBYP,
+                 "store_reg rejects mismatched src/dest bit widths");
+      test_check(pco_ref_is_vreg(prod_ok->dest[0]) && prod_ok->dest[0].val == v_ok.val,
+                 "store_reg folds disjoint matching-width vreg store");
+      ralloc_free(shader->nir);
+   }
+
+   /* 2. schedule_volcanic_upck_batch() preserves order when a later non-SHIFT
+    *    pre instruction depends on an earlier SHIFT pre instruction.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w98_upck_batch_dep");
+      pco_shader *shader = b.func->parent_shader;
+      shader->stage = MESA_SHADER_COMPUTE;
+
+      pco_loop *lp = pco_loop_create(b.func);
+      lp->cf_node.parent = &b.func->cf_node;
+      lp->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&lp->cf_node.link, &b.func->body);
+
+      pco_block *lp_blk = pco_block_create(b.func);
+      lp_blk->cf_node.parent = &lp->cf_node;
+      lp_blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&lp_blk->cf_node.link, &lp->body);
+
+      b.cursor = pco_cursor_after_block(lp_blk);
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+      pco_ref s_in = pco_ref_new_ssa32(b.func);
+      pco_ref s_sh = pco_ref_new_ssa32(b.func);
+      pco_ref s_lg = pco_ref_new_ssa32(b.func);
+      pco_ref u0_d = pco_ref_new_ssa(b.func, 32, 4);
+      pco_ref u1_d = pco_ref_new_ssa(b.func, 32, 4);
+
+      pco_mbyp(&b, s_in, sh0);
+      pco_instr *sh_in = pco_shift(&b, s_sh, s_in, pco_ref_imm8(8U),
+                                   pco_ref_null(), .shiftop = PCO_SHIFTOP_SHR);
+      pco_instr *u0 = pco_unpck(&b, u0_d, s_sh,
+                                .pck_fmt = PCO_PCK_FMT_U8888, .scale = true,
+                                .rpt = 4U);
+      pco_instr *lg_in = pco_logical(&b, s_lg, pco_ref_null(), s_sh,
+                                     pco_ref_null(), pco_ref_imm32(0xffU),
+                                     .logiop = PCO_LOGIOP_AND);
+      pco_instr *u1 = pco_unpck(&b, u1_d, s_lg,
+                                .pck_fmt = PCO_PCK_FMT_U8888, .scale = true,
+                                .rpt = 4U);
+      /* Two extra UNPCKs so schedule_volcanic_upck_batch() hits n_unpck >= 4. */
+      pco_unpck(&b, pco_ref_new_ssa(b.func, 32, 4), sh0,
+                .pck_fmt = PCO_PCK_FMT_U8888, .scale = true, .rpt = 4U);
+      pco_unpck(&b, pco_ref_new_ssa(b.func, 32, 4), sh0,
+                .pck_fmt = PCO_PCK_FMT_U8888, .scale = true, .rpt = 4U);
+
+      pco_schedule(shader);
+
+      int pos_sh = -1, pos_lg = -1, pos_u0 = -1, pos_u1 = -1, pos = 0;
+      pco_foreach_instr_in_block (in, lp_blk) {
+         if (in == sh_in) pos_sh = pos;
+         if (in == lg_in) pos_lg = pos;
+         if (in == u0) pos_u0 = pos;
+         if (in == u1) pos_u1 = pos;
+         pos++;
+      }
+      test_check(pos_sh >= 0 && pos_lg >= 0 && pos_u0 >= 0 && pos_u1 >= 0,
+                 "upck_batch dependent pre ops preserved");
+      test_check(pos_sh < pos_lg && pos_lg < pos_u0 && pos_u0 < pos_u1,
+                 "upck_batch keeps SHIFT before dependent LOGICAL before UNPCKs");
+      ralloc_free(shader->nir);
+   }
+
+   printf("PASS: volcanic_w98_pco_fixes\n");
 }
