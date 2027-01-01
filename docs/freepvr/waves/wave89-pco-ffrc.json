@@ -1,0 +1,46 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave89-pco-ffrc",
+  "target_sha": "67421efd9e86ec71638c806a593f5f5c59674ea6",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-single-use-fflr-fadd-to-ffrc",
+      "title": "Fuse single-use fflr+fadd pairs into native Volcanic FFRC on device 0x71244812",
+      "change_ref": "src/imagination/pco/pco_opt.c:pco_volcanic_opt_ffrc",
+      "attribution": "On device 0x71244812, ISA_FOP FFRC (op enum 11, raw 0x7, F32 formats, src1=src2=SC0) matches x - floor(x) 18/18 bit-exact and encodes to a single 1-dword packet participating in tail-fence coalescing. Adding pco_volcanic_opt_ffrc() (followed by pco_dce) after pco_volcanic_opt_reuse_consts() fuses single-use 32-bit scalar fflr(x) + fadd(x, -fflr(x)) pairs into native FFRC while leaving multi-use fflr values untouched (avoiding register-pressure and RA alignment churn such as a +6.62% RA shift on w3_da53153c and keeping occupancy bucket increases at 0). Across the 778-shader corpus: FS 256/1494 variants changed, 4985876->4975312 bytes (-10564 bytes total), d0 8852->8855 (+3), nop 8857->8860 (+3), bkt_up=0, bkt_dn=2, spill_up=0, bad=0; VS 0/778 changed. Across 32 interleaved ABBA paired runs on DXT-48-1536 (8 initial + 24 across 4 code alignments, real p95 over run medians): doom_81e5fa29 3.5133->3.4292 ms (-2.39%, paired -2.47%, p95 3.7191->3.7082 ms / -0.30%, 17/32 wins; isolated EMU_FFRC vs HW_FFRC with identical RA improved -3.5%, -5.5%, -1.1%), doom_d7f26d55 7.3666->7.2911 ms (-1.02%, p95 -3.88%), doom_18fc461d 4.0450->4.0671 ms (+0.54%, paired +0.05%), gta_697e3785 0.3962->0.4005 ms (+1.10%, p95 -4.24%), w3_36fb854d 0.4531->0.4566 ms (+0.75%), and w3_da53153c untouched (-0.20%).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 67421efd9e86ec71638c806a593f5f5c59674ea6 touching src/imagination/pco/ and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader doom_81e5fa29 (multi-ffract fragment shader; 8 single-use fflr+fadd pairs collapse to 8 1-dword FFRC instructions)",
+    "silicon_profile": "DXT-48-1536 (CSF5, unrooted, pooled 32 interleaved ABBA paired runs = 8 initial + 24 across 4 code alignments; p95 is taken over the per-run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 3.5133,
+      "candidate_median": 3.4292,
+      "baseline_tail": 3.7191,
+      "candidate_tail": 3.7082,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (32 paired runs: 8 initial + 24 4-alignment)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (32 paired runs: 8 initial + 24 4-alignment)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
