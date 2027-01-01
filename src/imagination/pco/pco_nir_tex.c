@@ -801,9 +801,15 @@ static bool lower_tex(nir_builder *b, nir_tex_instr *tex, void *cb_data)
       lod_set = true;
       BITSET_CLEAR(tex_src_set, nir_tex_src_bias);
    } else if (BITSET_TEST(tex_src_set, nir_tex_src_lod)) {
-      params.lod_replace = tex_src_is_float(tex, nir_tex_src_lod)
-                              ? tex_srcs[nir_tex_src_lod]
-                              : nir_i2f32(b, tex_srcs[nir_tex_src_lod]);
+      nir_def *lod = tex_srcs[nir_tex_src_lod];
+      if (tex_src_is_float(tex, nir_tex_src_lod)) {
+         params.lod_replace = lod;
+      } else if (nir_src_is_const(nir_src_for_ssa(lod)) &&
+                 nir_src_as_int(nir_src_for_ssa(lod)) == 0) {
+         params.lod_replace = nir_imm_float(b, 0.0f);
+      } else {
+         params.lod_replace = nir_i2f32(b, lod);
+      }
 
       lod_set = true;
       BITSET_CLEAR(tex_src_set, nir_tex_src_lod);
@@ -2690,7 +2696,10 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
                                    .access = nir_intrinsic_access(intr),
                                 });
    } else {
-      nir_intrinsic_instr *smp = pco_emit_nir_smp(b, &params);
+      const bool volcanic_scalar_lod0 =
+         is_load && ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC;
+      nir_intrinsic_instr *smp =
+         emit_nir_smp_impl(b, &params, volcanic_scalar_lod0);
       nir_intrinsic_set_access(smp, nir_intrinsic_access(intr));
       if (is_load) {
          nir_def *res = &smp->def;

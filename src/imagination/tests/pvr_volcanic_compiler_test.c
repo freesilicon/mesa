@@ -23273,6 +23273,7 @@ static void test_volcanic_w98_pco_fixes(pco_ctx *dxt_ctx);
 static void test_volcanic_w99_splat_and_pck_prog(pco_ctx *dxt_ctx);
 static void test_volcanic_w100_absneg_and_narrow_flags(pco_ctx *dxt_ctx);
 static void test_volcanic_w101_cs_imgstore_and_live_temps(pco_ctx *dxt_ctx);
+static void test_volcanic_w102_tap_cross64_and_scalar_lod0(pco_ctx *dxt_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23535,6 +23536,7 @@ int main(void)
       test_volcanic_w99_splat_and_pck_prog(volcanic_ctx);
       test_volcanic_w100_absneg_and_narrow_flags(volcanic_ctx);
       test_volcanic_w101_cs_imgstore_and_live_temps(volcanic_ctx);
+      test_volcanic_w102_tap_cross64_and_scalar_lod0(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -42481,4 +42483,177 @@ test_volcanic_w101_cs_imgstore_and_live_temps(pco_ctx *dxt_ctx)
    }
 
    printf("PASS: volcanic_w101_cs_imgstore_and_live_temps\n");
+}
+
+static void
+test_volcanic_w102_tap_cross64_and_scalar_lod0(pco_ctx *dxt_ctx)
+{
+   /* 1. Cross-64-bit live_temps_mask guard in vemit_get_temp_pair_align():
+    *    with align=1U, q==63U spans busy[0] bit 63 (r63) and busy[1] bit 0
+    *    (r64). Must never pick r63..64 when r64 is live.
+    */
+   for (unsigned case_idx = 0U; case_idx < 2U; case_idx++) {
+      const bool has_free_pair_above_64 = (case_idx == 1U);
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx,
+                                                     has_free_pair_above_64
+                                                        ? "w102_tap_skip_63_reuse_65"
+                                                        : "w102_tap_skip_63_bump");
+      pco_shader *sh = b.func->parent_shader;
+      sh->stage = MESA_SHADER_COMPUTE;
+      sh->data.common.shareds = 12U;
+      sh->data.common.temps = 68U;
+      sh->data.common.vtxins = 1U;
+      sh->data.cs.workgroup_size[0] = 64U;
+      sh->data.cs.workgroup_size[1] = 1U;
+      sh->data.cs.workgroup_size[2] = 1U;
+
+      pco_ref img_sh = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4U);
+      pco_ref smp_sh = pco_ref_hwreg_vec(4, PCO_REG_CLASS_SHARED, 4U);
+      pco_ref coord_data = pco_ref_hwreg_vec(3, PCO_REG_CLASS_TEMP, 4U);
+
+      pco_instr *wrt = pco_smp_wrt(&b, pco_ref_drc(PCO_DRC_0), img_sh,
+                                   coord_data, smp_sh, pco_ref_null(),
+                                   pco_ref_imm8(2U),
+                                   .dim = PCO_DIM_2D,
+                                   .lod_mode = PCO_LOD_MODE_REPLACE,
+                                   .nncoords = true, .pplod = true, .end = true);
+      wrt->live_temps = 68U;
+      /* r0..r62 busy, r63 dead. */
+      wrt->live_temps_mask[0] = ~(1ULL << 63);
+      /* Case 0: r64..r67 busy (no dead pair below 68).
+       * Case 1: r64 and r67 busy, odd pair r65..r66 dead.
+       */
+      wrt->live_temps_mask[1] = has_free_pair_above_64 ? 0x9ULL : 0xfULL;
+
+      test_check(pco_encode_volcanic_shader(dxt_ctx, sh),
+                 "w102 cross-64 smp.wrt compute shader encodes");
+      const uint32_t *words = pco_shader_binary_data(sh);
+      const unsigned dw = pco_shader_binary_size(sh) / sizeof(*words);
+      validate_volcanic_binary_stream(words, dw, NULL, NULL, NULL, NULL, NULL);
+
+      bool saw_tap = false;
+      unsigned tap_dst = UINT_MAX;
+      for (unsigned i = 0U, len; i < dw; i += len) {
+         len = pco_volcanic_packet_len(words + i, dw - i);
+         struct pco_volcanic_tap t;
+         if (pco_volcanic_decode_tap(words + i, len, &t, NULL)) {
+            saw_tap = true;
+            tap_dst = t.dst.index;
+            test_check(t.dst.bank == PCO_VOLCANIC_BANK_TEMP && t.dst.index != 63U,
+                       "smp.wrt TAP must not allocate r63..64 when r64 is live");
+         }
+      }
+      test_check(saw_tap, "w102 cross-64 test emitted TAP");
+      if (has_free_pair_above_64) {
+         test_check(sh->data.common.temps == 68U && tap_dst == 65U,
+                    "smp.wrt TAP skips r63..64 and reuses dead odd pair r65..66");
+      } else {
+         test_check(sh->data.common.temps > 68U && tap_dst >= 68U,
+                    "smp.wrt TAP bumps temps past 68 rather than clobbering live r64");
+      }
+      ralloc_free(sh->nir);
+   }
+
+   /* 2. volcanic_scalar_lod0 for txf with constant integer lod=0 (must drop
+    *    pplod and narrow coord vec 3 -> 2), non-zero int lod=2 (must keep
+    *    pplod and range=3), and image_load with const lod=0 (must drop pplod).
+    */
+   for (unsigned lod_val = 0U; lod_val <= 2U; lod_val += 2U) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(dxt_ctx),
+         lod_val == 0U ? "w102_txf_lod0" : "w102_txf_lod2");
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_imm_ivec2(&b, 1, 2));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
+                                        nir_imm_int(&b, (int)lod_val));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_ssbo(&b, nir_channel(&b, &tex->def, 0),
+                     nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                     .write_mask = 0x1, .access = ACCESS_COHERENT);
+
+      pco_data data = { 0 };
+      test_check(pco_nir_lower_tex(b.shader, &data, dxt_ctx),
+                 "w102 lower txf");
+      nir_validate_shader(b.shader, "w102_txf");
+
+      unsigned smp_count = 0U;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (ins, blk) {
+            if (ins->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+            if (intr->intrinsic != nir_intrinsic_smp_pco)
+               continue;
+            smp_count++;
+            pco_smp_flags flags = { ._ = nir_intrinsic_smp_flags_pco(intr) };
+            unsigned range = nir_intrinsic_range(intr);
+            if (lod_val == 0U) {
+               test_check(!flags.pplod &&
+                          flags.lod_mode == PCO_LOD_MODE_REPLACE &&
+                          range == 2U,
+                          "txf int lod=0 uses scalar_lod0 (!pplod, range=2)");
+            } else {
+               test_check(flags.pplod &&
+                          flags.lod_mode == PCO_LOD_MODE_REPLACE &&
+                          range == 3U,
+                          "txf int lod=2 keeps pplod and range=3");
+            }
+         }
+      }
+      test_check(smp_count == 1U, "w102 txf emitted one smp_pco");
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(dxt_ctx), "w102_img_load_lod0");
+      nir_def *load =
+         nir_image_deref_load(&b, 4, 32,
+                              nir_imm_ivec3(&b, 0, 0, 0),
+                              nir_imm_ivec4(&b, 1, 2, 0, 0),
+                              nir_imm_int(&b, 0),
+                              nir_imm_int(&b, 0),
+                              .image_dim = GLSL_SAMPLER_DIM_2D,
+                              .format = PIPE_FORMAT_NONE);
+      nir_store_ssbo(&b, nir_channel(&b, load, 0),
+                     nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                     .write_mask = 0x1, .access = ACCESS_COHERENT);
+
+      pco_data data = { 0 };
+      pco_binding_data img_bind = { .used = true };
+      data.common.desc_sets[0].used = true;
+      data.common.desc_sets[0].binding_count = 1U;
+      data.common.desc_sets[0].bindings = &img_bind;
+      test_check(pco_nir_lower_images(b.shader, &data, dxt_ctx),
+                 "w102 lower image_load");
+      nir_validate_shader(b.shader, "w102_img_load");
+
+      unsigned smp_count = 0U;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (ins, blk) {
+            if (ins->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+            if (intr->intrinsic != nir_intrinsic_smp_pco)
+               continue;
+            smp_count++;
+            pco_smp_flags flags = { ._ = nir_intrinsic_smp_flags_pco(intr) };
+            unsigned range = nir_intrinsic_range(intr);
+            test_check(!flags.pplod &&
+                       flags.lod_mode == PCO_LOD_MODE_REPLACE &&
+                       range == 2U,
+                       "image_load const lod=0 uses scalar_lod0 (!pplod, range=2)");
+         }
+      }
+      test_check(smp_count == 1U, "w102 image_load emitted one smp_pco");
+      ralloc_free(b.shader);
+   }
+
+   printf("PASS: volcanic_w102_tap_cross64_and_scalar_lod0\n");
 }
