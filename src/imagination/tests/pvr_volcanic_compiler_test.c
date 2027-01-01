@@ -23267,6 +23267,7 @@ static void test_volcanic_redundant_mbyp_elim(pco_ctx *ctx);
 static void test_volcanic_copyprop_dead_mbyps(pco_ctx *ctx);
 static void test_volcanic_w94_nan_guards(pco_ctx *dxt_ctx, pco_ctx *csf4_ctx);
 static void test_volcanic_w95_pco_fixes_and_opts(pco_ctx *dxt_ctx);
+static void test_volcanic_w96_pco_fixes_and_opts(pco_ctx *dxt_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23523,6 +23524,7 @@ int main(void)
       test_volcanic_copyprop_dead_mbyps(volcanic_ctx);
       test_volcanic_w94_nan_guards(volcanic_ctx, csf4_ctx);
       test_volcanic_w95_pco_fixes_and_opts(volcanic_ctx);
+      test_volcanic_w96_pco_fixes_and_opts(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -41454,4 +41456,164 @@ test_volcanic_w95_pco_fixes_and_opts(pco_ctx *dxt_ctx)
    }
 
    printf("PASS: volcanic_w95_pco_fixes_and_opts\n");
+}
+
+static void
+test_volcanic_w96_pco_fixes_and_opts(pco_ctx *dxt_ctx)
+{
+   /* 1. Multi-use pco_opt_vreg_mbyps() checks full 64-bit scalar vreg spans. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w96_vreg64_span");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref v_lo = pco_ref_new_vreg(b.func);
+      pco_ref v_hi = pco_ref_new_vreg(b.func);
+      test_check(v_hi.val == v_lo.val + 1U, "contiguous vregs for 64-bit span");
+      pco_ref s0 = pco_ref_new_ssa32(b.func);
+      pco_ref s1 = pco_ref_new_ssa32(b.func);
+      pco_ref s2 = pco_ref_new_ssa32(b.func);
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+
+      pco_mbyp(&b, s0, v_hi);
+      pco_instr *u1 = pco_fadd(&b, s1, s0, s0);
+      pco_ref v_pair = v_lo;
+      v_pair.bits = PCO_BITS_64;
+      v_pair.chans = 1;
+      pco_mbyp(&b, v_pair, sh0);
+      pco_instr *u2 = pco_fadd(&b, s2, s0, s1);
+
+      pco_opt(shader);
+      test_check(pco_ref_is_ssa(u1->src[0]) && pco_ref_is_ssa(u2->src[0]),
+                 "64-bit scalar vreg write to v_lo blocks forwarding v_hi");
+      ralloc_free(shader->nir);
+   }
+
+   /* 2. fold_volcanic_fsat_nan_guards() preserves fp_math_ctrl and folds
+    *    bcsel(fneu(a, a), +0.0f, fsat(fmul(fsat(a), x))).
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(dxt_ctx), "w96_fsat_ctrl");
+      b.shader->info.internal = false;
+      nir_variable *in_a = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "a");
+      in_a->data.location = VARYING_SLOT_VAR0;
+      nir_variable *in_x = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "x");
+      in_x->data.location = VARYING_SLOT_VAR1;
+      nir_variable *out_c = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_vec4_type(), "c");
+      out_c->data.location = FRAG_RESULT_DATA0;
+
+      nir_def *a = nir_load_var(&b, in_a);
+      nir_def *x = nir_load_var(&b, in_x);
+      nir_def *sat = nir_fsat(&b, a);
+      nir_def *add = nir_fadd(&b, sat, nir_imm_float(&b, 0.25f));
+      nir_def_as_alu(add)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_def *mul = nir_fmul(&b, add, nir_imm_float(&b, 0.8f));
+      nir_def_as_alu(mul)->fp_math_ctrl = nir_fp_preserve_nan;
+      nir_def *nan = nir_fneu(&b, a, a);
+      nir_def *sel_aff = nir_bcsel(&b, nan, nir_imm_float(&b, 1.0f), mul);
+
+      nir_def *mul_sat = nir_fmul(&b, sat, x);
+      nir_def *sat_mul = nir_fsat(&b, mul_sat);
+      nir_def *sel_sat = nir_bcsel(&b, nan, nir_imm_float(&b, 0.0f), sat_mul);
+      nir_store_var(&b, out_c, nir_vec4(&b, sel_aff, sel_sat, a, x), 0xf);
+
+      pco_data data = { 0 };
+      data.fs.output_formats[FRAG_RESULT_DATA0] = PIPE_FORMAT_R16G16B16A16_FLOAT;
+      pco_preprocess_nir(dxt_ctx, b.shader, &data);
+      pco_lower_nir(dxt_ctx, b.shader, &data);
+      pco_postprocess_nir(dxt_ctx, b.shader, &data);
+
+      bool saw_fneu = false;
+      bool saw_add_sz = false;
+      bool saw_mul_nan = false;
+      nir_foreach_function_impl (impl, b.shader) {
+         nir_foreach_block (blk, impl) {
+            nir_foreach_instr (in, blk) {
+               if (in->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(in);
+               if (alu->op == nir_op_fneu)
+                  saw_fneu = true;
+               if (alu->op == nir_op_fadd &&
+                   (alu->fp_math_ctrl & nir_fp_preserve_signed_zero))
+                  saw_add_sz = true;
+               if (alu->op == nir_op_fmul &&
+                   (alu->fp_math_ctrl & nir_fp_preserve_nan))
+                  saw_mul_nan = true;
+            }
+         }
+      }
+      test_check(!saw_fneu, "w96 fsat NaN-guard folds eliminate both fneu checks");
+      test_check(saw_add_sz && saw_mul_nan,
+                 "fold_volcanic_fsat_nan_guards preserves fp_math_ctrl");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. pco_schedule() keeps every instruction's parent_block synchronized
+    *    when reordering at the end of a block followed by another block.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w96_sched_pb");
+      pco_shader *shader = b.func->parent_shader;
+      shader->stage = MESA_SHADER_COMPUTE;
+      pco_block *b0 = pco_func_first_block(b.func);
+      pco_block *b1 = pco_block_create(b.func);
+      b1->cf_node.parent = &b.func->cf_node;
+      b1->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&b1->cf_node.link, &b.func->body);
+
+      pco_ref s0 = pco_ref_new_ssa32(b.func);
+      pco_ref s1 = pco_ref_new_ssa32(b.func);
+      pco_ref s2 = pco_ref_new_ssa32(b.func);
+      pco_ref s3 = pco_ref_new_ssa32(b.func);
+      pco_ref s4 = pco_ref_new_ssa32(b.func);
+      pco_ref s5 = pco_ref_new_ssa32(b.func);
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+      pco_ref sh1 = pco_ref_hwreg(1, PCO_REG_CLASS_SHARED);
+      b.cursor = pco_cursor_after_block(b0);
+      pco_iadd32(&b, s0, sh0, sh1, pco_ref_null());
+      pco_iadd32(&b, s1, s0, sh0, pco_ref_null());
+      pco_logical(&b, s2, pco_ref_null(), sh0, pco_ref_null(), sh1,
+                  .logiop = PCO_LOGIOP_AND);
+      pco_mbyp(&b, s3, sh1);
+      pco_iadd32(&b, s4, s2, sh1, pco_ref_null());
+      b.cursor = pco_cursor_after_block(b1);
+      pco_iadd32(&b, s5, s1, s4, pco_ref_null());
+
+      pco_schedule(shader);
+      pco_foreach_block_in_func (blk, b.func) {
+         pco_foreach_instr_in_block (in, blk) {
+            test_check(in->parent_block == blk,
+                       "pco_schedule keeps instr->parent_block == containing block");
+         }
+      }
+      ralloc_free(shader->nir);
+   }
+
+   /* 4. trans_store_output_fs() handles FRAG_RESULT_DEPTH without UB shift. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(dxt_ctx), "w96_fs_depth");
+      b.shader->info.internal = false;
+      nir_variable *in_z = nir_variable_create(b.shader, nir_var_shader_in,
+                                               glsl_float_type(), "z");
+      in_z->data.location = VARYING_SLOT_VAR0;
+      nir_variable *out_z = nir_variable_create(b.shader, nir_var_shader_out,
+                                                glsl_float_type(), "out_z");
+      out_z->data.location = FRAG_RESULT_DEPTH;
+      nir_store_var(&b, out_z, nir_load_var(&b, in_z), 0x1);
+
+      pco_data data = { 0 };
+      data.fs.outputs[FRAG_RESULT_DEPTH].count = 1;
+      pco_preprocess_nir(dxt_ctx, b.shader, &data);
+      pco_lower_nir(dxt_ctx, b.shader, &data);
+      pco_postprocess_nir(dxt_ctx, b.shader, &data);
+      pco_shader *sh = pco_trans_nir(dxt_ctx, b.shader, &data, b.shader);
+      test_check(sh != NULL, "FRAG_RESULT_DEPTH trans_store_output_fs succeeded");
+      ralloc_free(b.shader);
+   }
+
+   printf("PASS: volcanic_w96_pco_fixes_and_opts\n");
 }

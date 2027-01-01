@@ -2285,6 +2285,8 @@ static bool volcanic_alu_run_sched(pco_func *func, pco_block *block,
    }
    if (changed) {
       pco_instr *anchor = pco_next_instr(last);
+      if (anchor && anchor->parent_block != block)
+         anchor = NULL;
       struct list_head *insert_before = anchor ? &anchor->link : &block->instrs;
       for (unsigned i = 0; i < cap; ++i) {
          pco_instr *m = ins[order[i]];
@@ -2686,6 +2688,8 @@ static bool volcanic_fop_ilp_run(pco_func *func, pco_block *block,
    }
    if (changed) {
       pco_instr *anchor = pco_next_instr(last);
+      if (anchor && anchor->parent_block != block)
+         anchor = NULL;
       struct list_head *insert_before = anchor ? &anchor->link : &block->instrs;
       for (unsigned c = 0; c < n_comp; ++c) {
          list_del(&comps[c]->link);
@@ -2812,6 +2816,8 @@ static bool schedule_volcanic_upck_dma_cover(pco_shader *shader)
                }
                if (!dep) {
                   pco_instr *insert_before = pco_next_instr(u_last);
+                  if (insert_before && insert_before->parent_block != block)
+                     insert_before = NULL;
                   struct list_head *ins_lh =
                      insert_before ? &insert_before->link : &block->instrs;
                   pco_instr *mv = anchor;
@@ -3082,10 +3088,10 @@ static bool schedule_volcanic_upck_batch(pco_shader *shader, unsigned max_k)
                      }
                   }
                }
-               pco_instr *u_anchor = pco_next_instr(unpcks[0]);
+               struct list_head *u_anchor = unpcks[0]->link.next;
                for (unsigned j = 1; j < k; ++j) {
                   list_del(&unpcks[j]->link);
-                  list_addtail(&unpcks[j]->link, &u_anchor->link);
+                  list_addtail(&unpcks[j]->link, u_anchor);
                }
                progress = true;
                it = scan;

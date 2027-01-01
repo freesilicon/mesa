@@ -782,8 +782,12 @@ trans_store_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref src)
    const pco_range *range = &fs_data->outputs[location];
    assert(component < range->count);
 
-   unsigned idx = location - FRAG_RESULT_DATA0;
-   bool tile_buffer = fs_data->output_tile_buffers & BITFIELD_BIT(idx);
+   bool tile_buffer = false;
+   if (location >= FRAG_RESULT_DATA0) {
+      unsigned idx = location - FRAG_RESULT_DATA0;
+      if (idx < sizeof(fs_data->output_tile_buffers) * 8U)
+         tile_buffer = fs_data->output_tile_buffers & BITFIELD_BIT(idx);
+   }
    if (!tile_buffer) {
       pco_ref dest =
          pco_ref_hwreg(range->start + component, PCO_REG_CLASS_PIXOUT);
@@ -1379,7 +1383,8 @@ trans_load_output_fs(trans_ctx *tctx, nir_intrinsic_instr *intr, pco_ref dest)
       assert(location < ARRAY_SIZE(tctx->shader->data.fs.outputs));
       range = &tctx->shader->data.fs.outputs[location];
       unsigned idx = location - FRAG_RESULT_DATA0;
-      tile_buffer = fs_data->output_tile_buffers & BITFIELD_BIT(idx);
+      tile_buffer = idx < sizeof(fs_data->output_tile_buffers) * 8U &&
+                    (fs_data->output_tile_buffers & BITFIELD_BIT(idx));
    } else if (location == FRAG_RESULT_COLOR) {
       /* Special case for on-chip input attachments. */
       assert(base < ARRAY_SIZE(tctx->shader->data.fs.ias_onchip));
@@ -2976,7 +2981,7 @@ static pco_instr *lower_load_tex_smp_state_meta(trans_ctx *tctx,
       pco_ref dynidx_elem =
          is_dynidx ? pco_ref_nir_src_t(&intr->src[0], tctx) : pco_ref_null();
 
-      const unsigned intr_flags = nir_intrinsic_flags(intr);
+      const unsigned intr_flags = (smp && !meta) ? nir_intrinsic_flags(intr) : 0U;
       uint32_t word_off = start_comp;
       if (meta) {
          assert(start_comp + chans <=

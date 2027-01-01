@@ -1414,6 +1414,8 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
             if (!mu_ok || !last_use || seen != use_count[id])
                continue;
 
+            unsigned sw = MAX2(pco_ref_get_chans(move->src[0]), 1U) *
+                          DIV_ROUND_UP(pco_ref_get_bits(move->src[0]), 32U);
             bool clobbered = false;
             for (struct list_head *n = move->link.next;
                  n != &move->parent_block->instrs;
@@ -1426,9 +1428,10 @@ static bool pco_opt_vreg_mbyps(pco_shader *shader)
                   break;
                }
                pco_foreach_instr_dest_vreg (pdest, scan) {
-                  unsigned dch = MAX2(pco_ref_get_chans(*pdest), 1U);
-                  if (move->src[0].val >= pdest->val &&
-                      move->src[0].val < pdest->val + dch) {
+                  unsigned dw = MAX2(pco_ref_get_chans(*pdest), 1U) *
+                                DIV_ROUND_UP(pco_ref_get_bits(*pdest), 32U);
+                  if (move->src[0].val < pdest->val + dw &&
+                      pdest->val < move->src[0].val + sw) {
                      clobbered = true;
                      break;
                   }
