@@ -33282,6 +33282,27 @@ struct tess_ovf_cdm_spy {
    bool track_new_syncs;
 } g_tess_ovf_cdm_spy;
 
+static struct {
+   VkAllocationCallbacks orig;
+   size_t fail_size;
+   bool armed;
+   unsigned tripped;
+} g_w96_oom_state;
+
+static void *
+w96_oom_alloc(void *user, size_t size, size_t align,
+              VkSystemAllocationScope scope)
+{
+   (void)user;
+   if (g_w96_oom_state.armed && size == g_w96_oom_state.fail_size) {
+      g_w96_oom_state.armed = false;
+      g_w96_oom_state.tripped++;
+      return NULL;
+   }
+   return g_w96_oom_state.orig.pfnAllocation(g_w96_oom_state.orig.pUserData,
+                                             size, align, scope);
+}
+
 static VkResult
 spy_tess_ovf_cdm_sync_wait(struct vk_device *device,
                            struct vk_sync *sync,
@@ -37396,6 +37417,66 @@ run_tess_prefix_order_child(const char *bvnc)
          assert((uint64_t)test_24_p * pa_per_p_bytes > 16ULL * 1024ULL * 1024ULL);
          assert((uint64_t)test_24_p * pa_per_p_bytes <= 24ULL * 1024ULL * 1024ULL);
       }
+
+      /* Wave 96: Enforce BOTH PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS (12) and
+       * PVR_VOLCANIC_TESS_HW_IND_MAX_DRAW_BYTES (160 MiB) on static multi-chunk
+       * HW-indirect planning.
+       */
+      const uint64_t pa_max_chunk_bytes = pa_max_p * pa_per_p_bytes;
+      const uint64_t byte_cap_chunks =
+         PVR_VOLCANIC_TESS_HW_IND_MAX_DRAW_BYTES / pa_max_chunk_bytes;
+      const uint32_t max_ok_chunks =
+         (uint32_t)MIN2(PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS, byte_cap_chunks);
+      assert(max_ok_chunks >= 2U &&
+             max_ok_chunks <= PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS);
+      for (unsigned case_i = 0U; case_i < 2U; case_i++) {
+         const bool expect_hw = (case_i == 0U);
+         const uint32_t req_insts =
+            expect_hw ? (insts_per_chunk * max_ok_chunks)
+                      : (insts_per_chunk * max_ok_chunks + 1U);
+         VkCommandBuffer cb_cap = VK_NULL_HANDLE;
+         assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            .commandBufferCount = 1U,
+         }, &cb_cap) == VK_SUCCESS);
+         assert(p_vkBeginCommandBuffer(cb_cap, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         }) == VK_SUCCESS);
+         p_vkCmdBeginRenderPass(cb_cap, &(VkRenderPassBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            .renderPass = rp, .framebuffer = fb,
+            .renderArea = { { 0, 0 }, { 64U, 24U } },
+            .clearValueCount = 1U, .pClearValues = &clear,
+         }, VK_SUBPASS_CONTENTS_INLINE);
+         p_vkCmdBindPipeline(cb_cap, VK_PIPELINE_BIND_POINT_GRAPHICS, p_a);
+         p_vkCmdPushConstants(cb_cap, pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
+         p_vkCmdBindVertexBuffers(cb_cap, 0U, 1U, &vb, &vb_off);
+         p_vkCmdDraw(cb_cap, 6U, req_insts, 0U, 0U);
+         p_vkCmdEndRenderPass(cb_cap);
+         assert(p_vkEndCommandBuffer(cb_cap) == VK_SUCCESS);
+
+         struct pvr_volcanic_cmd_buffer *drv_cap =
+            pvr_volcanic_cmd_buffer_from_handle(cb_cap);
+         unsigned cap_resets = 0U;
+         size_t cap_ind = 0U;
+         list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_cap->sub_cmds, link) {
+            if (sc->type == PVR_SUB_CMD_TYPE_COMPUTE && sc->tess_resets.size)
+               cap_resets += sc->tess_resets.size / sizeof(struct pvr_volcanic_tess_reset);
+            else if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+               cap_ind += sc->indirect_draws.size;
+         }
+         if (expect_hw) {
+            assert(cap_ind == 0U && cap_resets == max_ok_chunks);
+         } else {
+            assert(cap_ind > 0U && cap_resets == 1U);
+         }
+         p_vkFreeCommandBuffers(device, cp, 1U, &cb_cap);
+      }
+
+      /* Wave 96 OOM-fallback test is exercised in Case H below once
+       * g_tess_ovf_cdm_spy is attached.
+       */
    }
 
    /* An earlier fallback tess draw in the same render pass must not poison
@@ -38542,8 +38623,8 @@ run_tess_prefix_order_child(const char *bvnc)
           *     guards stay deferred until QueueWaitIdle.
           * H2: Non-head already-signaled non-overflowed guards are reaped
           *     opportunistically behind a pending guard.
-          * H3: Reaching PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER (32) evicts only
-          *     the oldest guard(s) instead of draining all 32.
+          * H3: Reaching PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER (8) evicts only
+          *     the oldest guard(s) instead of draining all pending guards.
           */
          {
             const uint32_t n_h = 33U;
@@ -38627,7 +38708,7 @@ run_tess_prefix_order_child(const char *bvnc)
                assert(h_dc[k] != NULL);
                h_pd[k] = (struct pvr_volcanic_tess_patch_desc *)(h_dc[k] + 1);
                h_dc[k]->overflow = 0U;
-               memset(&h_pd[k][0], 0, sizeof(h_pd[k][0]));
+               memset(h_pd[k], 0, h_rr[0].patch_count * sizeof(*h_pd[k]));
             }
 
             /* H1: Guard 0 (h_cb[0], ovf=1) stays deferred when cb_disj reads
@@ -39029,9 +39110,10 @@ run_tess_prefix_order_child(const char *bvnc)
                p_vkDestroyDescriptorSetLayout(device, dsl_empty, NULL);
             }
 
-            /* H3: At MAX_DEFER (32), submitting a 33rd disjoint ovf=1 guard
-             * evicts only the oldest guard (32 remain), not all 32.
+            /* H3: At MAX_DEFER (8), submitting 33 disjoint ovf=1 guards
+             * evicts only the oldest 25 guards (8 remain).
              */
+            assert(PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER == 8U);
             for (uint32_t k = 0U; k < n_h; k++) {
                h_dc[k]->overflow = 1U;
                h_pd[k][0] = (struct pvr_volcanic_tess_patch_desc){
@@ -39044,11 +39126,15 @@ run_tess_prefix_order_child(const char *bvnc)
                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                .commandBufferCount = n_h, .pCommandBuffers = h_cb,
             }, VK_NULL_HANDLE) == VK_SUCCESS);
-            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 32);
-            assert(g_tess_ovf_cdm_spy.render_calls == 34U);
+            const uint32_t expected_evicted =
+               n_h - PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER;
+            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) ==
+                   (int)PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER);
+            assert(g_tess_ovf_cdm_spy.render_calls == n_h + expected_evicted);
             assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
             assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
-            assert(g_tess_ovf_cdm_spy.render_calls == 66U);
+            assert(g_tess_ovf_cdm_spy.render_calls == 2U * n_h);
+
             for (uint32_t k = 0U; k < n_h; k++) {
                h_dc[k]->overflow = 0U;
                memset(&h_pd[k][0], 0, sizeof(h_pd[k][0]));
@@ -39057,6 +39143,112 @@ run_tess_prefix_order_child(const char *bvnc)
                p_vkDestroyImageView(device, h_iv[k], NULL);
                p_vkDestroyImage(device, h_img[k], NULL);
                p_vkFreeMemory(device, h_mem[k], NULL);
+            }
+
+            /* Wave 96: OOM fallback in pvr_volcanic_submit_speculative_tess()
+             * checks draws beyond index 64 (replacing tmp[64]).
+             */
+            {
+               const struct pvr_volcanic_pipeline *pa_oom =
+                  pvr_volcanic_pipeline_from_handle(p_a);
+               uint32_t ov = 0U, oi = 0U;
+               pvr_volcanic_tess_max_per_patch_level(
+                  pa_oom->graphics.tess_domain,
+                  pa_oom->graphics.tess_spacing,
+                  pa_oom->graphics.tess_point_mode,
+                  pa_oom->graphics.tess_max_level,
+                  &ov, &oi);
+               const uint32_t os =
+                  MAX2(pa_oom->graphics.tess_tes_out_dwords, 1U) * 4U;
+               const uint32_t ovcap =
+                  MAX2(4225U, MIN2(262144U, (16U << 20) / MAX2(os, 16U)));
+               uint64_t omaxp = ovcap / ov;
+               if (!pa_oom->graphics.tess_point_mode && oi > 0U)
+                  omaxp = MIN2(omaxp, 1048576ULL / oi);
+               const uint64_t obytes =
+                  (uint64_t)ov * 16ULL +
+                  (pa_oom->graphics.tess_point_mode ? 0ULL : (uint64_t)oi * 4ULL) +
+                  (pa_oom->graphics.tess_eval_vs ? 0ULL : (uint64_t)ov * os);
+               omaxp = MIN2(omaxp, PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE / obytes);
+               const uint64_t ochunk_b = omaxp * obytes;
+               const uint32_t omax_c = (uint32_t)MIN2(
+                  PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS,
+                  PVR_VOLCANIC_TESS_HW_IND_MAX_DRAW_BYTES / ochunk_b);
+               const uint32_t o_insts =
+                  (uint32_t)(omaxp / 2ULL) * omax_c + 1U;
+
+               const uint32_t n_oom_draws = 73U;
+               VkCommandBuffer cb_oom = VK_NULL_HANDLE;
+               assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                  .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                  .commandBufferCount = 1U,
+               }, &cb_oom) == VK_SUCCESS);
+               assert(p_vkBeginCommandBuffer(cb_oom, &(VkCommandBufferBeginInfo){
+                  .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+               }) == VK_SUCCESS);
+               p_vkCmdBeginRenderPass(cb_oom, &(VkRenderPassBeginInfo){
+                  .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                  .renderPass = rp, .framebuffer = fb2,
+                  .renderArea = { { 0, 0 }, { 64U, 24U } },
+                  .clearValueCount = 1U, .pClearValues = &clear,
+               }, VK_SUBPASS_CONTENTS_INLINE);
+               p_vkCmdBindPipeline(cb_oom, VK_PIPELINE_BIND_POINT_GRAPHICS, p_a);
+               p_vkCmdPushConstants(cb_oom, pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
+               p_vkCmdBindVertexBuffers(cb_oom, 0U, 1U, &vb, &vb_off);
+               struct pvr_volcanic_cmd_buffer *drv_oom =
+                  pvr_volcanic_cmd_buffer_from_handle(cb_oom);
+               for (uint32_t d = 0U; d < n_oom_draws; d++) {
+                  if (drv_oom->current_sub_cmd)
+                     drv_oom->current_sub_cmd->tess_triangles = 0ULL;
+                  p_vkCmdDraw(cb_oom, 6U, o_insts, 0U, 0U);
+               }
+               p_vkCmdEndRenderPass(cb_oom);
+               assert(p_vkEndCommandBuffer(cb_oom) == VK_SUCCESS);
+
+               struct pvr_volcanic_sub_cmd *sub_oom = NULL;
+               list_for_each_entry (struct pvr_volcanic_sub_cmd, sc, &drv_oom->sub_cmds, link) {
+                  if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+                     sub_oom = sc;
+               }
+               assert(sub_oom != NULL && sub_oom->gs_pre_compute_sub_cmd != NULL);
+               const struct pvr_volcanic_tess_reset *oom_r =
+                  sub_oom->gs_pre_compute_sub_cmd->tess_resets.data;
+               const uint32_t oom_cnt =
+                  sub_oom->gs_pre_compute_sub_cmd->tess_resets.size / sizeof(*oom_r);
+               assert(oom_cnt == n_oom_draws);
+               for (uint32_t d = 0U; d < n_oom_draws; d++) {
+                  struct pvr_volcanic_tess_draw_cmd *dc = oom_r[d].draw_cmd_map;
+                  dc->overflow = 0U;
+                  struct pvr_volcanic_tess_patch_desc *pd =
+                     (struct pvr_volcanic_tess_patch_desc *)(dc + 1);
+                  memset(pd, 0, oom_r[d].patch_count * sizeof(*pd));
+               }
+               /* Only draw #72 (past old tmp[64] cap) overflows. */
+               struct pvr_volcanic_tess_draw_cmd *last_dc =
+                  oom_r[n_oom_draws - 1U].draw_cmd_map;
+               last_dc->overflow = 1U;
+               ((struct pvr_volcanic_tess_patch_desc *)(last_dc + 1))[0] =
+                  (struct pvr_volcanic_tess_patch_desc){ .vtx_count = 4U, .idx_count = 6U };
+
+               g_w96_oom_state.orig = pvr_dev->vk.alloc;
+               g_w96_oom_state.fail_size =
+                  (size_t)n_oom_draws * sizeof(struct pvr_volcanic_tess_draw_cmd *);
+               g_w96_oom_state.armed = true;
+               g_w96_oom_state.tripped = 0U;
+               pvr_dev->vk.alloc.pfnAllocation = w96_oom_alloc;
+               g_tess_ovf_cdm_spy.compute_calls = 0U;
+               g_tess_ovf_cdm_spy.render_calls = 0U;
+               assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                  .commandBufferCount = 1U, .pCommandBuffers = &cb_oom,
+               }, VK_NULL_HANDLE) == VK_SUCCESS);
+               pvr_dev->vk.alloc = g_w96_oom_state.orig;
+               assert(g_w96_oom_state.tripped == 1U);
+               assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+               assert(g_tess_ovf_cdm_spy.render_calls == 2U);
+               assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+               p_vkFreeCommandBuffers(device, cp, 1U, &cb_oom);
             }
          }
 

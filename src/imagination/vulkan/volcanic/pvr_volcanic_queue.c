@@ -8151,8 +8151,6 @@ static VkResult pvr_volcanic_execute_query_ops(
    return VK_SUCCESS;
 }
 
-#define PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER 32U
-
 struct pvr_volcanic_tess_ovf_guard {
    struct list_head link;
    struct pvr_volcanic_cmd_buffer *recorded;
@@ -8783,16 +8781,7 @@ pvr_volcanic_submit_speculative_tess(struct pvr_queue *queue,
          close(done_sync_fd);
       if (wres != VK_SUCCESS)
          return wres;
-      bool any_ovf = false;
-      struct pvr_volcanic_tess_draw_cmd *tmp[64];
-      const uint32_t got =
-         pvr_volcanic_sub_cmd_collect_tess_draw_cmds(sub_cmd, tmp, ARRAY_SIZE(tmp));
-      for (uint32_t k = 0U; k < MIN2(got, (uint32_t)ARRAY_SIZE(tmp)); k++) {
-         if (tmp[k] && tmp[k]->overflow != 0U) {
-            any_ovf = true;
-            break;
-         }
-      }
+      const bool any_ovf = pvr_volcanic_sub_cmd_has_tess_overflow(sub_cmd);
       if (any_ovf) {
          uint32_t xfb_offsets[PVR_XFB_MAX_BUFFERS] = { 0 };
          bool ext_w = false, imp_w = false, acc = false;
