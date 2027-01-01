@@ -32786,10 +32786,12 @@ static int run_draw_reset_pbe_lut_child(void)
    p_vkCmdEndRendering(cmd);
 
    /* A long pass is cut into several handle entries, because the hardware
-    * locks up on a component stream above 65535 QWORDs. The last case needs
-    * more than the eight entries in a 64 B table.
+    * locks up on a component stream above 65535 QWORDs. With partial DCE
+    * emission skipping unchanged viewport-clip and sample-mask packets on
+    * scissor-only churn (6 QWORDs/draw), adjust counts so the last case still
+    * needs more than the eight entries in a 64 B table.
     */
-   const uint32_t long_draws[] = { 7000U, 8192U, 60000U };
+   const uint32_t long_draws[] = { 7000U, 11000U, 90000U };
    const uint32_t long_handles[] = { 1U, 2U, 9U };
    for (unsigned c = 0U; c < ARRAY_SIZE(long_draws); c++) {
       p_vkCmdBeginRendering(cmd, &ri);
@@ -79517,6 +79519,449 @@ run_wave94_tb_ia_child(void)
    return 0;
 }
 
+static int
+run_wave105_zls_and_partial_dce_child(void)
+{
+   static const uint32_t w105_fdepth_spv[111] = {
+      0x07230203U, 0x00010500U, 0x0008000bU, 0x0000000fU, 0x00000000U, 0x00020011U, 0x00000001U, 0x0006000bU,
+      0x00000001U, 0x4c534c47U, 0x6474732eU, 0x3035342eU, 0x00000000U, 0x0003000eU, 0x00000000U, 0x00000001U,
+      0x0007000fU, 0x00000004U, 0x00000004U, 0x6e69616dU, 0x00000000U, 0x00000008U, 0x0000000cU, 0x00030010U,
+      0x00000004U, 0x00000007U, 0x00030010U, 0x00000004U, 0x0000000cU, 0x00030003U, 0x00000002U, 0x000001c2U,
+      0x00040005U, 0x00000004U, 0x6e69616dU, 0x00000000U, 0x00060005U, 0x00000008U, 0x465f6c67U, 0x44676172U,
+      0x68747065U, 0x00000000U, 0x00030005U, 0x0000000cU, 0x0000006fU, 0x00040047U, 0x00000008U, 0x0000000bU,
+      0x00000016U, 0x00040047U, 0x0000000cU, 0x0000001eU, 0x00000000U, 0x00020013U, 0x00000002U, 0x00030021U,
+      0x00000003U, 0x00000002U, 0x00030016U, 0x00000006U, 0x00000020U, 0x00040020U, 0x00000007U, 0x00000003U,
+      0x00000006U, 0x0004003bU, 0x00000007U, 0x00000008U, 0x00000003U, 0x0004002bU, 0x00000006U, 0x00000009U,
+      0x3f000000U, 0x00040017U, 0x0000000aU, 0x00000006U, 0x00000004U, 0x00040020U, 0x0000000bU, 0x00000003U,
+      0x0000000aU, 0x0004003bU, 0x0000000bU, 0x0000000cU, 0x00000003U, 0x0004002bU, 0x00000006U, 0x0000000dU,
+      0x3f800000U, 0x0007002cU, 0x0000000aU, 0x0000000eU, 0x0000000dU, 0x0000000dU, 0x0000000dU, 0x0000000dU,
+      0x00050036U, 0x00000002U, 0x00000004U, 0x00000000U, 0x00000003U, 0x000200f8U, 0x00000005U, 0x0003003eU,
+      0x00000008U, 0x00000009U, 0x0003003eU, 0x0000000cU, 0x0000000eU, 0x000100fdU, 0x00010038U,
+   };
+
+   void *vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+   assert(vk_lib != NULL);
+   PFN_vkGetInstanceProcAddr p_vkGetInstanceProcAddr =
+      (PFN_vkGetInstanceProcAddr)dlsym(vk_lib, "vkGetInstanceProcAddr");
+   assert(p_vkGetInstanceProcAddr != NULL);
+   PFN_vkCreateInstance p_vkCreateInstance =
+      (PFN_vkCreateInstance)p_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+   assert(p_vkCreateInstance != NULL);
+
+   VkInstance instance = VK_NULL_HANDLE;
+   assert(p_vkCreateInstance(&(VkInstanceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &(VkApplicationInfo){
+         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+         .apiVersion = VK_API_VERSION_1_4,
+      },
+   }, NULL, &instance) == VK_SUCCESS);
+
+   LOAD_INST(vkDestroyInstance);
+   LOAD_INST(vkEnumeratePhysicalDevices);
+   LOAD_INST(vkCreateDevice);
+   LOAD_INST(vkGetDeviceProcAddr);
+   uint32_t pdev_count = 1U;
+   VkPhysicalDevice pdev = VK_NULL_HANDLE;
+   assert(p_vkEnumeratePhysicalDevices(instance, &pdev_count, &pdev) == VK_SUCCESS);
+
+   VkPhysicalDeviceVulkan13Features f13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .dynamicRendering = VK_TRUE,
+   };
+   float qprio = 1.0f;
+   VkDevice device = VK_NULL_HANDLE;
+   assert(p_vkCreateDevice(pdev, &(VkDeviceCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &f13,
+      .queueCreateInfoCount = 1U,
+      .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+         .queueFamilyIndex = 0U,
+         .queueCount = 1U,
+         .pQueuePriorities = &qprio,
+      },
+   }, NULL, &device) == VK_SUCCESS);
+
+   LOAD_DEV(vkDestroyDevice);
+   LOAD_DEV(vkCreateImage);
+   LOAD_DEV(vkDestroyImage);
+   LOAD_DEV(vkGetImageMemoryRequirements);
+   LOAD_DEV(vkAllocateMemory);
+   LOAD_DEV(vkFreeMemory);
+   LOAD_DEV(vkBindImageMemory);
+   LOAD_DEV(vkCreateImageView);
+   LOAD_DEV(vkDestroyImageView);
+   LOAD_DEV(vkCreateCommandPool);
+   LOAD_DEV(vkDestroyCommandPool);
+   LOAD_DEV(vkAllocateCommandBuffers);
+   LOAD_DEV(vkBeginCommandBuffer);
+   LOAD_DEV(vkEndCommandBuffer);
+   LOAD_DEV(vkResetCommandBuffer);
+   LOAD_DEV(vkCmdBeginRendering);
+   LOAD_DEV(vkCmdEndRendering);
+   LOAD_DEV(vkCmdBindPipeline);
+   LOAD_DEV(vkCmdSetViewport);
+   LOAD_DEV(vkCmdSetScissor);
+   LOAD_DEV(vkCmdSetDepthBias);
+   LOAD_DEV(vkCmdDraw);
+   LOAD_DEV(vkCreateShaderModule);
+   LOAD_DEV(vkDestroyShaderModule);
+   LOAD_DEV(vkCreatePipelineLayout);
+   LOAD_DEV(vkDestroyPipelineLayout);
+   LOAD_DEV(vkCreateGraphicsPipelines);
+   LOAD_DEV(vkDestroyPipeline);
+
+   VkCommandPool pool = VK_NULL_HANDLE;
+   assert(p_vkCreateCommandPool(device, &(VkCommandPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+   }, NULL, &pool) == VK_SUCCESS);
+   VkCommandBuffer cb = VK_NULL_HANDLE;
+   assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1U,
+   }, &cb) == VK_SUCCESS);
+   struct pvr_volcanic_cmd_buffer *cmd = pvr_volcanic_cmd_buffer_from_handle(cb);
+
+   VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+   VkFormat dsfmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   VkImage cimg = VK_NULL_HANDLE, dsimg = VK_NULL_HANDLE;
+   VkDeviceMemory cmem = VK_NULL_HANDLE, dsmem = VK_NULL_HANDLE;
+   VkImageView civ = VK_NULL_HANDLE, dsiv = VK_NULL_HANDLE;
+   create_bound_test_image(p_vkCreateImage, p_vkGetImageMemoryRequirements,
+                           p_vkAllocateMemory, p_vkBindImageMemory,
+                           p_vkCreateImageView, device, 0U, cfmt,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT, 1U, &cimg, &cmem, &civ);
+   create_bound_test_image(p_vkCreateImage, p_vkGetImageMemoryRequirements,
+                           p_vkAllocateMemory, p_vkBindImageMemory,
+                           p_vkCreateImageView, device, 0U, dsfmt,
+                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                           VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                           1U, &dsimg, &dsmem, &dsiv);
+
+   uint32_t spv_buf[2048];
+   uint32_t vs_sz = build_sh_cache_test_vs_spv(spv_buf, ARRAY_SIZE(spv_buf));
+   VkShaderModule vs_mod = VK_NULL_HANDLE, fs_mod = VK_NULL_HANDLE;
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = vs_sz, .pCode = spv_buf,
+   }, NULL, &vs_mod) == VK_SUCCESS);
+   assert(p_vkCreateShaderModule(device, &(VkShaderModuleCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(w105_fdepth_spv), .pCode = w105_fdepth_spv,
+   }, NULL, &fs_mod) == VK_SUCCESS);
+
+   VkPipelineLayout pl = VK_NULL_HANDLE;
+   assert(p_vkCreatePipelineLayout(device, &(VkPipelineLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+   }, NULL, &pl) == VK_SUCCESS);
+
+   VkPipelineShaderStageCreateInfo stages[2] = {
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_mod, .pName = "main" },
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_mod, .pName = "main" },
+   };
+   VkDynamicState dyn_states[3] = {
+      VK_DYNAMIC_STATE_VIEWPORT,
+      VK_DYNAMIC_STATE_SCISSOR,
+      VK_DYNAMIC_STATE_DEPTH_BIAS,
+   };
+   VkPipelineColorBlendAttachmentState cba = { .colorWriteMask = 0xfU };
+   VkPipelineRenderingCreateInfo rci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .colorAttachmentCount = 1U,
+      .pColorAttachmentFormats = &cfmt,
+      .depthAttachmentFormat = dsfmt,
+      .stencilAttachmentFormat = dsfmt,
+   };
+
+   const struct {
+      bool depth_test;
+      bool depth_write;
+      VkCompareOp depth_cmp;
+      bool stencil_test;
+      VkCompareOp stencil_cmp;
+      uint32_t stencil_cmask;
+      VkCullModeFlags cull;
+      bool db_enable;
+      bool expect_read_z;
+      bool expect_write_z;
+      bool expect_read_s;
+      bool expect_write_s;
+      uint8_t expect_cwrite;
+   } zls_cases[] = {
+      /* gl_FragDepth without depth test does not read prior Z. */
+      { false, false, VK_COMPARE_OP_ALWAYS, false, VK_COMPARE_OP_ALWAYS, 0xffU, VK_CULL_MODE_NONE, true, false, false, false, false, 0x1U },
+      /* gl_FragDepth with ALWAYS does not read prior Z. */
+      { true, false, VK_COMPARE_OP_ALWAYS, false, VK_COMPARE_OP_ALWAYS, 0xffU, VK_CULL_MODE_NONE, false, false, false, false, false, 0x1U },
+      /* Depth compare LESS_OR_EQUAL reads prior Z. */
+      { true, false, VK_COMPARE_OP_LESS_OR_EQUAL, false, VK_COMPARE_OP_ALWAYS, 0xffU, VK_CULL_MODE_NONE, false, true, false, false, false, 0x1U },
+      /* Stencil compareMask == 0 does not read prior stencil. */
+      { false, false, VK_COMPARE_OP_ALWAYS, true, VK_COMPARE_OP_EQUAL, 0U, VK_CULL_MODE_NONE, false, false, false, false, false, 0x1U },
+      /* Stencil compareMask != 0 reads prior stencil. */
+      { false, false, VK_COMPARE_OP_ALWAYS, true, VK_COMPARE_OP_EQUAL, 0xffU, VK_CULL_MODE_NONE, false, false, false, true, false, 0x1U },
+      /* Front+back culled triangles never touch color/depth/stencil. */
+      { true, true, VK_COMPARE_OP_LESS_OR_EQUAL, true, VK_COMPARE_OP_EQUAL, 0xffU, VK_CULL_MODE_FRONT_AND_BACK, false, false, false, false, false, 0x0U },
+   };
+   VkPipeline pipes[ARRAY_SIZE(zls_cases)] = { 0 };
+   for (unsigned i = 0U; i < ARRAY_SIZE(zls_cases); i++) {
+      VkPipelineDepthStencilStateCreateInfo ds = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+         .depthTestEnable = zls_cases[i].depth_test,
+         .depthWriteEnable = zls_cases[i].depth_write,
+         .depthCompareOp = zls_cases[i].depth_cmp,
+         .stencilTestEnable = zls_cases[i].stencil_test,
+         .front = {
+            .failOp = VK_STENCIL_OP_KEEP,
+            .passOp = (zls_cases[i].cull == VK_CULL_MODE_FRONT_AND_BACK)
+                         ? VK_STENCIL_OP_REPLACE : VK_STENCIL_OP_KEEP,
+            .depthFailOp = VK_STENCIL_OP_KEEP,
+            .compareOp = zls_cases[i].stencil_cmp,
+            .compareMask = zls_cases[i].stencil_cmask,
+            .writeMask = 0xffU,
+            .reference = 1U,
+         },
+      };
+      ds.back = ds.front;
+      assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U, &(VkGraphicsPipelineCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .pNext = &rci,
+         .stageCount = 2U,
+         .pStages = stages,
+         .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+         },
+         .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+         },
+         .pViewportState = &(VkPipelineViewportStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+            .viewportCount = 1U, .scissorCount = 1U,
+         },
+         .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .cullMode = zls_cases[i].cull,
+            .depthBiasEnable = zls_cases[i].db_enable,
+            .lineWidth = 1.0f,
+         },
+         .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+            .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+         },
+         .pDepthStencilState = &ds,
+         .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+            .attachmentCount = 1U, .pAttachments = &cba,
+         },
+         .pDynamicState = &(VkPipelineDynamicStateCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = 3U, .pDynamicStates = dyn_states,
+         },
+         .layout = pl,
+      }, NULL, &pipes[i]) == VK_SUCCESS);
+   }
+
+   VkRenderingAttachmentInfo ca = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = civ,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingAttachmentInfo da = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = dsiv,
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+   };
+   VkViewport vp0 = { 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f };
+   VkViewport vp1 = { 0.0f, 0.0f, 32.0f, 32.0f, 0.0f, 1.0f };
+   VkRect2D sc0 = { { 0, 0 }, { 64U, 64U } };
+   VkRect2D sc1 = { { 0, 0 }, { 16U, 16U } };
+
+   for (unsigned i = 0U; i < ARRAY_SIZE(zls_cases); i++) {
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 0, 0 }, { 64U, 64U } },
+         .layerCount = 1U,
+         .colorAttachmentCount = 1U,
+         .pColorAttachments = &ca,
+         .pDepthAttachment = &da,
+         .pStencilAttachment = &da,
+      });
+      struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+      p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[i]);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp0);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc0);
+      p_vkCmdSetDepthBias(cb, 1.0f, 0.0f, 0.5f);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(sub->any_draw_reads_depth == zls_cases[i].expect_read_z);
+      assert(sub->any_draw_writes_depth == zls_cases[i].expect_write_z);
+      assert(sub->any_draw_reads_stencil == zls_cases[i].expect_read_s);
+      assert(sub->any_draw_writes_stencil == zls_cases[i].expect_write_s);
+      assert(sub->color_written_mask == zls_cases[i].expect_cwrite);
+      p_vkCmdEndRendering(cb);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+   }
+
+   /* Partial DCE emission check on pipes[0] (depthBiasEnable=true). */
+   assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+   assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   }) == VK_SUCCESS);
+   p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { 0, 0 }, { 64U, 64U } },
+      .layerCount = 1U,
+      .colorAttachmentCount = 1U,
+      .pColorAttachments = &ca,
+      .pDepthAttachment = &da,
+      .pStencilAttachment = &da,
+   });
+   struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
+   p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[0]);
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp0);
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc0);
+   p_vkCmdSetDepthBias(cb, 1.0f, 0.0f, 0.5f);
+
+   struct dce_counts {
+      uint32_t user_sc;
+      uint32_t vp_sc;
+      uint32_t sm;
+      uint32_t db;
+      uint32_t emit;
+      bool emit_sc;
+      bool emit_db;
+   };
+   uint32_t q_prev = (uint32_t)(sub->control_stream.deferred_cs_mem.size / sizeof(uint64_t));
+
+   /* Helper macro to scan QWORDs appended by one draw in deferred_cs_mem. */
+#define SCAN_DRAW(out_var)                                                     \
+   struct dce_counts out_var = { 0 };                                          \
+   do {                                                                        \
+      const uint64_t *stream_base =                                            \
+         (const uint64_t *)sub->control_stream.deferred_cs_mem.data;           \
+      const uint32_t q_now =                                                   \
+         (uint32_t)(sub->control_stream.deferred_cs_mem.size / sizeof(uint64_t)); \
+      for (uint32_t q = q_prev; q < q_now; ) {                                 \
+         const uint64_t qw = stream_base[q];                                   \
+         const uint32_t op = (uint32_t)(qw >> 56);                             \
+         if (op == VOLCANIC_DCE_OPCODE_SCISSOR_ARRAY) {                        \
+            const struct VOLCANIC_DCE_SCISSOR_HDR h =                          \
+               pvr_csb_unpack(&qw, DCE_SCISSOR_HDR);                           \
+            if (h.table_select == VOLCANIC_DCE_SCISSOR_TABLE_USER)             \
+               out_var.user_sc++;                                              \
+            else                                                               \
+               out_var.vp_sc++;                                                \
+            q += 1U + h.count_m1 + 1U;                                         \
+         } else if (op == VOLCANIC_DCE_OPCODE_SAMPLE_MASK_UPDATE) {            \
+            out_var.sm++;                                                      \
+            q += 1U;                                                           \
+         } else if (op == VOLCANIC_DCE_OPCODE_DEPTH_BIAS_UPDATE) {             \
+            out_var.db++;                                                      \
+            q += 2U;                                                           \
+         } else if (op == VOLCANIC_DCE_OPCODE_SCISSOR_DBIAS_EMIT) {            \
+            const struct VOLCANIC_DCE_SCISSOR_DBIAS_EMIT e =                   \
+               pvr_csb_unpack(&qw, DCE_SCISSOR_DBIAS_EMIT);                    \
+            out_var.emit++;                                                    \
+            out_var.emit_sc |= e.scissor_emit;                                 \
+            out_var.emit_db |= e.dbias_mask_emit;                              \
+            q += 1U;                                                           \
+         } else if (op == VOLCANIC_DCE_OPCODE_SHADER_STATE_UPDATE) {           \
+            q += 3U;                                                           \
+         } else if (op == VOLCANIC_DCE_OPCODE_PPP_STATE_UPDATE) {              \
+            q += 1U;                                                           \
+         } else if (op == VOLCANIC_DCE_OPCODE_DRAW_COMMAND) {                  \
+            q = q_now;                                                         \
+         } else {                                                              \
+            q += 1U;                                                           \
+         }                                                                     \
+      }                                                                        \
+      q_prev = q_now;                                                          \
+   } while (0)
+
+   /* Draw 0: full initial emit. */
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   SCAN_DRAW(d0);
+   assert(d0.user_sc == 1U && d0.vp_sc == 1U && d0.sm == 1U && d0.db == 1U &&
+          d0.emit == 1U && d0.emit_sc && d0.emit_db);
+
+   /* Draw 1: scissor-only change skips viewport table, sample mask, depth bias. */
+   p_vkCmdSetScissor(cb, 0U, 1U, &sc1);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   SCAN_DRAW(d1);
+   assert(d1.user_sc == 1U && d1.vp_sc == 0U && d1.sm == 0U && d1.db == 0U &&
+          d1.emit == 1U && d1.emit_sc && !d1.emit_db);
+
+   /* Draw 2: viewport-only change skips user scissor, sample mask, depth bias. */
+   p_vkCmdSetViewport(cb, 0U, 1U, &vp1);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   SCAN_DRAW(d2);
+   assert(d2.user_sc == 0U && d2.vp_sc == 1U && d2.sm == 0U && d2.db == 0U &&
+          d2.emit == 1U && d2.emit_sc && !d2.emit_db);
+
+   /* Draw 3: depth-bias-only change skips both scissor tables and sample mask. */
+   p_vkCmdSetDepthBias(cb, 2.0f, 0.0f, 0.5f);
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   SCAN_DRAW(d3);
+   assert(d3.user_sc == 0U && d3.vp_sc == 0U && d3.sm == 0U && d3.db == 1U &&
+          d3.emit == 1U && !d3.emit_sc && d3.emit_db);
+
+   /* Draw 4: identical state emits none of them. */
+   p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+   SCAN_DRAW(d4);
+   assert(d4.user_sc == 0U && d4.vp_sc == 0U && d4.sm == 0U && d4.db == 0U &&
+          d4.emit == 0U);
+
+#undef SCAN_DRAW
+   p_vkCmdEndRendering(cb);
+   assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+
+   for (unsigned i = 0U; i < ARRAY_SIZE(zls_cases); i++)
+      p_vkDestroyPipeline(device, pipes[i], NULL);
+   p_vkDestroyPipelineLayout(device, pl, NULL);
+   p_vkDestroyShaderModule(device, fs_mod, NULL);
+   p_vkDestroyShaderModule(device, vs_mod, NULL);
+   p_vkDestroyImageView(device, dsiv, NULL);
+   p_vkDestroyImage(device, dsimg, NULL);
+   p_vkFreeMemory(device, dsmem, NULL);
+   p_vkDestroyImageView(device, civ, NULL);
+   p_vkDestroyImage(device, cimg, NULL);
+   p_vkFreeMemory(device, cmem, NULL);
+   p_vkDestroyCommandPool(device, pool, NULL);
+   p_vkDestroyDevice(device, NULL);
+   p_vkDestroyInstance(instance, NULL);
+   dlclose(vk_lib);
+   return 0;
+}
+
+static void
+check_wave105_zls_and_partial_dce(const char *bvnc)
+{
+   pid_t child = fork();
+   assert(child >= 0);
+   if (child == 0) {
+      assert(setenv("PVR_SHIM_DEVICE_BVNC", bvnc, 1) == 0);
+      assert(setenv("PVR_TEST_WAVE105_CHILD", "1", 1) == 0);
+      execv("/proc/self/exe", (char *[]){ "/proc/self/exe", NULL });
+      _exit(127);
+   }
+   int status = 0;
+   assert(waitpid(child, &status, 0) == child);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static void
 check_wave94_tb_ia(const char *bvnc)
 {
@@ -79577,6 +80022,8 @@ int main(void)
       return run_wave91_pixout_gpl_localread_defer_child();
    if (getenv("PVR_TEST_WAVE93_CHILD"))
       return run_wave93_cal_localread_merge_child();
+   if (getenv("PVR_TEST_WAVE105_CHILD"))
+      return run_wave105_zls_and_partial_dce_child();
    if (getenv("PVR_TEST_WAVE94_CHILD"))
       return run_wave94_tb_ia_child();
    if (getenv("PVR_TEST_TEX_COMBINED_CACHE_ASSOC_CHILD"))
@@ -79842,5 +80289,6 @@ int main(void)
    check_wave91_pixout_gpl_localread_defer("71.2.2448.1212");
    check_wave93_cal_localread_merge("71.2.2448.1212");
    check_wave94_tb_ia("71.2.2448.1212");
+   check_wave105_zls_and_partial_dce("71.2.2448.1212");
    return 0;
 }
