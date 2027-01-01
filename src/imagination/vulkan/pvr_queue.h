@@ -46,6 +46,7 @@ struct pvr_queue {
    struct vk_sync *volcanic_wait_sync;
    struct vk_sync *volcanic_geom_wait_sync;
    bool volcanic_wait_sync_is_frag_only;
+   bool volcanic_wait_sync_is_cdm_only;
    bool volcanic_geom_overlap_allowed;
    bool volcanic_saw_gs_pre_compute;
    /* What the newest geometry job with a real dependency waited for. Every

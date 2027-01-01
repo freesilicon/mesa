@@ -1844,6 +1844,7 @@ pvr_volcanic_queue_set_wait_sync_ckpt(struct pvr_device *device,
       old_sync = NULL;
    }
    queue->volcanic_wait_sync = new_sync;
+   queue->volcanic_wait_sync_is_cdm_only = false;
    __atomic_store_n(&queue->volcanic_wait_sync_seq,
                     new_sync ? new_seq : 0ULL,
                     __ATOMIC_RELEASE);
@@ -3236,6 +3237,8 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
          pvr_volcanic_render_ctx_mark_frag_writes_unknown(queue);
          struct vk_sync *old_wait =
             pvr_volcanic_queue_set_wait_sync(queue, signal_sync, cur_seq);
+         if (sub_cmd->is_gs_pre_compute && wait_sync == NULL)
+            queue->volcanic_wait_sync_is_cdm_only = true;
          if (old_wait)
             pvr_volcanic_queue_release_sync(device, queue, old_wait);
       }
@@ -8135,7 +8138,7 @@ static VkResult pvr_volcanic_execute_query_ops(
    return VK_SUCCESS;
 }
 
-#define PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER 8U
+#define PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER 32U
 
 struct pvr_volcanic_tess_ovf_guard {
    struct list_head link;
@@ -8325,7 +8328,7 @@ pvr_volcanic_replay_tess_guard(struct pvr_queue *queue,
                                       &imp_wait_pending,
                                       NULL,
                                       &accepted);
-   if (res == VK_SUCCESS) {
+   if (res == VK_SUCCESS && (ext_wait_pending || imp_wait_pending)) {
       PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
       res = pvr_volcanic_wait_queue_sync_complete(queue);
    }
@@ -8387,6 +8390,8 @@ pvr_volcanic_drain_tess_guard_lists(struct pvr_queue *queue,
                              guard,
                              to_free,
                              link) {
+      if (cdm_only && PVR_DIAG_ENABLED())
+         PVR_DIAG_TESS_CDM_READY_ADD();
       list_del(&guard->link);
       p_atomic_dec(&queue->volcanic_tess_ovf_guard_count);
       pvr_volcanic_free_tess_guard(device, guard);
@@ -8563,7 +8568,9 @@ pvr_volcanic_submit_speculative_tess(struct pvr_queue *queue,
     * PVR_SUB_CMD_TYPE_COMPUTE loop iteration. Capture its completion fence.
     */
    int cdm_sync_fd = -1;
-   const bool cdm_sync_is_fallback = (queue->volcanic_geom_wait_sync == NULL);
+   const bool cdm_sync_is_fallback =
+      (queue->volcanic_geom_wait_sync == NULL &&
+       !queue->volcanic_wait_sync_is_cdm_only);
    struct vk_sync *cdm_sync =
       queue->volcanic_geom_wait_sync ? queue->volcanic_geom_wait_sync
                                      : queue->volcanic_wait_sync;
@@ -8771,14 +8778,6 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
          if (result != VK_SUCCESS)
             goto out;
       }
-   }
-
-   if (submit->wait_count > 0U &&
-       p_atomic_read(&queue->volcanic_tess_ovf_guard_count) > 0) {
-      result = pvr_volcanic_queue_resolve_tess_guards_ex(queue, true, true,
-                                                         false);
-      if (result != VK_SUCCESS)
-         goto out;
    }
 
    bool has_fbcdc_shadow = false;

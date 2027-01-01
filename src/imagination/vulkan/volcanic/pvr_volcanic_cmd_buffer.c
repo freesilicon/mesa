@@ -14171,12 +14171,10 @@ pvr_volcanic_try_elide_fullscreen_color_load(
        sub_cmd->draw_count != 0U ||
        sub_cmd->has_inline_clear ||
        sub_cmd->color_load_mask == 0U ||
-       sub_cmd->color_clear_mask != 0U ||
        sub_cmd->hw_color_clear_active ||
        sub_cmd->needs_bgnd_color_clear ||
        sub_cmd->has_fused_fbcdc_recompress ||
        sub_cmd->samples != VK_SAMPLE_COUNT_1_BIT ||
-       sub_cmd->has_resolve_attachment ||
        sub_cmd->layers != 1U ||
        sub_cmd->next_view != NULL ||
        sub_cmd->view_index != 0U)
@@ -14318,8 +14316,11 @@ pvr_volcanic_try_elide_fullscreen_color_load(
       return false;
 
    /* Keep pds_pr_bgnd intact so SPM partial-render reload still works. */
+   const uint32_t clear_mask = sub_cmd->color_clear_mask;
+   if (elided_mask & clear_mask)
+      return false;
    const uint32_t remaining_mask = load_mask & ~elided_mask;
-   if (remaining_mask == 0U) {
+   if (remaining_mask == 0U && clear_mask == 0U) {
       sub_cmd->color_load_mask = 0U;
       memset(sub_cmd->pds_bgnd, 0, sizeof(sub_cmd->pds_bgnd));
       return true;
@@ -14330,9 +14331,37 @@ pvr_volcanic_try_elide_fullscreen_color_load(
                                  sub_cmd->color_formats,
                                  PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS,
                                  &mrt);
+   if (remaining_mask == 0U && clear_mask != 0U && mrt.num_tile_buffers == 0U) {
+      unsigned max_clear_pout = 0U;
+      uint8_t accum_dw[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS] = { 0 };
+      u_foreach_bit (c, clear_mask) {
+         const unsigned wc =
+            pvr_volcanic_get_pbe_format_props(sub_cmd->color_formats[c]).accum_dwords;
+         accum_dw[c] = (uint8_t)wc;
+         max_clear_pout = MAX2(max_clear_pout, mrt.rts[c].pout_or_tb + wc);
+      }
+      if (sub_cmd->pout_dwords > ARRAY_SIZE(sub_cmd->usc_clear_register) ||
+          max_clear_pout > ARRAY_SIZE(sub_cmd->usc_clear_register))
+         return false;
+      u_foreach_bit (c, clear_mask) {
+         uint32_t packed[4] = { 0 };
+         pvr_volcanic_pack_clear_color(sub_cmd->color_formats[c],
+                                       sub_cmd->clear_values[c].color,
+                                       packed);
+         for (unsigned w = 0U; w < accum_dw[c]; w++)
+            sub_cmd->usc_clear_register[mrt.rts[c].pout_or_tb + w] = packed[w];
+      }
+      sub_cmd->hw_color_clear_active = true;
+      sub_cmd->color_load_mask = 0U;
+      memset(sub_cmd->pds_bgnd, 0, sizeof(sub_cmd->pds_bgnd));
+      if ((clear_mask & ~pipe->graphics.fs_color_write_mask) != 0U)
+         sub_cmd->needs_bgnd_color_clear = true;
+      return true;
+   }
+
    uint64_t new_pds_bgnd[3] = { 0 };
    pvr_volcanic_emit_bgnd_load_object(cmd, sub_cmd, &mrt,
-                                      0U, remaining_mask, false, new_pds_bgnd);
+                                      clear_mask, remaining_mask, false, new_pds_bgnd);
    if (cmd->status != VK_SUCCESS || new_pds_bgnd[0] == 0ULL)
       return false;
 
@@ -18994,8 +19023,8 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
 
    /* Packed depth+stencil formats cannot store a single aspect without
     * overwriting the sibling aspect; load any un-cleared sibling aspect
-    * unless the app explicitly marked that aspect DONT_CARE for both load
-    * and store.
+    * unless the app marked that aspect LOAD_OP_DONT_CARE (and it is not a
+    * resume or partial FBCDC render area, both of which clear dont_care).
     */
    if (packed_ds && (zstoreen || sstoreen)) {
       zstoreen = true;
@@ -19356,10 +19385,10 @@ static void begin_subpass_view(struct pvr_volcanic_cmd_buffer *cmd,
           has_later_ds_subpass || resolve_stencil);
       sub->depth_dont_care =
          sub->has_depth_buffer && !sub->depth_load && !sub->depth_clear &&
-         !sub->depth_store && ds->load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+         ds->load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       sub->stencil_dont_care =
          sub->has_stencil_buffer && !sub->stencil_load && !sub->stencil_clear &&
-         !sub->stencil_store && ds->stencil_load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+         ds->stencil_load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
    }
    if (sub->depth_store || sub->stencil_store)
       pvr_volcanic_sub_cmd_mark_external_write(sub, ds_view);
@@ -20689,8 +20718,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
             sub_cmd->ds_clear_value.depth = depth->clearValue.depthStencil.depth;
          }
          sub_cmd->depth_dont_care =
-            !resume && !suspend && depth->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
-            depth->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            !resume && !suspend && depth->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       }
       if (pRenderingInfo->pStencilAttachment &&
           pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE) {
@@ -20711,8 +20739,7 @@ void PVR_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer,
             sub_cmd->ds_clear_value.stencil = stencil->clearValue.depthStencil.stencil;
          }
          sub_cmd->stencil_dont_care =
-            !resume && !suspend && stencil->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
-            stencil->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            !resume && !suspend && stencil->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       }
       if (ds_iview) {
          sub_cmd->ds_format = ds_iview->vk.format;
@@ -21733,7 +21760,7 @@ pvr_volcanic_diag_set_ind_reason(enum pvr_diag_ind_reason *out,
       *out = reason;
 }
 
-#define PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS 8U
+#define PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS 16U
 
 static uint32_t
 pvr_volcanic_tess_hw_indirect_max_patches(const struct pvr_volcanic_cmd_buffer *cmd,
