@@ -1,0 +1,67 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave109-pco-ldspan-audit",
+  "wave_kind": "performance",
+  "target_sha": "bf6ba224a6b8d97b2be8424668b4f453700c7556",
+  "hypotheses": [
+    {
+      "id": "h1-ld-block-avail-guard-and-inplace-dk",
+      "title": "Fix P1-PCO1 avail/dst aliasing hazard and generalize inplace_d0 to inplace_dk in vemit_ld_block()",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_ld_block",
+      "attribution": "Marks dst[0..dwords-1] busy in pinned_temps_mask before vemit_alloc_scratch_temp(&avail) and checks !vreg_overlap(avail, 1, dst, dwords) so burst_bytes cannot be overwritten by the zero-fill loop. Generalizes inplace_d0 to any single overlapping dst[k] (0 <= k < dwords) matching offset, zeroing dst[k] under P0 (2-dw) while keeping DMA.LD under !P0 (4-dw). Updated ld_block_dyn_burst and covered k=1 in test_volcanic_w109_ld_span_audit_and_preamble().",
+      "independent": true
+    },
+    {
+      "id": "h2-ld-bounded-span-promo-and-audit-fixes",
+      "title": "Fix P1-PCO2/P2-PCO1/P2-PCO2 and promote span-head/trailing LD_BOUNDED ops sharing immutable sh_sz",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vresolve_and_mask_sh,vld_block_is_eligible,vtry_emit_ld_block_guarded_span",
+      "attribution": "Rejects predicated PCO_OP_LOGICAL AND (exec_cnd != EXEC_MASK) and enforces vreg_scalar_equal(def->dest[0], ref) in vresolve_and_mask_sh(); enforces dwords == 1U and 4-byte aligned constant offset for PCO_OP_LD_BOUNDED; tracks last_ld_count to eliminate unsigned underflow on trailing LD_BOUNDED ops; initializes block_count = 0U when first is LD_BOUNDED; promotes span-head and trailing LD_BOUNDED ops matching immutable sh_sz with ld.block ops (zero new diamonds). Cuts 468365d4 game CXTP 37044->36916 B (-128 B, sh 321->320), DXT 37436->37284 B (-152 B, sh 324->323), doom_18fc461d -12 B on DXT & CXTP, and 778-FS corpus 37/778 changed (-288 B final / -652 B all, worst_f=+0, worst_a=+0, bkt_up=0, spill_up=0, bad=0 on both DXT and CXTP).",
+      "independent": true
+    },
+    {
+      "id": "h3-tex-preamble-slot-to-pval-remap",
+      "title": "Fix P2-PCO4 chained hoisted-root store->load round-trip in hoist_volcanic_uniform_tex_decode()",
+      "change_ref": "src/imagination/pco/pco_nir_preamble.c:count_tex_dag_ops,clone_tex_dag_to_preamble,hoist_volcanic_uniform_tex_decode",
+      "attribution": "Maintains a slot_to_pval hash_table_u64 so chained hoisted roots reuse pval directly in the preamble without emitting a store_preamble -> load_preamble round-trip, and keeps saw_tex detection intact across hoisted load_preamble nodes. Covered by test_volcanic_w109_ld_span_audit_and_preamble() asserting preamble_loads == 0U. Also evaluated lowering min_ops 4u->3u for swiz_oob: rejected because it grew 468365d4 (+544/+548 B, sh +20/+24), 2b206baa (+356 B, sh +12), ao3_half (+52/+44 B), and doom_vel (+56/+16 B).",
+      "independent": true
+    },
+    {
+      "id": "h4-w109-unit-tests-and-ao3-abba",
+      "title": "Add Wave 109 PCO unit tests and confirm ao3_half #671 delta was unlocked-DVFS noise",
+      "change_ref": "src/imagination/tests/pvr_volcanic_compiler_test.c:test_volcanic_w109_ld_span_audit_and_preamble,ld_block_dyn_burst",
+      "attribution": "Adds test_volcanic_w109_ld_span_audit_and_preamble() covering predicated AND rejection, head/tail LD_BOUNDED span promotion, inplace_dk (k=1), and zero preamble load_preamble round-trips. Live mustang 8-round ABBA comparing W189 (pre-#671) vs W108 (#671) on ao3_half confirmed #671's single-pass 2.45->2.81 ms (+14.7%) was unlocked-DVFS noise (W189 med=2.3913 ms, W108 med=2.4201 ms, +1.21%, 3/8 wins; p95 5.6846 vs 5.7473 ms).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 109 PCO commit bf6ba224a6b8d97b2be8424668b4f453700c7556 touching src/imagination/pco/{pco_binary_volcanic.c,pco_nir_preamble.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination/compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Target compute shaders vs W190 da39fa75 (game mode, robustBufferAccess=1 + robustImageAccess2=1 + nullDescriptor=1): 468365d4 CXTP 37044->36916 B (-128 B, T 70/72->70/72, sh 321->320), DXT 37436->37284 B (-152 B, T 73/80->73/80, sh 324->323); 2b206baa/03d3b3b0/d83cb1b8/f93ab172 unchanged; doom_18fc461d 17428->17416 B (-12 B on both DXT and CXTP). 778-FS corpus (DXT 71.2.2448.1212 and CXTP 70.3.2448.1042, robustBufferAccess=1): 37/778 changed, final_delta=-288 B (2043780->2043492), all_delta=-652 B (4757948->4757296), temps_delta=+0, worst_final=+0, worst_all=+0, bkt_up=0, spill_up=0, bad=0 on both DXT and CXTP. Note: kodiak (0x70244810) was off USB during this run; CXTP verified on host only.",
+    "silicon_profile": "Live mustang DXT-48-1536 (0x71244812) verification of W109 ARM64 build (sha256 947b1b976f008c0803f5569aa67d26a9299a3df1ad4875c720f8d9df780903ff) vs W190/W108 baseline (sha256 f2d1216de0c0ea6fcc4032e27b075c3b86aee8d7d1ab2732ecb5ffa93640c9b3). Kodiak (0x70244810) was offline during this run (not fabricated; CXTP 70.3.2448.1042 verified on host). probe_w106_oob_txf total_checks=360 total_fails=0 PASS; probe_w105_tail_vec checks=43778 fails=0 PASS; probe_w104_ldbounded checks=130210 fails=0 PASS; probe_w94_g0 0/24 x2 PASS; probe_w92_g0 GATE0_BAD=0/160 x2 PASS; smoke FBCDC=0 PASS (verify_pixels=1, failures=0, rc=0); smoke FBCDC=1 PASS (verify_pixels=1, failures=0, rc=0); fmt 1432 cases / 43 formats / guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0); fsgap 6/6 diff=0.000 max=0.000 (w3_af00d4e5 3.9853->3.9215 ms, w3_da53153c 4.0695->4.2226 ms, doom_18fc461d 12.0581->7.7640 ms); probe_w84 306/306 PASS (HASH 98/98 DIFF=0); comp 4/4 self=0.000 cross=0.000 max=0.000 written=100.0 (taa 4.6118->4.3627 ms, ao3_half 7.7847->6.8284 ms, light_16 25.5947->25.6638 ms, doom_velocity 0.2948->0.2938 ms); gpu ok=True wedged=False degraded=False. ao3_half 8-round ABBA W189 (sha256 7f57f793...) vs W108 (sha256 f2d1216d...): med 2.3913->2.4201 ms (+1.21%, p95 5.6846->5.7473 ms, 3/8 wins; confirms #671 delta was DVFS noise). 8-round ABBA W108 vs W109 (4 rounds x fwd+rev, 15 reps/run, real p95 over 8 run medians, unlocked DVFS): bench_ssbo_rba 2.3510->2.3304 ms (-0.87%, p95 2.8680->2.9261 ms, 6/8 wins), bench_ubo_on_ssbo 3.8929->3.8249 ms (-1.75%, p95 4.4261->4.2773 ms, 5/8 wins). Host MALLOC_PERTURB_=10 meson test: 40/40 OK (0 fail, 0 skip, 0 timeout).",
+    "matched_frame_time_ms": {
+      "baseline_median": 2.351,
+      "candidate_median": 2.3304,
+      "baseline_tail": 2.868,
+      "candidate_tail": 2.9261,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, unlocked DVFS; sysfs thermal_zone unreadable without root)",
+      "candidate": "0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, unlocked DVFS; sysfs thermal_zone unreadable without root)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
