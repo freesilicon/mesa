@@ -104,6 +104,7 @@ struct pvr_diag_state {
    _Atomic uint64_t tess_ovf_true;
    _Atomic uint64_t tess_replay_cnt;
    _Atomic uint64_t tess_cdm_fallback;
+   _Atomic uint64_t tess_guard_blk[PVR_DIAG_TG_RSN_COUNT];
    _Atomic uint64_t spec_rej_mask;
    _Atomic uint64_t spec_rej_last;
    _Atomic uint64_t b2i_rej_mask;
@@ -308,6 +309,9 @@ static void pvr_diag_reset_counters(void)
                          memory_order_relaxed);
    atomic_store_explicit(&g_diag.tess_cdm_fallback, 0U,
                          memory_order_relaxed);
+   for (int i = 0; i < PVR_DIAG_TG_RSN_COUNT; i++)
+      atomic_store_explicit(&g_diag.tess_guard_blk[i], 0U,
+                            memory_order_relaxed);
    atomic_store_explicit(&g_diag.spec_rej_mask, 0U,
                          memory_order_relaxed);
    atomic_store_explicit(&g_diag.spec_rej_last, 0U,
@@ -415,6 +419,10 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       atomic_load_explicit(&g_diag.tess_replay_cnt, memory_order_relaxed);
    const uint64_t tess_cdm_fallback =
       atomic_load_explicit(&g_diag.tess_cdm_fallback, memory_order_relaxed);
+   uint64_t tg_blk[PVR_DIAG_TG_RSN_COUNT];
+   for (int i = 0; i < PVR_DIAG_TG_RSN_COUNT; i++)
+      tg_blk[i] =
+         atomic_load_explicit(&g_diag.tess_guard_blk[i], memory_order_relaxed);
    const uint64_t spec_rej_mask =
       atomic_load_explicit(&g_diag.spec_rej_mask, memory_order_relaxed);
    const uint64_t spec_rej_last =
@@ -531,7 +539,12 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       ",\"spec_rej_mask\":%" PRIu64 ",\"spec_rej_last\":%" PRIu64
       ",\"tess_cdm_ready\":%" PRIu64 ",\"tess_cdm_blocked\":%" PRIu64
       ",\"cdm_wait_ms\":%" PRIu64 ",\"tess_ovf_true\":%" PRIu64
-      ",\"tess_replay_cnt\":%" PRIu64 ",\"tess_cdm_fallback\":%" PRIu64 "},"
+      ",\"tess_replay_cnt\":%" PRIu64 ",\"tess_cdm_fallback\":%" PRIu64
+      ",\"tess_blk\":{\"cb\":%" PRIu64 ",\"ord\":%" PRIu64
+      ",\"mw\":%" PRIu64 ",\"ngfx\":%" PRIu64 ",\"wi\":%" PRIu64
+      ",\"carg\":%" PRIu64 ",\"vis\":%" PRIu64 ",\"nfwr\":%" PRIu64
+      ",\"grunk\":%" PRIu64 ",\"swunk\":%" PRIu64 ",\"ww\":%" PRIu64
+      ",\"rw\":%" PRIu64 ",\"perr\":%" PRIu64 ",\"evict\":%" PRIu64 "}},"
       "\"xfer_rsn\":{\"cb\":%" PRIu64 ",\"ci\":%" PRIu64
       ",\"b2i\":%" PRIu64 ",\"i2b\":%" PRIu64 ",\"cc\":%" PRIu64
       ",\"cds\":%" PRIu64 ",\"fb\":%" PRIu64 ",\"ub\":%" PRIu64
@@ -570,6 +583,13 @@ static int pvr_diag_format_sample(char *line, size_t line_size, uint64_t now_ns)
       spec_rej_mask, spec_rej_last,
       tess_cdm_ready, tess_cdm_blocked, cdm_wait_ms,
       tess_ovf_true, tess_replay_cnt, tess_cdm_fallback,
+      tg_blk[PVR_DIAG_TG_SAME_CB], tg_blk[PVR_DIAG_TG_ORDERED],
+      tg_blk[PVR_DIAG_TG_MEM_WRITE], tg_blk[PVR_DIAG_TG_NON_GFX],
+      tg_blk[PVR_DIAG_TG_WAIT_IDLE], tg_blk[PVR_DIAG_TG_CPU_ARG],
+      tg_blk[PVR_DIAG_TG_VIS_TEST], tg_blk[PVR_DIAG_TG_NO_FRAG_WR],
+      tg_blk[PVR_DIAG_TG_GFX_RD_UNK], tg_blk[PVR_DIAG_TG_SRC_WR_UNK],
+      tg_blk[PVR_DIAG_TG_OVL_WW], tg_blk[PVR_DIAG_TG_OVL_RW],
+      tg_blk[PVR_DIAG_TG_POLL_ERR], tg_blk[PVR_DIAG_TG_EVICT_CAP],
       xfer_rsn[PVR_DIAG_XFER_CB], xfer_rsn[PVR_DIAG_XFER_CI],
       xfer_rsn[PVR_DIAG_XFER_B2I], xfer_rsn[PVR_DIAG_XFER_I2B],
       xfer_rsn[PVR_DIAG_XFER_CC], xfer_rsn[PVR_DIAG_XFER_CDS],
@@ -925,6 +945,15 @@ void
 pvr_volcanic_diag_telemetry_tess_cdm_fallback(void)
 {
    atomic_fetch_add_explicit(&g_diag.tess_cdm_fallback, 1U,
+                             memory_order_relaxed);
+}
+
+void
+pvr_volcanic_diag_telemetry_tess_guard_blk(enum pvr_diag_tess_guard_rsn reason)
+{
+   if ((unsigned)reason >= PVR_DIAG_TG_RSN_COUNT)
+      return;
+   atomic_fetch_add_explicit(&g_diag.tess_guard_blk[reason], 1U,
                              memory_order_relaxed);
 }
 

@@ -13673,12 +13673,18 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
          };
          _mesa_blake3_update(&bctx, rtw, sizeof(rtw));
       }
-      if (pipeline->graphics.has_onchip_ia) {
-         const uint32_t ia_tag[4] = {
-            2U,
-            pipeline->graphics.union_color_count,
+      if (pipeline->graphics.fs_tile_buffers_count > 0U) {
+         const uint32_t tb_tag[3] = {
+            3U,
             pipeline->graphics.fs_tile_buffers_start,
             pipeline->graphics.fs_tile_buffers_count,
+         };
+         _mesa_blake3_update(&bctx, tb_tag, sizeof(tb_tag));
+      }
+      if (pipeline->graphics.has_onchip_ia) {
+         const uint32_t ia_tag[2] = {
+            2U,
+            pipeline->graphics.union_color_count,
          };
          _mesa_blake3_update(&bctx, ia_tag, sizeof(ia_tag));
          _mesa_blake3_update(&bctx, pipeline->graphics.union_color_formats,
@@ -14111,8 +14117,7 @@ static VkResult pvr_volcanic_gpl_finish_fast_link_fs(
          MAX2(pipeline->graphics.fs_usc_shareds, ep_meta.usc_shareds);
       pipeline->graphics.fs_blend_consts_start = ep_meta.blend_consts_start;
       pipeline->graphics.fs_blend_consts_count = ep_meta.blend_consts_count;
-      if (ep_meta.tile_buffers_count > 0U &&
-          pipeline->graphics.fs_tile_buffers_count == 0U) {
+      if (ep_meta.tile_buffers_count > 0U) {
          pipeline->graphics.fs_tile_buffers_start = ep_meta.tile_buffers_start;
          pipeline->graphics.fs_tile_buffers_count = ep_meta.tile_buffers_count;
       }
