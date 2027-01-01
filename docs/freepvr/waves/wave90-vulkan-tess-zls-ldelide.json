@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave90-vulkan-tess-zls-ldelide",
+  "target_sha": "5bb0fe1f67d2126ba6154051f293b1648eca9efe",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-tess-cdm-guard-chunking",
+      "title": "Tighten tessellation CDM-only sync tracking, guard deferral, replay drain, and static HW-indirect chunk cap",
+      "change_ref": "src/imagination/vulkan/pvr_queue.h:volcanic_wait_sync_is_cdm_only;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_queue_set_wait_sync_ckpt,pvr_volcanic_submit_compute_sub_cmd_opts,PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER,pvr_volcanic_replay_tess_guard,pvr_volcanic_drain_tess_guard_lists,pvr_volcanic_submit_speculative_tess,pvr_volcanic_driver_queue_submit;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS",
+      "attribution": "Avoids classifying a pure CDM-only pre-pass fence as a cumulative GFX+CDM fallback when wait_sync is NULL, counts already-signaled to_free reaps in tess_cdm_ready telemetry, removes the unconditional submit->wait_count > 0 guard flush so per-sub-command conflict checks decide blocking, raises PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER from 8 to 32, avoids redundant CPU queue drains after internal-BO overflow replay (keeping the drain when ext_wait_pending or imp_wait_pending is set), and raises PVR_VOLCANIC_TESS_HW_IND_MAX_CHUNKS from 8 to 16 so larger tessellation draws stay on static HW-indirect instead of falling back to CPU readback. Verified by host drm-shim tests (45/45 pass, including new wait_count > 0 disjoint guard test and updated 32-guard cap and 16-chunk static HW-indirect coverage).",
+      "independent": true
+    },
+    {
+      "id": "h2a-packed-ds-dontcare-store-load-elide",
+      "title": "Elide DRAM loads of LOAD_OP_DONT_CARE+STORE aspects on packed depth/stencil attachments",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_setup_sub_cmd_zls,begin_subpass_view,CmdBeginRendering",
+      "attribution": "Previously both legacy render pass and dynamic rendering cleared depth_dont_care/stencil_dont_care whenever storeOp == STORE, causing packed D24S8/D32S8 ZLS setup and finalize to force zloaden/sloaden even for LOAD_OP_DONT_CARE+STORE. Setting depth_dont_care/stencil_dont_care based on loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE (while keeping false for resumes, suspends, DS resolves, CmdClearAttachments, barriers, and partial FBCDC render areas) skips unnecessary DRAM loads while preserving sibling LOAD aspects. On DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians): h2a_d24s8_dc_store_16 6.5768 -> 3.2518 ms (-50.6%, p95 6.7050 -> 3.3613 ms, 8/8 wins) while sibling-load control h2a_d24s8_d_dc_s_load_16 stayed neutral (6.5745 -> 6.5768 ms, +0.0%, 4/8 wins). Host-side byte-exact parity passed on all 3 single-aspect preservation probes: h2a_d24s8_d_dc_s_load.bin, h2a_d24s8_d_load_s_dc.bin, and h2a_d32s8_d_dc_s_load.bin (16384/16384 bytes each, 0 differing, 4096/4096 ok).",
+      "independent": true
+    },
+    {
+      "id": "h2b-fullscreen-cover-color-load-elide",
+      "title": "Allow fullscreen-cover color load elision with CLEAR on other attachments and single-sample resolves",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_try_elide_color_load",
+      "attribution": "Previously fullscreen-cover color load elision rejected any pass with color_clear_mask != 0 or has_resolve_attachment != 0. Allowing elision when color_clear_mask only touches other attachments (passing clear_mask to pvr_volcanic_emit_bgnd_load_object when loads remain or tile buffers are used, or promoting clear_mask to hw_color_clear_active with needs_bgnd_color_clear when the draw omits a cleared attachment and remaining_mask == 0) and on single-sample (samples == 1, layers == 1) passes with has_resolve_attachment eliminates full-screen DRAM color loads. On DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians): h2b_mrt2_clr0_ld1_16 6.3485 -> 4.0261 ms (-36.6%, p95 6.4069 -> 5.2617 ms, 8/8 wins) with host-side byte-exact parity on both attachments (h2b_mrt2_att0.bin and h2b_mrt2_att1.bin: 4194304/4194304 bytes each, 0 differing).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 5bb0fe1f67d2126ba6154051f293b1648eca9efe touching src/imagination/vulkan/pvr_queue.h, src/imagination/vulkan/volcanic/pvr_volcanic_queue.c, src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c, src/imagination/tests/pvr_volcanic_drm_shim_test.c, and src/imagination/tests/pvr_volcanic_matrix_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "DRAM depth/stencil and color attachment loads on packed D24S8/D32S8 DONT_CARE+STORE passes (h2a_d24s8_dc_store_16)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 6.5768,
+      "candidate_median": 3.2518,
+      "baseline_tail": 6.705,
+      "candidate_tail": 3.3613,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
