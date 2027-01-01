@@ -9176,18 +9176,30 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
                       limit, false, false, offset, true, false))
       goto out;
    if (dwords == 3U) {
-      /* Clamp to 12 without CTRL.LIMM 0xc (avoids SLOT clobber): since
-       * limit - offset is 4-byte aligned (and wraps >= 0xfffffffc when
-       * offset >= limit), avail < 12 iff avail <= 8 (SC[46]); on P0 write
-       * 12 directly as 8 + 4 (SC[46] + SC[61]).
+      /* Clamp to 12 without CTRL.LIMM 0xc (avoids SLOT clobber and SH bank
+       * conflicts): since limit - offset is 4-byte aligned (and wraps >=
+       * 0xfffffffc when offset >= limit), avail < 12 iff avail <= 8 (SC[46]);
+       * on P0 write 12 directly as 8 | 4 (SC[46] | SC[61]) in a 2-dw BIT.OR.
        */
       struct pco_volcanic_reg sc_4;
       if (!vemit_const_u32_ex(vc, 8U, true, &max_b) ||
           !vemit_const_u32_ex(vc, 4U, true, &sc_4) ||
           !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GREATER,
                                avail, false, false, max_b, false, false) ||
-          !vemit_int_add(vc, PCO_VOLCANIC_CC_P0, PCO_VOLCANIC_INT_FMT_U32, avail,
-                         max_b, false, false, sc_4, false, false))
+          !vemit_bit(vc, (struct pco_volcanic_bit){
+             .cc = PCO_VOLCANIC_CC_P0,
+             .sf = PCO_VOLCANIC_SF_NONE,
+             .mask_en = true,
+             .tst_op0 = 2, /* W0[12]=1: LUT in1 reads src1 */
+             .src_sel = 3,
+             .lut = 0xeeeeU, /* OR(in0, in1) */
+             .dst0 = avail,
+             .dst1 = pco_vreg_none(),
+             .src0 = max_b,
+             .src1 = sc_4,
+             .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+             .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0),
+          }))
          goto out;
    } else {
       if (!vemit_const_u32_ex(vc, dwords * 4U, true, &max_b) ||
@@ -9482,9 +9494,9 @@ static const struct list_head *vcf_parent_list(const pco_cf_node *node)
       return NULL;
    switch (parent->type) {
    case PCO_CF_NODE_TYPE_FUNC:
-      return &((const pco_func *)parent)->body;
+      return &pco_cf_node_as_func((pco_cf_node *)parent)->body;
    case PCO_CF_NODE_TYPE_IF: {
-      const pco_if *pif = (const pco_if *)parent;
+      const pco_if *pif = pco_cf_node_as_if((pco_cf_node *)parent);
       switch (node->flag) {
       case PCO_CF_NODE_FLAG_PROLOGUE:
          return &pif->prologue;
@@ -9501,7 +9513,7 @@ static const struct list_head *vcf_parent_list(const pco_cf_node *node)
       }
    }
    case PCO_CF_NODE_TYPE_LOOP: {
-      const pco_loop *loop = (const pco_loop *)parent;
+      const pco_loop *loop = pco_cf_node_as_loop((pco_cf_node *)parent);
       switch (node->flag) {
       case PCO_CF_NODE_FLAG_PROLOGUE:
          return &loop->prologue;
@@ -9520,27 +9532,100 @@ static const struct list_head *vcf_parent_list(const pco_cf_node *node)
    }
 }
 
-static bool vblock_strictly_dominates(const pco_block *def, const pco_block *use)
+static bool vinstr_writes_temp(const pco_instr *cand, uint16_t reg)
 {
-   if (def == use || def->parent_func != use->parent_func)
-      return false;
-   const pco_cf_node *def_node = &def->cf_node;
-   for (const pco_cf_node *node = &use->cf_node; node->parent; node = node->parent) {
-      if (node->parent != def_node->parent)
-         continue;
-      if (def_node->flag == PCO_CF_NODE_FLAG_PROLOGUE &&
-          node->flag != PCO_CF_NODE_FLAG_PROLOGUE)
+   for (unsigned d = 0U; d < cand->num_dests; d++) {
+      if (vref_touches_temp(cand->dest[d], reg, vinstr_dest_chans(cand, d)))
          return true;
-      if (def_node->flag != node->flag)
-         return false;
-      const struct list_head *head = vcf_parent_list(node);
-      if (!head)
-         return false;
-      for (const struct list_head *cur = node->link.prev; cur != head; cur = cur->prev) {
-         if (cur == &def_node->link)
+   }
+   return false;
+}
+
+static bool vlist_writes_temp(const struct list_head *list, uint16_t reg);
+
+static bool vcf_node_writes_temp(const pco_cf_node *node, uint16_t reg)
+{
+   switch (node->type) {
+   case PCO_CF_NODE_TYPE_BLOCK: {
+      const pco_block *block = pco_cf_node_as_block((pco_cf_node *)node);
+      pco_foreach_instr_in_block (cand, block) {
+         if (vinstr_writes_temp(cand, reg))
             return true;
       }
       return false;
+   }
+   case PCO_CF_NODE_TYPE_IF: {
+      const pco_if *pif = pco_cf_node_as_if((pco_cf_node *)node);
+      return vlist_writes_temp(&pif->prologue, reg) ||
+             vlist_writes_temp(&pif->then_body, reg) ||
+             vlist_writes_temp(&pif->interlogue, reg) ||
+             vlist_writes_temp(&pif->else_body, reg) ||
+             vlist_writes_temp(&pif->epilogue, reg);
+   }
+   case PCO_CF_NODE_TYPE_LOOP: {
+      const pco_loop *loop = pco_cf_node_as_loop((pco_cf_node *)node);
+      return vlist_writes_temp(&loop->prologue, reg) ||
+             vlist_writes_temp(&loop->body, reg) ||
+             vlist_writes_temp(&loop->interlogue, reg) ||
+             vlist_writes_temp(&loop->epilogue, reg);
+   }
+   default:
+      return true;
+   }
+}
+
+static bool vlist_writes_temp(const struct list_head *list, uint16_t reg)
+{
+   list_for_each_entry (pco_cf_node, child, list, link) {
+      if (vcf_node_writes_temp(child, reg))
+         return true;
+   }
+   return false;
+}
+
+static bool vblock_rev_find_movi32(const pco_block *block,
+                                  const pco_instr *before,
+                                  uint16_t reg,
+                                  bool *found_write,
+                                  uint32_t *imm_out)
+{
+   const struct list_head *start = before ? before->link.prev : block->instrs.prev;
+   for (const struct list_head *cur = start; cur != &block->instrs; cur = cur->prev) {
+      const pco_instr *cand = list_entry(cur, pco_instr, link);
+      if (!vinstr_writes_temp(cand, reg))
+         continue;
+      *found_write = true;
+      enum pco_volcanic_cc def_cc = PCO_VOLCANIC_CC_EXEC_MASK;
+      if (pco_instr_has_exec_cnd(cand))
+         def_cc = vmap_exec_cnd(pco_instr_get_exec_cnd(cand));
+      return cand->op == PCO_OP_MOVI32 &&
+             cand->num_dests == 1U &&
+             vinstr_dest_chans(cand, 0U) == 1U &&
+             (def_cc == PCO_VOLCANIC_CC_ALWAYS ||
+              def_cc == PCO_VOLCANIC_CC_EXEC_MASK) &&
+             vref_const_val(cand->src[0], imm_out);
+   }
+   return false;
+}
+
+static bool vlist_rev_find_movi32(const struct list_head *list,
+                                 const struct list_head *start,
+                                 uint16_t reg,
+                                 bool *found_write,
+                                 uint32_t *imm_out)
+{
+   for (const struct list_head *cur = start; cur != list; cur = cur->prev) {
+      const pco_cf_node *sib = list_entry(cur, pco_cf_node, link);
+      if (sib->type == PCO_CF_NODE_TYPE_BLOCK) {
+         if (vblock_rev_find_movi32(pco_cf_node_as_block((pco_cf_node *)sib), NULL,
+                                    reg, found_write, imm_out))
+            return true;
+         if (*found_write)
+            return false;
+      } else if (vcf_node_writes_temp(sib, reg)) {
+         *found_write = true;
+         return false;
+      }
    }
    return false;
 }
@@ -9559,38 +9644,78 @@ static bool vresolve_pck_prog_const_u32(const struct vemit_ctx *vc,
       return false;
 
    const uint16_t reg = ref.val;
-   const pco_instr *def = NULL;
-   uint32_t imm = 0U;
-   pco_foreach_block_in_func (block, use->parent_block->parent_func) {
-      pco_foreach_instr_in_block (cand, block) {
-         bool writes_reg = false;
-         for (unsigned d = 0U; d < cand->num_dests; d++) {
-            if (vref_touches_temp(cand->dest[d], reg, vinstr_dest_chans(cand, d))) {
-               writes_reg = true;
-               break;
-            }
+   bool found_write = false;
+   if (vblock_rev_find_movi32(use->parent_block, use, reg, &found_write, val_out))
+      return true;
+   if (found_write)
+      return false;
+
+   /* Structured-CFG reaching-def walk: walk backwards along dominating
+    * siblings/ancestors so disjoint reuses of `reg` elsewhere in the function
+    * do not force the dynamic 8-way pck.prog dispatch fallback.
+    */
+   for (const pco_cf_node *node = &use->parent_block->cf_node;
+        node->parent;
+        node = node->parent) {
+      const struct list_head *head = vcf_parent_list(node);
+      if (!head)
+         return false;
+      if (vlist_rev_find_movi32(head, node->link.prev, reg, &found_write, val_out))
+         return true;
+      if (found_write)
+         return false;
+
+      if (node->parent->type == PCO_CF_NODE_TYPE_IF) {
+         const pco_if *pif = pco_cf_node_as_if((pco_cf_node *)node->parent);
+         if (node->flag == PCO_CF_NODE_FLAG_EPILOGUE) {
+            if (vlist_writes_temp(&pif->then_body, reg) ||
+                vlist_writes_temp(&pif->else_body, reg))
+               return false;
+            if (vlist_rev_find_movi32(&pif->interlogue, pif->interlogue.prev,
+                                      reg, &found_write, val_out))
+               return true;
+            if (found_write)
+               return false;
+            if (vlist_rev_find_movi32(&pif->prologue, pif->prologue.prev,
+                                      reg, &found_write, val_out))
+               return true;
+            if (found_write)
+               return false;
+         } else if (node->flag == PCO_CF_NODE_FLAG_IF_ELSE) {
+            if (vlist_writes_temp(&pif->interlogue, reg))
+               return false;
+            if (vlist_rev_find_movi32(&pif->prologue, pif->prologue.prev,
+                                      reg, &found_write, val_out))
+               return true;
+            if (found_write)
+               return false;
+         } else if (node->flag == PCO_CF_NODE_FLAG_IF_THEN ||
+                    node->flag == PCO_CF_NODE_FLAG_INTERLOGUE) {
+            if (vlist_rev_find_movi32(&pif->prologue, pif->prologue.prev,
+                                      reg, &found_write, val_out))
+               return true;
+            if (found_write)
+               return false;
          }
-         if (!writes_reg)
-            continue;
-         if (def)
-            return false;
-         enum pco_volcanic_cc def_cc = PCO_VOLCANIC_CC_EXEC_MASK;
-         if (pco_instr_has_exec_cnd(cand))
-            def_cc = vmap_exec_cnd(pco_instr_get_exec_cnd(cand));
-         if (cand->op != PCO_OP_MOVI32 ||
-             cand->num_dests != 1U ||
-             vinstr_dest_chans(cand, 0U) != 1U ||
-             (def_cc != PCO_VOLCANIC_CC_ALWAYS &&
-              def_cc != PCO_VOLCANIC_CC_EXEC_MASK) ||
-             !vref_const_val(cand->src[0], &imm))
-            return false;
-         def = cand;
+      } else if (node->parent->type == PCO_CF_NODE_TYPE_LOOP) {
+         const pco_loop *loop = pco_cf_node_as_loop((pco_cf_node *)node->parent);
+         if (node->flag != PCO_CF_NODE_FLAG_PROLOGUE) {
+            /* A definition outside or in the prologue can be clobbered on a
+             * subsequent iteration if any part of the loop body writes `reg`.
+             */
+            if (vlist_writes_temp(&loop->body, reg) ||
+                vlist_writes_temp(&loop->interlogue, reg) ||
+                vlist_writes_temp(&loop->epilogue, reg))
+               return false;
+            if (vlist_rev_find_movi32(&loop->prologue, loop->prologue.prev,
+                                      reg, &found_write, val_out))
+               return true;
+            if (found_write)
+               return false;
+         }
       }
    }
-   if (!def || !vblock_strictly_dominates(def->parent_block, use->parent_block))
-      return false;
-   *val_out = imm;
-   return true;
+   return false;
 }
 
 static unsigned vinstr_src_chans(const pco_instr *instr, unsigned idx)
