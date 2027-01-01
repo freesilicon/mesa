@@ -33279,6 +33279,7 @@ struct tess_ovf_cdm_spy {
    struct vk_sync *render_frag_waits[4];
    struct vk_sync *render_geom_signals[4];
    uint32_t render_compute_calls[4];
+   uint32_t fail_null_at_call;
    bool track_new_syncs;
 } g_tess_ovf_cdm_spy;
 
@@ -33406,6 +33407,11 @@ spy_tess_ovf_cdm_null_job_submit(struct pvr_winsys *ws,
          signal_sync ? signal_sync->sync : NULL;
    }
    g_tess_ovf_cdm_spy.null_calls++;
+   if (g_tess_ovf_cdm_spy.fail_null_at_call != 0U &&
+       g_tess_ovf_cdm_spy.null_calls == g_tess_ovf_cdm_spy.fail_null_at_call) {
+      g_tess_ovf_cdm_spy.fail_null_at_call = 0U;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
    if (signal_sync)
       tess_ovf_cdm_spy_track_sync(signal_sync->sync);
    return g_tess_ovf_cdm_spy.orig_ops->null_job_submit(ws, waits, wait_count,
@@ -37340,7 +37346,12 @@ run_tess_prefix_order_child(const char *bvnc)
          pa_max_p = MIN2(pa_max_p, 1048576ULL / pa_i);
       const uint64_t pa_per_p_bytes =
          (uint64_t)pa_v * 16ULL + (uint64_t)pa_i * 4ULL +
-         (pa->graphics.tess_eval_vs ? 0ULL : (uint64_t)pa_v * pa_stride);
+         (pa->graphics.tess_eval_vs ? 0ULL : (uint64_t)pa_v * pa_stride) +
+         (pa->graphics.tess_use_global_vs
+             ? (uint64_t)MAX2(pa->graphics.tess_vs_out_dwords, 1U) * 32ULL * 4ULL
+             : 0ULL) +
+         (uint64_t)MAX2(pa->graphics.tess_patch_stride_dw, 4U) * 4ULL +
+         sizeof(struct pvr_volcanic_tess_patch_desc);
       pa_max_p = MIN2(pa_max_p,
                       PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE / pa_per_p_bytes);
       assert(pa_max_p >= 2ULL && pa_max_p < 80ULL);
@@ -38838,8 +38849,73 @@ run_tess_prefix_order_child(const char *bvnc)
                         gfx_sub_h0 = sc;
                   }
                   assert(gs_sub != NULL && gfx_sub_h0 != NULL);
-                  assert(pvr_q1->volcanic_wait_sync == NULL);
+                  assert(pvr_q1->volcanic_wait_sync == NULL &&
+                         pvr_q1->volcanic_submit_seq == 0ULL);
+
+                  /* Wave 98 W98-A: idle queue with frag-only wait semaphore
+                   * lets gs_pre_compute overlap (geom_wait_sync != NULL,
+                   * zero cdm_sync_is_fallback).
+                   */
+                  LOAD_DEV(vkCreateSemaphore);
+                  LOAD_DEV(vkDestroySemaphore);
+                  VkSemaphore w98_sem = VK_NULL_HANDLE;
+                  assert(p_vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
+                     .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                  }, NULL, &w98_sem) == VK_SUCCESS);
+                  const VkPipelineStageFlags frag_stage =
+                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                  g_tess_ovf_cdm_spy.null_calls = 0U;
+                  g_tess_ovf_cdm_spy.fail_null_at_call = 0U;
+                  g_tess_ovf_cdm_spy.track_new_syncs = false;
+
+                  assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .signalSemaphoreCount = 1U,
+                     .pSignalSemaphores = &w98_sem,
+                  }, VK_NULL_HANDLE) == VK_SUCCESS);
+                  assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
                   list_del(&gfx_sub_h0->link);
+                  g_tess_ovf_cdm_spy.null_calls = 0U;
+                  assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .waitSemaphoreCount = 1U,
+                     .pWaitSemaphores = &w98_sem,
+                     .pWaitDstStageMask = &frag_stage,
+                     .commandBufferCount = 1U, .pCommandBuffers = &h_cb[0],
+                  }, VK_NULL_HANDLE) == VK_SUCCESS);
+                  assert(pvr_q1->volcanic_geom_wait_sync != NULL);
+                  assert(!pvr_q1->volcanic_wait_sync_is_frag_only);
+                  assert(pvr_q1->volcanic_geom_overlap_allowed);
+                  assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+
+                  /* Wave 98 W98-B: merge-sync failure on overlap_frag drains
+                   * the queue and marks volcanic_wait_sync_is_cdm_only = true.
+                   */
+                  assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .signalSemaphoreCount = 1U,
+                     .pSignalSemaphores = &w98_sem,
+                  }, VK_NULL_HANDLE) == VK_SUCCESS);
+                  assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+                  g_tess_ovf_cdm_spy.null_calls = 0U;
+                  /* call 1 = process_queue_waits, call 2 = overlap_frag merge. */
+                  g_tess_ovf_cdm_spy.fail_null_at_call = 2U;
+                  assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .waitSemaphoreCount = 1U,
+                     .pWaitSemaphores = &w98_sem,
+                     .pWaitDstStageMask = &frag_stage,
+                     .commandBufferCount = 1U, .pCommandBuffers = &h_cb[0],
+                  }, VK_NULL_HANDLE) == VK_SUCCESS);
+                  assert(g_tess_ovf_cdm_spy.fail_null_at_call == 0U);
+                  assert(pvr_q1->volcanic_geom_wait_sync == NULL);
+                  assert(pvr_q1->volcanic_wait_sync_is_cdm_only);
+                  assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+                  p_vkDestroySemaphore(device, w98_sem, NULL);
+
+                  /* H3a: back-to-back gs_pre_compute submissions keep
+                   * volcanic_wait_sync_is_cdm_only.
+                   */
                   assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
                      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                      .commandBufferCount = 1U, .pCommandBuffers = &h_cb[0],
@@ -38852,6 +38928,30 @@ run_tess_prefix_order_child(const char *bvnc)
                   assert(pvr_q1->volcanic_wait_sync_is_cdm_only);
                   list_add(&gfx_sub_h0->link, &gs_sub->link);
                   assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+
+                  /* Wave 98 W98-C: inert empty graphics sub-cmd between a
+                   * graphics pass and gs_pre_compute preserves geom_wait_sync
+                   * even when elide_unused_geom_sync is enabled.
+                   */
+                  struct pvr_volcanic_cmd_buffer *drv_disj_w98 =
+                     pvr_volcanic_cmd_buffer_from_handle(cb_disj);
+                  struct pvr_volcanic_sub_cmd empty_gfx_w98 = {
+                     .type = PVR_SUB_CMD_TYPE_GRAPHICS,
+                  };
+                  const bool saved_elide = pvr_dev->volcanic.elide_unused_geom_sync;
+                  pvr_dev->volcanic.elide_unused_geom_sync = true;
+                  list_addtail(&empty_gfx_w98.link, &drv_disj_w98->sub_cmds);
+                  list_del(&gfx_sub_h0->link);
+                  VkCommandBuffer w98_cbs[2] = { cb_disj, h_cb[0] };
+                  assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .commandBufferCount = 2U, .pCommandBuffers = w98_cbs,
+                  }, VK_NULL_HANDLE) == VK_SUCCESS);
+                  assert(pvr_q1->volcanic_geom_wait_sync != NULL);
+                  assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+                  list_del(&empty_gfx_w98.link);
+                  list_add(&gfx_sub_h0->link, &gs_sub->link);
+                  pvr_dev->volcanic.elide_unused_geom_sync = saved_elide;
                }
 
                LOAD_DEV(vkCreateSemaphore);
@@ -39168,7 +39268,12 @@ run_tess_prefix_order_child(const char *bvnc)
                const uint64_t obytes =
                   (uint64_t)ov * 16ULL +
                   (pa_oom->graphics.tess_point_mode ? 0ULL : (uint64_t)oi * 4ULL) +
-                  (pa_oom->graphics.tess_eval_vs ? 0ULL : (uint64_t)ov * os);
+                  (pa_oom->graphics.tess_eval_vs ? 0ULL : (uint64_t)ov * os) +
+                  (pa_oom->graphics.tess_use_global_vs
+                      ? (uint64_t)MAX2(pa_oom->graphics.tess_vs_out_dwords, 1U) * 32ULL * 4ULL
+                      : 0ULL) +
+                  (uint64_t)MAX2(pa_oom->graphics.tess_patch_stride_dw, 4U) * 4ULL +
+                  sizeof(struct pvr_volcanic_tess_patch_desc);
                omaxp = MIN2(omaxp, PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE / obytes);
                const uint64_t ochunk_b = omaxp * obytes;
                const uint32_t omax_c = (uint32_t)MIN2(

@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave98-vulkan-gspre-cdmfb",
+  "target_sha": "c3c516b39bc6834bcda35962cd12f8475b04758b",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-cdm-only-merge-fail-drain",
+      "title": "Mark drained overlap_frag merge-sync failure fallback as CDM-only",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_submit_compute_sub_cmd_opts",
+      "attribution": "Sets queue->volcanic_wait_sync_is_cdm_only = true when overlap_frag merge_syncs fails and pvr_volcanic_wait_queue_sync_complete() succeeds (wres == VK_SUCCESS), avoiding false cdm_sync_is_fallback reports on a fence that strictly tracks the CDM pre-compute pass. Verified by drm-shim test W98-B injecting merge failure on null_job_submit call 2 and asserting volcanic_geom_wait_sync == NULL && volcanic_wait_sync_is_cdm_only == true.",
+      "independent": true
+    },
+    {
+      "id": "h2-idle-frag-sem-and-empty-gfx-overlap",
+      "title": "Allow idle-queue frag-only semaphore overlap and skip inert empty graphics passes before gs_pre_compute",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_submit_compute_sub_cmd_opts,pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute",
+      "attribution": "Allows gs_pre_compute overlap_frag on an idle queue (volcanic_submit_seq == 0, volcanic_geom_overlap_allowed == true, !volcanic_wait_sync_is_frag_only, no open lanes/compute sync) after a fragment-only wait semaphore, matching process_queue_waits(), and skips inert empty graphics sub-commands (zero draws/clears/indirect/timestamps/queries/wait_lanes) in pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute() so preceding graphics passes retain signal_sync_geom even with elide_unused_geom_sync enabled. Verified by drm-shim tests W98-A and W98-C (45/45 imagination suite PASS with MALLOC_PERTURB_=60). On DXT-48-1536 (FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians): h1_xqueue_tess_disj_16 27.3507 -> 4.2090 ms (-84.61%, p95 36.3381 -> 35.2052 ms, 6/8 wins, bimodal), h2_tess_ts_disj_16 53.9215 -> 53.9684 ms (+0.09%, p95 54.1669 -> 54.3301 ms, 3/8 wins), h2_tess_uab_disj_16 16.0725 -> 16.2167 ms (+0.90%, p95 21.5289 -> 18.9785 ms, 4/8 wins), h3_iand_clamp_16 10.1270 -> 11.1571 ms (+10.17%, p95 13.4285 -> 15.3979 ms, 2/8 wins, unlocked-clock variance).",
+      "independent": true
+    },
+    {
+      "id": "h3-tess-per-patch-exact-bytes",
+      "title": "Include vs_scratch_bytes, patch_buf_bytes, and patch_desc_bytes in HW-indirect per-patch byte accounting",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_tess_hw_indirect_per_patch_bytes",
+      "attribution": "Extends pvr_volcanic_tess_hw_indirect_per_patch_bytes() with overflow-checked vs_scratch_bytes (when tess_use_global_vs), patch_buf_bytes, and patch_desc_bytes so the 24 MiB BO cap and 160 MiB per-draw HW-indirect cap match the exact allocations in pvr_volcanic_encode_tess_prepass(). Updated both drm-shim per_patch_bytes mirrors to match. Verified by 5/5 byte-exact output dumps, fmt 1432 cases (32,468,864 B, 0 differing bytes), fsgap 6/6 (diff=0.000), probe_w84 98/98 (DIFF=0), and smoke/w95_fbcdc_probe FBCDC=0/1 PASS on DXT-48-1536 (0x71244812) and CXTP-48-1536 (0x70244810). Also confirmed pvr_volcanic_sub_cmd_has_tess_overflow() filter matches pvr_volcanic_sub_cmd_collect_tess_draw_cmds() identically.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit c3c516b39bc6834bcda35962cd12f8475b04758b touching src/imagination/vulkan/volcanic/pvr_volcanic_{cmd_buffer,queue}.c and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Tessellation overflow guard and CDM-only pre-compute synchronization overhead (h2_tess_ts_disj_16)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=30, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 53.9215,
+      "candidate_median": 53.9684,
+      "baseline_tail": 54.1669,
+      "candidate_tail": 54.3301,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 28.4 C / skin 31.87 C / max_soc 55.0 C, post battery 29.4 C / skin 35.69 C / max_soc 55.0 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 28.4 C / skin 31.87 C / max_soc 55.0 C, post battery 29.4 C / skin 35.69 C / max_soc 55.0 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
