@@ -1,0 +1,67 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave107-pco-rba-span-txf",
+  "wave_kind": "performance",
+  "target_sha": "ee1ee7a443ced2036084da9b7b3a25c592a85861",
+  "hypotheses": [
+    {
+      "id": "h1-pck-prog-rdef-and-vcf-parent-list",
+      "title": "Fix vcf_parent_list() offset bug and use reaching-def walk in vresolve_pck_prog_const_u32()",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vcf_parent_list,vresolve_pck_prog_const_u32",
+      "attribution": "Fixes pre-existing +0x10 offset bug in vcf_parent_list() by using pco_cf_node_as_func()/pco_cf_node_as_if()/pco_cf_node_as_loop() (caught by MALLOC_PERTURB_=10 in test_volcanic_pck_prog_and_smp_wrt). Replaces the whole-function single-def scan in vresolve_pck_prog_const_u32() with a structured-CFG reaching-def walk so disjoint earlier reuses of the format temp resolve statically instead of falling back to the dynamic 8-way pck.prog dispatch loop. Fixes the #667 03d3b3b0 CXTP regression: game 23780->22716 B (-1064 B, -4.5%), default 22440->21380 B (-1060 B, -4.7%), uab 22188->21220 B (-968 B, -4.4%).",
+      "independent": true
+    },
+    {
+      "id": "h2-ld-block-vec3-bitor",
+      "title": "Clamp vec3 vemit_ld_block() to 12 via BIT.OR(SC[46], SC[61])",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_ld_block",
+      "attribution": "Replaces INT.ADD(P0, avail, SC[46], SC[61]) with BIT.OR(P0, avail, SC[46], SC[61]) (lut=0xeeeeU, 8|4=12, zero SH/const_pool/SLOT pressure). Cuts 468365d4 game mode CXTP 37776->37244 B (-532 B, T 73->72) and DXT 38252->37724 B (-528 B, T 76->75), and shrinks 778-FS corpus 14/14 changed (-1716 B final / -4468 B all variants, temps -2, bkt_up=0, spill_up=0, bad=0). Rejected const_pool 12 + bit_mov.p0 (+304/+332 B due to 3-dw SH compare) and compute vshift_split_sc (+8..+88 B). Kodiak 1286 MHz A/B confirmed keeping guarded spans enabled beats disabling them on both bench_ssbo_rba (0.8566 vs 0.8600 ms, p95 0.8711 vs 0.8782 ms, 8/8 vs 7/8 wins) and bench_ubo_on_ssbo (1.2046 vs 1.2079 ms).",
+      "independent": true
+    },
+    {
+      "id": "h3-image-oob-zero-skip",
+      "title": "Skip constant-zero coordinate, LOD, and sample bounds checks in volcanic_image_oob()",
+      "change_ref": "src/imagination/pco/pco_nir_lower_null_descriptors.c:volcanic_scalar_is_zero,volcanic_image_oob",
+      "attribution": "Skips nir_uge(coord[c], dim), nir_ult(max_lod, lod), and nir_uge(sample_index, samples) for non-buffer images when the operand is compile-time constant 0 (with chan < def->num_components bounds guard), because every decoded extent (w, h, d, base_d, samples) is strictly >= 1 and max_lod >= 0 unsigned. Cuts 2b206baa game mode CXTP 13076->12784 B (-292 B, -2.2%, ig 1219->1196 [-23]) and DXT 13116->12824 B (-292 B, -2.2%, ig 1219->1196 [-23]). Note: shift-by-3 swiz_oob chain was tested and rejected (+212/+440 B on 468365d4 vs shift-free iand+ieq).",
+      "independent": true
+    },
+    {
+      "id": "h4-w107-unit-tests",
+      "title": "Add Wave 107 PCO regression tests",
+      "change_ref": "src/imagination/tests/pvr_volcanic_compiler_test.c:test_volcanic_w107_pck_prog_rdef_img_oob_and_ld_block",
+      "attribution": "Adds regression tests for pck.prog reaching-def resolution vs conditional clobber fallback, constant-zero vs non-zero image_oob lowering, and vec3 ld.block BIT.OR(SC[46], SC[61]) clamping.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 107 PCO commit ee1ee7a443ced2036084da9b7b3a25c592a85861 touching src/imagination/pco/{pco_binary_volcanic.c,pco_nir_lower_null_descriptors.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination/compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Target compute shaders vs W186 a4940eb8 (game mode, robustBufferAccess=1 + robustImageAccess2=1 + nullDescriptor=1): 03d3b3b0 CXTP 23780->22716 B (-1064 B, -4.5%), default 22440->21380 B (-1060 B, -4.7%), uab 22188->21220 B (-968 B, -4.4%), DXT +0 B; 2b206baa CXTP 13076->12784 B (-292 B, -2.2%, ig 1219->1196 [-23]), DXT 13116->12824 B (-292 B, -2.2%, ig -23); 468365d4 CXTP 37776->37244 B (-532 B, -1.4%, T 73->72), DXT 38252->37724 B (-528 B, -1.4%, T 76->75); d83cb1b8/f93ab172 +0 B across all modes. 778-FS corpus (DXT 71.2.2448.1212 and CXTP 70.3.2448.1042, robustBufferAccess=1): 14/778 changed (all 14 shrunk), final_delta=-1716 B (2046368->2044652), all_delta=-4468 B (4764380->4759912), worst_final=-8 B, worst_all=-8 B, temps=-2, spill=+0, scratch=+0, d0=+2, nop=+2, bkt_up=0, spill_up=0, bad=0.",
+    "silicon_profile": "Dual-device verification on merged W187+W107 ARM64 build (sha256 f2245a19e8a196827d589d3aa538622d0baa6028f3a348c8fe67404946940a10) vs W186 baseline (sha256 a3a4a3b73cbd3a2933b4b94574a019b4d90918db915e3016dbfe46ba730699e2). OOB texelFetch/robustImageAccess2 + swizzle probe: 0x70244810 checks=360 fails=0 PASS; 0x71244812 checks=360 fails=0 PASS. Partial-tail vec2/vec3(start=0,1)/vec4 RBA probe: 0x70244810 checks=43778 fails=0 PASS; 0x71244812 checks=43778 fails=0 PASS. probe_w104_ldbounded: 0x70244810 checks=130210 fails=0 PASS (HWR 17663->17663, +0); 0x71244812 checks=130210 fails=0 PASS. 0x70244810 (locked 1286 MHz, HWR +0): probe_w94_g0 0/24 x2, smoke FBCDC=0/1 PASS (verify_pixels=1, failures=0), fmt 1432/43 guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0), 8-round RBA ABBA (15 reps/run, real p95 over 8 run medians): bench_ssbo_rba 0.8780->0.8601 ms (-2.03%, p95 0.8927->0.8727 ms, 7/8 wins), bench_ubo_on_ssbo 1.2086->1.2083 ms (-0.03%, p95 1.2196->1.2178 ms, 5/8 wins). 0x71244812 (8 interleaved ABBA runs, 15 reps/run, real p95 over 8 run medians, unlocked DVFS): probe_w94_g0 0/24 x2, probe_w92_g0 GATE0_BAD=0/160 x2, smoke FBCDC=0/1 PASS (verify_pixels=1, failures=0), fmt 1432/43 guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0), probe_w84 306/306 PASS (HASH 98/98 DIFF=0), fsgap 6/6 diff=0.000, comp 4/4 self=0.000 cross=0.000 max=0.000 written=100.0, bench_ssbo_rba 2.4981->2.5431 ms (+1.80%, p95 2.9297->2.8725 ms, 4/8 wins), bench_ubo_on_ssbo 3.8430->3.8969 ms (+1.41%, p95 3.9654->4.3142 ms, 1/8 wins). Host MALLOC_PERTURB_=10 meson test on W187+W107: 40/40 OK (0 fail, 0 skip, 0 timeout).",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.8780,
+      "candidate_median": 0.8601,
+      "baseline_tail": 0.8927,
+      "candidate_tail": 0.8727,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "0x70244810 locked 1286 MHz ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); 0x71244812 unrooted ABBA interleaved paired runs",
+      "candidate": "0x70244810 locked 1286 MHz ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); 0x71244812 unrooted ABBA interleaved paired runs",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

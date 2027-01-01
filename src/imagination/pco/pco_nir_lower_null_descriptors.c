@@ -120,6 +120,14 @@ static nir_def *volcanic_swiz_oob_value(nir_builder *b,
                          value);
 }
 
+static bool volcanic_scalar_is_zero(nir_def *def, unsigned chan)
+{
+   if (chan >= def->num_components)
+      return false;
+   nir_scalar s = nir_scalar_resolved(def, chan);
+   return nir_scalar_is_const(s) && nir_scalar_as_uint(s) == 0U;
+}
+
 static nir_def *volcanic_image_oob(nir_builder *b,
                                    nir_def *state,
                                    nir_def *meta,
@@ -138,51 +146,86 @@ static nir_def *volcanic_image_oob(nir_builder *b,
     * IMAGE_WORD1: depth-1 (or layer_count-1) in bits [58:48].
     * IMAGE_WORD2: baselevel in bits [3:0], smpcnt in bits [7:6],
     *              num_mip_levels-1 in bits [13:10].
+    * Every decoded extent (w, h, d, base_d, samples) is strictly >= 1, so a
+    * compile-time-zero coordinate/sample index can never be out of bounds.
+    * Likewise an unsigned constant-zero LOD can never exceed max_lod.
     */
-   nir_def *w_m1 = nir_ior(b,
-                           nir_ushr_imm(b, w0_lo, 27U),
-                           nir_ishl_imm(b, nir_iand_imm(b, w0_hi, 0x3ffU), 5U));
-   nir_def *base_w = nir_iadd_imm(b, w_m1, 1);
-   nir_def *base_h = nir_iadd_imm(b, nir_ubitfield_extract_imm(b, w0_hi, 10U, 15U), 1);
-   nir_def *base_d = nir_iadd_imm(b, nir_ubitfield_extract_imm(b, w1_hi, 16U, 11U), 1);
-
-   nir_def *baselevel = nir_iand_imm(b, w2_lo, 0xfU);
-   nir_def *max_lod = nir_ubitfield_extract_imm(b, w2_lo, 10U, 4U);
+   const bool x_zero = volcanic_scalar_is_zero(coord, 0);
+   const bool y_needed = dim != GLSL_SAMPLER_DIM_1D || is_array;
+   const bool y_zero = !y_needed || volcanic_scalar_is_zero(coord, 1);
+   const bool z_needed = dim == GLSL_SAMPLER_DIM_3D || is_array ||
+                         dim == GLSL_SAMPLER_DIM_CUBE;
+   const bool z_zero = !z_needed || volcanic_scalar_is_zero(coord, 2);
+   const bool lod_check = lod && !volcanic_scalar_is_zero(lod, 0);
+   const bool s_check = sample_index && !volcanic_scalar_is_zero(sample_index, 0);
 
    nir_def *oob = nir_imm_false(b);
-   nir_def *eff_lod = baselevel;
-   if (lod) {
+   nir_def *baselevel = NULL;
+   nir_def *eff_lod = NULL;
+   if (lod_check) {
+      nir_def *max_lod = nir_ubitfield_extract_imm(b, w2_lo, 10U, 4U);
       /* Unsigned compare rejects both negative LODs and LOD >= level_count. */
       oob = nir_ior(b, oob, nir_ult(b, max_lod, lod));
-      eff_lod = nir_iadd(b, baselevel, lod);
    }
 
+   const bool need_h_dim = !y_zero && dim != GLSL_SAMPLER_DIM_1D;
+   const bool need_d_dim = (dim == GLSL_SAMPLER_DIM_1D && !y_zero) ||
+                           (dim != GLSL_SAMPLER_DIM_1D && !z_zero);
+   const bool need_eff_lod = !x_zero || need_h_dim ||
+                             (dim == GLSL_SAMPLER_DIM_3D && !z_zero);
    nir_def *one = nir_imm_int(b, 1);
-   nir_def *w = nir_umax(b, nir_ushr(b, base_w, eff_lod), one);
-   oob = nir_ior(b, oob, nir_uge(b, nir_channel(b, coord, 0), w));
+   if (need_eff_lod) {
+      baselevel = nir_iand_imm(b, w2_lo, 0xfU);
+      eff_lod = lod_check ? nir_iadd(b, baselevel, lod) : baselevel;
+   }
+
+   if (!x_zero) {
+      nir_def *w_m1 = nir_ior(b,
+                              nir_ushr_imm(b, w0_lo, 27U),
+                              nir_ishl_imm(b, nir_iand_imm(b, w0_hi, 0x3ffU), 5U));
+      nir_def *base_w = nir_iadd_imm(b, w_m1, 1);
+      nir_def *w = nir_umax(b, nir_ushr(b, base_w, eff_lod), one);
+      oob = nir_ior(b, oob, nir_uge(b, nir_channel(b, coord, 0), w));
+   }
 
    switch (dim) {
    case GLSL_SAMPLER_DIM_1D:
-      if (is_array)
+      if (is_array && !y_zero) {
+         nir_def *base_d =
+            nir_iadd_imm(b, nir_ubitfield_extract_imm(b, w1_hi, 16U, 11U), 1);
          oob = nir_ior(b, oob, nir_uge(b, nir_channel(b, coord, 1), base_d));
+      }
       break;
-   case GLSL_SAMPLER_DIM_3D: {
-      nir_def *h = nir_umax(b, nir_ushr(b, base_h, eff_lod), one);
-      nir_def *d = nir_umax(b, nir_ushr(b, base_d, eff_lod), one);
-      oob = nir_ior(b, oob, nir_uge(b, nir_channel(b, coord, 1), h));
-      oob = nir_ior(b, oob, nir_uge(b, nir_channel(b, coord, 2), d));
+   case GLSL_SAMPLER_DIM_3D:
+      if (need_h_dim) {
+         nir_def *base_h =
+            nir_iadd_imm(b, nir_ubitfield_extract_imm(b, w0_hi, 10U, 15U), 1);
+         nir_def *h = nir_umax(b, nir_ushr(b, base_h, eff_lod), one);
+         oob = nir_ior(b, oob, nir_uge(b, nir_channel(b, coord, 1), h));
+      }
+      if (need_d_dim) {
+         nir_def *base_d =
+            nir_iadd_imm(b, nir_ubitfield_extract_imm(b, w1_hi, 16U, 11U), 1);
+         nir_def *d = nir_umax(b, nir_ushr(b, base_d, eff_lod), one);
+         oob = nir_ior(b, oob, nir_uge(b, nir_channel(b, coord, 2), d));
+      }
       break;
-   }
-   default: {
-      nir_def *h = nir_umax(b, nir_ushr(b, base_h, eff_lod), one);
-      oob = nir_ior(b, oob, nir_uge(b, nir_channel(b, coord, 1), h));
-      if (is_array || dim == GLSL_SAMPLER_DIM_CUBE)
+   default:
+      if (need_h_dim) {
+         nir_def *base_h =
+            nir_iadd_imm(b, nir_ubitfield_extract_imm(b, w0_hi, 10U, 15U), 1);
+         nir_def *h = nir_umax(b, nir_ushr(b, base_h, eff_lod), one);
+         oob = nir_ior(b, oob, nir_uge(b, nir_channel(b, coord, 1), h));
+      }
+      if (need_d_dim) {
+         nir_def *base_d =
+            nir_iadd_imm(b, nir_ubitfield_extract_imm(b, w1_hi, 16U, 11U), 1);
          oob = nir_ior(b, oob, nir_uge(b, nir_channel(b, coord, 2), base_d));
+      }
       break;
-   }
    }
 
-   if (sample_index) {
+   if (s_check) {
       nir_def *samples =
          nir_ishl(b, one, nir_ubitfield_extract_imm(b, w2_lo, 6U, 2U));
       oob = nir_ior(b, oob, nir_uge(b, sample_index, samples));
