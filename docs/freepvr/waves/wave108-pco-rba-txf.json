@@ -1,0 +1,67 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave108-pco-rba-txf",
+  "wave_kind": "performance",
+  "target_sha": "9bcdff68474ddfa282442c9a506ec991d4e0a83d",
+  "hypotheses": [
+    {
+      "id": "h1-pck-prog-interlogue-fix",
+      "title": "Fix W188 (#669) P1 interlogue reaching-def bug in vresolve_pck_prog_const_u32()",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vresolve_pck_prog_const_u32",
+      "attribution": "On PCO_CF_NODE_FLAG_EPILOGUE, the interlogue executes only on the else path (never then). Rejects interlogue writes via vlist_writes_temp(&pif->interlogue, reg) instead of resolving through interlogue to a pre-if movi32. Covered by test_volcanic_w108_pck_interlogue_and_tex_preamble().",
+      "independent": true
+    },
+    {
+      "id": "h2-ld-block-inplace-d0-and-sh-spans",
+      "title": "Add inplace_d0 vemit_ld_block(), sh_sz >= max_end span guards, and in-span ld.bounded unguarding",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_ld_block,vresolve_and_mask_sh,vtry_emit_ld_block_guarded_span",
+      "attribution": "When addr_off == dst[0] in vemit_ld_block() (45/98 ld.block ops in 468365d4), inverts the compare to >= so dst[0] zeroes under P0 (2-dw) while DMA.LD stays 4-dw under !P0, eliminating the scratch reg_copy (2 dw / 8 B saved per site). Resolves constant-offset spans to immutable sh_sz >= max_end via vresolve_and_mask_sh() and includes compatible PCO_OP_LD_BOUNDED ops strictly inside existing ld.block guarded spans (zero new diamonds). Cuts 468365d4 game mode CXTP 37244->37044 B (-200 B, T 72->70) and DXT 37724->37436 B (-288 B, T 75->73), 03d3b3b0 DXT 23136->22460 B (-676 B, T 31->30), d83cb1b8/f93ab172 -12 B each on CXTP & DXT, and 778-FS corpus 22/778 changed (-872 B final / -1964 B all variants, temps -1, bkt_up=0, spill_up=0, bad=0 on both DXT and CXTP).",
+      "independent": true
+    },
+    {
+      "id": "h3-uniform-tex-preamble-hoist",
+      "title": "Hoist uniform constant-element load_tex_state_pco / load_tex_meta_pco ALU chains to preamble",
+      "change_ref": "src/imagination/pco/pco_nir_preamble.c:hoist_volcanic_uniform_tex_decode",
+      "attribution": "Hoists pure 32-bit scalar ALU chains rooted at constant-element in-SH load_tex_state_pco / load_tex_meta_pco (such as robustImageAccess2 txf dimension decodes) into the shader preamble with leaf deduplication (min_ops=4, cand_ops>=12 to avoid creating a preamble on tiny shaders), respecting 416/480 SH tier headroom and skipping in_memory/dynamic_access sets. Moves per-lane descriptor decode ALU out of ENTRY: 2b206baa ENTRY 1392->1255 lines (-137, -9.8%, SH 123->135, T 77->79 bkt 80->80) and 468365d4 ENTRY -100+ lines (SH 304->321/307->324, T 72->70/75->73). Live mustang comp 4/4 saw taa 4.3983->3.3800 ms (-23.2%), light_16 31.8023->27.6198 ms (-13.2%), doom_velocity 0.7308->0.7146 ms (-2.2%) with diff=0.000.",
+      "independent": true
+    },
+    {
+      "id": "h4-w108-unit-tests",
+      "title": "Add Wave 108 PCO unit tests and update ld_block_dyn_burst for inplace_d0",
+      "change_ref": "src/imagination/tests/pvr_volcanic_compiler_test.c:test_volcanic_w108_pck_interlogue_and_tex_preamble,ld_block_dyn_burst",
+      "attribution": "Updates ld_block_dyn_burst assertions for inplace_d0 (NOT_P0 DMA.LD and P0 zero-fill on dst[0]) and adds test_volcanic_w108_pck_interlogue_and_tex_preamble() covering the interlogue clobber fallback and uniform tex-decode preamble hoisting with leaf deduplication and in-memory exclusion.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 108 PCO commit 9bcdff68474ddfa282442c9a506ec991d4e0a83d touching src/imagination/pco/{pco_binary_volcanic.c,pco_nir_preamble.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination/compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Target compute shaders vs W188 a5817667 / W189 e400159c (game mode, robustBufferAccess=1 + robustImageAccess2=1 + nullDescriptor=1): 468365d4 CXTP 37244->37044 B (-200 B, T 72->70, SH 304->321), DXT 37724->37436 B (-288 B, T 75->73, SH 307->324); 2b206baa CXTP 12784->12904 B (+120 B total incl. preamble, ENTRY 1392->1255 lines [-137, -9.8%], T 77->79 bkt 80, SH 123->135), DXT 12824->12952 B (+128 B total incl. preamble, ENTRY -9.8%, T 77->79 bkt 80, SH 123->135); 03d3b3b0 CXTP 22716->22844 B (+128 B, SH 112->116), DXT 23136->22460 B (-676 B, T 31->30, SH 114->118); d83cb1b8 CXTP 10880->10868 B (-12 B), DXT 11244->11232 B (-12 B); f93ab172 CXTP 11172->11160 B (-12 B), DXT 11428->11416 B (-12 B). 778-FS corpus (DXT 71.2.2448.1212 and CXTP 70.3.2448.1042, robustBufferAccess=1): 22/778 changed, final_delta=-872 B (2044652->2043780), all_delta=-1964 B (4759912->4757948), temps=-1, spill=+0, scratch=+0, bkt_up=0, spill_up=0, bad=0 on both DXT and CXTP. Note: kodiak (0x70244810) was off USB during this run; CXTP verified on host only.",
+    "silicon_profile": "Live mustang DXT-48-1536 (0x71244812) verification of merged W189+W108 ARM64 build (sha256 f2d1216de0c0ea6fcc4032e27b075c3b86aee8d7d1ab2732ecb5ffa93640c9b3) vs W189 baseline (sha256 7f57f793d2629e7311c02967d9f2af2f3218147888ea11a87002db64438ea002). Kodiak (0x70244810) was offline during this run (not fabricated; CXTP 70.3.2448.1042 verified on host). probe_w106_oob_txf checks=360 fails=0 PASS; probe_w105_tail_vec checks=43778 fails=0 PASS; probe_w104_ldbounded checks=130210 fails=0 PASS; probe_w94_g0 0/24 x2 PASS; probe_w92_g0 GATE0_BAD=0/160 x2 PASS; smoke FBCDC=0 PASS (verify_pixels=1, failures=0, rc=0); smoke FBCDC=1 PASS (verify_pixels=1, failures=0, rc=0); fmt 1432 cases / 43 formats / guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0); fsgap 6/6 diff=0.000 max=0.000 (w3_af00d4e5 7.4539->7.1785 ms, w3_da53153c 4.0371->3.7727 ms, doom_18fc461d 7.4208->7.2582 ms); probe_w84 306/306 PASS (HASH 98/98 DIFF=0); comp 4/4 self=0.000 cross=0.000 max=0.000 written=100.0 (taa 4.3983->3.3800 ms, ao3_half 2.4505->2.8113 ms, light_16 31.8023->27.6198 ms, doom_velocity 0.7308->0.7146 ms); gpu ok=True wedged=False degraded=False. 8-round ABBA (4 rounds x fwd+rev, 15 reps/run, real p95 over 8 run medians, unlocked DVFS): bench_ssbo_rba 2.4226->2.3493 ms (-3.03%, p95 2.8657->3.0033 ms, 5/8 wins), bench_ubo_on_ssbo 3.8224->3.8489 ms (+0.69%, p95 4.1990->4.3638 ms, 3/8 wins). Host MALLOC_PERTURB_=10 meson test on W189+W108: 40/40 OK (0 fail, 0 skip, 0 timeout).",
+    "matched_frame_time_ms": {
+      "baseline_median": 2.4226,
+      "candidate_median": 2.3493,
+      "baseline_tail": 2.8657,
+      "candidate_tail": 3.0033,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, unlocked DVFS; sysfs thermal_zone unreadable without root)",
+      "candidate": "0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, unlocked DVFS; sysfs thermal_zone unreadable without root)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
