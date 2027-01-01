@@ -109,13 +109,8 @@ static nir_def *volcanic_swiz_oob_value(nir_builder *b,
    nir_def *comps[4];
    for (unsigned c = 0; c < def->num_components; c++) {
       unsigned shift = 12U - 3U * c;
-      if (share) {
-         nir_def *swiz = nir_iand_imm(b, w0_lo, 7U << shift);
-         comps[c] = nir_bcsel(b, nir_ieq_imm(b, swiz, 4U << shift), one, zero);
-      } else {
-         nir_def *swiz = nir_ubitfield_extract_imm(b, w0_lo, shift, 3U);
-         comps[c] = nir_bcsel(b, nir_ieq_imm(b, swiz, 4U), one, zero);
-      }
+      nir_def *swiz = nir_iand_imm(b, w0_lo, 7U << shift);
+      comps[c] = nir_bcsel(b, nir_ieq_imm(b, swiz, 4U << shift), one, zero);
    }
    nir_def *value = nir_vec(b, comps, def->num_components);
    return share || !is_null

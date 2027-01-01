@@ -2970,6 +2970,7 @@ struct vemit_ctx {
    int8_t wgid_coeff_default;
    uint16_t scratch_temp_base;
    uint16_t scratch_temp_slots[4];
+   uint16_t pinned_scratch_temp; /* Single scratch TEMP pinned live across helper calls. */
    uint16_t even_temp_scratch; /* Quad-aligned TEMP pair, if used. */
    uint8_t func_dma_st_wait_mask; /* Wait-Fence (1=W0, 2=W1) for CTRL.END after DMA.ST */
    bool cached_ld;
@@ -6465,10 +6466,22 @@ static bool vemit_get_even_temp_pair(struct vemit_ctx *vc,
 static bool vemit_alloc_scratch_temp(struct vemit_ctx *vc,
                                      struct pco_volcanic_reg *out)
 {
-   unsigned slot = vc->next_scratch_temp++ & 3U;
-   if (vc->scratch_temp_slots[slot] != UINT16_MAX) {
-      *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, vc->scratch_temp_slots[slot]);
-      return true;
+   unsigned slot = vc->next_scratch_temp & 3U;
+   for (unsigned attempt = 0U; attempt < 4U; ++attempt) {
+      slot = vc->next_scratch_temp++ & 3U;
+      const uint16_t cur = vc->scratch_temp_slots[slot];
+      if (cur == UINT16_MAX)
+         break;
+      const bool pinned =
+         cur == vc->pinned_scratch_temp ||
+         (cur < 128U &&
+          ((vc->pinned_temps_mask[cur >> 6] >> (cur & 63U)) & 1ULL));
+      if (!pinned) {
+         *out = pco_vreg(PCO_VOLCANIC_BANK_TEMP, cur);
+         return true;
+      }
+      if (attempt == 3U)
+         return false;
    }
    if (vc->live_temps) {
       uint64_t busy[2];
@@ -9145,24 +9158,28 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
    const struct pco_volcanic_reg zero = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
    (void)block_limit;
 
-   /* Compute avail = (offset < limit) ? min(limit - offset, dwords * 4) : 0
-    * while offset, limit, and dst are still intact. All PCO_OP_LD_BLOCK callers
-    * guarantee 4-byte aligned offset and limit = size & -4, so avail is already
-    * a multiple of 4.
+   /* Compute avail = min(limit - offset, dwords * 4) while offset, limit, and
+    * dst are intact. All PCO_OP_LD_BLOCK callers guarantee 4-byte aligned
+    * offset and limit = size & -4, so:
+    *   - offset < limit  <=> avail is a multiple of 4 in [4, dwords * 4]
+    *   - offset >= limit => DMA.LD is predicated off by p0, leaving dst = 0
+    * Thus neither fmov.p0 avail=0 nor a trailing cmp avail!=0 is needed.
     */
    struct pco_volcanic_reg avail, max_b;
-   if (!vemit_alloc_scratch_temp(vc, &avail) ||
-       !vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, avail,
-                      limit, false, false, offset, true, false) ||
-       !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GEQUAL,
-                            offset, false, false, limit, false, false) ||
-       !vemit_fmov_raw(vc, PCO_VOLCANIC_CC_P0, avail, zero,
-                       false, false, false))
+   bool ok = false;
+   const uint16_t prev_pinned = vc->pinned_scratch_temp;
+   if (!vemit_alloc_scratch_temp(vc, &avail))
       return false;
+   vc->pinned_scratch_temp = avail.index;
+
+   if (!vemit_int_add(vc, cc, PCO_VOLCANIC_INT_FMT_U32, avail,
+                      limit, false, false, offset, true, false))
+      goto out;
    if (dwords == 3U) {
-      /* Clamp to 12 without CTRL.LIMM 0xc (avoids SLOT clobber): since avail
-       * is 4-byte aligned, avail < 12 iff avail <= 8 (SC[46]), and on P0
-       * (avail > 8) write 12 directly as 8 + 4 (SC[46] + SC[61]).
+      /* Clamp to 12 without CTRL.LIMM 0xc (avoids SLOT clobber): since
+       * limit - offset is 4-byte aligned (and wraps >= 0xfffffffc when
+       * offset >= limit), avail < 12 iff avail <= 8 (SC[46]); on P0 write
+       * 12 directly as 8 + 4 (SC[46] + SC[61]).
        */
       struct pco_volcanic_reg sc_4;
       if (!vemit_const_u32_ex(vc, 8U, true, &max_b) ||
@@ -9171,7 +9188,7 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
                                avail, false, false, max_b, false, false) ||
           !vemit_int_add(vc, PCO_VOLCANIC_CC_P0, PCO_VOLCANIC_INT_FMT_U32, avail,
                          max_b, false, false, sc_4, false, false))
-         return false;
+         goto out;
    } else {
       if (!vemit_const_u32_ex(vc, dwords * 4U, true, &max_b) ||
           !vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GEQUAL,
@@ -9180,7 +9197,7 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
            * preserves the default CC high bit for 2-dw packing.
            */
           !vemit_bit_mov(vc, PCO_VOLCANIC_CC_P0, avail, max_b))
-         return false;
+         goto out;
    }
 
    /* Inputs are never mutated in place; only save address operands that overlap
@@ -9194,25 +9211,28 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
           !vemit_reg_copy(vc, cc, pco_vreg(pair.bank, pair.index + 1U),
                           pco_vreg(ld.addr_base.bank, ld.addr_base.index + 1U),
                           false, false, false))
-         return false;
+         goto out;
       ld.addr_base = pair;
    } else if (!temp_addr && vreg_overlap(ld.addr_off, 1, dst, dwords)) {
       const struct pco_volcanic_reg src = ld.addr_off;
       if (!vemit_alloc_scratch_temp(vc, &ld.addr_off) ||
           !vemit_reg_copy(vc, cc, ld.addr_off, src, false, false, false))
-         return false;
+         goto out;
    }
+
+   /* Gate DMA.LD on offset < limit BEFORE zeroing dst (in case offset/limit
+    * overlaps dst). vemit_fmov_raw() leaves hardware p0 intact.
+    */
+   if (!vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_LESS,
+                            offset, false, false, limit, false, false))
+      goto out;
 
    for (unsigned i = 0; i < dwords; ++i) {
       if (!vemit_fmov_raw(vc, cc, pco_vreg(dst.bank, dst.index + i), zero,
                           false, false, false))
-         return false;
+         goto out;
    }
 
-   /* Gate DMA.LD on avail != 0 so burst_bytes is always in {4, 8, ..., dwords*4}. */
-   if (!vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_NOTEQUAL,
-                            avail, false, false, zero, false, false))
-      return false;
    ld.dst = dst;
    ld.cc = PCO_VOLCANIC_CC_P0;
    ld.burst_bytes = avail;
@@ -9220,7 +9240,11 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
       ld.sf = 3U - ld.sf;
       ld.fence_set = 3U - ld.fence_set;
    }
-   return vemit_dma_ex(vc, ld, dwords);
+   ok = vemit_dma_ex(vc, ld, dwords);
+
+out:
+   vc->pinned_scratch_temp = prev_pinned;
+   return ok;
 }
 
 static bool vemit_local_mem(struct vemit_ctx *vc, enum pco_volcanic_cc cc,
@@ -19991,6 +20015,7 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
    pco_instr *last_ld = first;
    unsigned ld_count = 1U;
    unsigned span_len = 1U;
+   unsigned last_ld_span_len = 1U;
    bool pred_live = false;
    /* Also verify `first` doesn't clobber limit/block_limit. */
    if (vreg_overlaps_ref(first, first->src[4], 1U) ||
@@ -20102,6 +20127,7 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
             max_off = off_i;
          ld_count++;
          last_ld = cur;
+         last_ld_span_len = span_len + 1U;
          if (clobbers_key)
             break;
          if (has_base) {
@@ -20125,6 +20151,12 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
    }
 
    if (ld_count < 2U)
+      return false;
+   /* Only duplicate a fast/slow diamond when the span is dense enough that
+    * fast-path DMA savings outweigh duplicating intervening ALU ops and the
+    * CNDST/CNDEF/CNDEND barriers (measured +5.9 KB bloat on 468365d4).
+    */
+   if (last_ld_span_len - ld_count > (ld_count >= 3U ? 4U : 2U))
       return false;
    /* Two loads sharing the exact same dynamic offset gain little from a
     * fast/slow diamond once CNDEF resets SLOT caches; require >= 3 or a
@@ -20449,6 +20481,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       .ra_temps = shader->data.common.temps,
       .scratch_temp_base = UINT16_MAX,
       .scratch_temp_slots = { UINT16_MAX, UINT16_MAX, UINT16_MAX, UINT16_MAX },
+      .pinned_scratch_temp = UINT16_MAX,
       .even_temp_scratch = UINT16_MAX,
       .wgid_spill_uncached = -1,
       .wgid_spill_coherent = -1,

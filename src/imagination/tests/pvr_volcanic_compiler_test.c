@@ -23261,6 +23261,7 @@ static void test_volcanic_w102_tap_cross64_and_scalar_lod0(pco_ctx *dxt_ctx);
 static void test_volcanic_w103_ldblock_and_sh_cse(pco_ctx *dxt_ctx);
 static void test_volcanic_w104_rba_ld_bounded_and_w180_fixes(pco_ctx *dxt_ctx);
 static void test_volcanic_w105_rba_block_merge_and_audit_fixes(pco_ctx *dxt_ctx);
+static void test_volcanic_w106_rba_img_txf_and_ld_block(pco_ctx *volcanic_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23527,6 +23528,7 @@ int main(void)
       test_volcanic_w103_ldblock_and_sh_cse(volcanic_ctx);
       test_volcanic_w104_rba_ld_bounded_and_w180_fixes(volcanic_ctx);
       test_volcanic_w105_rba_block_merge_and_audit_fixes(volcanic_ctx);
+      test_volcanic_w106_rba_img_txf_and_ld_block(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -43227,4 +43229,246 @@ test_volcanic_w105_rba_block_merge_and_audit_fixes(pco_ctx *dxt_ctx)
    }
 
    printf("PASS: volcanic_w105_rba_block_merge_and_audit_fixes\n");
+}
+
+static void
+test_volcanic_w106_rba_img_txf_and_ld_block(pco_ctx *volcanic_ctx)
+{
+   /* 1) Branchless vemit_ld_block() drops redundant fmov.p0 avail=0 and
+    * trailing cmp avail!=0, emitting exactly one LESS compare for DMA.LD.p0.
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+         "w106_ld_block_compact");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 24U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref off = pco_ref_hwreg(10U, PCO_REG_CLASS_TEMP);
+      pco_ref lim = pco_ref_hwreg(11U, PCO_REG_CLASS_TEMP);
+      pco_ref blim = pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP);
+      pco_ref dst = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 4U);
+
+      pco_ld_block(&b, dst, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(4U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "w106 ld_block compact encode OK");
+      unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
+      count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
+                                &dma_em, &dma_p0, &gt, &lt);
+      test_check(cndst_t == 0U && cndef == 0U && cndst_f == 0U,
+                 "w106 single ld_block emits no CNDST/CNDEF");
+      test_check(dma_em == 0U && dma_p0 == 1U && lt == 1U,
+                 "w106 single ld_block gates DMA.LD.p0 directly on offset < limit");
+      ralloc_free(nir.shader);
+   }
+
+   /* 2) Sparse 2-load span with >2 intervening ALU ops skips fast/slow
+    * duplication in vtry_emit_ld_block_guarded_span().
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+         "w106_ld_block_sparse_span");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 24U;
+      s->data.common.shareds = 512U - PCO_VOLCANIC_CONST_POOL_HEADROOM;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh_addr = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref off = pco_ref_hwreg(10U, PCO_REG_CLASS_TEMP);
+      pco_ref lim = pco_ref_hwreg(11U, PCO_REG_CLASS_TEMP);
+      pco_ref blim = pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP);
+      pco_ref dst0 = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_TEMP, 2U);
+      pco_ref dst1 = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 2U);
+      pco_ref tmp = pco_ref_hwreg(14U, PCO_REG_CLASS_TEMP);
+
+      pco_movi32(&b, off, pco_ref_imm32(0x10U));
+      pco_ld_block(&b, dst0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(2U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_fadd(&b, tmp, dst0, dst0);
+      pco_fadd(&b, tmp, tmp, dst0);
+      pco_fadd(&b, tmp, tmp, dst0);
+      pco_movi32(&b, off, pco_ref_imm32(0x20U));
+      pco_ld_block(&b, dst1, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(2U),
+                   sh_addr, off, lim, blim,
+                   .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_nop(&b, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "w106 sparse ld_block encode OK");
+      unsigned cndst_t, cndef, cndst_f, dma_em, dma_p0, gt, lt;
+      count_ld_block_span_shape(s, &cndst_t, &cndef, &cndst_f,
+                                &dma_em, &dma_p0, &gt, &lt);
+      test_check(cndst_t == 0U && cndef == 0U && dma_em == 0U && dma_p0 == 2U,
+                 "w106 sparse 2-load span stays branchless without diamond bloat");
+      ralloc_free(nir.shader);
+   }
+
+   /* 3) ACCESS_COHERENT/VOLATILE SSBO loads must not lower to load_ssbo_bounded_pco
+    * or load_ssbo_block_pco.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+         "w106_coherent_ssbo");
+      b.shader->info.workgroup_size[0] = 64U;
+      b.shader->info.workgroup_size[1] = 1U;
+      b.shader->info.workgroup_size[2] = 1U;
+      nir_def *desc = nir_imm_ivec2(&b, 0, 0);
+      nir_def *v0 = nir_load_ssbo(&b, 1, 32, desc, nir_imm_int(&b, 0),
+                                  .align_mul = 16,
+                                  .access = ACCESS_COHERENT);
+      nir_def *v1 = nir_load_ssbo(&b, 1, 32, desc, nir_imm_int(&b, 4),
+                                  .align_mul = 16,
+                                  .access = ACCESS_VOLATILE);
+      nir_store_ssbo(&b, nir_iadd(&b, v0, v1), desc, nir_imm_int(&b, 16),
+                     .write_mask = 1, .align_mul = 16);
+
+      pco_data data = {
+         .common = {
+            .robust_buffer_access = true,
+            .robust_ssbo_access = true,
+            .desc_sets = {
+               [0] = {
+                  .binding_count = 1U,
+                  .bindings = (pco_binding_data[]){
+                     {
+                        .buffer_offset_is_zero = true,
+                        .is_ubo = false,
+                        .is_inline_ubo = false,
+                     },
+                  },
+               },
+            },
+         },
+      };
+      pco_lower_nir(volcanic_ctx, b.shader, &data);
+      bool saw_bounded = false, saw_block = false;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            saw_bounded |= op == nir_intrinsic_load_ssbo_bounded_pco;
+            saw_block |= op == nir_intrinsic_load_ssbo_block_pco;
+         }
+      }
+      test_check(!saw_bounded && !saw_block,
+                 "w106 coherent/volatile SSBO skips ld.bounded and ld.block");
+      ralloc_free(b.shader);
+   }
+
+   /* 4) Compute robustImageAccess2 swizzle decode uses shift-free iand+ieq. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+         "w106_swiz_oob_shiftfree");
+      const struct glsl_type *t_type =
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT);
+      nir_variable *tex_var =
+         nir_variable_create(b.shader, nir_var_uniform, t_type, "tex");
+      tex_var->data.descriptor_set = 0;
+      tex_var->data.binding = 0;
+      nir_deref_instr *deref = nir_build_deref_var(&b, tex_var);
+      nir_tex_instr *txf = nir_tex_instr_create(b.shader, 4);
+      txf->op = nir_texop_txf;
+      txf->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      txf->dest_type = nir_type_float32;
+      txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_ivec2(&b, 1, 2));
+      txf->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+      txf->src[3] = nir_tex_src_for_ssa(nir_tex_src_backend1, nir_imm_int(&b, 0));
+      nir_def_init(&txf->instr, &txf->def, 4, 32);
+      nir_builder_instr_insert(&b, &txf->instr);
+      nir_store_ssbo(&b, &txf->def, nir_imm_ivec2(&b, 0, 0),
+                     nir_imm_int(&b, 0), .write_mask = 0xf, .align_mul = 16);
+
+      pco_nir_lower_null_descriptors(b.shader,
+                                     pco_nir_lower_volcanic_robust_images);
+      bool saw_mask_c0 = false, saw_one_c0 = false;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_iand &&
+                ((nir_src_is_const(alu->src[0].src) &&
+                  nir_src_as_uint(alu->src[0].src) == (7U << 12)) ||
+                 (nir_src_is_const(alu->src[1].src) &&
+                  nir_src_as_uint(alu->src[1].src) == (7U << 12))))
+               saw_mask_c0 = true;
+            if (alu->op == nir_op_ieq &&
+                ((nir_src_is_const(alu->src[0].src) &&
+                  nir_src_as_uint(alu->src[0].src) == (4U << 12)) ||
+                 (nir_src_is_const(alu->src[1].src) &&
+                  nir_src_as_uint(alu->src[1].src) == (4U << 12))))
+               saw_one_c0 = true;
+         }
+      }
+      test_check(saw_mask_c0 && saw_one_c0,
+                 "w106 compute swiz_oob uses shift-free iand(7<<12)+ieq(4<<12)");
+      ralloc_free(b.shader);
+   }
+
+   /* 5) ld.buffer must not merge across PCO_OP_WOP / PCO_OP_WDF. */
+   for (unsigned kind = 0U; kind < 2U; ++kind) {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+         kind == 0U ? "w106_ld_merge_wop" : "w106_ld_merge_wdf");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+
+      pco_ref sh = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref off0 = pco_ref_new_ssa32(func);
+      pco_ref off1 = pco_ref_new_ssa32(func);
+      pco_ref d0 = pco_ref_new_ssa32(func);
+      pco_ref d1 = pco_ref_new_ssa32(func);
+      pco_ref out = pco_ref_new_ssa32(func);
+
+      pco_movi32(&b, off0, pco_ref_imm32(16U));
+      pco_movi32(&b, off1, pco_ref_imm32(20U));
+      pco_ld_buffer(&b, d0, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1U), sh, off0);
+      if (kind == 0U)
+         pco_wop(&b);
+      else
+         pco_wdf(&b, pco_ref_drc(PCO_DRC_0));
+      pco_ld_buffer(&b, d1, pco_ref_drc(PCO_DRC_0), pco_ref_imm8(1U), sh, off1);
+      pco_fadd(&b, out, d0, d1);
+      pco_nop(&b, .end = true);
+
+      pco_schedule(s);
+
+      unsigned ld_count = 0U;
+      pco_foreach_instr_in_block (ins, blk) {
+         if (ins->op == PCO_OP_LD_BUFFER)
+            ld_count++;
+      }
+      test_check(ld_count == 2U,
+                 "w106 ld.buffer must not merge across wop/wdf");
+      ralloc_free(nir.shader);
+   }
+
+   printf("PASS: volcanic_w106_rba_img_txf_and_ld_block\n");
 }
