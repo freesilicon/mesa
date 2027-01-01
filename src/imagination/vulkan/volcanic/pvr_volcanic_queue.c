@@ -3129,12 +3129,18 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
    const bool geom_overlap_ok =
       queue->volcanic_wait_sync_is_frag_only ||
       queue->volcanic_geom_overlap_allowed;
+   const bool idle_frag_only_sem =
+      queue->volcanic_geom_overlap_allowed &&
+      !queue->volcanic_wait_sync_is_frag_only &&
+      !lanes_open && !queue->volcanic_compute_sync &&
+      __atomic_load_n(&queue->volcanic_submit_seq, __ATOMIC_RELAXED) == 0ULL;
    bool overlap_frag =
       sub_cmd->is_gs_pre_compute &&
       !effective_geom_wait_frag &&
       !sub_cmd->writes_external_bo &&
       !sub_cmd->writes_imported_bo &&
-      (queue->volcanic_geom_wait_sync != NULL || geom_wait_satisfied) &&
+      (queue->volcanic_geom_wait_sync != NULL || geom_wait_satisfied ||
+       idle_frag_only_sem) &&
       geom_overlap_ok &&
       queue->volcanic_wait_sync != NULL &&
       device->ws->ops->null_job_submit != NULL;
@@ -3230,6 +3236,8 @@ static VkResult pvr_volcanic_submit_compute_sub_cmd_opts(
             pvr_volcanic_clear_geom_wait_sync(device, queue);
             struct vk_sync *old_wait =
                pvr_volcanic_queue_set_wait_sync(queue, signal_sync, cur_seq);
+            if (wres == VK_SUCCESS && sub_cmd->is_gs_pre_compute)
+               queue->volcanic_wait_sync_is_cdm_only = true;
             if (old_wait)
                pvr_volcanic_queue_release_sync(device, queue, old_wait);
             if (result == VK_SUCCESS && wres != VK_SUCCESS)
@@ -5143,6 +5151,18 @@ pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(
 
       const struct pvr_volcanic_sub_cmd *next =
          list_entry(link, struct pvr_volcanic_sub_cmd, link);
+      if (next->type == PVR_SUB_CMD_TYPE_GRAPHICS &&
+          !next->fbcdc_storage_skip &&
+          next->draw_count == 0U && next->color_clear_mask == 0U &&
+          !next->depth_clear && !next->stencil_clear &&
+          next->indirect_draws.size == 0U &&
+          next->pre_timestamp_ops.size == 0U &&
+          next->post_timestamp_ops.size == 0U &&
+          next->query_ops.size == 0U &&
+          next->wait_lanes == 0U) {
+         link = link->next;
+         continue;
+      }
       if (next->type != PVR_SUB_CMD_TYPE_COMPUTE)
          return false;
       if (next->is_gs_pre_compute) {
