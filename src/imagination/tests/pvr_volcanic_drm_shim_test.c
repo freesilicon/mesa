@@ -33845,6 +33845,49 @@ static struct {
    unsigned tripped;
 } g_w96_oom_state;
 
+static struct {
+   VkResult (*orig_create)(struct pvr_winsys *ws,
+                           uint64_t size,
+                           uint64_t alignment,
+                           enum pvr_winsys_bo_type type,
+                           uint32_t ws_flags,
+                           struct pvr_winsys_bo **const bo_out);
+   void (*orig_destroy)(struct pvr_winsys_bo *bo);
+   int64_t live_bytes;
+   int64_t peak_bytes;
+   uint32_t create_count;
+   uint32_t large_create_count;
+} g_w104_bo_spy;
+
+static VkResult
+spy_w104_buffer_create(struct pvr_winsys *ws,
+                       uint64_t size,
+                       uint64_t alignment,
+                       enum pvr_winsys_bo_type type,
+                       uint32_t ws_flags,
+                       struct pvr_winsys_bo **const bo_out)
+{
+   VkResult res = g_w104_bo_spy.orig_create(ws, size, alignment, type,
+                                            ws_flags, bo_out);
+   if (res == VK_SUCCESS && *bo_out) {
+      g_w104_bo_spy.live_bytes += (int64_t)(*bo_out)->size;
+      if (g_w104_bo_spy.live_bytes > g_w104_bo_spy.peak_bytes)
+         g_w104_bo_spy.peak_bytes = g_w104_bo_spy.live_bytes;
+      g_w104_bo_spy.create_count++;
+      if ((*bo_out)->size >= (2ULL << 20))
+         g_w104_bo_spy.large_create_count++;
+   }
+   return res;
+}
+
+static void
+spy_w104_buffer_destroy(struct pvr_winsys_bo *bo)
+{
+   if (bo)
+      g_w104_bo_spy.live_bytes -= (int64_t)bo->size;
+   g_w104_bo_spy.orig_destroy(bo);
+}
+
 static void *
 w96_oom_alloc(void *user, size_t size, size_t align,
               VkSystemAllocationScope scope)
@@ -37895,10 +37938,11 @@ run_tess_prefix_order_child(const char *bvnc)
                                             &pa_v, &pa_i);
       const uint32_t pa_stride = MAX2(pa->graphics.tess_tes_out_dwords, 1U) * 4U;
       const uint32_t pa_vtx_cap =
-         MAX2(4225U, MIN2(262144U, (16U << 20) / MAX2(pa_stride, 16U)));
+         MAX2(4225U, MIN2(PVR_VOLCANIC_TESS_MAX_VERTICES,
+                          (16U << 20) / MAX2(pa_stride, 16U)));
       uint64_t pa_max_p = pa_vtx_cap / pa_v;
       if (!pa->graphics.tess_point_mode && pa_i > 0U)
-         pa_max_p = MIN2(pa_max_p, 1048576ULL / pa_i);
+         pa_max_p = MIN2(pa_max_p, pvr_volcanic_tess_idx_cap(pa_vtx_cap) / pa_i);
       const uint64_t pa_per_p_bytes =
          (uint64_t)pa_v * 16ULL + (uint64_t)pa_i * 4ULL +
          (pa->graphics.tess_eval_vs ? 0ULL : (uint64_t)pa_v * pa_stride) +
@@ -39965,10 +40009,11 @@ run_tess_prefix_order_child(const char *bvnc)
                const uint32_t os =
                   MAX2(pa_oom->graphics.tess_tes_out_dwords, 1U) * 4U;
                const uint32_t ovcap =
-                  MAX2(4225U, MIN2(262144U, (16U << 20) / MAX2(os, 16U)));
+                  MAX2(4225U, MIN2(PVR_VOLCANIC_TESS_MAX_VERTICES,
+                                   (16U << 20) / MAX2(os, 16U)));
                uint64_t omaxp = ovcap / ov;
                if (!pa_oom->graphics.tess_point_mode && oi > 0U)
-                  omaxp = MIN2(omaxp, 1048576ULL / oi);
+                  omaxp = MIN2(omaxp, pvr_volcanic_tess_idx_cap(ovcap) / oi);
                const uint64_t obytes =
                   (uint64_t)ov * 16ULL +
                   (pa_oom->graphics.tess_point_mode ? 0ULL : (uint64_t)oi * 4ULL) +
@@ -40058,6 +40103,142 @@ run_tess_prefix_order_child(const char *bvnc)
                assert(g_tess_ovf_cdm_spy.render_calls == 2U);
                assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
                p_vkFreeCommandBuffers(device, cp, 1U, &cb_oom);
+            }
+
+            /* Wave 104: Bounded replay memory across 10 consecutive overflows
+             * of 251,906 vertices / 1,237,578 indices (true 6:1 tess ratio).
+             */
+            {
+               assert(pvr_volcanic_tess_idx_cap(PVR_VOLCANIC_TESS_MAX_VERTICES) ==
+                      1572864U);
+               assert(pvr_volcanic_tess_idx_cap(131072U) == 786432U);
+               const struct pvr_volcanic_tess_limits w104_lim =
+                  pvr_volcanic_tess_limits(6144U, 64U, 64U, false);
+               assert(w104_lim.vertices >= 251906U &&
+                      w104_lim.indices >= 1237578U);
+
+               const uint32_t n_rep = 10U;
+               VkCommandBuffer r_cb[10];
+               struct pvr_volcanic_tess_draw_cmd *r_dc[10];
+               struct pvr_volcanic_tess_patch_desc *r_pd[10];
+               for (uint32_t k = 0U; k < n_rep; k++) {
+                  assert(p_vkAllocateCommandBuffers(device, &(VkCommandBufferAllocateInfo){
+                     .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                     .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                     .commandBufferCount = 1U,
+                  }, &r_cb[k]) == VK_SUCCESS);
+                  assert(p_vkBeginCommandBuffer(r_cb[k], &(VkCommandBufferBeginInfo){
+                     .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                  }) == VK_SUCCESS);
+                  p_vkCmdBeginRenderPass(r_cb[k], &(VkRenderPassBeginInfo){
+                     .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+                     .renderPass = rp, .framebuffer = fb2,
+                     .renderArea = { { 0, 0 }, { 64U, 24U } },
+                     .clearValueCount = 1U, .pClearValues = &clear,
+                  }, VK_SUBPASS_CONTENTS_INLINE);
+                  p_vkCmdBindPipeline(r_cb[k], VK_PIPELINE_BIND_POINT_GRAPHICS, p_a);
+                  p_vkCmdPushConstants(r_cb[k], pl,
+                                       VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                                       0U, 4U, &lvl);
+                  p_vkCmdBindVertexBuffers(r_cb[k], 0U, 1U, &vb, &vb_off);
+                  p_vkCmdDraw(r_cb[k], 6U, 16U, 0U, 0U);
+                  p_vkCmdEndRenderPass(r_cb[k]);
+                  assert(p_vkEndCommandBuffer(r_cb[k]) == VK_SUCCESS);
+
+                  struct pvr_volcanic_cmd_buffer *r_drv =
+                     pvr_volcanic_cmd_buffer_from_handle(r_cb[k]);
+                  struct pvr_volcanic_sub_cmd *r_sub = NULL;
+                  list_for_each_entry (struct pvr_volcanic_sub_cmd, sc,
+                                       &r_drv->sub_cmds, link) {
+                     if (sc->type == PVR_SUB_CMD_TYPE_GRAPHICS)
+                        r_sub = sc;
+                  }
+                  assert(r_sub != NULL && r_sub->gs_pre_compute_sub_cmd != NULL);
+                  const struct pvr_volcanic_tess_reset *r_rr =
+                     r_sub->gs_pre_compute_sub_cmd->tess_resets.data;
+                  assert(r_rr != NULL && r_rr[0].patch_count >= 1U);
+                  r_dc[k] = r_rr[0].draw_cmd_map;
+                  r_pd[k] = (struct pvr_volcanic_tess_patch_desc *)(r_dc[k] + 1);
+                  memset(r_pd[k], 0, r_rr[0].patch_count * sizeof(*r_pd[k]));
+               }
+
+               g_w104_bo_spy.orig_create = g_tess_ovf_cdm_spy.spy_ops.buffer_create;
+               g_w104_bo_spy.orig_destroy = g_tess_ovf_cdm_spy.spy_ops.buffer_destroy;
+               g_w104_bo_spy.live_bytes = 0;
+               g_w104_bo_spy.peak_bytes = 0;
+               g_w104_bo_spy.create_count = 0U;
+               g_w104_bo_spy.large_create_count = 0U;
+               g_tess_ovf_cdm_spy.spy_ops.buffer_create = spy_w104_buffer_create;
+               g_tess_ovf_cdm_spy.spy_ops.buffer_destroy = spy_w104_buffer_destroy;
+
+               /* Warm up Replay #0 so its suballoc_tess_gpu BOs enter cache. */
+               r_dc[0]->overflow = 1U;
+               r_pd[0][0] = (struct pvr_volcanic_tess_patch_desc){
+                  .vtx_count = 251906U, .idx_count = 1237578U,
+               };
+               assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                  .commandBufferCount = 1U, .pCommandBuffers = &r_cb[0],
+               }, VK_NULL_HANDLE) == VK_SUCCESS);
+               assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+               assert(list_is_empty(&pvr_q->volcanic_inflight_bo_batches));
+               const int64_t live_after_first = g_w104_bo_spy.live_bytes;
+               const int64_t peak_after_first = g_w104_bo_spy.peak_bytes;
+               const uint32_t large_after_first = g_w104_bo_spy.large_create_count;
+               const uint64_t cached_after_first =
+                  pvr_dev->suballoc_tess_gpu.bo_cached_bytes;
+               assert(cached_after_first > 0ULL &&
+                      cached_after_first <= PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES);
+
+               /* Replay #1..#9 back-to-back in one submit: every replay must
+                * wait & retire its work_batch immediately, reusing cached BOs.
+                */
+               for (uint32_t k = 1U; k < n_rep; k++) {
+                  r_dc[k]->overflow = 1U;
+                  r_pd[k][0] = (struct pvr_volcanic_tess_patch_desc){
+                     .vtx_count = 251906U, .idx_count = 1237578U,
+                  };
+               }
+               assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                  .commandBufferCount = n_rep - 1U,
+                  .pCommandBuffers = &r_cb[1],
+               }, VK_NULL_HANDLE) == VK_SUCCESS);
+               assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+               assert(list_is_empty(&pvr_q->volcanic_inflight_bo_batches));
+               assert(pvr_dev->suballoc_tess_gpu.bo_cached_bytes <=
+                      PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES);
+
+               /* Replays #1..#9 must NOT allocate linear 25+ MiB BOs or spike
+                * peak working set across repeated consecutive overflows.
+                */
+               const int64_t live_after_all = g_w104_bo_spy.live_bytes;
+               const int64_t peak_after_all = g_w104_bo_spy.peak_bytes;
+               const uint32_t large_after_all = g_w104_bo_spy.large_create_count;
+               printf("W104_TESS_REPLAY_MEM[%s]: first_live=%lld first_peak=%lld "
+                      "first_large=%u cached_first=%llu all_live=%lld all_peak=%lld "
+                      "all_large=%u cached_all=%llu\n",
+                      bvnc,
+                      (long long)live_after_first,
+                      (long long)peak_after_first,
+                      large_after_first,
+                      (unsigned long long)cached_after_first,
+                      (long long)live_after_all,
+                      (long long)peak_after_all,
+                      large_after_all,
+                      (unsigned long long)pvr_dev->suballoc_tess_gpu.bo_cached_bytes);
+               assert(large_after_all == large_after_first);
+               assert(pvr_dev->suballoc_tess_gpu.bo_cached_bytes == cached_after_first);
+               assert(live_after_all <= live_after_first + (2LL << 20));
+               assert(peak_after_all <= peak_after_first + (2LL << 20));
+
+               g_tess_ovf_cdm_spy.spy_ops.buffer_create = g_w104_bo_spy.orig_create;
+               g_tess_ovf_cdm_spy.spy_ops.buffer_destroy = g_w104_bo_spy.orig_destroy;
+               for (uint32_t k = 0U; k < n_rep; k++) {
+                  r_dc[k]->overflow = 0U;
+                  memset(&r_pd[k][0], 0, sizeof(r_pd[k][0]));
+                  p_vkFreeCommandBuffers(device, cp, 1U, &r_cb[k]);
+               }
             }
          }
 

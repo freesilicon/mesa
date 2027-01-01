@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave104-vulkan-tess-oom-fbcdc",
+  "target_sha": "388a090e2c19ff1bff10714bd5bf20ca893fce94",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-tess-idx-cap-6to1",
+      "title": "Align tessellation index cap with true 6:1 quad index-to-vertex ratio",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_tess_idx_cap",
+      "attribution": "Replaces the three hardcoded 1048576 (4:1) index caps in pvr_volcanic_tess_limits(), pvr_volcanic_tess_hw_indirect_max_patches(), and pvr_volcanic_expand_tess_draw() with a shared pvr_volcanic_tess_idx_cap(vtx_cap) helper bounded by PVR_VOLCANIC_TESS_MAX_INDICES (1572864, 6:1 of PVR_VOLCANIC_TESS_MAX_VERTICES=262144). Eliminates spurious overflow/splitting of 251,906 vtx / 1,237,578 idx (4.91:1) quad draws while lowering stride=128 from 1048576 to 786432 indices and preserving all wave96 caps (12 chunks, 160 MiB max draw bytes, 8 deferred guards, 24 MiB cached BO cap, 96 MiB total cache cap). Verified by host imagination suite 45/45 PASS (MALLOC_PERTURB_=10).",
+      "independent": true
+    },
+    {
+      "id": "h2-tess-replay-batch-retire",
+      "title": "Wait and retire inflight BO batches after each tessellation overflow replay",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_replay_tess_guard",
+      "attribution": "Calls pvr_volcanic_retire_queue_bo_batches(device, queue, false, NULL) at the top of pvr_volcanic_submit_indirect() and makes pvr_volcanic_replay_tess_guard() unconditionally wait on pvr_volcanic_wait_queue_sync_complete(queue) and call pvr_volcanic_retire_queue_bo_batches(device, queue, true, NULL) after a successful replay submit. Prevents consecutive overflow replays from stacking unretired work_batch allocations in queue->volcanic_inflight_bo_batches; BOs return immediately to suballoc_tess_gpu and are reused across replays. Verified by Wave 104 drm-shim regression test across 10 consecutive 251,906 vtx / 1,237,578 idx overflows on both 70.3.2448.1042 and 71.2.2448.1212: inflight batches empty, 0 extra large BO allocations, cached_first == cached_all == 36667392 B (<= 96 MiB). Standalone DXT-48-1536 (0x71244812) silicon benchmark of FBCDC_RAW 800x600 (1921024 B, 8-round ABBA) measured 147.41 -> 144.55 us/copy GPU median (0.145 ms, < 0.2 ms standalone), confirming observed multi-millisecond profile entries are wall-clock overlap/contention rather than USC copy latency; smoke --verify-pixels FBCDC=0/1 passed with failures=0 on both DXT-48-1536 (0x71244812) and CXTP-48-1536 (0x70244810, HWR 16407 -> 16407, +0).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 388a090e2c19ff1bff10714bd5bf20ca893fce94 touching src/imagination/vulkan/volcanic/pvr_volcanic_private.h, src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c, src/imagination/vulkan/volcanic/pvr_volcanic_queue.c, src/imagination/tests/pvr_volcanic_matrix_drm_shim_test.c, and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Standalone FBCDC_RAW 800x600 image copy (1921024 B, 16 copies/submit, 60 reps) and tessellation overflow replay batch retention",
+    "silicon_profile": "DXT-48-1536 (0x71244812), FBCDC=1, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=10, reps=60, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.1474,
+      "candidate_median": 0.1446,
+      "baseline_tail": 0.1902,
+      "candidate_tail": 0.4107,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, unlocked clocks, single-process standalone bench)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, unlocked clocks, single-process standalone bench)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

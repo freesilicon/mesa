@@ -7505,6 +7505,13 @@ static VkResult pvr_volcanic_submit_indirect(struct pvr_queue *queue,
                                              bool *accepted_out)
 {
    struct pvr_device *device = queue->device;
+   /* Reclaim any completed work batches before expanding so repeated indirect
+    * draws inside a single submit reuse cached tessellation scratch BOs.
+    */
+   VkResult retire_res =
+      pvr_volcanic_retire_queue_bo_batches(device, queue, false, NULL);
+   if (retire_res != VK_SUCCESS)
+      return retire_res;
    bool cdm_only_wait = false;
    if (wait_for_args) {
       cdm_only_wait =
@@ -8427,9 +8434,19 @@ pvr_volcanic_replay_tess_guard(struct pvr_queue *queue,
                                       &imp_wait_pending,
                                       NULL,
                                       &accepted);
-   if (res == VK_SUCCESS && (ext_wait_pending || imp_wait_pending)) {
+   if (res == VK_SUCCESS) {
+      /* Wait for the overflow replay and immediately retire its work batch so
+       * consecutive overflow replays reuse cached tessellation scratch BOs
+       * instead of stacking multiple replays in flight.
+       */
       PVR_DIAG_WAIT_SCOPE(PVR_DIAG_WAIT_INDIRECT);
       res = pvr_volcanic_wait_queue_sync_complete(queue);
+      if (res == VK_SUCCESS) {
+         VkResult retire_res =
+            pvr_volcanic_retire_queue_bo_batches(device, queue, true, NULL);
+         if (retire_res != VK_SUCCESS)
+            res = retire_res;
+      }
    }
    return res;
 }
