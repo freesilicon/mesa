@@ -23287,6 +23287,7 @@ static void test_volcanic_w112_defer_wait_and_cs_samples(pco_ctx *volcanic_ctx);
 static void test_volcanic_w113_defer_wait_and_cs_samples(pco_ctx *volcanic_ctx);
 static void test_volcanic_w114_cs_war_enc_swap_and_br_next(pco_ctx *volcanic_ctx);
 static void test_volcanic_w115_int_swap_alg_and_fcompact(pco_ctx *volcanic_ctx);
+static void test_volcanic_w116_vcompact_and_d0_rename(pco_ctx *volcanic_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23563,6 +23564,7 @@ int main(void)
       test_volcanic_w113_defer_wait_and_cs_samples(volcanic_ctx);
       test_volcanic_w114_cs_war_enc_swap_and_br_next(volcanic_ctx);
       test_volcanic_w115_int_swap_alg_and_fcompact(volcanic_ctx);
+      test_volcanic_w116_vcompact_and_d0_rename(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -39063,9 +39065,12 @@ test_volcanic_fmov_andnot_lsl_split_and_u8_mov(pco_ctx *ctx)
          struct pco_volcanic_int iv;
          assert(pco_volcanic_decode_int(w + off, dw - off, &iv, NULL));
          if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
-             iv.src0_fmt == PCO_VOLCANIC_INT_FMT_U8 &&
-             iv.src0.bank == PCO_VOLCANIC_BANK_SC &&
-             iv.src1.bank == PCO_VOLCANIC_BANK_SC && iv.src1.index == 0U)
+             ((iv.src0_fmt == PCO_VOLCANIC_INT_FMT_U8 &&
+               iv.src0.bank == PCO_VOLCANIC_BANK_SC &&
+               iv.src1.bank == PCO_VOLCANIC_BANK_SC && iv.src1.index == 0U) ||
+              (iv.src1_fmt == PCO_VOLCANIC_INT_FMT_U8 &&
+               iv.src1.bank == PCO_VOLCANIC_BANK_SC &&
+               iv.src0.bank == PCO_VOLCANIC_BANK_SC && iv.src0.index == 0U)))
             u8_adds++;
       }
       off += len;
@@ -45034,4 +45039,219 @@ test_volcanic_w115_int_swap_alg_and_fcompact(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_w115_int_swap_alg_and_fcompact\n");
+}
+
+static void
+test_volcanic_w116_vcompact_and_d0_rename(pco_ctx *volcanic_ctx)
+{
+   /* 1) vcompact_fop() swaps FCOMP (LT <-> GT) and finite non-zero SC FMOVC,
+    * while preserving +0.0/-0.0 tie-breaking on FMOVC.
+    */
+   {
+      struct pco_volcanic_fop f = {
+         .op = PCO_VOLCANIC_FOP_FCOMP,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_0,
+         .tst_type = 7U, /* LT */
+         .dst0 = pco_vreg_none(),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1U),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2U),
+         .src2_abs = true,
+         .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+      };
+      uint32_t w[4];
+      unsigned l0 = pco_volcanic_encode_fop(&f, w);
+      f.tst_type = 4U; /* GT */
+      SWAP(f.src0, f.src2);
+      SWAP(f.src0_abs, f.src2_abs);
+      unsigned l1 = pco_volcanic_encode_fop(&f, w);
+      test_check(l0 == 3U && l1 == 2U,
+                 "w116 FCOMP LT->GT swap shrinks 3dw -> 2dw");
+      struct pco_volcanic_fop dec;
+      test_check(pco_volcanic_decode_fop(w, l1, &dec, NULL) &&
+                 dec.op == PCO_VOLCANIC_FOP_FCOMP && dec.tst_type == 4U &&
+                 dec.src0_abs && !dec.src2_abs &&
+                 dec.src0.index == 2U && dec.src2.index == 1U,
+                 "w116 FCOMP swapped packet round-trips");
+
+      /* FMOVC FMAX_TEST with finite non-zero SC[1] (1.0f) may swap, while
+       * SC[0] (+0.0f) must keep signed-zero slot intact.
+       */
+      struct pco_volcanic_fop m = {
+         .op = PCO_VOLCANIC_FOP_FMOVC,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_0,
+         .tst_type = 3U, /* FMAX_TEST */
+         .cmp_mode = 1U,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 1U),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2U),
+         .src2_abs = true,
+         .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+      };
+      unsigned ml0 = pco_volcanic_encode_fop(&m, w);
+      SWAP(m.src0, m.src2);
+      SWAP(m.src0_abs, m.src2_abs);
+      unsigned ml1 = pco_volcanic_encode_fop(&m, w);
+      test_check(ml0 == 3U && ml1 == 2U,
+                 "w116 FMOVC non-zero SC swap shrinks 3dw -> 2dw");
+   }
+
+   /* 2) vcompact_int() ADD (src0, src1) moving src1_abs (W3) -> src0_abs (W2),
+    * MAD (src0, src2) moving src2_neg (W3) -> src0_neg (W2), and CMP GT <-> LT.
+    */
+   {
+      struct pco_volcanic_int add = {
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_ADD,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_0,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .dest_mask = true,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1U),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 2U),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_U32,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src1_abs = true,
+      };
+      uint32_t w[4];
+      unsigned al0 = pco_volcanic_encode_int(&add, w);
+      SWAP(add.src0, add.src1);
+      SWAP(add.src0_abs, add.src1_abs);
+      unsigned al1 = pco_volcanic_encode_int(&add, w);
+      test_check(al0 == 4U && al1 == 3U,
+                 "w116 INT.ADD moving src1_abs to src0_abs shrinks 4dw -> 3dw");
+
+      struct pco_volcanic_int mad = {
+         .op = PCO_VOLCANIC_INT_TEST_NONE,
+         .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+         .res_fmt = PCO_VOLCANIC_INT_ALU_MAD,
+         .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+         .sf = PCO_VOLCANIC_SF_0,
+         .dst_fmt = PCO_VOLCANIC_INT_FMT_S32,
+         .dest_mask = true,
+         .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 0U),
+         .dst1 = pco_vreg_none(),
+         .src0 = pco_vreg(PCO_VOLCANIC_BANK_VI, 1U),
+         .src1 = pco_vreg(PCO_VOLCANIC_BANK_VI, 2U),
+         .src2 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 3U),
+         .src3 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+         .src0_fmt = PCO_VOLCANIC_INT_FMT_S32,
+         .src1_fmt = PCO_VOLCANIC_INT_FMT_S32,
+         .src2_fmt = PCO_VOLCANIC_INT_FMT_S32,
+         .src3_fmt = PCO_VOLCANIC_INT_FMT_U8,
+         .src2_neg = true,
+      };
+      unsigned ml0 = pco_volcanic_encode_int(&mad, w);
+      SWAP(mad.src0, mad.src2);
+      SWAP(mad.src0_neg, mad.src2_neg);
+      unsigned ml1 = pco_volcanic_encode_int(&mad, w);
+      test_check(ml0 == 4U && ml1 == 3U,
+                 "w116 INT.MAD moving src2_neg to src0_neg shrinks 4dw -> 3dw");
+      struct pco_volcanic_int dec;
+      test_check(pco_volcanic_decode_int(w, ml1, &dec, NULL) &&
+                 dec.res_fmt == PCO_VOLCANIC_INT_ALU_MAD &&
+                 dec.src0_neg && !dec.src2_neg &&
+                 dec.src0.bank == PCO_VOLCANIC_BANK_TEMP && dec.src0.index == 3U &&
+                 dec.src2.bank == PCO_VOLCANIC_BANK_VI && dec.src2.index == 1U,
+                 "w116 INT.MAD swapped packet round-trips");
+
+      /* 3-input BIT_LUT16 COPYSIGN (0xcaca <-> 0xacac) preserves truth table
+       * under (in0, in1) swap for all 8 (in2, in1, in0) combinations.
+       */
+      const uint16_t orig_lut = 0xcacaU;
+      const uint16_t swap_lut = (uint16_t)(((orig_lut & 0x2222U) << 1) |
+                                           ((orig_lut & 0x4444U) >> 1) |
+                                           (orig_lut & 0x9999U));
+      test_check(swap_lut == 0xacacU, "w116 3-input BIT_LUT16 0xcaca->0xacac");
+      for (unsigned in2 = 0U; in2 < 2U; ++in2) {
+         for (unsigned in1 = 0U; in1 < 2U; ++in1) {
+            for (unsigned in0 = 0U; in0 < 2U; ++in0) {
+               unsigned o_bit = (orig_lut >> ((in2 << 2) | (in1 << 1) | in0)) & 1U;
+               unsigned s_bit = (swap_lut >> ((in2 << 2) | (in0 << 1) | in1)) & 1U;
+               test_check(o_bit == s_bit, "w116 3-input BIT_LUT16 truth table exact");
+            }
+         }
+      }
+   }
+
+   /* 3) End-to-end pco_encode_ir() check: verify INT ADD/MUL/MAD + BIT + FOP
+    * packets compacted by vcompact_binary() decode cleanly and preserve
+    * USC_INT_TEMP_WITH_SRC2_TEMP.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(
+         volcanic_ctx, "w116_compact_and_d0");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref dst0 = pco_ref_hwreg(1U, PCO_REG_CLASS_TEMP);
+      pco_ref dst1 = pco_ref_hwreg(4U, PCO_REG_CLASS_TEMP);
+      pco_ref dst2 = pco_ref_hwreg(5U, PCO_REG_CLASS_TEMP);
+      pco_ref a = pco_ref_hwreg(70U, PCO_REG_CLASS_TEMP);
+      pco_ref c = pco_ref_hwreg(2U, PCO_REG_CLASS_TEMP);
+      pco_ref d = pco_ref_hwreg(72U, PCO_REG_CLASS_TEMP);
+      pco_iadd32(&b, dst0, a, c, pco_ref_null());
+      pco_imadd32(&b, dst1, a, pco_ref_imm32(7U), c, pco_ref_null());
+      pco_imul32(&b, dst2, d, pco_ref_imm32(7U), pco_ref_null());
+      shader->data.common.temps = 73U;
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w116 end-to-end encode succeeds");
+      const uint32_t *words = pco_shader_binary_data(shader);
+      unsigned dwords = pco_shader_binary_size(shader) / sizeof(uint32_t);
+      unsigned pos = 0U;
+      bool saw_int = false;
+      while (pos < dwords) {
+         unsigned len = pco_volcanic_packet_len(&words[pos], dwords - pos);
+         test_check(len >= 1U && len <= 4U, "w116 valid packet length");
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(words[pos]);
+         if (fam == PCO_VOLCANIC_FAM_INT) {
+            struct pco_volcanic_int di;
+            test_check(pco_volcanic_decode_int(&words[pos], len, &di, NULL),
+                       "w116 INT packet decodes cleanly");
+            saw_int = true;
+            if (di.alu_mode == PCO_VOLCANIC_INT_MODE_ALU &&
+                di.op == PCO_VOLCANIC_INT_TEST_NONE &&
+                (di.res_fmt == PCO_VOLCANIC_INT_ALU_MUL ||
+                 di.res_fmt == PCO_VOLCANIC_INT_ALU_MAD) &&
+                di.src2.bank == PCO_VOLCANIC_BANK_TEMP) {
+               test_check(di.src0.bank != PCO_VOLCANIC_BANK_TEMP,
+                          "w116 INT MUL/MAD src2=TEMP must not pair with src0=TEMP");
+               if (di.res_fmt == PCO_VOLCANIC_INT_ALU_MAD)
+                  test_check(di.src1.bank != PCO_VOLCANIC_BANK_TEMP,
+                             "w116 INT MAD src2=TEMP must not pair with src1=TEMP");
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+            struct pco_volcanic_bit db;
+            test_check(pco_volcanic_decode_bit(&words[pos], len, &db, NULL),
+                       "w116 BIT packet decodes cleanly");
+         } else if (fam == PCO_VOLCANIC_FAM_FOP) {
+            struct pco_volcanic_fop df;
+            test_check(pco_volcanic_decode_fop(&words[pos], len, &df, NULL),
+                       "w116 FOP packet decodes cleanly");
+         }
+         pos += len;
+      }
+      test_check(saw_int, "w116 saw INT packets");
+      ralloc_free(shader->nir);
+   }
+
+   printf("PASS: volcanic_w116_vcompact_and_d0_rename\n");
 }

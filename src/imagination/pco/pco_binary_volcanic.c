@@ -5150,8 +5150,7 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
               i.src2.bank != PCO_VOLCANIC_BANK_SH &&
               !(i.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
                 (i.src2.bank == PCO_VOLCANIC_BANK_TEMP ||
-                 (i.res_fmt == PCO_VOLCANIC_INT_ALU_MAD &&
-                  i.src1.bank == PCO_VOLCANIC_BANK_TEMP)))) {
+                 i.src1.bank == PCO_VOLCANIC_BANK_TEMP))) {
       struct pco_volcanic_int probe = i;
       probe.sf = PCO_VOLCANIC_SF_NONE;
       probe.fence_wait = 0U;
@@ -5714,8 +5713,20 @@ static bool vemit_rename_wf_chain(struct vemit_ctx *vc, bool rewrite)
       }
       case PCO_VOLCANIC_FAM_CTRL: {
          struct pco_volcanic_ctrl c;
-         if (!pco_volcanic_decode_ctrl(packet, len, &c, NULL) ||
-             c.fence_set != 0U ||
+         if (!pco_volcanic_decode_ctrl(packet, len, &c, NULL))
+            return false;
+         /* A pure D0 drain (CTRL.NOP fs=1, fw=0) does not touch W0/W1 and
+          * retires any prior async D0 op, so a W0<->W1 chain rename may cross
+          * it (only when no active async D0 op after it waits on W1).
+          */
+         if (c.op == PCO_VOLCANIC_CTRL_NOP && c.fence_wait == 0U &&
+             c.fence_set == 1U && c.bcc == 0U && c.imm == 0U &&
+             !c.link && !c.phas_end && !c.trigger && !c.phase_rate &&
+             !vc->d0_waited_wf1) {
+            pos += len;
+            continue;
+         }
+         if (c.fence_set != 0U ||
              (c.op != PCO_VOLCANIC_CTRL_OLCHK && c.op != PCO_VOLCANIC_CTRL_LIMM))
             return false;
          /* LIMM/OLCHK may wait the live W fence. Swap that wait in place so a
@@ -18083,11 +18094,168 @@ static unsigned vcompact_fop(uint32_t words[4], unsigned len)
       SWAP(f.src0_neg, f.src2_neg);
       SWAP(f.src0_abs, f.src2_abs);
       SWAP(f.src0_flr, f.src2_flr);
+   } else if (f.op == PCO_VOLCANIC_FOP_FCOMP) {
+      if (f.src0_fmt == PCO_VOLCANIC_FOP_FMT_F16X2 ||
+          f.src2_fmt == PCO_VOLCANIC_FOP_FMT_F16X2 ||
+          f.src0.bank == PCO_VOLCANIC_BANK_SH || f.src2.bank == PCO_VOLCANIC_BANK_SH)
+         return best;
+      /* FCOMP tst_type: 0=NEQ, 1=EQ, 4=GT, 5=GTE, 6=LTE, 7=LT. */
+      switch (f.tst_type) {
+      case 0U: case 1U: break;
+      case 4U: f.tst_type = 7U; break;
+      case 7U: f.tst_type = 4U; break;
+      case 5U: f.tst_type = 6U; break;
+      case 6U: f.tst_type = 5U; break;
+      default: return best;
+      }
+      SWAP(f.src0, f.src2);
+      SWAP(f.src0_fmt, f.src2_fmt);
+      SWAP(f.src0_neg, f.src2_neg);
+      SWAP(f.src0_abs, f.src2_abs);
+      SWAP(f.src0_flr, f.src2_flr);
+   } else if (f.op == PCO_VOLCANIC_FOP_FMOVC &&
+              (f.tst_type == 2U || f.tst_type == 3U) && f.cmp_mode == 1U) {
+      /* Preserve signed-zero tie-breaking (FMIN picks src2, FMAX picks src0):
+       * only swap when at least one operand is a finite non-zero SC.
+       */
+      if (f.dst0_fmt != PCO_VOLCANIC_FOP_FMT_F32 ||
+          f.src0_fmt == PCO_VOLCANIC_FOP_FMT_F16X2 ||
+          f.src2_fmt == PCO_VOLCANIC_FOP_FMT_F16X2 ||
+          f.src0.bank == PCO_VOLCANIC_BANK_SH || f.src2.bank == PCO_VOLCANIC_BANK_SH)
+         return best;
+      bool has_nz_sc = false;
+      const struct pco_volcanic_reg sc_ops[2] = { f.src0, f.src2 };
+      const enum pco_volcanic_fop_fmt sc_fmts[2] = { f.src0_fmt, f.src2_fmt };
+      for (unsigned k = 0U; k < 2U; ++k) {
+         if (sc_ops[k].bank == PCO_VOLCANIC_BANK_SC &&
+             sc_fmts[k] == PCO_VOLCANIC_FOP_FMT_F32) {
+            uint32_t u = pco_volcanic_sc_table[sc_ops[k].index];
+            uint32_t mag = u & 0x7fffffffU;
+            if (mag != 0U && mag < 0x7f800000U)
+               has_nz_sc = true;
+         }
+      }
+      if (!has_nz_sc)
+         return best;
+      SWAP(f.src0, f.src2);
+      SWAP(f.src0_fmt, f.src2_fmt);
+      SWAP(f.src0_neg, f.src2_neg);
+      SWAP(f.src0_abs, f.src2_abs);
+      SWAP(f.src0_flr, f.src2_flr);
    } else {
       return best;
    }
 
    const unsigned alt_len = pco_volcanic_encode_fop(&f, alt);
+   if (!alt_len || alt_len >= best)
+      return best;
+   memcpy(words, alt, alt_len * sizeof(*words));
+   return alt_len;
+}
+
+static unsigned vcompact_int(uint32_t words[4], unsigned len)
+{
+   uint32_t w[4], alt[4];
+   if (!pco_volcanic_unpack_words(words, len, NULL, w, NULL))
+      return 0;
+   const unsigned best = pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_INT, w, 1, words);
+   struct pco_volcanic_int i;
+   if (best <= 1U || !pco_volcanic_decode_int(words, best, &i, NULL))
+      return best;
+   if (i.alu_mode != PCO_VOLCANIC_INT_MODE_ALU || i.movc != 0U || i.sub_mode != 0U)
+      return best;
+
+   if (i.op == PCO_VOLCANIC_INT_TEST_NONE &&
+       i.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+       i.dst_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+       i.src0_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+       i.src1_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+       i.dest_mask && !i.pred_out_en && !i.sat && !i.carry_sel &&
+       i.src0.bank != PCO_VOLCANIC_BANK_SH &&
+       i.src1.bank != PCO_VOLCANIC_BANK_SH) {
+      SWAP(i.src0, i.src1);
+      SWAP(i.src0_fmt, i.src1_fmt);
+      SWAP(i.src0_neg, i.src1_neg);
+      SWAP(i.src0_abs, i.src1_abs);
+      SWAP(i.src0_elem, i.src1_elem);
+   } else if (i.op == PCO_VOLCANIC_INT_TEST_NONE &&
+              (i.res_fmt == PCO_VOLCANIC_INT_ALU_MUL ||
+               i.res_fmt == PCO_VOLCANIC_INT_ALU_MAD) &&
+              i.dst_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+              i.src0_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+              i.src2_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+              i.dest_mask && !i.pred_out_en && !i.sat && !i.carry_sel &&
+              i.src0.bank != PCO_VOLCANIC_BANK_SH &&
+              i.src2.bank != PCO_VOLCANIC_BANK_SH &&
+              !(i.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                i.src2.bank == PCO_VOLCANIC_BANK_SC) &&
+              !(i.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                (i.src2.bank == PCO_VOLCANIC_BANK_TEMP ||
+                 i.src1.bank == PCO_VOLCANIC_BANK_TEMP))) {
+      SWAP(i.src0, i.src2);
+      SWAP(i.src0_fmt, i.src2_fmt);
+      SWAP(i.src0_neg, i.src2_neg);
+      SWAP(i.src0_abs, i.src2_abs);
+      SWAP(i.src0_elem, i.src2_elem);
+   } else if (i.res_fmt == PCO_VOLCANIC_INT_ALU_MOV_TEST &&
+              !i.dest_mask && i.pred_out_en &&
+              i.dst_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+              i.src0_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+              i.src1_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+              i.src0.bank != PCO_VOLCANIC_BANK_SH &&
+              i.src1.bank != PCO_VOLCANIC_BANK_SH) {
+      switch (i.op) {
+      case PCO_VOLCANIC_INT_TEST_EQ:
+      case PCO_VOLCANIC_INT_TEST_NEQ:
+         break;
+      case PCO_VOLCANIC_INT_TEST_GT: i.op = PCO_VOLCANIC_INT_TEST_LT; break;
+      case PCO_VOLCANIC_INT_TEST_LT: i.op = PCO_VOLCANIC_INT_TEST_GT; break;
+      case PCO_VOLCANIC_INT_TEST_GTE: i.op = PCO_VOLCANIC_INT_TEST_LTE; break;
+      case PCO_VOLCANIC_INT_TEST_LTE: i.op = PCO_VOLCANIC_INT_TEST_GTE; break;
+      default: return best;
+      }
+      SWAP(i.src0, i.src1);
+      SWAP(i.src0_fmt, i.src1_fmt);
+      SWAP(i.src0_neg, i.src1_neg);
+      SWAP(i.src0_abs, i.src1_abs);
+      SWAP(i.src0_elem, i.src1_elem);
+   } else {
+      return best;
+   }
+
+   const unsigned alt_len = pco_volcanic_encode_int(&i, alt);
+   if (!alt_len || alt_len >= best)
+      return best;
+   memcpy(words, alt, alt_len * sizeof(*words));
+   return alt_len;
+}
+
+static unsigned vcompact_bit(uint32_t words[4], unsigned len)
+{
+   uint32_t w[4], alt[4];
+   if (!pco_volcanic_unpack_words(words, len, NULL, w, NULL))
+      return 0;
+   const unsigned best = pco_volcanic_pack_elide(PCO_VOLCANIC_FAM_BIT_LUT16, w, 1, words);
+   struct pco_volcanic_bit b;
+   if (best <= 1U || !pco_volcanic_decode_bit(words, best, &b, NULL))
+      return best;
+   if (!(b.mask_en && b.mask_mode == 0U && b.tst_op0 == 2U && b.src_sel == 3U &&
+         b.sft1_mode == 0U && b.sft2_mode == 0U && b.sh_c == 0U && !b.cnt_en &&
+         !b.flag60 && !b.flag78 && !b.flag7c && b.tst_op1 == 0U &&
+         b.dst1.bank == PCO_VOLCANIC_BANK_NONE &&
+         b.src3.bank == PCO_VOLCANIC_BANK_SC && b.src3.index == 0U &&
+         b.src0.bank != PCO_VOLCANIC_BANK_SH &&
+         b.src1.bank != PCO_VOLCANIC_BANK_SH))
+      return best;
+
+   /* Swapping (in0, in1) permutes bits 1 and 2 inside every 4-bit nibble,
+    * preserving in2 (src2) and in3 (0).
+    */
+   SWAP(b.src0, b.src1);
+   b.lut = (uint16_t)(((b.lut & 0x2222U) << 1) |
+                      ((b.lut & 0x4444U) >> 1) |
+                      (b.lut & 0x9999U));
+   const unsigned alt_len = pco_volcanic_encode_bit(&b, alt);
    if (!alt_len || alt_len >= best)
       return best;
    memcpy(words, alt, alt_len * sizeof(*words));
@@ -18165,6 +18333,14 @@ static bool vcompact_binary(struct vemit_ctx *vc)
          struct pco_volcanic_ctrl c;
          if (fam == PCO_VOLCANIC_FAM_FOP) {
             pkt->len = vcompact_fop(pkt->w, len);
+            if (!pkt->len)
+               return false;
+         } else if (fam == PCO_VOLCANIC_FAM_INT) {
+            pkt->len = vcompact_int(pkt->w, len);
+            if (!pkt->len)
+               return false;
+         } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+            pkt->len = vcompact_bit(pkt->w, len);
             if (!pkt->len)
                return false;
          } else if (fam == PCO_VOLCANIC_FAM_CTRL) {
