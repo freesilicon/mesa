@@ -4584,6 +4584,7 @@ static inline bool vfop_allows_wf_tail_coalesce(const struct pco_volcanic_fop *f
    case PCO_VOLCANIC_FOP_FMOV:
    case PCO_VOLCANIC_FOP_FMOVC:
    case PCO_VOLCANIC_FOP_FMOVC_PRED:
+   case PCO_VOLCANIC_FOP_FFRC:
       return f->dst0.bank == PCO_VOLCANIC_BANK_TEMP ||
              f->dst0.bank == PCO_VOLCANIC_BANK_INTERNAL;
    case PCO_VOLCANIC_FOP_FCOMP:
@@ -7254,6 +7255,7 @@ static bool vwgid_op_safe_to_scan(const pco_instr *in)
    case PCO_OP_UNPCK:
    case PCO_OP_FCEIL:
    case PCO_OP_FFLR:
+   case PCO_OP_FFRC:
    case PCO_OP_FRCP:
    case PCO_OP_FRED:
    case PCO_OP_FRSQ:
@@ -12196,6 +12198,7 @@ static bool vop_preserves_mcu_drained(const pco_instr *instr)
    case PCO_OP_FMUL:
    case PCO_OP_FMAD:
    case PCO_OP_FFLR:
+   case PCO_OP_FFRC:
    case PCO_OP_FCEIL:
    case PCO_OP_FRCP:
    case PCO_OP_FRSQ:
@@ -13802,13 +13805,44 @@ static bool vemit_pco_instr(struct vemit_ctx *vc, pco_instr *instr)
    }
 
    case PCO_OP_FFLR:
+   case PCO_OP_FFRC:
    case PCO_OP_FCEIL: {
       struct pco_volcanic_reg dst, src;
       if (!vmap_ref(vc, instr->dest[0], &dst) ||
           !vmap_ref(vc, instr->src[0], &src))
          return false;
 
-      if (instr->op == PCO_OP_FFLR) {
+      if (instr->op == PCO_OP_FFRC) {
+         if (instr->dest[0].bits != PCO_BITS_32 || instr->src[0].bits != PCO_BITS_32)
+            return false;
+         if (instr->src[0].neg || instr->src[0].abs || instr->src[0].flr) {
+            struct pco_volcanic_reg tmp;
+            if (!vemit_alloc_scratch_temp(vc, &tmp) ||
+                !vemit_reg_copy(vc, cc, tmp, src, instr->src[0].neg,
+                                instr->src[0].abs, instr->src[0].flr))
+               return false;
+            src = tmp;
+         }
+         if (!vemit_stage_src(vc, cc, fop_src_ranges, ARRAY_SIZE(fop_src_ranges), &src))
+            return false;
+         const struct pco_volcanic_reg sc0 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+         struct pco_volcanic_fop f = {
+            .op = PCO_VOLCANIC_FOP_FFRC,
+            .cc = cc,
+            .sf = PCO_VOLCANIC_SF_NONE,
+            .dst0 = dst,
+            .dst1 = pco_vreg_none(),
+            .src0 = src,
+            .src1 = sc0,
+            .src2 = sc0,
+            .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+            .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+            .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+            .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+         };
+         if (!vemit_fop(vc, f))
+            return false;
+      } else if (instr->op == PCO_OP_FFLR) {
          if (!vemit_reg_copy(vc, cc, dst, src, instr->src[0].neg,
                              instr->src[0].abs, true))
             return false;
@@ -19611,6 +19645,7 @@ static bool vld_block_span_op_safe(const pco_instr *in, bool *pred_live)
    case PCO_OP_UNPCK:
    case PCO_OP_FCEIL:
    case PCO_OP_FFLR:
+   case PCO_OP_FFRC:
    case PCO_OP_FRCP:
    case PCO_OP_FRED:
    case PCO_OP_FRSQ:

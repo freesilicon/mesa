@@ -1187,6 +1187,7 @@ static bool volcanic_instr_is_safe_sync_def_for_mbyp_fold(const pco_instr *def)
    case PCO_OP_MIN:
    case PCO_OP_MAX:
    case PCO_OP_FFLR:
+   case PCO_OP_FFRC:
    case PCO_OP_FCEIL:
    case PCO_OP_FNEG:
    case PCO_OP_FABS:
