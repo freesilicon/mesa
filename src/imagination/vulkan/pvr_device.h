@@ -368,6 +368,31 @@ struct pvr_device {
       /* Append-only until device destroy; acquire/release published count. */
       uint32_t bgnd_mrt_cache_count;
 
+      /* Device-shared immutable programs/buffers for CmdClearAttachments. */
+      simple_mtx_t clear_cache_mtx;
+      struct {
+         bool ds_fs_ready;
+         struct pvr_suballoc_bo *ds_fs_usc_bo;
+         struct pvr_suballoc_bo *ds_fs_pds_bo;
+         struct pvr_suballoc_bo *ds_fs_ps_entry_bo;
+         uint32_t ds_fs_data_offset;
+         pvr_dev_addr_t ds_fs_ps_entry_va;
+
+         bool vs_usc_ready[2];
+         struct pvr_suballoc_bo *vs_usc_bo[2];
+         pvr_dev_addr_t vs_usc_exec_off[2];
+
+         bool fs_vs_ready[2];
+         struct pvr_suballoc_bo *fs_vbo_bo[2];
+         struct pvr_suballoc_bo *fs_vs_pds_bo[2];
+         uint32_t fs_vs_data_offset[2];
+         uint32_t fs_vs_code_offset[2];
+
+         bool arg_desc_ready;
+         struct pvr_suballoc_bo *arg_desc_bo;
+         pvr_dev_addr_t arg_desc_addr;
+      } clear_cache;
+
       /* The kick profiler times the shaders of renders which start with this
        * fragment shader separately, in every second one. 0 is off.
        */

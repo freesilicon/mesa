@@ -8292,6 +8292,20 @@ static void check_deferred_push_descriptors(
             .pBufferInfo = ubos,
          });
          p_vkCmdDrawIndirectByteCountEXT(cb, 1, 0, buf, counter_offset, 0, 16);
+         const uint32_t gen_before = cmd->push_set_gfx.set->update_gen;
+         const uint64_t addr_before = cmd->push_set_gfx.set->dev_addr.addr;
+         const struct pvr_descriptor_set *snap_before = cmd->push_set_gfx.snapshot;
+         /* Repeating identical push descriptors must keep gen, upload, and snapshot. */
+         p_vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+                                     &(VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .descriptorCount = desc_count,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .pBufferInfo = ubos,
+         });
+         assert(cmd->push_set_gfx.set->update_gen == gen_before);
+         assert(cmd->push_set_gfx.set->dev_addr.addr == addr_before);
+         assert(cmd->push_set_gfx.snapshot == snap_before);
          p_vkCmdDraw(cb, 3, 1, 0, 0);
          p_vkCmdDrawIndirectByteCountEXT(cb, 1, 0, buf, counter_offset, 0, 16);
       }
@@ -10905,6 +10919,54 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
          { true, true, false, true, true, true };
       assert_zls_sub_cmd(sub_s, &exp_clear_s);
       p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb_s);
+
+      /* Partial depth clears populate and reuse device->volcanic.clear_cache. */
+      struct pvr_device *pdev = pvr_device_from_handle(device);
+      const VkClearRect cr_part = {
+         .rect = { { 0, 0 }, { 64, 64 } },
+         .baseArrayLayer = 0U,
+         .layerCount = 1U,
+      };
+      VkCommandBuffer cb_c = VK_NULL_HANDLE;
+      assert(p_vkAllocateCommandBuffers(device, cb_alloc, &cb_c) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb_c, &bi) == VK_SUCCESS);
+      p_vkCmdBeginRenderPass(cb_c, &rpb, VK_SUBPASS_CONTENTS_INLINE);
+      p_vkCmdClearAttachments(cb_c, 1, &(VkClearAttachment){
+         .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+         .clearValue.depthStencil = { .depth = 0.0f, .stencil = 0U },
+      }, 1, &cr_part);
+      p_vkCmdClearAttachments(cb_c, 1, &(VkClearAttachment){
+         .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+         .clearValue.depthStencil = { .depth = 1.0f, .stencil = 0U },
+      }, 1, &cr_part);
+      assert(pdev->volcanic.clear_cache.ds_fs_ready);
+      assert(pdev->volcanic.clear_cache.vs_usc_ready[0]);
+      assert(pdev->volcanic.clear_cache.fs_vs_ready[0]);
+      assert(pdev->volcanic.clear_cache.fs_vs_ready[1]);
+      assert(pdev->volcanic.clear_cache.arg_desc_ready);
+      const uint64_t ps_va0 = pdev->volcanic.clear_cache.ds_fs_ps_entry_va.addr;
+      const uint32_t vs0_off = pdev->volcanic.clear_cache.fs_vs_data_offset[0];
+      const uint32_t vs1_off = pdev->volcanic.clear_cache.fs_vs_data_offset[1];
+      const uint64_t arg_va0 = pdev->volcanic.clear_cache.arg_desc_addr.addr;
+      p_vkCmdClearAttachments(cb_c, 1, &(VkClearAttachment){
+         .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+         .clearValue.depthStencil = { .depth = 0.0f, .stencil = 0U },
+      }, 1, &cr_part);
+      p_vkCmdClearAttachments(cb_c, 1, &(VkClearAttachment){
+         .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+         .clearValue.depthStencil = { .depth = 1.0f, .stencil = 0U },
+      }, 1, &cr_part);
+      p_vkCmdClearAttachments(cb_c, 1, &(VkClearAttachment){
+         .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+         .clearValue.depthStencil = { .depth = 0.37f, .stencil = 0U },
+      }, 1, &cr_part);
+      assert(pdev->volcanic.clear_cache.ds_fs_ps_entry_va.addr == ps_va0);
+      assert(pdev->volcanic.clear_cache.fs_vs_data_offset[0] == vs0_off);
+      assert(pdev->volcanic.clear_cache.fs_vs_data_offset[1] == vs1_off);
+      assert(pdev->volcanic.clear_cache.arg_desc_addr.addr == arg_va0);
+      p_vkCmdEndRenderPass(cb_c);
+      assert(p_vkEndCommandBuffer(cb_c) == VK_SUCCESS);
+      p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb_c);
 
       p_vkDestroyFramebuffer(device, fb_dc_store, NULL);
       p_vkDestroyRenderPass(device, rp_dc_store, NULL);

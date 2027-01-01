@@ -2941,10 +2941,10 @@ static inline void pvr_volcanic_pack_texel_buffer_shared(
 
 struct vk_descriptor_update_template;
 
-void pvr_volcanic_write_descriptor_set(struct pvr_device *device,
+bool pvr_volcanic_write_descriptor_set(struct pvr_device *device,
                                        struct pvr_descriptor_set *set,
                                        const VkWriteDescriptorSet *write);
-void pvr_volcanic_update_descriptor_set_with_template(
+bool pvr_volcanic_update_descriptor_set_with_template(
    struct pvr_device *device,
    struct pvr_descriptor_set *set,
    const struct vk_descriptor_update_template *templ,
