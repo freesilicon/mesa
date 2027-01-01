@@ -3314,7 +3314,9 @@ static bool vemit_ld_batch_has_alu_window(const struct vemit_ctx *vc)
         scan && scan->parent_block == cur->parent_block && ops < 4U;
         scan = pco_next_instr(scan)) {
       if (pco_op_info[scan->op].type == PCO_OP_TYPE_PSEUDO ||
-          scan->op == PCO_OP_WDF)
+          scan->op == PCO_OP_WDF ||
+          scan->op == PCO_OP_KEEP_DMA_OFFSET ||
+          scan->op == PCO_OP_FLUSH_P0)
          continue;
       if ((pco_instr_has_end(scan) && pco_instr_get_end(scan)) ||
           pco_op_info[scan->op].has_target_cf_node)
@@ -3334,6 +3336,8 @@ static bool vemit_ld_batch_has_alu_window(const struct vemit_ctx *vc)
       case PCO_OP_ST_TILED:
       case PCO_OP_ATOMIC:
       case PCO_OP_ATOMIC_LOCAL:
+      case PCO_OP_UDOT8:
+      case PCO_OP_WOP:
       case PCO_OP_BR:
       case PCO_OP_BR_SKIP_NEXT:
       case PCO_OP_CNDST:

@@ -1219,7 +1219,7 @@ static bool in_sample_window(const pco_instr *instr, bool allow_vreg_stage)
  * register hazards after allocation.
  */
 static bool schedule_volcanic_samples(pco_block *block, bool allow_vreg_stage,
-                                      unsigned max_samples)
+                                      unsigned max_samples, unsigned max_lookahead)
 {
    if (max_samples <= 1U)
       return false;
@@ -1235,12 +1235,14 @@ static bool schedule_volcanic_samples(pco_block *block, bool allow_vreg_stage,
 
       /* Bound both lookahead and register pressure. Graphics batches stay
        * capped at 3 samples (at most 12 RGBA channels live); compute allows
-       * up to 4 samples (16 RGBA channels, still under the 6-op D0 cap).
+       * up to 6 samples (at most 24 RGBA channels, matching the 6-op D0 cap)
+       * with a 128-instruction lookahead so spaced texture fetches coalesce.
        */
-      pco_instr *pending[48] = { first };
+      pco_instr *pending[128] = { first };
+      const unsigned limit = MIN2(max_lookahead, (unsigned)ARRAY_SIZE(pending));
       unsigned count = 1, samples = 1, end = 1;
       pco_instr *next = pco_next_instr(first);
-      for (unsigned i = 1; i < ARRAY_SIZE(pending); i++, next = pco_next_instr(next)) {
+      for (unsigned i = 1; i < limit; i++, next = pco_next_instr(next)) {
          if (!next || next->parent_block != block ||
              !in_sample_window(next, allow_vreg_stage))
             break;
@@ -4396,11 +4398,13 @@ bool pco_schedule(pco_shader *shader)
       bool sample_progress = false;
       const bool is_compute = shader->stage == MESA_SHADER_COMPUTE;
       const bool allow_vreg = !shader->data.volcanic.disable_sample_vreg_alias;
-      const unsigned max_samples = is_compute ? 4U : 3U;
+      const unsigned max_samples = is_compute ? 6U : 3U;
+      const unsigned max_lookahead = is_compute ? 128U : 48U;
       pco_foreach_func_in_shader (func, shader) {
          pco_foreach_block_in_func (block, func)
             sample_progress |= schedule_volcanic_samples(block, allow_vreg,
-                                                         max_samples);
+                                                         max_samples,
+                                                         max_lookahead);
       }
       shader->data.volcanic.sample_schedule_applied |= sample_progress;
       progress |= sample_progress;
