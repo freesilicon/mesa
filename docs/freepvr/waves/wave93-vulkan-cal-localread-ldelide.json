@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave93-vulkan-cal-localread-ldelide",
+  "target_sha": "9760d17d19970e246faab6e8bb1700ff99073942",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-dyn-cal-validation",
+      "title": "Validate MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP in dyn_local_read_pipe_ok",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:dyn_local_read_pipe_ok",
+      "attribution": "Validates cmd->vk.dynamic_graphics_state.cal.color_map[] against pipe->graphics.color_attachment_locations[] in dyn_local_read_pipe_ok() so dynamic CmdSetRenderingAttachmentLocations changes (swaps and VK_ATTACHMENT_UNUSED) after pipeline creation split cleanly instead of silently staying merged on a mismatched on-chip local-read pipeline. Verified by host drm-shim tests covering identity match, swapped match, swapped mismatch split, and VK_ATTACHMENT_UNUSED mismatch split.",
+      "independent": true
+    },
+    {
+      "id": "h2-localread-defer-ds-merge-elide",
+      "title": "Broaden combined DS+color local-read defer, fused FBCDC local-read, DS-unused subpass merge, multi-subpass can_defer_end, and scissor-off load elision",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:dynamic_barrier_can_defer_local_read,dyn_local_read_pipe_ok,pvr_volcanic_try_elide_fullscreen_color_load,begin_subpass_view,describe_legacy_render,can_continue_deferred_legacy_render,CmdNextSubpass2;src/imagination/vulkan/volcanic/pvr_volcanic_pass.c:CreateRenderPass2",
+      "attribution": "Allows deferring combined color+DS -> input-attachment BY_REGION barriers when color attachments are present and color source access is included (keeping DS-only IA barriers fail-closed for split) and allows on-chip local-read defer during has_fused_fbcdc_recompress; allows scissor-inactive fullscreen color load elision (keeping indexed draws fail-closed); merges consecutive legacy subpasses when one subpass is DS-unused (tracking group_ds_att and binding the first non-UNUSED DS attachment in begin_subpass_view() while rejecting A->UNUSED->B); and extends pass->can_defer_end to single-HW-render merged multi-subpass passes with identical color attachments, no resolves/IAs, and compatible DS layouts. On DXT-48-1536 (FBCDC=0, 64 iters/submit, 4 rounds x fwd+rev = 8 paired runs, warmup=12, reps=25, real p95 of 8 run medians): h2_ds_lr_16 11.2851 -> 4.0638 ms (-64.0%, p95 11.5631 -> 4.2052 ms, 8/8 wins), h2_ds_none_merge_16 6.4878 -> 3.4030 ms (-47.5%, p95 6.6246 -> 3.8503 ms, 8/8 wins), and h2_multisp_defer_16 9.6199 -> 6.4777 ms (-32.7%, p95 9.8900 -> 6.5696 ms, 8/8 wins), all with host-side byte-exact parity (1048576/1048576 bytes each, 0 differing). Also records isolated Gate-0 DXT-48-1536 coherence PASS for mrt.num_tile_buffers > 0 TB-backed IA (3x RGBA32F, 65536 px, 1/4/16 draws, ST_WRITE_BACK default and PCO_DEBUG=no_dma_cache, bad_rt0=0 bad_rt2=0) to enable cleanly in the next wave.",
+      "independent": true
+    },
+    {
+      "id": "h3-wave92-audit-tightening",
+      "title": "Tighten #640 pre-raster memory-write tracking and cross-queue guard drain",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c:pvr_volcanic_gather_pre_rast_hazard_info;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_tess_guard_conflicts_sub_cmd,pvr_volcanic_queue_resolve_tess_guards_for_submit",
+      "attribution": "Sets *pre_raster_writes_mem alongside *writes_mem for fallback memory-write intrinsics (writes_external_memory, copy_deref, store_global_2x32, global_atomic_*) on non-VS pre-raster stages, checks wait_idle_before/wait_idle_after for graphics sub-cmds in pvr_volcanic_tess_guard_conflicts_sub_cmd(), and waits on done_sync_fd (cdm_only=false) for conflicting cross-queue guards without a wait semaphore. Verified by 45/45 host imagination tests and full DXT-48-1536 parity gates.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 9760d17d19970e246faab6e8bb1700ff99073942 touching src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c, src/imagination/vulkan/volcanic/pvr_volcanic_pass.c, src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c, src/imagination/vulkan/volcanic/pvr_volcanic_queue.c, and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "DRAM round-trip and render-pass split overhead on combined DS+color local-read barriers (h2_ds_lr_16)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (64 iters/submit, 4 rounds x fwd+rev = 8 paired runs, warmup=12, reps=25, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 11.2851,
+      "candidate_median": 4.0638,
+      "baseline_tail": 11.5631,
+      "candidate_tail": 4.2052,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 33.7 C / skin 37.23 C, post battery 33.7 C / skin 38.34 C, idle gpu 396 MHz)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 33.7 C / skin 37.23 C, post battery 33.7 C / skin 38.34 C, idle gpu 396 MHz)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
