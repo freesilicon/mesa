@@ -10051,8 +10051,7 @@ pvr_volcanic_compile_smp_war_gated(pco_ctx *ctx,
       return shader;
 
    const bool ok = pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK;
-   if (ok && sdata->common.spilled_temps == 0U && !sdata->common.scratch &&
-       sdata->common.temps + sdata->common.vtxins <= 8U)
+   if (ok && sdata->common.spilled_temps == 0U && !sdata->common.scratch)
       return shader;
 
    pco_shader *fallback =
@@ -10118,6 +10117,8 @@ pvr_volcanic_compile_sample_gated_ex(pco_ctx *ctx,
 
    if (!bp_smp) {
       if (!bp_war)
+         return bat_pin;
+      if (bp_ok && bp->common.spilled_temps == 0U && !bp->common.scratch)
          return bat_pin;
       pco_shader *bat_fb =
          pvr_volcanic_compile_raw(ctx, nir, data, false, false, true, mem_ctx);

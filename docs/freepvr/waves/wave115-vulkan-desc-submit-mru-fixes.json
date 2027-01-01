@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave115-vulkan-desc-submit-mru-fixes",
+  "wave_kind": "performance",
+  "target_sha": "64cabd0530f18216612b09944ea536360f34522c",
+  "hypotheses": [
+    {
+      "id": "h1-draw-mru-p1-p2-fixes",
+      "title": "Fix draw_mru stale last_slot/last_ver (P1), cross-sub_cmd aliasing (P1), self-transition delta overwrite (P2), dyn_offset_gens refresh (P2), and wrap guard",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_draw_mru_populate,pvr_volcanic_try_emit_draw_mru,pvr_volcanic_emit_dce_draw_common;src/imagination/tests/pvr_volcanic_drm_shim_test.c:a5",
+      "attribution": "Fixes wave114 audit P1 where draws failing the outer emit_dce_draw_common() eligibility guard left draw_mru_last_slot/draw_mru_last_ver stale (and ppp_fast_delta left draw_mru_gen live) and prevents cross-sub_cmd aliasing in multiview loops by requiring draw_mru[prev_slot].sub == sub_cmd, ppp_ver, mru_gen, and valid_gen. Also skips self-transition PPP updates while preserving cross-entry deltas, refreshes entry->dyn_offset_gens[s] on dyn_gen_diff value-match hits (removing draw_mru_dyn_offsets_match from bind_pipe_dyn simpleperf top 15), and clears entries on 32-bit draw_mru_gen_next wrap. Verified by 45/45 host imagination tests (MALLOC_PERTURB_=10), 2/2 DXT-48-1536 smoke tests (FBCDC=0/1, verify_pixels=1, failures=0), and 11/11 exact pixel hash parity.",
+      "independent": true
+    },
+    {
+      "id": "h2-rp-pbe-isp-memo-and-scissor-dmask",
+      "title": "Memoize repeated render-pass PBE/ISP/EOT/BGND setup in cold cmd_gfx_caches entry and fast-guard scissor desc_mask loop",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_rp_pbe_isp_cache_entry,pvr_volcanic_cmd_gfx_caches;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_setup_render_pass_pbe_isp,pvr_volcanic_try_emit_scissor_only_fast",
+      "attribution": "Adds a cold 1-entry pvr_volcanic_rp_pbe_isp_cache_entry after hot draw_mru fields inside cmd_gfx_caches (0 B added to pvr_volcanic_sub_cmd) covering single-layer non-tile-buffer passes with USC <= 64 dw, and skips the desc_mask scan when zero in try_emit_scissor_only_fast(). Verified in exact-SHA 8-round ABBA on DXT-48-1536 (CPU7 pinned, FBCDC=0, warmup=4, reps=25, matched 32.3 C): w107/sc_churn_cross_tile.rec improves 0.9645->0.9060 ms (-6.07%, p95 0.9808->0.9283 ms, 8/8 wins) and w107/sc_churn_same_tile.rec improves 0.7632->0.7437 ms (-2.56%, p95 0.7861->0.7554 ms, 8/8 wins); kick_submit_64 is bimodal-clock flat (10.9660->11.1937 ms, +2.08%, 4/8 wins, 797 simpleperf samples). Pruned experimental rc_last_* cache after it regressed sc_churn_cross_tile.rec (+2.94%, 1/8 wins).",
+      "independent": true
+    },
+    {
+      "id": "h3-desc-fbcdc-guard-and-war-gate-short-circuit",
+      "title": "Skip zero-ref FBCDC side-array lookups, drop redundant shadow bytes_nonzero scans, reuse dst/tex_dst in write_sampler_at, and short-circuit smp_war_pin fallback when spill-free",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_descriptor_set.c:pvr_volcanic_write_sampler_at,pvr_volcanic_set_fbcdc_storage_ref,pvr_volcanic_write_image,pvr_volcanic_write_combined,pvr_volcanic_write_descriptor_set_batched;src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c:pvr_volcanic_compile_smp_war_gated,pvr_volcanic_compile_sample_gated_ex",
+      "attribution": "Guards pvr_volcanic_set_fbcdc_storage_ref(..., 0U) when fbcdc_storage_refs_used == 0U, removes redundant bytes_nonzero scans for non-null shadow-backed image views, passes precomputed dst/tex_dst to write_sampler_at(), and prunes redundant fallback compiles in compile_smp_war_gated() / (!bp_smp && bp_war) when encode succeeds with spilled_temps == 0 && !scratch (RA enforces occupancy-bucket floor). Pruned duplicated homogeneous is_combined loop after it bloated UpdateDescriptorSets (+2.88% desc_ubo_noop, 0/8 wins). Final desc_img_churn is flat (1.0041->1.0057 ms, +0.15%, 4/8 wins, dominated by dsb ishst) and desc_ubo_noop is flat (0.1086->0.1148 ms, +5.76%, 2/8 wins).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 64cabd0530f18216612b09944ea536360f34522c touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests and Android ARM64 NDK 27.3 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Per-draw scissor/region-clip recording CPU overhead and redundant render-pass PBE/ISP/EOT setup (with draw_mru P1/P2 correctness fixes and spill-free war_pin compile pruning)",
+    "silicon_profile": "DXT-48-1536 (CPU7 pinned, FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=4, reps=25, real linear p95 of 8 run medians; w107/sc_churn_cross_tile.rec 0.9645->0.9060 ms -6.07% 8/8 wins; w107/sc_churn_same_tile.rec 0.7632->0.7437 ms -2.56% 8/8 wins; w107/indexed_160 10.7652->10.6352 ms -1.21% 7/8 wins; w110/bind_pipe_dyn 4.7340->5.0301 ms +6.25% 4/8 wins bimodal clock, simpleperf try_emit_draw_mru 37.55%->35.45%; w110/desc_img_churn 1.0041->1.0057 ms +0.15%; w110/kick_submit_64 10.9660->11.1937 ms +2.08% bimodal clock; CXTP-48-1536 deferred due to foreign device lease)",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.9645,
+      "candidate_median": 0.906,
+      "baseline_tail": 0.9808,
+      "candidate_tail": 0.9283,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 32.3 C / post battery 32.3 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 32.3 C / post battery 32.3 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
