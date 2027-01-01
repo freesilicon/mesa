@@ -10914,7 +10914,7 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
       assert(sub_d->draw_count == 0U && sub_d->depth_clear &&
              !sub_d->stencil_clear);
       const struct zls_elision_expect exp_clear_d =
-         { false, true, true, true, true, true };
+         { false, true, false, true, true, true };
       assert_zls_sub_cmd(sub_d, &exp_clear_d);
       p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb_d);
 
@@ -10934,7 +10934,7 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
       assert(sub_s->draw_count == 0U && sub_s->stencil_clear &&
              !sub_s->depth_clear);
       const struct zls_elision_expect exp_clear_s =
-         { true, true, false, true, true, true };
+         { false, true, false, true, true, true };
       assert_zls_sub_cmd(sub_s, &exp_clear_s);
       p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb_s);
 
@@ -10985,6 +10985,28 @@ static void check_zls_elision_cases(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAdd
       p_vkCmdEndRenderPass(cb_c);
       assert(p_vkEndCommandBuffer(cb_c) == VK_SUCCESS);
       p_vkFreeCommandBuffers(device, cb_alloc->commandPool, 1, &cb_c);
+
+      /* Wave 90 H2a: packed D24S8 DONT_CARE+STORE elides load of DONT_CARE
+       * aspect while preserving LOAD on sibling aspect (legacy RP).
+       */
+      const struct zls_elision_expect exp_dc_d_load_s =
+         { false, true, true, true, true, true };
+      const struct zls_elision_expect exp_load_d_dc_s =
+         { true, true, false, true, true, true };
+      const struct zls_elision_expect exp_dc_d_dc_s =
+         { false, true, false, true, true, true };
+      check_zls_rp_case(p_vkGetDeviceProcAddr, device, cb_alloc, views,
+                        VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE,
+                        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+                        pipe_z_write, true, &exp_dc_d_load_s);
+      check_zls_rp_case(p_vkGetDeviceProcAddr, device, cb_alloc, views,
+                        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+                        VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE,
+                        pipe_z_write, true, &exp_load_d_dc_s);
+      check_zls_rp_case(p_vkGetDeviceProcAddr, device, cb_alloc, views,
+                        VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE,
+                        VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE,
+                        pipe_z_write, true, &exp_dc_d_dc_s);
 
       p_vkDestroyFramebuffer(device, fb_dc_store, NULL);
       p_vkDestroyRenderPass(device, rp_dc_store, NULL);
@@ -28240,6 +28262,135 @@ run_fsle_dxvk_gaps_child(void)
          *tgt = saved;
       }
 
+      /* Wave 90 H2b: fullscreen-cover elision allows CLEAR on other
+       * attachments (promoting to hw_color_clear_active when remaining==0)
+       * and allows single-sample has_resolve_attachment == true.
+       */
+      {
+         LOAD_DEV(vkEndCommandBuffer);
+         const VkRect2D area_h2b = { { 0, 0 }, { 64U, 64U } };
+         const VkViewport vp_h2b = { 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f };
+         const VkRenderingAttachmentInfo catt_clr = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = views[0],
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue.color.float32 = { 0.25f, 0.5f, 0.75f, 1.0f },
+         };
+         const VkRenderingAttachmentInfo catt_ld = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = views[1],
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         uint32_t loc1_spv[ARRAY_SIZE(frag_spv)];
+         memcpy(loc1_spv, frag_spv, sizeof(frag_spv));
+         assert(loc1_spv[39] == 0x0000001eu && loc1_spv[40] == 0u);
+         loc1_spv[40] = 1u;
+         VkShaderModule fs_loc1 = fsle_create_shader(
+            p_vkCreateShaderModule, device, loc1_spv, sizeof(loc1_spv));
+         const VkFormat mrt2_fmts[2] = { fmt, fmt };
+         const VkPipelineRenderingCreateInfo mrt2_ri = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+            .colorAttachmentCount = 2U, .pColorAttachmentFormats = mrt2_fmts,
+         };
+         const VkPipelineShaderStageCreateInfo mrt2_st[2] = {
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs_arr, .pName = "main" },
+            { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+              .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs_loc1, .pName = "main" },
+         };
+         const VkPipelineColorBlendAttachmentState mrt2_ba[2] = {
+            { .colorWriteMask = 0x0U }, { .colorWriteMask = rgba },
+         };
+         const VkPipelineDynamicStateCreateInfo mrt2_dyn = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = 2U, .pDynamicStates = dyn_vp_sc,
+         };
+         VkPipeline p_mrt2_loc1 = VK_NULL_HANDLE;
+         assert(p_vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1U,
+            &(VkGraphicsPipelineCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+               .pNext = &mrt2_ri, .stageCount = 2U, .pStages = mrt2_st,
+               .pVertexInputState = &(VkPipelineVertexInputStateCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO },
+               .pInputAssemblyState = &(VkPipelineInputAssemblyStateCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST },
+               .pViewportState = &(VkPipelineViewportStateCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                  .viewportCount = 1U, .scissorCount = 1U },
+               .pRasterizationState = &(VkPipelineRasterizationStateCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                  .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1.0f },
+               .pMultisampleState = &(VkPipelineMultisampleStateCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                  .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT },
+               .pColorBlendState = &(VkPipelineColorBlendStateCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                  .attachmentCount = 2U, .pAttachments = mrt2_ba },
+               .pDynamicState = &mrt2_dyn, .layout = layout,
+            }, NULL, &p_mrt2_loc1) == VK_SUCCESS);
+         const VkRenderingAttachmentInfo catts_mrt2[2] = { catt_clr, catt_ld };
+         assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         }) == VK_SUCCESS);
+         p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = area_h2b, .layerCount = 1U,
+            .colorAttachmentCount = 2U, .pColorAttachments = catts_mrt2,
+         });
+         struct pvr_volcanic_sub_cmd *_sub = drv_cb->current_sub_cmd;
+         assert(_sub != NULL && _sub->color_clear_mask == 1U &&
+                _sub->color_load_mask == 2U);
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_mrt2_loc1);
+         p_vkCmdSetViewport(cb, 0U, 1U, &vp_h2b);
+         p_vkCmdSetScissor(cb, 0U, 1U, &area_h2b);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         if (_sub->color_load_mask != 0U || !_sub->hw_color_clear_active ||
+             !_sub->needs_bgnd_color_clear ||
+             _sub->color_clear_mask != 1U || _sub->pds_bgnd[0] != 0ULL) {
+            fprintf(stderr, "FSLE_DXVK FAIL: w90_h2b_clr_other load=0x%x clr=0x%x hwc=%d nb=%d\n",
+                    _sub->color_load_mask, _sub->color_clear_mask,
+                    _sub->hw_color_clear_active, _sub->needs_bgnd_color_clear);
+            fails++;
+         }
+         p_vkCmdEndRendering(cb);
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+         if (_sub->hw_color_clear_active || _sub->pds_bgnd[0] == 0ULL) {
+            fprintf(stderr, "FSLE_DXVK FAIL: w90_h2b_clr_other post-end hwc=%d bgnd=0x%llx\n",
+                    _sub->hw_color_clear_active, (unsigned long long)_sub->pds_bgnd[0]);
+            fails++;
+         }
+         p_vkDestroyPipeline(device, p_mrt2_loc1, NULL);
+         p_vkDestroyShaderModule(device, fs_loc1, NULL);
+         /* Single-sample has_resolve_attachment == true also elides. */
+         assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         }) == VK_SUCCESS);
+         p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = area_h2b, .layerCount = 1U,
+            .colorAttachmentCount = 1U, .pColorAttachments = &catt_ld,
+         });
+         _sub = drv_cb->current_sub_cmd;
+         assert(_sub != NULL && _sub->color_load_mask == 1U);
+         _sub->has_resolve_attachment = true;
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_arr);
+         p_vkCmdSetViewport(cb, 0U, 1U, &vp_h2b);
+         p_vkCmdSetScissor(cb, 0U, 1U, &area_h2b);
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+         if (_sub->color_load_mask != 0U || _sub->pds_bgnd[0] != 0ULL) {
+            fprintf(stderr, "FSLE_DXVK FAIL: w90_h2b_resolve_1x load=0x%x\n",
+                    _sub->color_load_mask);
+            fails++;
+         }
+         p_vkCmdEndRendering(cb);
+         assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      }
+
       p_vkDestroyPipeline(device, p_f_tex, NULL);
       p_vkDestroyDescriptorPool(device, dp_f, NULL);
       p_vkDestroyPipelineLayout(device, pl_f, NULL);
@@ -33029,16 +33180,20 @@ find_dispatch_groups(const struct pvr_volcanic_cmd_buffer *cmd,
       if (sc->type != PVR_SUB_CMD_TYPE_COMPUTE)
          continue;
       const struct pvr_csb *csb = &sc->control_stream;
-      const struct pvr_bo *bo = list_first_entry(&csb->pvr_bo_list, struct pvr_bo, link);
-      assert(bo == csb->pvr_bo);
-      for (const uint32_t *w = bo->bo->map; w + 8 <= (const uint32_t *)csb->next; w++) {
-         if (pvr_csb_unpack(&w[1], CDMCTRL_KERNEL1).data_addr.addr !=
-                pipe->compute.pds_primary.data_offset ||
-             pvr_csb_unpack(&w[2], CDMCTRL_KERNEL2).code_addr.addr !=
-                pipe->compute.pds_primary.code_offset)
-            continue;
-         assert(!groups);
-         groups = pvr_csb_unpack(&w[3], CDMCTRL_KERNEL3).workgroup_x + 1U;
+      list_for_each_entry (const struct pvr_bo, bo, &csb->pvr_bo_list, link) {
+         const uint32_t *end = (bo == csb->pvr_bo)
+                                  ? (const uint32_t *)csb->next
+                                  : (const uint32_t *)((const uint8_t *)bo->bo->map +
+                                                       bo->bo->size);
+         for (const uint32_t *w = bo->bo->map; w + 8 <= end; w++) {
+            if (pvr_csb_unpack(&w[1], CDMCTRL_KERNEL1).data_addr.addr !=
+                   pipe->compute.pds_primary.data_offset ||
+                pvr_csb_unpack(&w[2], CDMCTRL_KERNEL2).code_addr.addr !=
+                   pipe->compute.pds_primary.code_offset)
+               continue;
+            assert(!groups);
+            groups = pvr_csb_unpack(&w[3], CDMCTRL_KERNEL3).workgroup_x + 1U;
+         }
       }
    }
    return groups;
@@ -34138,7 +34293,7 @@ run_tess_prefix_order_child(const char *bvnc)
          .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
          .commandBufferCount = ARRAY_SIZE(group_cbs),
       }, group_cbs) == VK_SUCCESS);
-      const uint32_t mul = (cps == 1U) ? 10U : 2U;
+      const uint32_t mul = (cps == 1U) ? 20U : 2U;
       for (uint32_t extra = 0U; extra < ARRAY_SIZE(group_cbs); extra++) {
          const VkCommandBuffer group_cb = group_cbs[extra];
          assert(p_vkBeginCommandBuffer(group_cb, &(VkCommandBufferBeginInfo){
@@ -36551,8 +36706,8 @@ run_tess_prefix_order_child(const char *bvnc)
       p_vkCmdBindPipeline(cb_iv, VK_PIPELINE_BIND_POINT_GRAPHICS, p_iv);
       p_vkCmdPushConstants(cb_iv, pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
       p_vkCmdBindVertexBuffers(cb_iv, 0U, 1U, &vb, &vb_off);
-      const uint32_t inst = iv_cases[ii].hw_ind ? 16U : 300U;
-      p_vkCmdDraw(cb_iv, 6U, inst, 0U, 0U); /* 32 patches (hw_ind) / 600 patches (fallback) */
+      const uint32_t inst = iv_cases[ii].hw_ind ? 16U : 520U;
+      p_vkCmdDraw(cb_iv, 6U, inst, 0U, 0U); /* 32 patches (hw_ind) / 1040 patches (fallback) */
       p_vkCmdEndRenderPass(cb_iv);
       assert(p_vkEndCommandBuffer(cb_iv) == VK_SUCCESS);
 
@@ -36614,7 +36769,7 @@ run_tess_prefix_order_child(const char *bvnc)
    p_vkCmdBindPipeline(cb_ovf, VK_PIPELINE_BIND_POINT_GRAPHICS, p_a);
    p_vkCmdPushConstants(cb_ovf, pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
    p_vkCmdBindVertexBuffers(cb_ovf, 0U, 1U, &vb, &vb_off);
-   p_vkCmdDraw(cb_ovf, 6U, 300U, 0U, 0U);
+   p_vkCmdDraw(cb_ovf, 6U, 520U, 0U, 0U);
    p_vkCmdEndRenderPass(cb_ovf);
    assert(p_vkEndCommandBuffer(cb_ovf) == VK_SUCCESS);
    struct pvr_volcanic_cmd_buffer *drv_ovf = pvr_volcanic_cmd_buffer_from_handle(cb_ovf);
@@ -36747,10 +36902,10 @@ run_tess_prefix_order_child(const char *bvnc)
    p_vkCmdBindPipeline(cb_mix, VK_PIPELINE_BIND_POINT_GRAPHICS, p_a);
    p_vkCmdPushConstants(cb_mix, pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
    p_vkCmdBindVertexBuffers(cb_mix, 0U, 1U, &vb, &vb_off);
-   p_vkCmdDraw(cb_mix, 6U, 300U, 0U, 0U); /* 600 patches -> indirect_draws[0] */
-   p_vkCmdDraw(cb_mix, 6U, 1U, 0U, 0U);   /* 2 patches   -> hw_indirect */
-   p_vkCmdDraw(cb_mix, 6U, 1U, 0U, 0U);   /* 2 patches   -> hw_indirect */
-   p_vkCmdDraw(cb_mix, 6U, 300U, 0U, 0U); /* 600 patches -> indirect_draws[1] */
+   p_vkCmdDraw(cb_mix, 6U, 520U, 0U, 0U); /* 1040 patches -> indirect_draws[0] */
+   p_vkCmdDraw(cb_mix, 6U, 1U, 0U, 0U);   /* 2 patches    -> hw_indirect */
+   p_vkCmdDraw(cb_mix, 6U, 1U, 0U, 0U);   /* 2 patches    -> hw_indirect */
+   p_vkCmdDraw(cb_mix, 6U, 520U, 0U, 0U); /* 1040 patches -> indirect_draws[1] */
    p_vkCmdDraw(cb_mix, 6U, 1U, 0U, 0U);   /* 2 patches   -> hw_indirect */
    p_vkCmdEndRenderPass(cb_mix);
    assert(p_vkEndCommandBuffer(cb_mix) == VK_SUCCESS);
@@ -37869,19 +38024,19 @@ run_tess_prefix_order_child(const char *bvnc)
           *     guards stay deferred until QueueWaitIdle.
           * H2: Non-head already-signaled non-overflowed guards are reaped
           *     opportunistically behind a pending guard.
-          * H3: Reaching PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER (8) evicts only
-          *     the oldest guard(s) instead of draining all 8.
+          * H3: Reaching PVR_VOLCANIC_TESS_OVF_GUARD_MAX_DEFER (32) evicts only
+          *     the oldest guard(s) instead of draining all 32.
           */
          {
-            const uint32_t n_h = 9U;
-            VkImage h_img[9];
-            VkDeviceMemory h_mem[9];
-            VkImageView h_iv[9];
-            VkFramebuffer h_fb[9];
-            VkCommandBuffer h_cb[9];
-            struct pvr_volcanic_tess_draw_cmd *h_dc[9];
-            struct pvr_volcanic_tess_patch_desc *h_pd[9];
-            struct pvr_volcanic_sub_cmd *h_sub[9];
+            const uint32_t n_h = 33U;
+            VkImage h_img[33];
+            VkDeviceMemory h_mem[33];
+            VkImageView h_iv[33];
+            VkFramebuffer h_fb[33];
+            VkCommandBuffer h_cb[33];
+            struct pvr_volcanic_tess_draw_cmd *h_dc[33];
+            struct pvr_volcanic_tess_patch_desc *h_pd[33];
+            struct pvr_volcanic_sub_cmd *h_sub[33];
             for (uint32_t k = 0U; k < n_h; k++) {
                assert(p_vkCreateImage(device, &(VkImageCreateInfo){
                   .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -37934,7 +38089,7 @@ run_tess_prefix_order_child(const char *bvnc)
                p_vkCmdBindPipeline(h_cb[k], VK_PIPELINE_BIND_POINT_GRAPHICS, p_a);
                p_vkCmdPushConstants(h_cb[k], pl, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0U, 4U, &lvl);
                p_vkCmdBindVertexBuffers(h_cb[k], 0U, 1U, &vb, &vb_off);
-               p_vkCmdDraw(h_cb[k], 6U, 300U, 0U, 0U);
+               p_vkCmdDraw(h_cb[k], 6U, 520U, 0U, 0U);
                p_vkCmdEndRenderPass(h_cb[k]);
                assert(p_vkEndCommandBuffer(h_cb[k]) == VK_SUCCESS);
 
@@ -38017,8 +38172,50 @@ run_tess_prefix_order_child(const char *bvnc)
             h_dc[0]->overflow = 0U;
             memset(&h_pd[0][0], 0, sizeof(h_pd[0][0]));
 
-            /* H3: At MAX_DEFER (8), submitting a 9th disjoint ovf=1 guard
-             * evicts only the oldest guard (8 remain), not all 8.
+            /* Wave 90 H1b: submit->wait_count > 0 with a signaled semaphore
+             * must NOT unconditionally flush unrelated disjoint guard h_cb[0].
+             */
+            {
+               LOAD_DEV(vkCreateSemaphore);
+               LOAD_DEV(vkDestroySemaphore);
+               VkSemaphore sig_sem = VK_NULL_HANDLE;
+               assert(p_vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
+                  .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+               }, NULL, &sig_sem) == VK_SUCCESS);
+               assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                  .signalSemaphoreCount = 1U,
+                  .pSignalSemaphores = &sig_sem,
+               }, VK_NULL_HANDLE) == VK_SUCCESS);
+               assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+               h_dc[0]->overflow = 1U;
+               h_pd[0][0] = (struct pvr_volcanic_tess_patch_desc){
+                  .vtx_count = 4U, .idx_count = 6U,
+               };
+               assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                  .commandBufferCount = 1U, .pCommandBuffers = &h_cb[0],
+               }, VK_NULL_HANDLE) == VK_SUCCESS);
+               assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+               const VkPipelineStageFlags wait_stage =
+                  VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+               assert(p_vkQueueSubmit(queue, 1U, &(VkSubmitInfo){
+                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                  .waitSemaphoreCount = 1U,
+                  .pWaitSemaphores = &sig_sem,
+                  .pWaitDstStageMask = &wait_stage,
+                  .commandBufferCount = 1U, .pCommandBuffers = &cb_disj,
+               }, VK_NULL_HANDLE) == VK_SUCCESS);
+               assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 1);
+               assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+               assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
+               h_dc[0]->overflow = 0U;
+               memset(&h_pd[0][0], 0, sizeof(h_pd[0][0]));
+               p_vkDestroySemaphore(device, sig_sem, NULL);
+            }
+
+            /* H3: At MAX_DEFER (32), submitting a 33rd disjoint ovf=1 guard
+             * evicts only the oldest guard (32 remain), not all 32.
              */
             for (uint32_t k = 0U; k < n_h; k++) {
                h_dc[k]->overflow = 1U;
@@ -38032,11 +38229,11 @@ run_tess_prefix_order_child(const char *bvnc)
                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                .commandBufferCount = n_h, .pCommandBuffers = h_cb,
             }, VK_NULL_HANDLE) == VK_SUCCESS);
-            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 8);
-            assert(g_tess_ovf_cdm_spy.render_calls == 10U);
+            assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 32);
+            assert(g_tess_ovf_cdm_spy.render_calls == 34U);
             assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
             assert(p_atomic_read(&pvr_q->volcanic_tess_ovf_guard_count) == 0);
-            assert(g_tess_ovf_cdm_spy.render_calls == 18U);
+            assert(g_tess_ovf_cdm_spy.render_calls == 66U);
             for (uint32_t k = 0U; k < n_h; k++) {
                h_dc[k]->overflow = 0U;
                memset(&h_pd[k][0], 0, sizeof(h_pd[k][0]));
@@ -58267,7 +58464,7 @@ run_tess_gs_geom_hazard_child(void)
       bool expect_spec_ovf;
    } ubo_overlap_cases[3] = {
       { pipes[2], pl_no_img, dset_no_img, 1U, false },   /* tess hw_indirect */
-      { pipes[2], pl_no_img, dset_no_img, 600U, true },  /* tess speculative overflow (N > 8 chunks) */
+      { pipes[2], pl_no_img, dset_no_img, 1200U, true }, /* tess speculative overflow (N > 16 chunks) */
       { pipes[8], pl, dset_disjoint, 1U, false },        /* direct GS hw_indirect */
    };
    for (unsigned c = 0U; c < ARRAY_SIZE(ubo_overlap_cases); c++) {
@@ -58676,7 +58873,7 @@ run_tess_gs_geom_hazard_child(void)
       p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
       p_vkCmdEndRendering(cb);
 
-      /* Frag-only barrier -> speculative tess pass (600 instances, N > 8 chunks). */
+      /* Frag-only barrier -> speculative tess pass (1200 instances, N > 16 chunks). */
       p_vkCmdPipelineBarrier2(cb, &frag_only_dep);
       p_vkCmdBeginRendering(cb, &ri_color);
       p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipes[2]);
@@ -58684,7 +58881,7 @@ run_tess_gs_geom_hazard_child(void)
                                 0U, 1U, &dset_no_img, 0U, NULL);
       p_vkCmdSetViewport(cb, 0U, 1U, &vp);
       p_vkCmdSetScissor(cb, 0U, 1U, &sc);
-      p_vkCmdDraw(cb, 3U, 600U, 0U, 0U);
+      p_vkCmdDraw(cb, 3U, 1200U, 0U, 0U);
       p_vkCmdEndRendering(cb);
 
       /* Pass 3: forces resolve_tess_guards_ex() on entry (line 8163). */
@@ -61940,8 +62137,8 @@ run_spec_tess_pass_abort_guard_child(void)
       .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0U, 1U, 0U, 1U },
    }, NULL, &ds_view) == VK_SUCCESS);
 
-   /* 512 patches * 4 ctrl pts = 2048 verts -> exceeds 8 static hw_indirect chunks -> spec_hw_ind */
-   const uint32_t vtx_count = 2048U;
+   /* 1024 patches * 4 ctrl pts = 4096 verts -> exceeds 16 static hw_indirect chunks -> spec_hw_ind */
+   const uint32_t vtx_count = 4096U;
    VkBuffer vb = VK_NULL_HANDLE;
    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
    assert(p_vkCreateBuffer(device, &(VkBufferCreateInfo){

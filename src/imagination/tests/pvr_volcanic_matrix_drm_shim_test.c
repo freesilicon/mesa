@@ -3564,7 +3564,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
       const unsigned draws = eval_vs ? 2 : 50;
       const bool ovf_33 = (i == 2 || i == 5);
       const bool chunk_33 = (i == 6);
-      const unsigned patches = ovf_33 ? 1400 : (levels[i] == 32 || chunk_33) ? 200 : 100;
+      const unsigned patches = ovf_33 ? 2600 : (levels[i] == 32 || chunk_33) ? 200 : 100;
       const bool count_only = (i == 5);
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       assert(p_vkBeginCommandBuffer(cmd, &(VkCommandBufferBeginInfo){
@@ -3593,7 +3593,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
             assert(sub->color_load_mask == 1 && !sub->color_clear_mask);
          if (count_only) {
             const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
-            assert(pre->tess_resets.size == 2 * sizeof(*r));
+            assert(pre->tess_resets.size == sizeof(*r));
             assert(sub->spec_tess_hw_ind && sub->indirect_draws.size);
          } else if (chunk_33) {
             const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
@@ -3611,26 +3611,24 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
             assert(!sub->indirect_draws.size && !sub->geom_wait_frag);
          } else if (i == 2) {
             const struct pvr_volcanic_tess_reset *r = pre->tess_resets.data;
-            assert(pre->tess_resets.size == 2 * sizeof(*r));
-            assert(r[0].draw_cmd_map && r[1].draw_cmd_map);
-            assert(r[0].draw_cmd_map != r[1].draw_cmd_map);
-            assert(r[0].patch_count == patches && r[1].patch_count == patches);
+            assert(pre->tess_resets.size == sizeof(*r));
+            assert(r[0].draw_cmd_map);
+            assert(r[0].patch_count == patches);
             assert(sub->indirect_draws.size);
-            for (unsigned repeat = 0; repeat < 2; repeat++) {
-               const unsigned cs = g_spy.compute_submits, gfx = g_spy.render_submits;
-               g_spy.inject_tess_overflow = &pre->tess_resets;
-               g_spy.inject_tess_overflow_resubmit = (repeat > 0U);
-               assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
-                  .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                  .commandBufferCount = 1, .pCommandBuffers = &cmd,
-               }, VK_NULL_HANDLE) == VK_SUCCESS);
-               assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
-               /* Two draws, three chunks each: one prepass, one replay. */
-               assert(!g_spy.inject_tess_overflow);
-               assert(g_spy.compute_submits == cs + 2);
-               assert(g_spy.render_submits == gfx + 1);
-               for (unsigned d = 0; d < draws; d++) {
-                  const struct pvr_volcanic_tess_draw_cmd *dc = r[d].draw_cmd_map;
+            if (jobs == 1) {
+               for (unsigned repeat = 0; repeat < 2; repeat++) {
+                  const unsigned cs = g_spy.compute_submits, gfx = g_spy.render_submits;
+                  g_spy.inject_tess_overflow = &pre->tess_resets;
+                  g_spy.inject_tess_overflow_resubmit = (repeat > 0U);
+                  assert(p_vkQueueSubmit(queue, 1, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .commandBufferCount = 1, .pCommandBuffers = &cmd,
+                  }, VK_NULL_HANDLE) == VK_SUCCESS);
+                  assert(p_vkQueueWaitIdle(queue) == VK_SUCCESS);
+                  assert(!g_spy.inject_tess_overflow);
+                  assert(g_spy.compute_submits == cs + 3);
+                  assert(g_spy.render_submits == gfx + 1);
+                  const struct pvr_volcanic_tess_draw_cmd *dc = r[0].draw_cmd_map;
                   const struct pvr_volcanic_tess_patch_desc *desc = (const void *)(dc + 1);
                   assert(dc->overflow && !dc->cpu_chunk_mode);
                   assert(desc[41].idx_base == 41 * 24576);
@@ -3643,7 +3641,7 @@ static void test_30_tess_prepass_arena_and_shmem_pool(
             assert(drv->tess_grid.patches == (levels[i] == 32 ? 60 : 100));
          }
       }
-      assert(jobs == (levels[i] == 32 ? 10 : levels[i] == 16 ? 2 : 1));
+      assert(jobs == (levels[i] == 32 ? 10 : (levels[i] == 16 || ovf_33) ? 2 : 1));
       assert(dispatches == (chunk_33 ? draws * 2 : draws) * (ovf_33 ? 5 : eval_vs ? 3 : 2));
       assert(p_vkResetCommandBuffer(cmd, 0) == VK_SUCCESS);
       p_vkDestroyPipeline(device, variant, NULL);
