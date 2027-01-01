@@ -7815,6 +7815,7 @@ static bool vemit_mov_convert_ex(struct vemit_ctx *vc,
          vc->d0_waited_wf1 = false;
       if (vc->wf_batch_limit) {
          vc->wf[idx].count = 1U;
+         vc->wf[idx].dedicated = true;
          vwf_mark(vc->wf[idx].writes,
                   (struct vwf_range){ dst, dst_count ? dst_count : count });
          vwf_mark(vc->wf[idx].reads,

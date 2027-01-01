@@ -23271,6 +23271,7 @@ static void test_volcanic_w96_pco_fixes_and_opts(pco_ctx *dxt_ctx);
 static void test_volcanic_w97_pco_fixes_and_opts(pco_ctx *dxt_ctx, pco_ctx *csf4_ctx);
 static void test_volcanic_w98_pco_fixes(pco_ctx *dxt_ctx);
 static void test_volcanic_w99_splat_and_pck_prog(pco_ctx *dxt_ctx);
+static void test_volcanic_w100_absneg_and_narrow_flags(pco_ctx *dxt_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23531,6 +23532,7 @@ int main(void)
       test_volcanic_w97_pco_fixes_and_opts(volcanic_ctx, csf4_ctx);
       test_volcanic_w98_pco_fixes(volcanic_ctx);
       test_volcanic_w99_splat_and_pck_prog(volcanic_ctx);
+      test_volcanic_w100_absneg_and_narrow_flags(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -42071,4 +42073,102 @@ test_volcanic_w99_splat_and_pck_prog(pco_ctx *dxt_ctx)
    }
 
    printf("PASS: volcanic_w99_splat_and_pck_prog\n");
+}
+
+static void
+test_volcanic_w100_absneg_and_narrow_flags(pco_ctx *dxt_ctx)
+{
+   /* 1. narrow_pck_prog() skips comp0 users carrying olchk or end flags. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w100_narrow_flags");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref sh4 = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4U);
+
+      pco_ref p_ol_d = pco_ref_new_ssa(b.func, 32, 4);
+      pco_instr *p_ol = pco_pck_prog(&b, p_ol_d, sh4,
+                                     pco_ref_imm32(PCO_PCK_FORMAT_U8888),
+                                     .scale = true, .rpt = 4U);
+      pco_instr *c_ol = pco_comp(&b, pco_ref_new_ssa32(b.func), p_ol_d,
+                                 pco_ref_imm8(0U));
+      if (pco_instr_has_olchk(c_ol))
+         pco_instr_set_olchk(c_ol, true);
+
+      pco_ref p_end_d = pco_ref_new_ssa(b.func, 32, 4);
+      pco_instr *p_end = pco_pck_prog(&b, p_end_d, sh4,
+                                      pco_ref_imm32(PCO_PCK_FORMAT_U8888),
+                                      .scale = true, .rpt = 4U);
+      pco_instr *c_end = pco_comp(&b, pco_ref_new_ssa32(b.func), p_end_d,
+                                  pco_ref_imm8(0U));
+      if (pco_instr_has_end(c_end))
+         pco_instr_set_end(c_end, true);
+
+      bool progress = pco_volcanic_opt_narrow_pck_prog(shader);
+      if (pco_instr_has_olchk(c_ol)) {
+         test_check(pco_ref_get_chans(p_ol->dest[0]) == 4U &&
+                    pco_instr_get_rpt(p_ol) == 4U,
+                    "olchk comp0 blocks narrow_pck_prog");
+      }
+      if (pco_instr_has_end(c_end)) {
+         test_check(pco_ref_get_chans(p_end->dest[0]) == 4U &&
+                    pco_instr_get_rpt(p_end) == 4U,
+                    "end comp0 blocks narrow_pck_prog");
+      }
+      if (pco_instr_has_olchk(c_ol) && pco_instr_has_end(c_end))
+         test_check(!progress, "narrow_pck_prog reports no progress on guarded comps");
+      ralloc_free(shader->nir);
+   }
+
+   /* 2. Volcanic pco_opt() folds fabs -> fneg -> fadd into fadd .abs.neg. */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w100_absneg_fold");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref sh0 = pco_ref_hwreg(0, PCO_REG_CLASS_SHARED);
+
+      pco_ref a = pco_ref_new_ssa32(b.func);
+      pco_fabs(&b, a, sh0);
+      pco_ref n = pco_ref_new_ssa32(b.func);
+      pco_fneg(&b, n, a);
+      pco_ref res = pco_ref_new_ssa32(b.func);
+      pco_instr *fadd = pco_fadd(&b, res, n, pco_ref_imm32(0x3f800000U));
+
+      test_check(pco_opt(shader), "volcanic pco_opt makes progress on fabs->fneg->fadd");
+      test_check(fadd->src[0].abs && fadd->src[0].neg &&
+                 pco_ref_is_hwreg(fadd->src[0]) && fadd->src[0].val == 0U,
+                 "fabs->fneg->fadd folds into fadd .abs.neg on sh0");
+      ralloc_free(shader->nir);
+   }
+
+   /* 3. Post-RA redundant mbyp elimination keeps live_temps_mask exact across
+    *    the extended live range (prevents TAP/scratch from clobbering r7).
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(dxt_ctx, "w100_live_temps");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref r7 = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref vsc = pco_ref_hwreg(70, PCO_REG_CLASS_VOLCANIC_CONST);
+
+      pco_instr *def = pco_mbyp(&b, r7, vsc);
+      pco_instr *mid = pco_mbyp(&b, r0, pco_ref_imm32(0U));
+      pco_instr *dup = pco_mbyp(&b, r7, vsc);
+      pco_instr *use = pco_fadd(&b, pco_ref_hwreg(0, PCO_REG_CLASS_PIXOUT), r7, r7);
+      (void)dup;
+      (void)use;
+      /* Simulate RA marking r7 dead at mid because dup originally redefined it. */
+      def->live_temps = 10U;
+      def->live_temps_mask[0] = (1ULL << 7);
+      mid->live_temps = 10U;
+      mid->live_temps_mask[0] = (1ULL << 0);
+      dup->live_temps = 10U;
+      dup->live_temps_mask[0] = (1ULL << 7);
+      use->live_temps = 10U;
+      use->live_temps_mask[0] = (1ULL << 7);
+
+      pco_post_ra_legalize(shader);
+      test_check((mid->live_temps_mask[0] & (1ULL << 7)) != 0ULL,
+                 "volcanic_elim_redundant_mbyps keeps r7 live on intervening instr");
+      ralloc_free(shader->nir);
+   }
+
+   printf("PASS: volcanic_w100_absneg_and_narrow_flags\n");
 }
