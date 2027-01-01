@@ -10451,18 +10451,37 @@ void PVR_PER_ARCH(CmdCopyBuffer2)(VkCommandBuffer commandBuffer,
       return;
    }
 
+   const bool same_bo = src_buf->vma->bo == dst_buf->vma->bo;
+   const uint64_t src_bo_off = src_buf->vma->bo_offset;
+   const uint64_t dst_bo_off = dst_buf->vma->bo_offset;
+   bool has_pending = false;
+   uint64_t pend_src_off = 0ULL;
+   uint64_t pend_dst_off = 0ULL;
+   uint64_t pend_size = 0ULL;
+
    for (uint32_t r = 0U; r < pCopyBufferInfo->regionCount; r++) {
       const VkBufferCopy2 *reg = &pCopyBufferInfo->pRegions[r];
       if (reg->size == 0U)
          continue;
 
       const bool overlap =
-         src_buf->vma->bo == dst_buf->vma->bo &&
-         pvr_volcanic_ranges_overlap(src_buf->vma->bo_offset + reg->srcOffset,
+         same_bo &&
+         pvr_volcanic_ranges_overlap(src_bo_off + reg->srcOffset,
                                      reg->size,
-                                     dst_buf->vma->bo_offset + reg->dstOffset,
+                                     dst_bo_off + reg->dstOffset,
                                      reg->size);
       if (overlap) {
+         if (has_pending) {
+            if (pvr_volcanic_emit_gpu_linear_copy(
+                   cmd_buffer,
+                   src_buf->dev_addr.addr + pend_src_off,
+                   dst_buf->dev_addr.addr + pend_dst_off,
+                   pend_size) != VK_SUCCESS)
+               return;
+            pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd,
+                                       dst_buf->vma);
+            has_pending = false;
+         }
          pvr_volcanic_record_copy_buffer_region(cmd_buffer,
                                                 pCopyBufferInfo->srcBuffer,
                                                 pCopyBufferInfo->dstBuffer,
@@ -10470,10 +10489,46 @@ void PVR_PER_ARCH(CmdCopyBuffer2)(VkCommandBuffer commandBuffer,
          continue;
       }
 
-      if (pvr_volcanic_emit_gpu_linear_copy(cmd_buffer,
-                                            src_buf->dev_addr.addr + reg->srcOffset,
-                                            dst_buf->dev_addr.addr + reg->dstOffset,
-                                            reg->size) != VK_SUCCESS)
+      if (has_pending) {
+         uint64_t next_src = 0ULL, next_dst = 0ULL, merged_size = 0ULL;
+         bool can_merge =
+            !__builtin_add_overflow(pend_src_off, pend_size, &next_src) &&
+            !__builtin_add_overflow(pend_dst_off, pend_size, &next_dst) &&
+            next_src == reg->srcOffset &&
+            next_dst == reg->dstOffset &&
+            !__builtin_add_overflow(pend_size, reg->size, &merged_size);
+         if (can_merge && same_bo) {
+            uint64_t sbo = 0ULL, dbo = 0ULL;
+            can_merge =
+               !__builtin_add_overflow(src_bo_off, pend_src_off, &sbo) &&
+               !__builtin_add_overflow(dst_bo_off, pend_dst_off, &dbo) &&
+               !pvr_volcanic_ranges_overlap(sbo, merged_size, dbo, merged_size);
+         }
+         if (can_merge) {
+            pend_size = merged_size;
+            continue;
+         }
+         if (pvr_volcanic_emit_gpu_linear_copy(
+                cmd_buffer,
+                src_buf->dev_addr.addr + pend_src_off,
+                dst_buf->dev_addr.addr + pend_dst_off,
+                pend_size) != VK_SUCCESS)
+            return;
+         pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, dst_buf->vma);
+      }
+
+      pend_src_off = reg->srcOffset;
+      pend_dst_off = reg->dstOffset;
+      pend_size = reg->size;
+      has_pending = true;
+   }
+
+   if (has_pending) {
+      if (pvr_volcanic_emit_gpu_linear_copy(
+             cmd_buffer,
+             src_buf->dev_addr.addr + pend_src_off,
+             dst_buf->dev_addr.addr + pend_dst_off,
+             pend_size) != VK_SUCCESS)
          return;
       pvr_volcanic_mark_bo_write(cmd_buffer->current_sub_cmd, dst_buf->vma);
    }
@@ -22177,10 +22232,25 @@ pvr_volcanic_tess_hw_indirect_chunk_plan(const struct pvr_volcanic_cmd_buffer *c
        per_patch_bytes == 0ULL)
       return 0U;
    uint64_t max_chunk_bytes = 0ULL;
+   uint64_t total_patches = 0ULL;
+   uint64_t total_bytes = 0ULL;
+   uint64_t fixed_per_chunk =
+      sizeof(struct pvr_volcanic_tess_draw_cmd) + 192ULL;
+   if (max_patches > PVR_VOLCANIC_TESS_PREFIX_THRESHOLD) {
+      fixed_per_chunk +=
+         (uint64_t)DIV_ROUND_UP(max_patches,
+                                PVR_VOLCANIC_TESS_PREFIX_BLOCK_PATCHES) * 16ULL;
+   }
+   uint64_t fixed_bytes = 0ULL;
    if (__builtin_mul_overflow((uint64_t)max_patches, per_patch_bytes,
                               &max_chunk_bytes) ||
        max_chunk_bytes == 0ULL ||
-       chunks > PVR_VOLCANIC_TESS_HW_IND_MAX_DRAW_BYTES / max_chunk_bytes)
+       __builtin_mul_overflow((uint64_t)prims_per_inst, (uint64_t)batch_insts,
+                              &total_patches) ||
+       __builtin_mul_overflow(total_patches, per_patch_bytes, &total_bytes) ||
+       __builtin_mul_overflow(chunks, fixed_per_chunk, &fixed_bytes) ||
+       __builtin_add_overflow(total_bytes, fixed_bytes, &total_bytes) ||
+       total_bytes > PVR_VOLCANIC_TESS_HW_IND_MAX_DRAW_BYTES)
       return 0U;
    if (max_patches_out)
       *max_patches_out = max_patches;
