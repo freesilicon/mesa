@@ -154,6 +154,13 @@ opt_volcanic_minmax.extend([
     ('fadd', ('fsat', a), b)),
    (('bcsel@32', ('fneu', a, a), '#c(const_finite_not_negzero)', ('ffma', ('fsat', a), '#b(const_finite)', c)),
     ('ffma', ('fsat', a), b, c)),
+   # fmin(a, 1.0) returns 1.0 on NaN and fmax(a, 0.0) returns +0.0 on NaN, so
+   # fold surviving NaN-guard selects around fmul(fmin(a, 1.0), b) and
+   # fadd(fmax(a, 0.0), b) with matching finite constants.
+   (('bcsel@32', ('fneu', a, a), '#b(const_finite)', ('fmul', ('fmin', a, 1.0), b)),
+    ('fmul', ('fmin(preserve_nan_inf_sz)', a, 1.0), b)),
+   (('bcsel@32', ('fneu', a, a), '#b(const_finite_not_negzero)', ('fadd', ('fmax', a, 0.0), b)),
+    ('fadd', ('fmax(preserve_nan_inf)', a, 0.0), b)),
 ])
 
 # Fold clamp(a, +0.0, 1.0) into fsat after the NaN checks are removed so
@@ -232,8 +239,9 @@ const_in_unit(const nir_search_state *state, const nir_alu_instr *instr,
    for (unsigned i = 0; i < num_components; i++) {
       if (!nir_src_is_const(instr->src[src].src))
          return false;
+      uint32_t u = nir_src_comp_as_uint(instr->src[src].src, swizzle[i]);
       float f = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
-      if (!(f >= 0.0f && f <= 1.0f))
+      if ((u & 0x80000000U) || !(f >= 0.0f && f <= 1.0f))
          return false;
    }
    return true;
@@ -247,8 +255,9 @@ const_finite_nonneg(const nir_search_state *state, const nir_alu_instr *instr,
    for (unsigned i = 0; i < num_components; i++) {
       if (!nir_src_is_const(instr->src[src].src))
          return false;
+      uint32_t u = nir_src_comp_as_uint(instr->src[src].src, swizzle[i]);
       float f = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
-      if (!isfinite(f) || f < 0.0f)
+      if (!isfinite(f) || (u & 0x80000000U))
          return false;
    }
    return true;

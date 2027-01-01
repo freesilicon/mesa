@@ -1891,6 +1891,130 @@ static void test_volcanic_fminmax_nir(pco_ctx *ctx)
                  "fsat NaN guard leaves zero fneu/bcsel");
       ralloc_free(b.shader);
    }
+
+   /* P0 fix: i2f* cannot be -0.0, but CAN be negative, so fadd(i2f32(n), 1.0f)
+    * and fadd(fneg(i2f32(n)), -1.0f) can still evaluate to zero.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "cannot_be_zero_i2f");
+      nir_def *n = nir_load_global_2x32(&b, 1, 32, nir_imm_ivec2(&b, 0x60000, 0),
+                                        .align_mul = 4);
+      nir_def *f = nir_i2f32(&b, n);
+      nir_def *nf = nir_fneg(&b, f);
+      nir_def *sum_pos = nir_fadd(&b, f, nir_imm_float(&b, 1.0f));
+      nir_def *sum_neg = nir_fadd(&b, nf, nir_imm_float(&b, -1.0f));
+      test_check(!pco_nir_fval_cannot_be_zero(sum_pos, 0, 0),
+                 "fadd(i2f32(n), 1.0f) can be zero");
+      test_check(!pco_nir_fval_cannot_be_zero(sum_neg, 0, 0),
+                 "fadd(fneg(i2f32(n)), -1.0f) can be zero");
+      test_check(!pco_nir_fval_cannot_be_pos_zero(sum_neg, 0, 0),
+                 "fadd(fneg(i2f32(n)), -1.0f) can be +0.0");
+      ralloc_free(b.shader);
+   }
+
+   /* P1 fix: const_finite_nonneg() and const_in_unit() reject -0.0f. */
+   for (unsigned tc = 0; tc < 2; ++tc) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "negzero_const_guard_%u", tc);
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] =
+         b.shader->info.workgroup_size[2] = 1;
+      nir_def *x = nir_load_global_2x32(&b, 1, 32, nir_imm_ivec2(&b, 0x60000, 0),
+                                        .align_mul = 4);
+      nir_def *is_nan = nir_fneu(&b, x, x);
+      nir_def *m0 = nir_imm_int(&b, 0x80000000U);
+      nir_def *res = tc == 0
+         ? nir_bcsel(&b, is_nan, nir_imm_float(&b, 0.0f),
+                     nir_fmul(&b, nir_fsat(&b, x), m0))
+         : nir_bcsel(&b, is_nan, m0, nir_fsat(&b, nir_fmax(&b, x, m0)));
+      nir_store_global_2x32(&b, res, nir_imm_ivec2(&b, 0x70000, 0),
+                            .write_mask = 1, .align_mul = 4);
+      pco_nir_opt_volcanic_minmax(b.shader);
+      bool has_bcsel = false;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (in, blk) {
+            if (in->type == nir_instr_type_alu &&
+                nir_instr_as_alu(in)->op == nir_op_bcsel)
+               has_bcsel = true;
+         }
+      }
+      test_check(has_bcsel, "-0.0 constant must not fold NaN guard");
+      ralloc_free(b.shader);
+   }
+
+   /* P1 fix: multi-component vec2 fmax with one non-losing src0 still lowers
+    * signed-zero tie-breaking (fminmax_swap_srcs only swaps scalar ops).
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "fminmax_vec2_onesided");
+      nir_def *x = nir_load_global_2x32(&b, 2, 32, nir_imm_ivec2(&b, 0x60000, 0),
+                                        .align_mul = 8);
+      nir_def *y = nir_load_global_2x32(&b, 2, 32, nir_imm_ivec2(&b, 0x61000, 0),
+                                        .align_mul = 8);
+      nir_def *ax = nir_fabs(&b, x);
+      b.fp_math_ctrl = nir_fp_preserve_nan | nir_fp_preserve_inf | nir_fp_preserve_signed_zero;
+      nir_def *r = nir_fmax(&b, ax, y);
+      nir_store_global_2x32(&b, r, nir_imm_ivec2(&b, 0x70000, 0),
+                            .write_mask = 3, .align_mul = 8);
+      test_check(pco_nir_lower_alu(b.shader, true),
+                 "vec2 one-sided fmax lowers signed-zero tie-breaking");
+      bool has_bcsel = false;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (in, blk) {
+            if (in->type == nir_instr_type_alu &&
+                nir_instr_as_alu(in)->op == nir_op_bcsel)
+               has_bcsel = true;
+         }
+      }
+      test_check(has_bcsel, "vec2 one-sided fmax emits tie-break bcsel");
+      ralloc_free(b.shader);
+   }
+
+   /* Wave 93 H2: fmul(fmin(a, 1.0), c) and fadd(fmax(a, 0.0), c) NaN guards. */
+   for (unsigned tc = 0; tc < 2; ++tc) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "fminmax_const_nan_guard_%u", tc);
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] =
+         b.shader->info.workgroup_size[2] = 1;
+      nir_def *x = nir_load_global_2x32(&b, 1, 32, nir_imm_ivec2(&b, 0x60000, 0),
+                                        .align_mul = 4);
+      nir_def *is_nan = nir_fneu(&b, x, x);
+      nir_def *res;
+      if (tc == 0) {
+         nir_def *k = nir_imm_float(&b, 1.442695f);
+         res = nir_bcsel(&b, is_nan, k,
+                         nir_fmul(&b, nir_fmin(&b, x, nir_imm_float(&b, 1.0f)), k));
+      } else {
+         nir_def *k = nir_imm_float(&b, 1.0f);
+         res = nir_bcsel(&b, is_nan, k,
+                         nir_fadd(&b, nir_fmax(&b, x, nir_imm_float(&b, 0.0f)), k));
+      }
+      nir_store_global_2x32(&b, res, nir_imm_ivec2(&b, 0x70000, 0),
+                            .write_mask = 1, .align_mul = 4);
+      test_check(pco_nir_opt_volcanic_minmax(b.shader),
+                 "pco_nir_opt_volcanic_minmax folds fmin/fmax const NaN guard");
+      nir_opt_dce(b.shader);
+      bool has_fneu = false, has_bcsel = false;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (in, blk) {
+            if (in->type == nir_instr_type_alu) {
+               nir_op op = nir_instr_as_alu(in)->op;
+               if (op == nir_op_fneu) has_fneu = true;
+               if (op == nir_op_bcsel) has_bcsel = true;
+            }
+         }
+      }
+      test_check(!has_fneu && !has_bcsel,
+                 "fmin/fmax const NaN guard leaves zero fneu/bcsel");
+      ralloc_free(b.shader);
+   }
 }
 
 /* Float modifiers must not become integer ones: max.s32(-x, y) on the bits of
@@ -40803,16 +40927,62 @@ test_volcanic_redundant_mbyp_elim(pco_ctx *ctx)
    pco_ld(&b, r0, pco_ref_drc(0), pco_ref_imm8(4), r1);
    pco_mbyp(&b, r2, r0);
 
+   /* 5. Track PCO_REG_CLASS_VOLCANIC_CONST (vsc1) across unrelated FITRP/SMP. */
+   pco_ref vsc1 = pco_ref_hwreg(1, PCO_REG_CLASS_VOLCANIC_CONST);
+   pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+   pco_ref r6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+   pco_ref r7 = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+   pco_mbyp(&b, r2, vsc1);
+   /* FITRP writes r4..r5 (src[3] = 2u); must NOT wipe r2 = vsc1. */
+   pco_instr *fitrp = pco_instr_create(b.func, 1, 4);
+   fitrp->op = PCO_OP_FITRP;
+   fitrp->dest[0] = r4;
+   fitrp->src[0] = pco_ref_drc(0);
+   fitrp->src[1] = pco_ref_hwreg(0, PCO_REG_CLASS_COEFF);
+   fitrp->src[2] = pco_ref_hwreg(4, PCO_REG_CLASS_COEFF);
+   fitrp->src[3] = pco_ref_val16(2);
+   pco_builder_insert_instr(&b, fitrp);
+   /* SMP writes r0 (src[5] = 1u); must NOT wipe r2 = vsc1. */
+   pco_instr *smp = pco_instr_create(b.func, 1, 6);
+   smp->op = PCO_OP_SMP;
+   smp->dest[0] = r0;
+   smp->src[0] = pco_ref_drc(0);
+   smp->src[1] = pco_ref_hwreg_vec(0, PCO_REG_CLASS_SHARED, 4);
+   smp->src[2] = pco_ref_hwreg_vec(8, PCO_REG_CLASS_TEMP, 2);
+   smp->src[3] = pco_ref_hwreg_vec(4, PCO_REG_CLASS_SHARED, 4);
+   smp->src[4] = pco_ref_null();
+   smp->src[5] = pco_ref_imm8(1);
+   pco_builder_insert_instr(&b, smp);
+   pco_mbyp(&b, r2, vsc1); /* redundant, deleted */
+
+   /* 6. Redundant movi32 is deleted. */
+   pco_movi32(&b, r3, pco_ref_imm32(0x3ba3d70aU));
+   pco_movi32(&b, r3, pco_ref_imm32(0x3ba3d70aU)); /* redundant, deleted */
+
+   /* 7. 64-bit dest at r6 clobbers r6 AND r7, so mbyp r7, vsc1 must stay. */
+   pco_mbyp(&b, r7, vsc1);
+   pco_fadd(&b, pco_ref_bits(r6, 64), r0, r1);
+   pco_mbyp(&b, r7, vsc1); /* must stay */
+
+   /* 8. Indexed dest resets table, so mbyp r2, vsc1 must stay. */
+   pco_mbyp(&b, pco_ref_hwreg_idx_from(0, r4), r0);
+   pco_mbyp(&b, r2, vsc1); /* must stay */
+
    pco_post_ra_legalize(shader);
 
-   unsigned mbyps = 0;
+   unsigned mbyps = 0, movi32s = 0;
    pco_foreach_block_in_func (blk, b.func) {
       pco_foreach_instr_in_block (in, blk) {
          if (in->op == PCO_OP_MBYP)
             mbyps++;
+         if (in->op == PCO_OP_MOVI32)
+            movi32s++;
       }
    }
-   test_check(mbyps == 3U, "redundant mbyp elim keeps 3 essential mbyps and drops 2");
+   /* Kept mbyps: 3 from (1-4) + 1 (set r2=vsc1) + 2 (r7=vsc1 before/after 64-bit)
+    * + 1 (idx dst) + 1 (r2=vsc1 after idx) = 8. Dropped: 3. */
+   test_check(mbyps == 8U, "redundant mbyp elim keeps 8 essential mbyps and drops 3");
+   test_check(movi32s == 1U, "redundant movi32 elim keeps 1 movi32 and drops 1");
    ralloc_free(shader->nir);
    printf("PASS: volcanic_redundant_mbyp_elim\n");
 }
