@@ -264,7 +264,7 @@ struct pvr_device {
       VkPipelineLayout twiddle_copy_pl;
       VkShaderModule twiddle_copy_cs;
       VkPipeline twiddle_copy_pipe;
-      VkPipeline twiddle_fast_pipes[4][3];
+      VkPipeline twiddle_fast_pipes[5][3];
       VkPipelineLayout twiddle3d_b2i_pl;
       VkShaderModule twiddle3d_b2i_cs;
       VkPipeline twiddle3d_b2i_pipe;

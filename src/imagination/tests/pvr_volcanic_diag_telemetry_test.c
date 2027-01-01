@@ -941,6 +941,9 @@ main(void)
    PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_FBCDC_DST);
    PVR_DIAG_XFER_RSN_ADD(PVR_DIAG_XFER_FBCDC_DST);
    PVR_DIAG_XFER_RSN_ADD((enum pvr_diag_xfer_reason)99);
+   pvr_volcanic_diag_telemetry_tess_guard_blk(PVR_DIAG_TG_OVL_WW);
+   pvr_volcanic_diag_telemetry_tess_guard_blk(PVR_DIAG_TG_OVL_RW);
+   pvr_volcanic_diag_telemetry_tess_guard_blk(PVR_DIAG_TG_OVL_RW);
 
    /* Verify fence_wait_count == sum(wait_reason_count). */
    uint64_t wait_sum = 0U;
@@ -978,7 +981,7 @@ main(void)
                       "\"ind\":2,\"tess\":1,\"ext\":1,\"int\":1}") != NULL);
    CHECK(strstr(line, "\"sub_cnt\":{\"gfx\":1,\"comp\":2,\"xfer\":3,"
                       "\"qry\":4,\"ind\":5},") != NULL);
-   char expected_ind_rsn[512];
+   char expected_ind_rsn[768];
    snprintf(expected_ind_rsn, sizeof(expected_ind_rsn),
             "\"ind_rsn\":{\"tess_ovf\":2,\"tess_other\":1,"
             "\"gs\":2,\"xfb\":1,\"base\":1,\"barrier\":1,"
@@ -991,7 +994,10 @@ main(void)
             "\"spec_rej_mask\":%" PRIu32 ",\"spec_rej_last\":%" PRIu32
             ",\"tess_cdm_ready\":2,\"tess_cdm_blocked\":2"
             ",\"cdm_wait_ms\":15,\"tess_ovf_true\":1"
-            ",\"tess_replay_cnt\":1,\"tess_cdm_fallback\":3},",
+            ",\"tess_replay_cnt\":1,\"tess_cdm_fallback\":3"
+            ",\"tess_blk\":{\"cb\":0,\"ord\":0,\"mw\":0,\"ngfx\":0,"
+            "\"wi\":0,\"carg\":0,\"vis\":0,\"nfwr\":0,\"grunk\":0,"
+            "\"swunk\":0,\"ww\":1,\"rw\":2,\"perr\":0,\"evict\":0}},",
             rej_or, rej_b);
    CHECK(strstr(line, expected_ind_rsn) != NULL);
    char expected_xfer_rsn[256];

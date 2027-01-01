@@ -100,7 +100,8 @@ VkResult pvr_QueuePresentKHR(VkQueue _queue,
    VkResult result;
 
    if (queue->volcanic_resolve_tess_guards &&
-       p_atomic_read(&queue->volcanic_tess_ovf_guard_count) > 0) {
+       __atomic_load_n(&queue->volcanic_tess_ovf_guard_count,
+                       __ATOMIC_ACQUIRE) > 0) {
       result = queue->volcanic_resolve_tess_guards(queue, true);
       if (result != VK_SUCCESS)
          return result;
