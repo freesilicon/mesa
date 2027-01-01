@@ -30296,6 +30296,40 @@ run_rt_slot_seq_tracking_child(void)
          assert(p_vkWaitForFences(device, 1U, &fl_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
          p_vkDestroyFence(device, fl_fence, NULL);
 
+         /* Wave 101 W101-D: once volcanic_saw_gs_pre_compute is set,
+          * unfenced submit-tail cross-submit elision is disabled so
+          * keep_tail_geom preserves volcanic_geom_wait_sync for the next
+          * submit's gs_pre_compute. Intra-CB/cross-CB elision stays active.
+          */
+         const bool saved_saw_gspre = pvr_q0->volcanic_saw_gs_pre_compute;
+         pvr_q0->volcanic_saw_gs_pre_compute = true;
+         g_rt_seq_spy.render_submit_count = 0U;
+         g_rt_seq_spy.render_submit_frag_sig_null = 0U;
+         g_rt_seq_spy.export_timeline_frag_calls = 0U;
+         assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1U,
+            .pCommandBuffers = &xcb[7],
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_rt_seq_spy.render_submit_count == 1U);
+         assert(g_rt_seq_spy.render_submit_frag_sig_null == 0U);
+         assert(pvr_q0->volcanic_geom_wait_sync != NULL);
+         assert(p_vkQueueWaitIdle(q0) == VK_SUCCESS);
+         assert(g_rt_seq_spy.export_timeline_frag_calls == 0U);
+         g_rt_seq_spy.render_submit_count = 0U;
+         g_rt_seq_spy.render_submit_frag_sig_null = 0U;
+         VkCommandBuffer pair_w101[2] = { xcb[0], xcb[1] };
+         assert(p_vkQueueSubmit(q0, 1U, &(VkSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 2U,
+            .pCommandBuffers = pair_w101,
+         }, VK_NULL_HANDLE) == VK_SUCCESS);
+         assert(g_rt_seq_spy.render_submit_count == 2U);
+         assert(g_rt_seq_spy.render_submit_frag_sig_null == 1U);
+         assert(pvr_q0->volcanic_geom_wait_sync != NULL);
+         assert(p_vkQueueWaitIdle(q0) == VK_SUCCESS);
+         pvr_q0->volcanic_saw_gs_pre_compute = saved_saw_gspre;
+
          g_rt_seq_spy.track_frag_syncs = false;
          g_rt_seq_spy.record_render_submit = false;
          rctx->ws_ctx->export_timeline_frag = orig_export_tl;
@@ -38950,6 +38984,113 @@ run_tess_prefix_order_child(const char *bvnc)
                   assert(pvr_q1->volcanic_geom_wait_sync != NULL);
                   assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
                   list_del(&empty_gfx_w98.link);
+                  list_add(&gfx_sub_h0->link, &gs_sub->link);
+                  pvr_dev->volcanic.elide_unused_geom_sync = saved_elide;
+
+                  /* Wave 101 W101-A: inert empty graphics sub-cmd carrying
+                   * only PVR_VOLCANIC_LANE_COMPUTE (no LANE_GFX) preserves
+                   * geom_wait_sync across cb_disj -> gs_pre_compute and at
+                   * submit tail when elide_unused_geom_sync is enabled.
+                   */
+                  struct pvr_volcanic_sub_cmd empty_comp_lane_w101 = {
+                     .type = PVR_SUB_CMD_TYPE_GRAPHICS,
+                     .wait_lanes = PVR_VOLCANIC_LANE_COMPUTE,
+                  };
+                  pvr_dev->volcanic.elide_unused_geom_sync = true;
+                  list_addtail(&empty_comp_lane_w101.link, &drv_disj_w98->sub_cmds);
+                  list_del(&gfx_sub_h0->link);
+                  assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .commandBufferCount = 2U, .pCommandBuffers = w98_cbs,
+                  }, VK_NULL_HANDLE) == VK_SUCCESS);
+                  assert(pvr_q1->volcanic_geom_wait_sync != NULL);
+                  assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+
+                  /* Wave 101 W101-B: submit tail [GFX, app_compute(!wait_lanes)]
+                   * preserves geom_wait_sync so a following submit's
+                   * gs_pre_compute overlaps instead of falling back.
+                   * Also verify an empty graphics sub-cmd carrying
+                   * LANE_COMPUTE after app_compute does NOT waste a geom sync.
+                   */
+                  struct pvr_volcanic_sub_cmd app_comp_w101 = {
+                     .type = PVR_SUB_CMD_TYPE_COMPUTE,
+                     .has_compute_dispatch = true,
+                     .is_gs_pre_compute = false,
+                     .cdm_terminated = true,
+                  };
+                  LOAD_DEV(vkCreateFence);
+                  LOAD_DEV(vkDestroyFence);
+                  LOAD_DEV(vkWaitForFences);
+                  LOAD_DEV(vkResetFences);
+                  VkFence w101_fence = VK_NULL_HANDLE;
+                  assert(p_vkCreateFence(device, &(VkFenceCreateInfo){
+                     .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                  }, NULL, &w101_fence) == VK_SUCCESS);
+                  list_inithead(&app_comp_w101.control_stream.pvr_bo_list);
+                  list_del(&empty_comp_lane_w101.link);
+                  list_addtail(&app_comp_w101.link, &drv_disj_w98->sub_cmds);
+                  assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .commandBufferCount = 1U, .pCommandBuffers = &cb_disj,
+                  }, w101_fence) == VK_SUCCESS);
+                  assert(pvr_q1->volcanic_saw_gs_pre_compute);
+                  assert(pvr_q1->volcanic_geom_wait_sync != NULL);
+                  assert(p_vkWaitForFences(device, 1U, &w101_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+                  assert(p_vkResetFences(device, 1U, &w101_fence) == VK_SUCCESS);
+                  assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+                  list_addtail(&empty_comp_lane_w101.link, &drv_disj_w98->sub_cmds);
+                  assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .commandBufferCount = 1U, .pCommandBuffers = &cb_disj,
+                  }, w101_fence) == VK_SUCCESS);
+                  assert(pvr_q1->volcanic_geom_wait_sync == NULL);
+                  assert(p_vkWaitForFences(device, 1U, &w101_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+                  assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+                  p_vkDestroyFence(device, w101_fence, NULL);
+                  list_del(&empty_comp_lane_w101.link);
+                  list_del(&app_comp_w101.link);
+
+                  /* Wave 101 W101-C: idle_frag_only_sem allows gs_pre_compute
+                   * to overlap a frag-only wait semaphore when
+                   * completed_seq >= submit_seq (not only submit_seq == 0).
+                   */
+                  VkSemaphore w101_sem = VK_NULL_HANDLE;
+                  assert(p_vkCreateSemaphore(device, &(VkSemaphoreCreateInfo){
+                     .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                  }, NULL, &w101_sem) == VK_SUCCESS);
+                  assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .signalSemaphoreCount = 1U,
+                     .pSignalSemaphores = &w101_sem,
+                  }, VK_NULL_HANDLE) == VK_SUCCESS);
+                  assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+                  assert(pvr_q1->volcanic_submit_seq > 0ULL);
+                  const uint64_t saved_completed_seq =
+                     __atomic_load_n(&pvr_q1->volcanic_completed_seq,
+                                     __ATOMIC_RELAXED);
+                  __atomic_store_n(&pvr_q1->volcanic_completed_seq,
+                                   pvr_q1->volcanic_submit_seq,
+                                   __ATOMIC_RELEASE);
+                  pvr_q1->volcanic_wait_sync_is_frag_only = false;
+                  pvr_q1->volcanic_geom_overlap_allowed = true;
+                  assert(pvr_q1->volcanic_geom_wait_sync == NULL);
+                  const VkPipelineStageFlags w101_frag_stage =
+                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+                  assert(p_vkQueueSubmit(q1, 1U, &(VkSubmitInfo){
+                     .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .waitSemaphoreCount = 1U,
+                     .pWaitSemaphores = &w101_sem,
+                     .pWaitDstStageMask = &w101_frag_stage,
+                     .commandBufferCount = 1U, .pCommandBuffers = &h_cb[0],
+                  }, VK_NULL_HANDLE) == VK_SUCCESS);
+                  assert(pvr_q1->volcanic_geom_wait_sync != NULL);
+                  assert(!pvr_q1->volcanic_wait_sync_is_frag_only);
+                  assert(pvr_q1->volcanic_geom_overlap_allowed);
+                  assert(p_vkQueueWaitIdle(q1) == VK_SUCCESS);
+                  __atomic_store_n(&pvr_q1->volcanic_completed_seq,
+                                   saved_completed_seq,
+                                   __ATOMIC_RELEASE);
+                  p_vkDestroySemaphore(device, w101_sem, NULL);
                   list_add(&gfx_sub_h0->link, &gs_sub->link);
                   pvr_dev->volcanic.elide_unused_geom_sync = saved_elide;
                }

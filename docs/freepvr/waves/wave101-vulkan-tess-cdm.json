@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave101-vulkan-tess-cdm",
+  "target_sha": "a379fa11b31bb1b0e3bfcdc69e3ea6b20fbfebc9",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-app-compute-tail-geom-sync",
+      "title": "Preserve volcanic_geom_wait_sync across trailing overlapping app_compute sub-commands",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_sub_cmd_is_submit_tail",
+      "attribution": "Skips trailing overlapping application compute sub-commands (pvr_volcanic_sub_cmd_is_app_compute() with wait_lanes == 0) in pvr_volcanic_sub_cmd_is_submit_tail(), matching pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute(), so a following submit's gs_pre_compute waits on (geom_wait_sync, compute_sync) instead of falling back to the prior fragment fence. Verified by drm-shim test W101-B (45/45 imagination suite PASS with MALLOC_PERTURB_=10) and on DXT-48-1536 (0x71244812, FBCDC=0): telemetry tail_app_comp tess_cdm_fallback 32 -> 0 (-100%), cdm_wait_ms 527 -> 482 ms (-45 ms, -8.54%), fence_wait_ns 559.2 -> 515.6 ms (-7.79%), 8-round ABBA (4x fwd+rev, warmup=4, reps=25, real p95 of 8 run medians): tail_app_comp submit_med 16.418 -> 16.161 ms (-1.57%, p95 16.612 -> 17.544 ms), total_med 17.484 -> 17.291 ms (-1.10%), tess_ctrl submit_med 15.908 -> 15.957 ms (+0.31%, control). Pixel dump bad_px=0, smoke FBCDC=0/1 PASS (failures=0), w95_fbcdc_probe FBCDC=0/1 PASS on DXT-48-1536 and smoke FBCDC=0/1 + w95_fbcdc_probe FBCDC=1 PASS on CXTP-48-1536 (0x70244810).",
+      "independent": true
+    },
+    {
+      "id": "h2-empty-gfx-lane-compute-and-cross-submit-elision",
+      "title": "Keep geom_wait_sync across LANE_COMPUTE-only empty graphics sub-commands and disable cross-submit frag elision after gs_pre_compute",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_sub_cmd_can_elide_frag_signal",
+      "attribution": "Relaxes inert empty-graphics wait_lanes checks from == 0U to !(wait_lanes & PVR_VOLCANIC_LANE_GFX) (disallowing LANE_COMPUTE once a trailing app_compute has been skipped) in both pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute() and pvr_volcanic_sub_cmd_is_submit_tail(), disables true cross-submit elision (!next) once queue->volcanic_saw_gs_pre_compute is set so keep_tail_geom preserves volcanic_geom_wait_sync across unfenced submits, allows idle_frag_only_sem when volcanic_completed_seq >= volcanic_submit_seq, and reaps completed compute syncs before lane joins on gs_pre_compute. Verified by drm-shim tests W101-A, W101-B, W101-C, and W101-D (45/45 imagination suite PASS with MALLOC_PERTURB_=10). Intra-CB and cross-CB frag-signal elision remain active. Unfenced tail ABBA on DXT-48-1536 (8 paired runs, real p95 of 8 run medians): submit_med 15.877 -> 15.859 ms (-0.11%, p95 16.126 -> 17.244 ms), total_med 16.859 -> 16.909 ms (+0.29%).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit a379fa11b31bb1b0e3bfcdc69e3ea6b20fbfebc9 touching src/imagination/vulkan/volcanic/pvr_volcanic_queue.c and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Speculative tessellation CDM fallback wait behind prior fragment job across app_compute submit tail (tail_app_comp, 512x512 heavy fragment + 1024-patch tess pass)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=4, reps=25, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 16.418,
+      "candidate_median": 16.161,
+      "baseline_tail": 16.612,
+      "candidate_tail": 17.544,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 27.5 C / skin 30.78 C / max_soc 55.0 C, post battery 27.5 C / skin 31.82 C / max_soc 55.0 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 27.5 C / skin 30.78 C / max_soc 55.0 C, post battery 27.5 C / skin 31.82 C / max_soc 55.0 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
