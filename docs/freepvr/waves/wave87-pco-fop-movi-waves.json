@@ -1,0 +1,46 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave87-pco-fop-movi-waves",
+  "target_sha": "9fb2e08b8913be6088f4355362b52bc33d2c8e06",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-ssa-fop-movi32-bridge",
+      "title": "Bridge pure-immediate MOVI32 separators in SSA FOP wave scheduling",
+      "change_ref": "src/imagination/pco/pco_schedule.c:schedule_volcanic_ssa_fop_waves",
+      "attribution": "Pure-immediate PCO_OP_MOVI32 materializations frequently sit between independent FADD/FMUL/FMAD/FFLR chains, splitting schedule_volcanic_ssa_fop_waves() runs prematurely. Allowing PCO_OP_MOVI32 inside the run, anchoring each MOVI32 immediately before its earliest consumer wave inside the run, and measuring the <= 4 wave-width cap over FOP ops only changes 74/778 corpus fragment shaders (1,498 variants: -684 bytes total, d0 8887->8880, nop 8892->8885, 0 occupancy bucket increases, 0 spills, 0 bad). Across 40 interleaved ABBA paired runs on DXT-48-1536 (8 initial + 24 across 4 code alignments + 8 final 11-shader): gta_d16be1d9 7.5868->7.4835 ms (-1.36%, p95 8.9269->8.6085 ms / -3.57%, paired -0.84%, 26/40 wins, faster on 4/4 code alignments), w3_c6dad1f2 11.9024->11.8312 ms (-0.60%, paired -0.36%, 21/40 wins, paired faster on 4/4 alignments), doom_18fc461d 4.0690->4.0645 ms (-0.11%, p95 -0.19%, 23/40 wins, faster on 4/4 alignments), and doom_54604302 flat (+0.07%, p95 -0.39%, 20/40 wins).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 9fb2e08b8913be6088f4355362b52bc33d2c8e06 touching src/imagination/pco/pco_schedule.c and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader gta_d16be1d9 (second slowest measured game shader; pure-immediate MOVI32 ops split independent FOP runs)",
+    "silicon_profile": "DXT-48-1536 (CSF5, unrooted, pooled 40 interleaved ABBA paired runs = 8 initial + 24 across 4 code alignments + 8 final; p95 is taken over the per-run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 7.5868,
+      "candidate_median": 7.4835,
+      "baseline_tail": 8.9269,
+      "candidate_tail": 8.6085,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (40 paired runs: 8 initial + 24 4-alignment + 8 final)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (40 paired runs: 8 initial + 24 4-alignment + 8 final)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

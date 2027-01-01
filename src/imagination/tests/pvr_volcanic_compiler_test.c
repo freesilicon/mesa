@@ -29745,6 +29745,49 @@ int main(void)
                ralloc_free(snir.shader);
             }
 
+            /* 8g: schedule_volcanic_ssa_fop_waves bridges pure-immediate
+             * MOVI32 separators and anchors them immediately before their
+             * earliest consumer wave.
+             */
+            {
+               nir_builder snir = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                                 pco_ctx_nir_options(volcanic_ctx),
+                                                                 "volcanic_wave87_movi32_fop_waves");
+               pco_shader *ss = pco_shader_create(volcanic_ctx, snir.shader, snir.shader);
+               pco_func *sf = pco_func_create(ss, PCO_FUNC_TYPE_ENTRYPOINT, 0);
+               pco_block *sb = pco_block_create(sf);
+               sb->cf_node.parent = &sf->cf_node;
+               list_addtail(&sb->cf_node.link, &sf->body);
+               pco_builder bb = pco_builder_create(sf, pco_cursor_after_block(sb));
+               pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+               pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+               pco_ref c0 = pco_ref_new_ssa32(sf);
+               pco_ref t0 = pco_ref_new_ssa32(sf);
+               pco_ref u0 = pco_ref_new_ssa32(sf);
+               pco_ref t1 = pco_ref_new_ssa32(sf);
+               pco_ref u1 = pco_ref_new_ssa32(sf);
+               pco_fmul(&bb, t0, r0, r1);
+               pco_fadd(&bb, u0, t0, r0);
+               pco_movi32(&bb, c0, pco_ref_imm32(0x3f000000U));
+               pco_fmul(&bb, t1, r1, r0);
+               pco_fadd(&bb, u1, t1, c0);
+               pco_nop(&bb, .end = true);
+
+               test_check(pco_schedule(ss),
+                          "8g bridges MOVI32 separator into FOP waves");
+               enum pco_op seq[5] = { 0 };
+               unsigned n = 0U;
+               pco_foreach_instr_in_func (ins, sf) {
+                  if (n < 5U)
+                     seq[n++] = ins->op;
+               }
+               test_check(n == 5U && seq[0] == PCO_OP_FMUL &&
+                             seq[1] == PCO_OP_FMUL && seq[2] == PCO_OP_MOVI32 &&
+                             seq[3] == PCO_OP_FADD && seq[4] == PCO_OP_FADD,
+                          "8g anchors MOVI32 before wave 1 and interleaves FMUL/FADD");
+               ralloc_free(snir.shader);
+            }
+
             /* 9a: vemit_ld_block copy elision + dwords==4 start=offset+4 shift
              * (positive: offset==dst[0], disjoint 4-dw, disjoint 2-dw) and
              * negative hazard (offset==dst[3] with limit overlapping dst).
