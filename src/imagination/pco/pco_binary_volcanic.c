@@ -9213,9 +9213,13 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
    }
 
    /* Inputs are never mutated in place; only save address operands that overlap
-    * dst before zeroing dst[0..dwords-1].
+    * dst before zeroing dst[0..dwords-1]. When addr_off overlaps only dst[0],
+    * invert the predicate so dst[0] is zeroed only on OOB lanes (P0, 2-dw)
+    * while in-bounds DMA.LD (!P0, 4-dw) still reads addr_off intact before
+    * overwriting dst[0].
     */
    const bool temp_addr = ld.addr_off.bank == PCO_VOLCANIC_BANK_NONE;
+   bool inplace_d0 = false;
    if (temp_addr && vreg_overlap(ld.addr_base, 2, dst, dwords)) {
       struct pco_volcanic_reg pair;
       if (!vemit_get_even_temp_pair(vc, &pair) ||
@@ -9226,27 +9230,37 @@ static bool vemit_ld_block(struct vemit_ctx *vc, struct pco_volcanic_dma ld,
          goto out;
       ld.addr_base = pair;
    } else if (!temp_addr && vreg_overlap(ld.addr_off, 1, dst, dwords)) {
-      const struct pco_volcanic_reg src = ld.addr_off;
-      if (!vemit_alloc_scratch_temp(vc, &ld.addr_off) ||
-          !vemit_reg_copy(vc, cc, ld.addr_off, src, false, false, false))
-         goto out;
+      if (ld.addr_off.bank == dst.bank && ld.addr_off.index == dst.index &&
+          offset.bank == ld.addr_off.bank && offset.index == ld.addr_off.index &&
+          !vreg_overlap(avail, 1, ld.addr_off, 1)) {
+         inplace_d0 = true;
+      } else {
+         const struct pco_volcanic_reg src = ld.addr_off;
+         if (!vemit_alloc_scratch_temp(vc, &ld.addr_off) ||
+             !vemit_reg_copy(vc, cc, ld.addr_off, src, false, false, false))
+            goto out;
+      }
    }
 
-   /* Gate DMA.LD on offset < limit BEFORE zeroing dst (in case offset/limit
-    * overlaps dst). vemit_fmov_raw() leaves hardware p0 intact.
+   /* Gate DMA.LD on offset < limit (or >= when inplace_d0) BEFORE zeroing dst
+    * (in case offset/limit overlaps dst). vemit_fmov_raw() leaves hardware p0
+    * intact.
     */
-   if (!vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_LESS,
+   if (!vemit_compare_to_p0(vc, cc, PCO_TST_TYPE_MAIN_U32,
+                            inplace_d0 ? PCO_TST_OP_MAIN_GEQUAL
+                                       : PCO_TST_OP_MAIN_LESS,
                             offset, false, false, limit, false, false))
       goto out;
 
    for (unsigned i = 0; i < dwords; ++i) {
-      if (!vemit_fmov_raw(vc, cc, pco_vreg(dst.bank, dst.index + i), zero,
+      enum pco_volcanic_cc zcc = (inplace_d0 && i == 0U) ? PCO_VOLCANIC_CC_P0 : cc;
+      if (!vemit_fmov_raw(vc, zcc, pco_vreg(dst.bank, dst.index + i), zero,
                           false, false, false))
          goto out;
    }
 
    ld.dst = dst;
-   ld.cc = PCO_VOLCANIC_CC_P0;
+   ld.cc = inplace_d0 ? PCO_VOLCANIC_CC_NOT_P0 : PCO_VOLCANIC_CC_P0;
    ld.burst_bytes = avail;
    if (vc->active_wf == ld.fence_set) {
       ld.sf = 3U - ld.sf;
@@ -9669,12 +9683,8 @@ static bool vresolve_pck_prog_const_u32(const struct vemit_ctx *vc,
          const pco_if *pif = pco_cf_node_as_if((pco_cf_node *)node->parent);
          if (node->flag == PCO_CF_NODE_FLAG_EPILOGUE) {
             if (vlist_writes_temp(&pif->then_body, reg) ||
-                vlist_writes_temp(&pif->else_body, reg))
-               return false;
-            if (vlist_rev_find_movi32(&pif->interlogue, pif->interlogue.prev,
-                                      reg, &found_write, val_out))
-               return true;
-            if (found_write)
+                vlist_writes_temp(&pif->else_body, reg) ||
+                vlist_writes_temp(&pif->interlogue, reg))
                return false;
             if (vlist_rev_find_movi32(&pif->prologue, pif->prologue.prev,
                                       reg, &found_write, val_out))
@@ -16350,7 +16360,7 @@ imadd64_unfolded:
       unsigned bytes = dwords * 4U;
       if (bytes == 0 || bytes > 2048U)
          return false;
-      if (bounded) {
+      if (bounded && !vc->ld_block_unguarded) {
          struct pco_volcanic_reg offset, limit;
          const bool inplace_d1 = dwords == 1U && addr_off.bank == dst.bank &&
                                  addr_off.index == dst.index;
@@ -19650,9 +19660,53 @@ static bool vreg_overlaps_ref(const pco_instr *instr, pco_ref target,
    return false;
 }
 
+static bool vresolve_and_mask_sh(const pco_block *block,
+                                 const pco_instr *before,
+                                 pco_ref ref,
+                                 uint32_t expected_mask,
+                                 pco_ref *sh_out)
+{
+   if (!block || !before || !pco_ref_is_reg(ref))
+      return false;
+   if (pco_ref_get_reg_class(ref) != PCO_REG_CLASS_TEMP)
+      return false;
+   const pco_instr *def = NULL;
+   for (struct list_head *n = before->link.prev;
+        n != &block->instrs;
+        n = n->prev) {
+      const pco_instr *prev = list_entry(n, pco_instr, link);
+      if (vreg_overlaps_ref(prev, ref, 1U)) {
+         def = prev;
+         break;
+      }
+   }
+   if (!def || def->op != PCO_OP_LOGICAL ||
+       pco_instr_get_logiop(def) != PCO_LOGIOP_AND ||
+       !pco_ref_is_null(def->src[0]) || !pco_ref_is_null(def->src[2]) ||
+       pco_ref_has_mods_set(def->src[1]) || pco_ref_has_mods_set(def->src[3]))
+      return false;
+   pco_ref sh = pco_ref_null();
+   uint32_t mask = 0U;
+   if (pco_ref_is_hwreg(def->src[1]) &&
+       pco_ref_get_reg_class(def->src[1]) == PCO_REG_CLASS_SHARED &&
+       vref_const_val(def->src[3], &mask)) {
+      sh = def->src[1];
+   } else if (pco_ref_is_hwreg(def->src[3]) &&
+              pco_ref_get_reg_class(def->src[3]) == PCO_REG_CLASS_SHARED &&
+              vref_const_val(def->src[1], &mask)) {
+      sh = def->src[3];
+   } else {
+      return false;
+   }
+   if (mask != expected_mask)
+      return false;
+   *sh_out = sh;
+   return true;
+}
+
 static bool vld_block_is_eligible(const pco_instr *instr)
 {
-   if (instr->op != PCO_OP_LD_BLOCK)
+   if (instr->op != PCO_OP_LD_BLOCK && instr->op != PCO_OP_LD_BOUNDED)
       return false;
    if (pco_instr_has_exec_cnd(instr) &&
        vmap_exec_cnd(pco_instr_get_exec_cnd(instr)) != PCO_VOLCANIC_CC_EXEC_MASK)
@@ -19666,6 +19720,14 @@ static bool vld_block_is_eligible(const pco_instr *instr)
    if (!pco_ref_is_hwreg(instr->src[2]) ||
        pco_ref_get_reg_class(instr->src[2]) != PCO_REG_CLASS_SHARED)
       return false;
+   if (instr->op == PCO_OP_LD_BOUNDED) {
+      if (!vreg_scalar_equal(instr->src[3], instr->src[4]))
+         return false;
+      if (!pco_ref_is_reg(instr->src[5]))
+         return false;
+      const enum pco_reg_class lcls = pco_ref_get_reg_class(instr->src[5]);
+      return lcls == PCO_REG_CLASS_TEMP || lcls == PCO_REG_CLASS_SHARED;
+   }
    if (!pco_ref_is_reg(instr->src[4]) || !pco_ref_is_reg(instr->src[5]))
       return false;
    const enum pco_reg_class lcls = pco_ref_get_reg_class(instr->src[4]);
@@ -20139,12 +20201,36 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
 
    pco_instr *last_ld = first;
    unsigned ld_count = 1U;
+   unsigned block_count = 1U;
    unsigned span_len = 1U;
    unsigned last_ld_span_len = 1U;
+   uint32_t last_ld_max_off = max_off;
+   pco_ref first_limit = (first->op == PCO_OP_LD_BLOCK) ? first->src[4] : first->src[5];
+   pco_ref first_blim = (first->op == PCO_OP_LD_BLOCK) ? first->src[5] : pco_ref_null();
+   pco_ref span_sh_sz = pco_ref_null();
+   bool have_sh_sz = false;
+   bool span_has_block = (first->op == PCO_OP_LD_BLOCK);
+   if (span_has_block) {
+      pco_ref sh_l = pco_ref_null(), sh_b = pco_ref_null();
+      if (vresolve_and_mask_sh(block, first, first_limit, ~3U, &sh_l) &&
+          vresolve_and_mask_sh(block, first, first_blim, ~15U, &sh_b) &&
+          vreg_scalar_equal(sh_l, sh_b)) {
+         span_sh_sz = sh_b;
+         have_sh_sz = true;
+      }
+   } else {
+      pco_ref sh_l = pco_ref_null();
+      if (vresolve_and_mask_sh(block, first, first_limit, ~3U, &sh_l)) {
+         span_sh_sz = sh_l;
+         have_sh_sz = true;
+      }
+   }
+   pco_ref check_reg = span_has_block ? first_blim : first_limit;
    bool pred_live = false;
-   /* Also verify `first` doesn't clobber limit/block_limit. */
-   if (vreg_overlaps_ref(first, first->src[4], 1U) ||
-       vreg_overlaps_ref(first, first->src[5], 1U))
+   const bool clobber_first_key =
+      vreg_overlaps_ref(first, first_limit, 1U) ||
+      (span_has_block && vreg_overlaps_ref(first, first_blim, 1U));
+   if (clobber_first_key)
       return false;
 
    for (pco_instr *cur = pco_next_instr(first);
@@ -20153,13 +20239,26 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
       if (vbrlt_is_tracked_instr(vc, cur) ||
           !vld_block_span_op_safe(cur, &pred_live))
          break;
-      if (cur->op == PCO_OP_LD_BLOCK) {
+      if (cur->op == PCO_OP_LD_BLOCK || cur->op == PCO_OP_LD_BOUNDED) {
          bool cur_has_base = false;
          pco_ref cur_base = pco_ref_null();
          uint32_t off_i = 0U;
          const pco_instr *cur_def = NULL;
          if (!vld_block_is_eligible(cur) ||
-             !vld_block_key_match(first, cur) ||
+             !vreg_scalar_equal(first->src[2], cur->src[2]))
+            break;
+         bool cur_matched_key = false;
+         if (cur->op == PCO_OP_LD_BLOCK) {
+            cur_matched_key = vreg_scalar_equal(first_limit, cur->src[4]) &&
+                              vreg_scalar_equal(first_blim, cur->src[5]);
+         } else if (have_sh_sz) {
+            /* PCO_OP_LD_BOUNDED strictly inside a ld.block span: only merge
+             * when limit matches directly and both blim/limit resolve to the
+             * same immutable sh_sz (guaranteeing sh_sz & ~16 <= sh_sz & ~3).
+             */
+            cur_matched_key = vreg_scalar_equal(first_limit, cur->src[5]);
+         }
+         if (!cur_matched_key ||
              !vresolve_block_offset(block, first, cur, cur->src[3], true,
                                     &cur_has_base, &cur_base, &off_i,
                                     &cur_def))
@@ -20246,13 +20345,17 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
           */
          const bool clobbers_key =
             vreg_overlaps_ref(cur, first->src[2], 2U) ||
-            vreg_overlaps_ref(cur, first->src[4], 1U) ||
-            vreg_overlaps_ref(cur, first->src[5], 1U);
+            vreg_overlaps_ref(cur, first_limit, 1U) ||
+            (span_has_block && vreg_overlaps_ref(cur, first_blim, 1U));
          if (off_i > max_off)
             max_off = off_i;
          ld_count++;
-         last_ld = cur;
-         last_ld_span_len = span_len + 1U;
+         if (cur->op == PCO_OP_LD_BLOCK) {
+            block_count++;
+            last_ld = cur;
+            last_ld_span_len = span_len + 1U;
+            last_ld_max_off = max_off;
+         }
          if (clobbers_key)
             break;
          if (has_base) {
@@ -20264,8 +20367,8 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
          continue;
       }
       if (vreg_overlaps_ref(cur, first->src[2], 2U) ||
-          vreg_overlaps_ref(cur, first->src[4], 1U) ||
-          vreg_overlaps_ref(cur, first->src[5], 1U))
+          vreg_overlaps_ref(cur, first_limit, 1U) ||
+          (span_has_block && vreg_overlaps_ref(cur, first_blim, 1U)))
          break;
       if (has_base) {
          for (unsigned k = 0U; k < num_bases; ++k) {
@@ -20275,8 +20378,9 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
       }
    }
 
-   if (ld_count < 2U)
+   if (block_count < 2U)
       return false;
+   max_off = last_ld_max_off;
    /* Only duplicate a fast/slow diamond when the span is dense enough that
     * fast-path DMA savings outweigh duplicating intervening ALU ops and the
     * CNDST/CNDEF/CNDEND barriers (measured +5.9 KB bloat on 468365d4).
@@ -20290,13 +20394,40 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
    if (has_base && num_bases == 1U && max_off == 0U && ld_count < 3U)
       return false;
 
+   /* Use immutable sh_sz directly when available (avoids tracking/protecting
+    * temp copies of sh_sz & ~4 / sh_sz & ~16 across the span).
+    *   - For ld.block: (sh_sz & ~15) > max_off  <=> sh_sz >= (max_off & ~15) + 16
+    *   - For ld.bounded: (sh_sz & ~3) > max_off <=> sh_sz >= (max_off & ~3) + 4
+    * For dynamic bases, compute eff_blim = (sh_sz & ~15) or just use the
+    * existing check_reg (blim/limit) if live.
+    */
+   /* First check if a dynamic span later broke use_sh_const_cand. */
+   if (has_base && clobber_first_key)
+      return false;
+   const bool use_sh_const = !has_base && have_sh_sz;
+   const uint32_t sh_align = span_has_block ? 16U : 4U;
+   uint32_t sh_max_end = 0U;
+   if (use_sh_const) {
+      const uint32_t aligned = max_off & ~(sh_align - 1U);
+      if (aligned > UINT32_MAX - sh_align)
+         return false;
+      sh_max_end = aligned + sh_align;
+   }
+   if (!use_sh_const && have_sh_sz) {
+      /* For dynamic spans with sh_sz, require original check_reg to be usable
+       * (defined before `first` and matching span_has_block).
+       */
+      if (pco_ref_is_null(check_reg) || (span_has_block && first->op != PCO_OP_LD_BLOCK))
+         return false;
+   }
+
    /* Populate live_temps_mask from `first` before any scratch allocation. */
    vc->live_temps = first->live_temps;
    vc->live_temps_mask[0] = first->live_temps_mask[0];
    vc->live_temps_mask[1] = first->live_temps_mask[1];
    if (vc->live_temps) {
-      if (pco_ref_is_temp(first->src[5]))
-         vemit_mark_temp_busy(vc->live_temps_mask, first->src[5].val);
+      if (!use_sh_const && pco_ref_is_temp(check_reg))
+         vemit_mark_temp_busy(vc->live_temps_mask, check_reg.val);
       for (unsigned k = 0U; k < num_bases; ++k) {
          if (pco_ref_is_temp(bases[k]))
             vemit_mark_temp_busy(vc->live_temps_mask, bases[k].val);
@@ -20312,11 +20443,20 @@ static bool vtry_emit_ld_block_guarded_span(struct vemit_ctx *vc,
       *fatal = true;
       return false;
    }
-   if (!vmap_ref(vc, first->src[5], &blim_reg)) {
+   if (!vmap_ref(vc, use_sh_const ? span_sh_sz : check_reg, &blim_reg)) {
       *fatal = true;
       return false;
    }
-   if (!has_base) {
+   if (use_sh_const) {
+      if (!vemit_const_u32_ex(vc, sh_max_end, false, &max_reg) ||
+          !vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_EXEC_MASK,
+                               PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GEQUAL,
+                               blim_reg, false, false,
+                               max_reg, false, false)) {
+         *fatal = true;
+         return false;
+      }
+   } else if (!has_base) {
       if (!vemit_const_u32_ex(vc, max_off, false, &max_reg) ||
           !vemit_compare_to_p0(vc, PCO_VOLCANIC_CC_EXEC_MASK,
                                PCO_TST_TYPE_MAIN_U32, PCO_TST_OP_MAIN_GREATER,

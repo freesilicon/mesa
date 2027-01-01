@@ -15372,7 +15372,7 @@ static void test_volcanic_block_loads(pco_ctx *ctx)
          if (pco_volcanic_decode_dma(words + pos, len, &dma, NULL)) {
             assert(dma.op == PCO_VOLCANIC_DMA_LD);
             assert(dma.cc == PCO_VOLCANIC_CC_P0 ||
-                   (!cases[i].dwords && dma.cc == PCO_VOLCANIC_CC_NOT_P0));
+                   dma.cc == PCO_VOLCANIC_CC_NOT_P0);
             const bool is_dyn = dma.burst_bytes.bank == PCO_VOLCANIC_BANK_TEMP;
             const bool is_block_imm = !is_dyn && dma.burst_bytes.index != 4;
             blocks += is_block_imm;
@@ -23263,6 +23263,7 @@ static void test_volcanic_w104_rba_ld_bounded_and_w180_fixes(pco_ctx *dxt_ctx);
 static void test_volcanic_w105_rba_block_merge_and_audit_fixes(pco_ctx *dxt_ctx);
 static void test_volcanic_w106_rba_img_txf_and_ld_block(pco_ctx *volcanic_ctx);
 static void test_volcanic_w107_pck_prog_rdef_img_oob_and_ld_block(pco_ctx *volcanic_ctx);
+static void test_volcanic_w108_pck_interlogue_and_tex_preamble(pco_ctx *volcanic_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23531,6 +23532,7 @@ int main(void)
       test_volcanic_w105_rba_block_merge_and_audit_fixes(volcanic_ctx);
       test_volcanic_w106_rba_img_txf_and_ld_block(volcanic_ctx);
       test_volcanic_w107_pck_prog_rdef_img_oob_and_ld_block(volcanic_ctx);
+      test_volcanic_w108_pck_interlogue_and_tex_preamble(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -34494,8 +34496,12 @@ test_volcanic_ld_block_dyn_burst(pco_ctx *volcanic_ctx)
                 (bit.sf == PCO_VOLCANIC_SF_0 || bit.sf == PCO_VOLCANIC_SF_ALT))
                avail_wf = bit.sf == PCO_VOLCANIC_SF_ALT ? 2U : 1U;
          } else if (pco_volcanic_decode_fop(words + pos, len, &fop, NULL)) {
+            const bool is_inplace_z0 =
+               !cases[c].temp_addr && cases[c].off_reg == cases[c].dst_base &&
+               fop.dst0.index == cases[c].dst_base &&
+               fop.cc == PCO_VOLCANIC_CC_P0;
             if (in_diamond && fop.op == PCO_VOLCANIC_FOP_FMOV &&
-                fop.cc == PCO_VOLCANIC_CC_EXEC_MASK &&
+                (fop.cc == PCO_VOLCANIC_CC_EXEC_MASK || is_inplace_z0) &&
                 fop.src2.bank == PCO_VOLCANIC_BANK_SC && fop.src2.index == 0U &&
                 fop.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
                 fop.dst0.index >= cases[c].dst_base &&
@@ -34520,10 +34526,13 @@ test_volcanic_ld_block_dyn_burst(pco_ctx *volcanic_ctx)
          }
       }
 
+      const bool expect_inplace =
+         !cases[c].temp_addr && cases[c].off_reg == cases[c].dst_base;
       test_check(dma_total == 1U && dma_fast == 0U && dma_dyn == 1U,
                  "ld_block_dyn_burst emits 1 branchless TEMP DMA.LD");
-      test_check(dyn_ld.cc == PCO_VOLCANIC_CC_P0,
-                 "ld_block_dyn_burst fallback DMA.LD predicated on p0");
+      test_check(dyn_ld.cc == (expect_inplace ? PCO_VOLCANIC_CC_NOT_P0
+                                              : PCO_VOLCANIC_CC_P0),
+                 "ld_block_dyn_burst fallback DMA.LD predicated on p0 / !p0");
       test_check(diamond_zero_fmovs == cases[c].dwords,
                  "ld_block_dyn_burst zeroes all dst dwords before DMA.LD");
       test_check(dyn_ld.burst_bytes.bank == PCO_VOLCANIC_BANK_TEMP &&
@@ -34535,6 +34544,10 @@ test_volcanic_ld_block_dyn_burst(pco_ctx *volcanic_ctx)
                     !(dyn_ld.addr_base.index < cases[c].dst_base + cases[c].dwords &&
                       cases[c].dst_base < dyn_ld.addr_base.index + 2U),
                     "ld_block_dyn_burst temp_addr pair does not overlap dst");
+      } else if (expect_inplace) {
+         test_check(dyn_ld.addr_off.bank == PCO_VOLCANIC_BANK_TEMP &&
+                    dyn_ld.addr_off.index == cases[c].dst_base,
+                    "ld_block_dyn_burst inplace_d0 keeps addr_off at dst[0]");
       } else {
          test_check(dyn_ld.addr_off.bank == PCO_VOLCANIC_BANK_TEMP &&
                     !(dyn_ld.addr_off.index >= cases[c].dst_base &&
@@ -43639,4 +43652,150 @@ test_volcanic_w107_pck_prog_rdef_img_oob_and_ld_block(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_w107_pck_prog_rdef_img_oob_and_ld_block\n");
+}
+
+static void
+test_volcanic_w108_pck_interlogue_and_tex_preamble(pco_ctx *volcanic_ctx)
+{
+   /* 1) W188 P1 fix: an interlogue write executes on the else path only, so
+    * an epilogue pck.prog must NOT resolve through interlogue to a pre-if
+    * movi32. Compare clean vs interlogue-clobber binary sizes.
+    */
+   unsigned sz_by_case[2] = { 0U, 0U };
+   for (unsigned clobber = 0U; clobber < 2U; ++clobber) {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         clobber ? "w108_pck_interlogue_clobber" : "w108_pck_interlogue_clean");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 24U;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_ref fmt = pco_ref_hwreg(10U, PCO_REG_CLASS_TEMP);
+      pco_ref src = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_TEMP, 4U);
+      pco_ref dst = pco_ref_hwreg(12U, PCO_REG_CLASS_TEMP);
+
+      pco_if *pif = pco_if_create(func);
+      pif->cf_node.parent = &func->cf_node;
+      list_addtail(&pif->cf_node.link, &func->body);
+
+      pco_block *pro = pco_block_create(func);
+      pro->cf_node.parent = &pif->cf_node;
+      pro->cf_node.flag = PCO_CF_NODE_FLAG_PROLOGUE;
+      list_addtail(&pro->cf_node.link, &pif->prologue);
+      pco_builder pb = pco_builder_create(func, pco_cursor_after_block(pro));
+      pco_movi32(&pb, fmt, pco_ref_imm32(12U));
+      pco_bcmp(&pb, pco_ref_pred(PCO_PRED_P0),
+               pco_ref_hwreg(0U, PCO_REG_CLASS_TEMP),
+               pco_ref_imm32(0U), .tst_op_main = PCO_TST_OP_MAIN_EQUAL);
+      pco_cndst(&pb, pco_ref_pred(PCO_PRED_PE),
+                pco_ref_hwreg(0U, PCO_REG_CLASS_INTERN),
+                pco_ref_hwreg(0U, PCO_REG_CLASS_INTERN),
+                pco_ref_imm8(1U), .exec_cnd = PCO_EXEC_CND_E1_Z1);
+
+      pco_block *tb = pco_block_create(func);
+      tb->cf_node.parent = &pif->cf_node;
+      tb->cf_node.flag = PCO_CF_NODE_FLAG_IF_THEN;
+      list_addtail(&tb->cf_node.link, &pif->then_body);
+
+      pco_block *inter = pco_block_create(func);
+      inter->cf_node.parent = &pif->cf_node;
+      inter->cf_node.flag = PCO_CF_NODE_FLAG_INTERLOGUE;
+      list_addtail(&inter->cf_node.link, &pif->interlogue);
+      if (clobber) {
+         pco_builder ib = pco_builder_create(func, pco_cursor_after_block(inter));
+         pco_movi32(&ib, fmt, pco_ref_imm32(15U));
+      }
+
+      pco_block *eb = pco_block_create(func);
+      eb->cf_node.parent = &pif->cf_node;
+      eb->cf_node.flag = PCO_CF_NODE_FLAG_IF_ELSE;
+      list_addtail(&eb->cf_node.link, &pif->else_body);
+
+      pco_block *epi = pco_block_create(func);
+      epi->cf_node.parent = &pif->cf_node;
+      epi->cf_node.flag = PCO_CF_NODE_FLAG_EPILOGUE;
+      list_addtail(&epi->cf_node.link, &pif->epilogue);
+      pco_builder epb = pco_builder_create(func, pco_cursor_after_block(epi));
+      pco_cndend(&epb, pco_ref_pred(PCO_PRED_PE),
+                 pco_ref_hwreg(0U, PCO_REG_CLASS_INTERN),
+                 pco_ref_hwreg(0U, PCO_REG_CLASS_INTERN),
+                 pco_ref_imm8(1U));
+      pco_pck_prog(&epb, dst, src, fmt, .scale = true, .rpt = 4U);
+      pco_nop(&epb, .end = true);
+
+      test_check(pco_encode_volcanic_shader(volcanic_ctx, s),
+                 "w108 pck_prog interlogue encode OK");
+      sz_by_case[clobber] = s->binary.size;
+      ralloc_free(nir.shader);
+   }
+   test_check(sz_by_case[1] > sz_by_case[0] &&
+              sz_by_case[1] - sz_by_case[0] >= 100U,
+              "w108 pck_prog interlogue clobber falls back while clean resolves");
+
+   /* 2) Uniform tex-decode ALU chains rooted at constant-element
+    * load_tex_state_pco / load_tex_meta_pco hoist into the preamble and
+    * deduplicate shared leaves.
+    */
+   for (unsigned in_mem = 0U; in_mem < 2U; ++in_mem) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, pco_ctx_nir_options(volcanic_ctx),
+         in_mem ? "w108_tex_preamble_inmem" : "w108_tex_preamble_insh");
+      b.shader->info.internal = false;
+      const struct glsl_type *t_type =
+         glsl_sampler_type(GLSL_SAMPLER_DIM_3D, false, false, GLSL_TYPE_FLOAT);
+      nir_variable *tex_var =
+         nir_variable_create(b.shader, nir_var_uniform, t_type, "tex");
+      tex_var->data.descriptor_set = 0;
+      tex_var->data.binding = 0;
+      nir_deref_instr *deref = nir_build_deref_var(&b, tex_var);
+      nir_tex_instr *txf = nir_tex_instr_create(b.shader, 4);
+      txf->op = nir_texop_txf;
+      txf->sampler_dim = GLSL_SAMPLER_DIM_3D;
+      txf->dest_type = nir_type_float32;
+      txf->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, lid);
+      txf->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+      txf->src[3] = nir_tex_src_for_ssa(nir_tex_src_backend1, nir_imm_int(&b, 0));
+      nir_def_init(&txf->instr, &txf->def, 4, 32);
+      nir_builder_instr_insert(&b, &txf->instr);
+      nir_store_ssbo(&b, &txf->def, nir_imm_ivec2(&b, 0, 0),
+                     nir_imm_int(&b, 0), .write_mask = 0xf, .align_mul = 16);
+
+      pco_nir_lower_null_descriptors(b.shader,
+                                     pco_nir_lower_volcanic_robust_images);
+      pco_data data = { 0 };
+      data.common.desc_sets[0].in_memory = in_mem != 0U;
+      data.common.shareds = 8U;
+      bool progress = pco_nir_opt_preamble(b.shader, &data, true);
+      test_check(progress == !in_mem,
+                 "w108 tex preamble hoists in-SH uniform decode and skips in-memory");
+      if (!in_mem) {
+         test_check(data.common.uses.preamble && data.common.preamble.count >= 2U,
+                    "w108 tex preamble allocates >= 2 SH slots for w/h");
+         nir_function_impl *pimpl = NULL;
+         nir_foreach_function_impl (impl, b.shader) {
+            if (impl->function->is_preamble)
+               pimpl = impl;
+         }
+         test_check(pimpl != NULL, "w108 tex preamble function exists");
+         unsigned state_loads = 0U, meta_loads = 0U;
+         nir_foreach_block (blk, pimpl) {
+            nir_foreach_instr (instr, blk) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+               if (op == nir_intrinsic_load_tex_state_pco)
+                  state_loads++;
+               else if (op == nir_intrinsic_load_tex_meta_pco)
+                  meta_loads++;
+            }
+         }
+         test_check(state_loads == 1U && meta_loads == 1U,
+                    "w108 tex preamble deduplicates shared state/meta leaves");
+      }
+      ralloc_free(b.shader);
+   }
+
+   printf("PASS: volcanic_w108_pck_interlogue_and_tex_preamble\n");
 }
