@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave94-vulkan-tb-ia-ds-subpass",
+  "target_sha": "f48d2598e66b9d9c845f8e670baa4f5cb39406ff",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-tb-backed-onchip-ia",
+      "title": "Enable mrt.num_tile_buffers > 0 tile-buffer-backed on-chip input attachments",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_pass.c:CreateRenderPass2;src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c:pvr_volcanic_setup_fragment_data,pvr_volcanic_gpl_build_fs_epilog;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:dynamic_barrier_can_defer_local_read",
+      "attribution": "Removes mrt.num_tile_buffers > 0 rejections for legacy subpass merging and VK_KHR_dynamic_rendering_local_read, wires ia_tile_buffers, ias_onchip[i].offset, and consumer-only num_tile_buffers (plus full mrt.num_tile_buffers when ia_tile_buffers != 0), reuses fs_tile_buffers_start/count in the GPL FS epilogue and hashes them in the epilogue cache key, and keeps is_translucent = true / fs_cb_opaque_full_mask = 0. On DXT-48-1536 (FBCDC=0, 3x RGBA32F, 32 iters/submit, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=25, real p95 of 8 run medians): h1_tb_leg_32 9.2066 -> 4.3307 ms (-53.0%, p95 9.4563 -> 4.3434 ms, 8/8 wins) and h1_tb_dyn_32 10.5299 -> 6.3838 ms (-39.4%, p95 10.7671 -> 6.5214 ms, 8/8 wins), with 0/65536 bad pixels across 1/4/16 draws on both legacy and dynamic local read and 1048576/1048576 byte-exact parity (0 diff) on both dumps.",
+      "independent": true
+    },
+    {
+      "id": "h2-wave93-ds-unused-gating-and-hardening",
+      "title": "Gate draw-time has_ds_attachment on legacy subpass DS usage and harden #642/#640 paths",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_try_elide_fullscreen_color_load;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_queue_resolve_tess_guards_for_submit",
+      "attribution": "Fixes the wave93 (#642) DS-unused merged subpass draw-time ZLS mismatch by gating has_ds_attachment on render_pass->subpasses[subpass_idx].depth_stencil_attachment != VK_ATTACHMENT_UNUSED, removes the dead sc_inactive debug-bisect bypass from pvr_volcanic_try_elide_fullscreen_color_load(), and waits on done_sync_fd (cdm_only = false) in pvr_volcanic_queue_resolve_tess_guards_for_submit() when has_wait_semaphores is true. Verified by 45/45 host imagination tests and full DXT-48-1536 parity gates.",
+      "independent": true
+    },
+    {
+      "id": "h3-compute-copy-bandwidth-closure",
+      "title": "Record DXT-48-1536 ABBA sweep closing COPY_1D_128B and TWIDDLE_COPY load-hoist candidates",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_build_burst_copy_usc",
+      "attribution": "Evaluated five COPY_1D_128B variants (64B/18-temp cached, 128B LD cache_bypass, 128B ST non-coherent, 128B ST write-back, 128B LD bypass + ST write-back; all memcmp=0, FNV d48f6cae4bf1cc2e) and TWIDDLE_COPY 4-load hoisting on DXT-48-1536 (8 paired ABBA runs, 8 x 16 MB = 128 MB/submit). All COPY_1D_128B variants tied or regressed (+0.3% to +15.4%, 2/8..4/8 wins) versus the existing 128B cached-LD + bypass+coherent-ST path (6.93 ms median / 6.05 ms min, ~37-42 GB/s R+W LPDDR5X ceiling), and TWIDDLE_COPY load hoisting was borderline (+0.2% L2T, -3.3% T2L, 5/8 wins). Retained existing COPY_1D_128B and TWIDDLE_COPY implementations unchanged.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit f48d2598e66b9d9c845f8e670baa4f5cb39406ff touching src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c, src/imagination/vulkan/volcanic/pvr_volcanic_pass.c, src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c, src/imagination/vulkan/volcanic/pvr_volcanic_queue.c, and src/imagination/tests/pvr_volcanic_drm_shim_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "DRAM round-trip and render-pass split overhead on 3x RGBA32F tile-buffer-spilling input-attachment passes (h1_tb_leg_32)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (32 iters/submit, 4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=25, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 9.2066,
+      "candidate_median": 4.3307,
+      "baseline_tail": 9.4563,
+      "candidate_tail": 4.3434,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 33.2 C / skin 36.65 C, post battery 33.5 C / skin 40.48 C, idle gpu 396 MHz)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 33.2 C / skin 36.65 C, post battery 33.5 C / skin 40.48 C, idle gpu 396 MHz)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
