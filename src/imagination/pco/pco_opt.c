@@ -2196,6 +2196,291 @@ static bool volcanic_vecs_exact_eq(const pco_instr *a, const pco_instr *b)
    return true;
 }
 
+static unsigned volcanic_block_loop_depth(const pco_block *blk)
+{
+   unsigned depth = 0;
+   for (const pco_cf_node *n = blk->cf_node.parent; n; n = n->parent) {
+      if (n->type == PCO_CF_NODE_TYPE_LOOP)
+         depth++;
+   }
+   return depth;
+}
+
+/**
+ * \brief Sinks pure scalar splat PCO_OP_VEC ops into each cross-block user.
+ *
+ * Formatless image-store dispatch trees commonly construct vec4(x, x, x, x)
+ * before branching across per-format leaves, keeping 4 contiguous temps live
+ * across all branches for each splat instead of the single scalar source.
+ * Cloning each splat right before its first use in every non-defining block
+ * lets pco_shrink_vecs() and pco_opt_comp_only_vecs() trim narrower branches
+ * and cuts peak temp pressure across the whole dispatch tree without sinking
+ * into deeper loops.
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_volcanic_opt_sink_splat_vecs(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      const unsigned orig_next_ssa = func->next_ssa;
+      if (!orig_next_ssa)
+         continue;
+
+      struct splat_info {
+         pco_instr *def;
+         unsigned def_depth;
+         unsigned other_uses;
+         bool used_in_def;
+         bool blocked;
+         bool sink;
+         pco_block *last_blk;
+         pco_ref last_repl;
+      };
+
+      struct splat_info *info =
+         rzalloc_array_size(NULL, sizeof(*info), orig_next_ssa);
+      bool any_splat = false;
+
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_VEC && instr->num_dests == 1 &&
+             instr->num_srcs >= 2 &&
+             pco_ref_is_ssa(instr->dest[0]) &&
+             instr->dest[0].val < orig_next_ssa &&
+             pco_ref_get_chans(instr->dest[0]) == instr->num_srcs &&
+             pco_instr_has_default_exec(instr) &&
+             (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr)) &&
+             (!pco_instr_has_end(instr) || !pco_instr_get_end(instr)) &&
+             (!pco_instr_has_rpt(instr) || pco_instr_get_rpt(instr) <= 1)) {
+            pco_ref s0 = instr->src[0];
+            if ((pco_ref_is_ssa(s0) || pco_ref_is_imm(s0)) &&
+                pco_ref_get_chans(s0) == 1 &&
+                !pco_ref_has_mods_set(s0) &&
+                pco_ref_get_bits(s0) == pco_ref_get_bits(instr->dest[0])) {
+               bool is_splat = true;
+               for (unsigned i = 1; i < instr->num_srcs; i++) {
+                  if (!volcanic_ref_exact_eq(s0, instr->src[i])) {
+                     is_splat = false;
+                     break;
+                  }
+               }
+               if (is_splat) {
+                  unsigned v = instr->dest[0].val;
+                  info[v].def = instr;
+                  info[v].def_depth =
+                     volcanic_block_loop_depth(instr->parent_block);
+                  any_splat = true;
+               }
+            }
+         }
+      }
+
+      if (!any_splat) {
+         ralloc_free(info);
+         continue;
+      }
+
+      bool any_comp = false;
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_COMP && instr->num_dests == 1 &&
+             pco_ref_is_ssa(instr->dest[0]) &&
+             pco_ref_is_ssa(instr->src[0]) &&
+             instr->src[0].val < orig_next_ssa &&
+             info[instr->src[0].val].def &&
+             !pco_ref_has_mods_set(instr->src[0]) &&
+             pco_instr_has_default_exec(instr) &&
+             (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr)) &&
+             (!pco_instr_has_end(instr) || !pco_instr_get_end(instr))) {
+            any_comp = true;
+            continue;
+         }
+
+         unsigned cur_depth = volcanic_block_loop_depth(instr->parent_block);
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            unsigned v = psrc->val;
+            if (v >= orig_next_ssa || !info[v].def)
+               continue;
+            if (instr->parent_block == info[v].def->parent_block) {
+               info[v].used_in_def = true;
+            } else if (cur_depth > info[v].def_depth) {
+               info[v].blocked = true;
+            } else {
+               info[v].other_uses++;
+            }
+         }
+      }
+
+      bool any_sink = false;
+      for (unsigned v = 0; v < orig_next_ssa; v++) {
+         if (info[v].def && !info[v].blocked && info[v].other_uses > 0) {
+            info[v].sink = true;
+            any_sink = true;
+         }
+      }
+
+      if (!any_sink && !any_comp) {
+         ralloc_free(info);
+         continue;
+      }
+
+      pco_foreach_instr_in_func_safe (instr, func) {
+         if (any_comp && instr->op == PCO_OP_COMP && instr->num_dests == 1 &&
+             pco_ref_is_ssa(instr->dest[0]) &&
+             pco_ref_is_ssa(instr->src[0]) &&
+             instr->src[0].val < orig_next_ssa &&
+             info[instr->src[0].val].def &&
+             !pco_ref_has_mods_set(instr->src[0]) &&
+             pco_instr_has_default_exec(instr) &&
+             (!pco_instr_has_olchk(instr) || !pco_instr_get_olchk(instr)) &&
+             (!pco_instr_has_end(instr) || !pco_instr_get_end(instr))) {
+            unsigned v = instr->src[0].val;
+            pco_builder b =
+               pco_builder_create(func, pco_cursor_before_instr(instr));
+            pco_mov(&b, instr->dest[0], info[v].def->src[0]);
+            pco_instr_delete(instr);
+            progress = true;
+            continue;
+         }
+
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            unsigned v = psrc->val;
+            if (v >= orig_next_ssa || !info[v].sink)
+               continue;
+            if (instr->parent_block == info[v].def->parent_block)
+               continue;
+
+            if (info[v].last_blk != instr->parent_block) {
+               pco_ref clone_dest = info[v].def->dest[0];
+               clone_dest.val = func->next_ssa++;
+               pco_builder b =
+                  pco_builder_create(func, pco_cursor_before_instr(instr));
+               pco_vec(&b, clone_dest, info[v].def->num_srcs, info[v].def->src);
+               info[v].last_blk = instr->parent_block;
+               info[v].last_repl = clone_dest;
+            }
+
+            psrc->val = info[v].last_repl.val;
+            progress = true;
+         }
+      }
+
+      for (unsigned v = 0; v < orig_next_ssa; v++) {
+         if (info[v].sink && !info[v].used_in_def)
+            pco_instr_delete(info[v].def);
+      }
+
+      ralloc_free(info);
+   }
+
+   return progress;
+}
+
+/**
+ * \brief Narrows Volcanic PCO_OP_PCK_PROG dests when only channel 0 is read.
+ *
+ * Volcanic emits PCO_OP_PCK_PROG into a single 32-bit destination register in
+ * all valid/dynamic format paths (and copies MIN2(src_chans, dst_chans) for
+ * INVALID). Narrowing dest to 1 channel when every user is comp offset 0
+ * stops RA from allocating 1-3 dead contiguous registers per pack (e.g.
+ * r35..38 for U8888 when only r35 is read).
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_volcanic_opt_narrow_pck_prog(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      if (!func->next_ssa)
+         continue;
+
+      struct pck_info {
+         pco_instr *def;
+         unsigned comp0_uses;
+         bool non_comp0_use;
+      };
+
+      struct pck_info *info =
+         rzalloc_array_size(NULL, sizeof(*info), func->next_ssa);
+      bool any = false;
+
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_PCK_PROG && instr->num_dests == 1 &&
+             pco_ref_is_ssa(instr->dest[0]) &&
+             instr->dest[0].val < func->next_ssa &&
+             pco_ref_get_chans(instr->dest[0]) > 1 &&
+             pco_instr_has_default_exec(instr) &&
+             (!pco_instr_has_end(instr) || !pco_instr_get_end(instr))) {
+            info[instr->dest[0].val].def = instr;
+            any = true;
+         }
+      }
+
+      if (!any) {
+         ralloc_free(info);
+         continue;
+      }
+
+      pco_foreach_instr_in_func (instr, func) {
+         if (instr->op == PCO_OP_COMP && instr->num_dests == 1 &&
+             pco_ref_is_ssa(instr->dest[0]) &&
+             pco_ref_is_ssa(instr->src[0]) &&
+             instr->src[0].val < func->next_ssa &&
+             info[instr->src[0].val].def &&
+             !pco_ref_has_mods_set(instr->src[0]) &&
+             pco_ref_is_imm(instr->src[1]) &&
+             pco_ref_get_imm(instr->src[1]) == 0 &&
+             pco_instr_has_default_exec(instr)) {
+            info[instr->src[0].val].comp0_uses++;
+            continue;
+         }
+
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            if (psrc->val < func->next_ssa && info[psrc->val].def)
+               info[psrc->val].non_comp0_use = true;
+         }
+      }
+
+      bool any_narrow = false;
+      for (unsigned v = 0; v < func->next_ssa; v++) {
+         if (info[v].def && !info[v].non_comp0_use && info[v].comp0_uses > 0) {
+            pco_instr *def = info[v].def;
+            def->dest[0] = pco_ref_chans(def->dest[0], 1U);
+            if (pco_instr_has_rpt(def))
+               pco_instr_set_rpt(def, 1U);
+            any_narrow = true;
+            progress = true;
+         }
+      }
+
+      if (any_narrow) {
+         pco_foreach_instr_in_func_safe (instr, func) {
+            if (instr->op != PCO_OP_COMP || instr->num_dests != 1 ||
+                !pco_ref_is_ssa(instr->dest[0]) ||
+                !pco_ref_is_ssa(instr->src[0]) ||
+                instr->src[0].val >= func->next_ssa)
+               continue;
+
+            unsigned v = instr->src[0].val;
+            if (!info[v].def || info[v].non_comp0_use || !info[v].comp0_uses)
+               continue;
+
+            pco_builder b =
+               pco_builder_create(func, pco_cursor_before_instr(instr));
+            pco_mov(&b, instr->dest[0], info[v].def->dest[0]);
+            pco_instr_delete(instr);
+         }
+      }
+
+      ralloc_free(info);
+   }
+
+   return progress;
+}
+
 /**
  * \brief Reuses an earlier identical SSA PCO_OP_VEC in the same basic block.
  *

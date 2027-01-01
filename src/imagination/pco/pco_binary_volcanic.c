@@ -7799,18 +7799,19 @@ static bool vemit_mov_convert_ex(struct vemit_ctx *vc,
    }
    if (!vemit_mov_ex(vc, m, src_count, dst_count))
       return false;
-   if (vc->shader->stage != MESA_SHADER_COMPUTE && !use_w0 &&
-       conv_fmt_imm != 0U &&
+   if ((vc->shader->stage != MESA_SHADER_COMPUTE || vc->mov_wf) &&
+       !use_w0 && conv_fmt_imm != 0U &&
        ((m.sf == 1U && m.fence_set == 1U) ||
         (m.sf == 2U && m.fence_set == 2U))) {
       /* Async PCK/UNPCK wrote dst under D0 (fence 1) or D1 (fence 2); force
-       * the next consumer (e.g. ISA_PSB_WR POUTWRITE) to wait on that fence.
+       * the next conflicting consumer/overwriter (e.g. ISA_PSB_WR POUTWRITE or
+       * compute TAP reusing src temps) to wait on that fence.
        */
       const unsigned idx = m.sf - 1U;
       vc->active_wf |= (uint8_t)(1U << idx);
-      if (idx == 0U)
+      if (idx == 0U && vc->shader->stage != MESA_SHADER_COMPUTE)
          vc->wf0_from_mov_d0 = true;
-      else
+      else if (idx != 0U)
          vc->d0_waited_wf1 = false;
       if (vc->wf_batch_limit) {
          vc->wf[idx].count = 1U;
