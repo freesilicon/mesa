@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave114-vulkan-draw-mru",
+  "wave_kind": "performance",
+  "target_sha": "b1414e747d925de10233f683671fc534427a80fe",
+  "hypotheses": [
+    {
+      "id": "h1-4entry-draw-mru-and-pds-only-delta",
+      "title": "Add lazy 4-entry draw_mru cache on cmd_gfx_caches with cached PPP transition deltas, dyn_offsets value matching, and noinline separation",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_draw_mru_entry,pvr_volcanic_cmd_gfx_caches,pvr_volcanic_cmd_buffer;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_invalidate_draw_clean_keep_mru,pvr_volcanic_draw_mru_populate,pvr_volcanic_try_emit_draw_mru,pvr_volcanic_emit_dce_draw_common",
+      "attribution": "Caches up to 4 per-pipeline draw state bundles (PPP words up to 32 dwords, transition delta_from_slot/ver + delta_addr + delta_pds_only 2-word last_ppp_words sync, VS/VS-SH QWORDs, PS entry metadata, scissor/viewport/sample-mask state, and up to 4 active dynamic offset values) lazily inside pvr_volcanic_cmd_gfx_caches (0 B added to pvr_volcanic_sub_cmd) so alternating 2-4 pipeline draw loops bypass build_stage_sh_pds, pack_ppp_state, ppp_update, compute_region_clip_tiles, sub_cmd_record_gfx_reads, and sub_cmd_check_draw_geom_hazard while preserving exact GPU wire bytes. Marks try_emit_draw_mru and draw_mru_populate noinline and guards draw_mru_gen clears to keep the 1-draw last_clean hot path compact. Cuts prime-core pinned simpleperf samples in bind_pipe_dyn from 4258 to 1644 (-61.4%; emit_dce_draw_common 49.37% -> 5.35%) on DXT-48-1536. In exact-SHA 8-round ABBA (FBCDC=0, 4x fwd+rev, warmup=4, reps=25, real p95 of 8 run medians): w110/bind_pipe_dyn improves on DXT-48-1536 (6.5451->4.7806 ms, -26.96%, p95 6.6726->5.0775 ms, 8/8 wins) and CXTP-48-1536 (4.8614->3.9676 ms, -18.38%, p95 4.9904->4.0382 ms, 8/8 wins). Verified by 45/45 host imagination tests (MALLOC_PERTURB_=10), 4/4 dual-phone smoke tests (FBCDC=0/1, verify_pixels=1, failures=0), and 11/11 exact pixel hash parity on both devices.",
+      "independent": true
+    },
+    {
+      "id": "h2-scissor-emit-sc-bypass-and-fbcdc-guard-nit",
+      "title": "Bypass bbox/region-clip recompute on unchanged scissor in try_emit_scissor_only_fast and guard pre-loop fbcdc needs_moves",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_try_emit_scissor_only_fast;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_driver_queue_submit",
+      "attribution": "Skips redundant bbox containment and region-clip tile math in pvr_volcanic_try_emit_scissor_only_fast() when the clamped scissor rect matches sub_cmd->last_sc_rects[0] (!emit_sc), and guards the pre-loop pvr_volcanic_fbcdc_storage_needs_moves() call in pvr_volcanic_driver_queue_submit() with !has_fbcdc_shadow (wave113 audit nit). Verified by 45/45 host imagination tests (MALLOC_PERTURB_=10), 4/4 dual-phone smoke tests (FBCDC=0/1), and 11/11 exact pixel hash parity on both devices.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit b1414e747d925de10233f683671fc534427a80fe touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests and Android ARM64 NDK 27.3 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Per-draw CPU PPP/SH/region-clip/read-memo recomputation on alternating multi-pipeline dynamic-UBO loops (bind_pipe_dyn)",
+    "silicon_profile": "DXT-48-1536 (CPU7 pinned, FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=4, reps=25, real p95 of 8 run medians; corroborated on CXTP-48-1536 CPU6 pinned: bind_pipe_dyn 4.8614->3.9676 ms, -18.38%, p95 4.9904->4.0382 ms, 8/8 wins; kick_submit_64 root-caused as GPU-clock bimodal noise ~3.5 vs ~11 ms on DXT and ~3.1 vs ~5.5 ms on CXTP, flat +0.22% CXTP / -3.86% DXT in wave114)",
+    "matched_frame_time_ms": {
+      "baseline_median": 6.5451,
+      "candidate_median": 4.7806,
+      "baseline_tail": 6.6726,
+      "candidate_tail": 5.0775,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 31.5 C / post battery 31.4 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 31.5 C / post battery 31.4 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
