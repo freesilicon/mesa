@@ -1,0 +1,46 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave91-pco-fminmax-nonneg",
+  "target_sha": "32cb90d8fdbd4e4a43c8bf2972e904bf2d6626a6",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h4-fminmax-nonneg-signed-zero-guard",
+      "title": "Skip signed-zero fmin/fmax tie-breaking in lower_fminmax_zeros() when neither operand can be -0.0",
+      "change_ref": "src/imagination/pco/pco_nir_alu.c:lower_fminmax_zeros",
+      "attribution": "In the 778-shader corpus, 406/410 GTA fragment shaders declare SignedZeroInfNanPreserve 32, routing fmin/fmax through lower_fminmax_zeros() to emit 5-6 extra tie-breaking instructions (mbyp.abs, imax/imin, bcmp.f32.eq, bcsel) even when neither operand can be -0.0. Adding a bounded recursive check (fval_cannot_be_neg_zero, depth <= 4) for non-negative constants, fabs, fexp2, x*x self-multiplies, and fadd/fmin/fmax/bcsel closures clears nir_fp_preserve_signed_zero and skips the tie-breaker while leaving nan_preserve handling intact. Across the 778-shader corpus: FS 72/778 changed, 2130488->2111504 bytes (-18984 B, worst delta -32 B), temps 18598->18576 (-22), bkt_up=0, bkt_dn=2 (gta_972227cc and gta_a1e31eeb: 40->38), spill_up=0, bad=0; VS 0/778 changed. On DXT-48-1536 (0x71244812) final build across 8 interleaved ABBA paired runs (4 rounds x fwd+rev, 15 reps/run, real p95 over run medians): gta_9d639883 (-340 B) improved 0.5203->0.4827 ms (-7.23%, min -7.77%, p95 0.5785->0.5158 ms / -10.85%, paired -7.93%, 8/8 wins, diff=0.000); gta_91361f9b (-248 B) improved 0.6985->0.6708 ms (-3.97%, min -4.36%, p95 0.7606->0.7193 ms / -5.43%, paired -4.14%, 8/8 wins, diff=0.000); gta_d16be1d9 (-332 B) measured 7.8767->7.9032 ms (+0.34%, p95 -9.85%, paired -1.70%, 4/8 wins, diff=0.000); gta_8b81578c (-40 B) measured 0.4511->0.4607 ms (+2.12%, p95 -4.98%, paired -0.83%, 6/8 wins, diff=0.000); untouched control gta_697e3785 measured 0.3978->0.3981 ms (+0.06%, paired -2.24%, 5/8 wins, diff=0.000). Dropped hypotheses: vcompact_binary() default-word elision (0 hits) and port-safe INT IMUL/IMAD commutation (0/778 changed); VOLCANIC_LOOP_MAX_BODY=64 (8/778, +72 B, 0 core suite hits); dependent INT->INT wf_tail coalescing (failed Gate-0 on 0x71244812 with non-deterministic RAW/WAR/WAW mismatches and pixel corruption).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 32cb90d8fdbd4e4a43c8bf2972e904bf2d6626a6 touching src/imagination/pco/pco_nir_alu.c and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader gta_9d639883 (-340 B / -13.2% via non-negative fminmax signed-zero tie-break elision)",
+    "silicon_profile": "DXT-48-1536 (0x71244812, unrooted, 8 interleaved ABBA paired runs = 4 rounds x fwd+rev, 15 reps/run on final build; real p95 over run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.5203,
+      "candidate_median": 0.4827,
+      "baseline_tail": 0.5785,
+      "candidate_tail": 0.5158,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
