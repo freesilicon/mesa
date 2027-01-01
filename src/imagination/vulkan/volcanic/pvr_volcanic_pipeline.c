@@ -11247,6 +11247,7 @@ static void pvr_volcanic_gpl_capture_fs_state(
 
 /* Populate graphics color attachment formats and locations from renderPass or dynamic rendering. */
 static void pvr_volcanic_init_color_attachments(
+   const struct pvr_device_info *dev_info,
    struct pvr_volcanic_pipeline *pipeline,
    const VkGraphicsPipelineCreateInfo *info)
 {
@@ -11342,6 +11343,50 @@ static void pvr_volcanic_init_color_attachments(
                : MESA_VK_ATTACHMENT_UNUSED;
       }
    }
+
+   /* Single-pass VK_KHR_dynamic_rendering_local_read: wire color attachments
+    * whose input indices are declared in VkRenderingInputAttachmentIndexInfo
+    * directly to on-chip PIXOUT registers when the MRT layout fits without
+    * tile buffers.
+    */
+   const VkRenderingInputAttachmentIndexInfo *ia_info =
+      vk_find_struct_const(info->pNext, RENDERING_INPUT_ATTACHMENT_INDEX_INFO);
+   if (ia_info && ia_info->pColorAttachmentInputIndices &&
+       pipeline->graphics.color_attachment_count > 0U) {
+      const uint32_t rt_count =
+         MIN2(pipeline->graphics.color_attachment_count,
+              PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+      struct pvr_volcanic_mrt_layout mrt;
+      pvr_volcanic_alloc_mrt_layout(dev_info,
+                                    pipeline->graphics.color_formats,
+                                    rt_count,
+                                    &mrt);
+      if (mrt.num_tile_buffers == 0U) {
+         const uint32_t ia_cnt = MIN2(ia_info->colorAttachmentCount, rt_count);
+         bool any_ia = false;
+         for (uint32_t a = 0U; a < ia_cnt; a++) {
+            const uint32_t idx = ia_info->pColorAttachmentInputIndices[a];
+            if (idx >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS ||
+                pipeline->graphics.color_formats[a] == VK_FORMAT_UNDEFINED)
+               continue;
+            if (pipeline->graphics.input_to_union_slot[idx] >= 0)
+               continue;
+            pipeline->graphics.input_to_union_slot[idx] = (int8_t)a;
+            pipeline->graphics.ia_formats[idx] =
+               pipeline->graphics.color_formats[a];
+            any_ia = true;
+         }
+         if (any_ia) {
+            pipeline->graphics.has_onchip_ia = true;
+            pipeline->graphics.union_color_count = rt_count;
+            memcpy(pipeline->graphics.union_color_formats,
+                   pipeline->graphics.color_formats,
+                   sizeof(pipeline->graphics.union_color_formats));
+            for (uint32_t a = 0U; a < rt_count; a++)
+               pipeline->graphics.color_to_union_slot[a] = (int8_t)a;
+         }
+      }
+   }
 }
 
 static void pvr_volcanic_gpl_capture_fout_state(
@@ -11362,7 +11407,7 @@ static void pvr_volcanic_gpl_capture_fout_state(
    pipeline->graphics.fout_single_sampled_pass =
       pvr_volcanic_pipeline_is_single_sampled_pass(info);
 
-   pvr_volcanic_init_color_attachments(pipeline, info);
+   pvr_volcanic_init_color_attachments(&device->pdevice->dev_info, pipeline, info);
 
    BITSET_ZERO(pipeline->graphics.fout_dynamic_states);
    if (info->pDynamicState && info->pDynamicState->pDynamicStates) {
@@ -11730,6 +11775,20 @@ static VkResult pvr_volcanic_gpl_merge_library(
       memcpy(dst->graphics.color_attachment_locations,
              src->graphics.color_attachment_locations,
              sizeof(dst->graphics.color_attachment_locations));
+      dst->graphics.has_onchip_ia = src->graphics.has_onchip_ia;
+      dst->graphics.union_color_count = src->graphics.union_color_count;
+      memcpy(dst->graphics.union_color_formats,
+             src->graphics.union_color_formats,
+             sizeof(dst->graphics.union_color_formats));
+      memcpy(dst->graphics.color_to_union_slot,
+             src->graphics.color_to_union_slot,
+             sizeof(dst->graphics.color_to_union_slot));
+      memcpy(dst->graphics.ia_formats,
+             src->graphics.ia_formats,
+             sizeof(dst->graphics.ia_formats));
+      memcpy(dst->graphics.input_to_union_slot,
+             src->graphics.input_to_union_slot,
+             sizeof(dst->graphics.input_to_union_slot));
       dst->graphics.sample_mask = src->graphics.sample_mask;
       dst->graphics.alpha_to_coverage = src->graphics.alpha_to_coverage;
       dst->graphics.alpha_to_one = src->graphics.alpha_to_one;
@@ -13601,6 +13660,21 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
          };
          _mesa_blake3_update(&bctx, rtw, sizeof(rtw));
       }
+      if (pipeline->graphics.has_onchip_ia) {
+         const uint32_t ia_tag[2] = {
+            1U,
+            pipeline->graphics.union_color_count,
+         };
+         _mesa_blake3_update(&bctx, ia_tag, sizeof(ia_tag));
+         _mesa_blake3_update(&bctx, pipeline->graphics.union_color_formats,
+                             sizeof(pipeline->graphics.union_color_formats));
+         _mesa_blake3_update(&bctx, pipeline->graphics.color_to_union_slot,
+                             sizeof(pipeline->graphics.color_to_union_slot));
+         _mesa_blake3_update(&bctx, pipeline->graphics.ia_formats,
+                             sizeof(pipeline->graphics.ia_formats));
+         _mesa_blake3_update(&bctx, pipeline->graphics.input_to_union_slot,
+                             sizeof(pipeline->graphics.input_to_union_slot));
+      }
       _mesa_blake3_final(&bctx, key);
    }
 
@@ -13772,13 +13846,27 @@ static VkResult pvr_volcanic_gpl_get_fs_epilogue(
    pco_postprocess_nir(ctx, b.shader, &epilog_data);
 
    struct pvr_volcanic_mrt_layout mrt;
-   pvr_volcanic_alloc_mrt_layout(&device->pdevice->dev_info,
-                                 pipeline->graphics.color_formats,
-                                 rt_count,
-                                 &mrt);
+   if (pipeline->graphics.has_onchip_ia) {
+      const unsigned union_count = MIN2(pipeline->graphics.union_color_count,
+                                        PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
+      pvr_volcanic_alloc_mrt_layout(&device->pdevice->dev_info,
+                                    pipeline->graphics.union_color_formats,
+                                    union_count,
+                                    &mrt);
+   } else {
+      pvr_volcanic_alloc_mrt_layout(&device->pdevice->dev_info,
+                                    pipeline->graphics.color_formats,
+                                    rt_count,
+                                    &mrt);
+   }
 
    for (unsigned a = 0U; a < rt_count; a++) {
-      const struct pvr_volcanic_mrt_rt *rt_loc = &mrt.rts[a];
+      const int8_t slot = pipeline->graphics.has_onchip_ia
+                             ? pipeline->graphics.color_to_union_slot[a]
+                             : (int8_t)a;
+      if (slot < 0 || (unsigned)slot >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
+         continue;
+      const struct pvr_volcanic_mrt_rt *rt_loc = &mrt.rts[slot];
       const uint8_t loc_idx = pipeline->graphics.color_attachment_locations[a];
       if (loc_idx >= PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS)
          continue;
@@ -15373,7 +15461,7 @@ VkResult PVR_PER_ARCH(CreateGraphicsPipelines)(
          }
       }
 
-      pvr_volcanic_init_color_attachments(pipeline, info);
+      pvr_volcanic_init_color_attachments(&device->pdevice->dev_info, pipeline, info);
 
       mem_ctx = ralloc_context(NULL);
       if (!mem_ctx) {
