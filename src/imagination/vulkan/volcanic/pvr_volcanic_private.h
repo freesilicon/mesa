@@ -2343,8 +2343,19 @@ struct pvr_volcanic_cmd_draw_caches {
    struct pvr_volcanic_cmd_tex_caches *tex;
    struct pvr_volcanic_cmd_cs_caches *cs;
    struct pvr_volcanic_stage_desc_template *last_fs_desc_tmpl;
+   struct pvr_volcanic_stage_desc_template *prev_fs_desc_tmpl;
    struct pvr_volcanic_stage_desc_template *last_vs_desc_tmpl;
+   struct pvr_volcanic_stage_desc_template *prev_vs_desc_tmpl;
    struct pvr_volcanic_cs_sh_tmpl *last_cs_sh_tmpl;
+   struct {
+      const struct pvr_volcanic_sub_cmd *sub;
+      const struct pvr_volcanic_pipeline *pipe;
+      const struct pvr_descriptor_set *sets[PVR_MAX_DESCRIPTOR_SETS];
+      uint32_t gens[PVR_MAX_DESCRIPTOR_SETS];
+      uint32_t used_mask;
+      uint32_t valid_gen;
+   } gfx_read_memo[4];
+   uint32_t gfx_read_memo_next;
    uint64_t sh_tmpl_static_gen_next;
    struct {
       struct pvr_bo *bo;
