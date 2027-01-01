@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave113-vulkan-mru-memo",
+  "wave_kind": "performance",
+  "target_sha": "ca65b497639f83b618ff6271b34fa8f4c89afe15",
+  "hypotheses": [
+    {
+      "id": "h1-dyn-offsets-value-cache-and-2entry-push-ps-mru",
+      "title": "Cache active dynamic offset values on stage descriptor templates and promote stage->push and sub_cmd->last_ps_entry to 2-entry MRUs",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_stage_desc_template,pvr_volcanic_cmd_stage_caches,pvr_volcanic_sub_cmd;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_tmpl_stamp_dyn_gens,pvr_volcanic_tmpl_dyn_gens_match,pvr_volcanic_build_stage_sh_pds,pvr_volcanic_emit_dce_draw_common",
+      "attribution": "Stores up to 4 active dynamic offset values (dyn_offsets[4] + dyn_offsets_valid, guarded by dyn_set_mask != 0) on pvr_volcanic_stage_desc_template (232 B <= 256 B) so alternating pipelines sharing a dynamic-UBO set hit the template directly when dyn_offset_gen advances without changing that template's offsets, bypassing pvr_volcanic_sh_cache_lookup_pc_only(). Also promotes stage->push to 2-entry push[2] + push_mru (in-place update on metadata match preserves the alternating partner) and promotes sub_cmd->last_ps_entry to 2-entry MRU (last_ps_entry / prev_ps_entry) to bypass ps_entry_cache hash probes on alternating 2-pipeline draws. Cuts pvr_volcanic_build_stage_sh_pds CPU overhead in bind_pipe_dyn from 13.36% to 5.21% (-61% relative share) in prime-core pinned simpleperf on DXT-48-1536. In exact-SHA 8-round ABBA (FBCDC=0, 4x fwd+rev, warmup=4, reps=25): w110/bind_pipe_dyn improves on DXT-48-1536 (6.7445->6.5574 ms, -2.77%, p95 6.7958->6.7158 ms, 7/8 wins) and CXTP-48-1536 (5.0511->4.8460 ms, -4.06%, p95 5.0802->4.9895 ms, 8/8 wins). Verified by 67/67 host imagination tests (MALLOC_PERTURB_=10), 4/4 dual-phone smoke tests (FBCDC=0/1, verify_pixels=1, failures=0, logcat clean), and 11/11 exact pixel hash parity on both devices.",
+      "independent": true
+    },
+    {
+      "id": "h2-precomputed-gfx-non-ubo-set-mask-and-valid-gen-nit",
+      "title": "Precompute gfx_non_ubo_set_mask on pipe->graphics and guard last_*_desc_tmpl valid_gen on draw-state-clean latch",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_refresh_gfx_non_ubo_set_mask;src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c:pvr_volcanic_refresh_gfx_non_ubo_set_mask;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_sub_cmd_record_gfx_reads,pvr_volcanic_emit_dce_draw_common",
+      "attribution": "Precomputes uint8_t gfx_non_ubo_set_mask once across all graphics pipeline compile, copy, and pipeline-cache restore paths in pvr_volcanic_pipeline.c and removes both the per-draw descriptor-set loop and the redundant used_mask compare in pvr_volcanic_sub_cmd_record_gfx_reads()'s 4-entry gfx_read_memo lookup. Also checks valid_gen == cmd_buffer->cache_gen on last_vs_desc_tmpl and last_fs_desc_tmpl in the draw-state-clean latch (wave112 audit nit). Verified by 67/67 host imagination tests (MALLOC_PERTURB_=10) including zero gfx_non_ubo_set_mask assertions on push-only pipelines, 4/4 dual-phone smoke tests (FBCDC=0/1), and 11/11 exact pixel hash parity on both devices.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit ca65b497639f83b618ff6271b34fa8f4c89afe15 touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests and Android ARM64 NDK 27.3 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Per-draw CPU state validation and shader-shared PDS lookup on alternating 2-pipeline dynamic-UBO loops (bind_pipe_dyn)",
+    "silicon_profile": "DXT-48-1536 (CPU7 pinned, FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=4, reps=25, real p95 of 8 run medians; corroborated on CXTP-48-1536 CPU6 pinned: bind_pipe_dyn 5.0511->4.8460 ms, -4.06%, p95 5.0802->4.9895 ms, 8/8 wins)",
+    "matched_frame_time_ms": {
+      "baseline_median": 6.7445,
+      "candidate_median": 6.5574,
+      "baseline_tail": 6.7958,
+      "candidate_tail": 6.7158,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 31.7 C / post battery 31.7 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 31.7 C / post battery 31.7 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

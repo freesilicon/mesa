@@ -499,6 +499,8 @@ struct pvr_volcanic_pipeline {
          bool fs_desc_set_in_memory[PVR_MAX_DESCRIPTOR_SETS];
          /* Per-set FS non-UBO binding bits. Bit 63 also marks unknown usage. */
          uint64_t fs_non_ubo_bindings[PVR_MAX_DESCRIPTOR_SETS];
+         /* Bitmask of descriptor sets with non-UBO bindings in VS or FS. */
+         uint8_t gfx_non_ubo_set_mask;
          uint32_t fs_desc_set_sh_start[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t fs_desc_set_sh_count[PVR_MAX_DESCRIPTOR_SETS];
          uint32_t fs_desc_set_dyn_sh_start[PVR_MAX_DESCRIPTOR_SETS];
@@ -690,6 +692,21 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_volcanic_pipeline,
                                VK_OBJECT_TYPE_PIPELINE)
 
 struct pvr_rt_dataset;
+
+static inline void
+pvr_volcanic_refresh_gfx_non_ubo_set_mask(struct pvr_volcanic_pipeline *pipe)
+{
+   uint8_t mask = 0U;
+   for (unsigned s = 0U; s < PVR_MAX_DESCRIPTOR_SETS; s++) {
+      const bool fs_used = pipe->graphics.fs_desc_set_used[s] &&
+                           pipe->graphics.fs_non_ubo_bindings[s] != 0ULL;
+      const bool vs_used = pipe->graphics.vs_uses_non_ubo_desc &&
+                           pipe->graphics.vs_non_ubo_bindings[s] != 0ULL;
+      if (fs_used || vs_used)
+         mask |= (uint8_t)BITFIELD_BIT(s);
+   }
+   pipe->graphics.gfx_non_ubo_set_mask = mask;
+}
 
 struct pvr_volcanic_render_pass_attachment {
    VkFormat format;
@@ -1679,6 +1696,8 @@ struct pvr_volcanic_sub_cmd {
    bool last_ppp_valid;
    uint64_t last_ps_entry[2];
    uint64_t last_ps_entry_va;
+   uint64_t prev_ps_entry[2];
+   uint64_t prev_ps_entry_va;
    uint32_t last_fs_pds_blob[9];
    uint32_t scissor_emit_count;
    bool last_dce_sc_valid;
@@ -2066,6 +2085,8 @@ struct pvr_volcanic_dyn_sh_patch {
    bool active;
 };
 
+#define PVR_VOLCANIC_TMPL_FAST_DYN_MAX 4U
+
 struct pvr_volcanic_stage_desc_template {
    uint32_t valid_gen;
    uint32_t push_gen;
@@ -2077,6 +2098,7 @@ struct pvr_volcanic_stage_desc_template {
    const struct pvr_descriptor_set *sets[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t set_gens[PVR_MAX_DESCRIPTOR_SETS];
    uint32_t dyn_gens[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t dyn_offsets[PVR_VOLCANIC_TMPL_FAST_DYN_MAX];
    uint32_t front_face_op;
    uint32_t fs_meta;
    VkViewport viewport;
@@ -2091,6 +2113,7 @@ struct pvr_volcanic_stage_desc_template {
    uint8_t dyn_set_mask;
    bool xfb_active : 1;
    bool dyn_patches_sorted_valid : 1;
+   bool dyn_offsets_valid : 1;
    bool fast_mru_ok : 1;
    bool pipe_has_xfb : 1;
    uint64_t static_gen;
@@ -2291,7 +2314,8 @@ struct pvr_volcanic_last_vbo_pds {
 };
 
 struct pvr_volcanic_cmd_stage_caches {
-   struct pvr_volcanic_vs_push_upload push;
+   struct pvr_volcanic_vs_push_upload push[2];
+   uint8_t push_mru;
    struct pvr_volcanic_stage_sh_cache
       sh_cache[PVR_VOLCANIC_STAGE_SH_CACHE_SIZE];
    uint32_t sh_cache_next;
