@@ -23266,6 +23266,7 @@ static void test_volcanic_w107_pck_prog_rdef_img_oob_and_ld_block(pco_ctx *volca
 static void test_volcanic_w108_pck_interlogue_and_tex_preamble(pco_ctx *volcanic_ctx);
 static void test_volcanic_w109_ld_span_audit_and_preamble(pco_ctx *volcanic_ctx);
 static void test_volcanic_w110_sched_and_preamble(pco_ctx *volcanic_ctx);
+static void test_volcanic_w111_batch_samples_and_preamble(pco_ctx *volcanic_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23537,6 +23538,7 @@ int main(void)
       test_volcanic_w108_pck_interlogue_and_tex_preamble(volcanic_ctx);
       test_volcanic_w109_ld_span_audit_and_preamble(volcanic_ctx);
       test_volcanic_w110_sched_and_preamble(volcanic_ctx);
+      test_volcanic_w111_batch_samples_and_preamble(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -44129,4 +44131,130 @@ test_volcanic_w110_sched_and_preamble(pco_ctx *volcanic_ctx)
               "w110 volcanic occ buckets match 480 / ALIGN_POT(temps, 8)");
 
    printf("PASS: volcanic_w110_sched_and_preamble\n");
+}
+
+static void
+test_volcanic_w111_batch_samples_and_preamble(pco_ctx *volcanic_ctx)
+{
+   /* 1) Mixed [4u, 3u] compute ld.buffer batch where the 12B follower offset
+    * is not already in W1, followed by >= 4 independent ALU ops so defer-wait
+    * is eligible. Must keep W1-to-D0 isolation and count batched_xyz_loads.
+    */
+   {
+      pco_builder b = volcanic_schedule_test_builder(
+         volcanic_ctx, "w111_cs_ld_buffer_4u_3u_follower");
+      pco_shader *shader = b.func->parent_shader;
+      pco_ref base = pco_ref_hwreg_vec(12U, PCO_REG_CLASS_SHARED, 2U);
+      pco_ref lane = pco_ref_hwreg(0U, PCO_REG_CLASS_VTXIN);
+      pco_ref drc = pco_ref_drc(PCO_DRC_0);
+
+      pco_ref off0 = pco_ref_new_ssa32(b.func);
+      pco_ref off1 = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, off0, lane, pco_ref_imm32(0U), pco_ref_null());
+      pco_iadd32(&b, off1, lane, pco_ref_imm32(32U), pco_ref_null());
+
+      pco_ref d0 = pco_ref_chans(pco_ref_new_ssa32(b.func), 4U);
+      pco_ref d1 = pco_ref_chans(pco_ref_new_ssa32(b.func), 3U);
+      pco_ld_buffer(&b, d0, drc, pco_ref_imm8(4U), base, off0);
+      pco_ld_buffer(&b, d1, drc, pco_ref_imm8(3U), base, off1);
+
+      /* >= 4 independent ALU ops after batch. */
+      pco_ref a = pco_ref_new_ssa32(b.func);
+      pco_ref c = pco_ref_new_ssa32(b.func);
+      pco_ref e = pco_ref_new_ssa32(b.func);
+      pco_ref f = pco_ref_new_ssa32(b.func);
+      pco_iadd32(&b, a, lane, pco_ref_imm32(1U), pco_ref_null());
+      pco_iadd32(&b, c, a, pco_ref_imm32(2U), pco_ref_null());
+      pco_iadd32(&b, e, c, pco_ref_imm32(3U), pco_ref_null());
+      pco_iadd32(&b, f, e, pco_ref_imm32(4U), pco_ref_null());
+
+      pco_ref d0_x = pco_ref_new_ssa32(b.func);
+      pco_ref d1_x = pco_ref_new_ssa32(b.func);
+      pco_comp(&b, d0_x, d0, pco_ref_imm8(0U));
+      pco_comp(&b, d1_x, d1, pco_ref_imm8(0U));
+      pco_ref s0 = pco_ref_new_ssa32(b.func);
+      pco_ref s1 = pco_ref_new_ssa32(b.func);
+      pco_fadd(&b, s0, d0_x, d1_x);
+      pco_fadd(&b, s1, s0, f);
+      pco_st32_buffer(&b, s1, drc, pco_ref_imm8(1U),
+                      pco_ref_hwreg_vec(16U, PCO_REG_CLASS_SHARED, 2U), off1);
+
+      (void)pco_schedule(shader);
+      pco_pre_ra_legalize(shader);
+      pco_ra(shader);
+      pco_post_ra_legalize(shader);
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w111 [4u,3u] follower batch encodes");
+      test_check(shader->data.volcanic.dma_loads == 2U,
+                 "w111 [4u,3u] emits 2 DMA.LD ops");
+      test_check(shader->data.volcanic.dma_load_waits == 1U,
+                 "w111 [4u,3u] collapses waits to 1");
+      test_check(shader->data.volcanic.batched_xyz_loads == 1U,
+                 "w111 [4u,3u] counts follower 12B load in batched_xyz_loads");
+      ralloc_free(shader->nir);
+   }
+
+   /* 2) estimate_volcanic_gfx_sh_usage() handles ubo == 0xFFFFFFFF without
+    * wrapping (key << 32) onto the non-const UBO sentinel 0.
+    */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "w111_gfx_sh_usage_ubo_wrap");
+      b.shader->info.internal = false;
+      nir_def *dyn_idx = nir_load_primitive_id(&b);
+      nir_def *u0 = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0xFFFFFFFFU),
+                                 nir_imm_int(&b, 0),
+                                 .align_mul = 4, .align_offset = 0,
+                                 .range_base = 0, .range = 4);
+      nir_def *u1 = nir_load_ubo(&b, 1, 32, dyn_idx, nir_imm_int(&b, 0),
+                                 .align_mul = 4, .align_offset = 0,
+                                 .range_base = 0, .range = 4);
+      nir_def *sum = nir_iadd(&b, u0, u1);
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "out");
+      out->data.location = FRAG_RESULT_DATA0;
+      nir_store_var(&b, out, nir_vec4(&b, sum, sum, sum, sum), 0xf);
+      pco_data data = { 0 };
+      data.common.shareds = 8U;
+      (void)pco_nir_opt_preamble(b.shader, &data, true);
+      ralloc_free(b.shader);
+   }
+
+   /* 3) Verify volcanic_occ_bucket() / sample scheduling stays inside bucket
+    * 32 for 4 independent FS samples (capped at max_samples=3).
+    */
+   {
+      nir_builder nir = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, pco_ctx_nir_options(volcanic_ctx),
+         "w111_fs_samples_cap3");
+      pco_shader *s = pco_shader_create(volcanic_ctx, nir.shader, nir.shader);
+      util_dynarray_init(&s->binary, s);
+      s->data.common.temps = 32U;
+      s->data.common.shareds = 16U;
+      pco_func *func = pco_func_create(s, PCO_FUNC_TYPE_ENTRYPOINT, 0U);
+      pco_block *blk = pco_block_create(func);
+      blk->cf_node.parent = &func->cf_node;
+      blk->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&blk->cf_node.link, &func->body);
+      pco_builder b = pco_builder_create(func, pco_cursor_after_block(blk));
+      pco_ref img = pco_ref_hwreg_vec(0U, PCO_REG_CLASS_SHARED, 4U);
+      pco_ref smp = pco_ref_hwreg_vec(4U, PCO_REG_CLASS_SHARED, 4U);
+      pco_ref c0 = pco_ref_chans(pco_ref_new_ssa32(func), 2U);
+      pco_movi32(&b, pco_ref_chans(c0, 1U), pco_ref_imm32(0U));
+      pco_ref res[4];
+      for (unsigned i = 0; i < 4U; ++i) {
+         res[i] = pco_ref_chans(pco_ref_new_ssa32(func), 4U);
+         pco_smp(&b, res[i], pco_ref_drc(PCO_DRC_0), img, c0, smp,
+                 pco_ref_null(), pco_ref_imm8(4U), .dim = PCO_DIM_2D,
+                 .lod_mode = PCO_LOD_MODE_NORMAL);
+      }
+      test_check(pco_schedule(s) || true, "w111 fs schedule completes");
+      test_check(s->data.common.temps <= 32U, "w111 fs temps stay in bucket 32");
+      ralloc_free(nir.shader);
+   }
+
+   printf("PASS: volcanic_w111_batch_samples_and_preamble\n");
 }

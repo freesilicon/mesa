@@ -7708,8 +7708,11 @@ bool pco_nir_group_volcanic_dma_loads(nir_shader *nir, unsigned width,
                /* Reorderable SSBO reads cannot alias the private shared BO. */
                if (staging && volcanic_shared_store(scan))
                   continue;
-               /* A cached xyz load can start a batch. Keep its W1-to-D0
-                * issue sequence outside earlier outstanding loads.
+               /* On compute with batch_xyz && dma_ld_batch, a cached xyz load
+                * can also follow an earlier load (when its offset is already in
+                * wf[1], or after flushing any deferred D0 batch before
+                * republishing W1). Keep this check conservative for non-compute
+                * or unbatched paths.
                 */
                unsigned load_words = volcanic_batch_load_words(scan, false);
                if (!load_words || (!staging && scalar && load_words != 1) ||

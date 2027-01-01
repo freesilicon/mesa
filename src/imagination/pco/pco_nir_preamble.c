@@ -230,13 +230,31 @@ static bool avoid_instr(const nir_instr *instr, const void *data)
  * pco_nir_opt_preamble() runs before graphics descriptor layout and UBO-SH
  * promotion, when data->common.shareds still reflects only fixed prefixes.
  */
+struct preamble_ubo_off_key {
+   uint64_t buf;
+   uint32_t off_dw;
+   uint32_t is_const;
+};
+
+static uint32_t hash_ubo_off_key(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct preamble_ubo_off_key));
+}
+
+static bool eq_ubo_off_key(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(struct preamble_ubo_off_key)) == 0;
+}
+
 static unsigned estimate_volcanic_gfx_sh_usage(nir_shader *shader)
 {
    void *mem_ctx = ralloc_context(NULL);
    struct hash_table_u64 *seen_tex = _mesa_hash_table_u64_create(mem_ctx);
    struct hash_table_u64 *seen_smp = _mesa_hash_table_u64_create(mem_ctx);
-   struct hash_table_u64 *seen_buf = _mesa_hash_table_u64_create(mem_ctx);
-   struct hash_table_u64 *seen_off = _mesa_hash_table_u64_create(mem_ctx);
+   struct hash_table *seen_buf =
+      _mesa_hash_table_create(mem_ctx, hash_ubo_off_key, eq_ubo_off_key);
+   struct hash_table *seen_off =
+      _mesa_hash_table_create(mem_ctx, hash_ubo_off_key, eq_ubo_off_key);
    unsigned n_tex = 0u, n_smp = 0u, n_ubo = 0u, n_ubo_off = 0u;
    unsigned max_pc = 0u;
 
@@ -267,18 +285,31 @@ static unsigned estimate_volcanic_gfx_sh_usage(nir_shader *shader)
          }
          case nir_intrinsic_load_ubo:
          case nir_intrinsic_load_ubo_vec4: {
-            uint64_t key = nir_src_is_const(intr->src[0])
-                              ? ((uint64_t)nir_src_as_uint(intr->src[0]) + 1ULL)
-                              : 0ULL;
-            if (!_mesa_hash_table_u64_search(seen_buf, key)) {
-               _mesa_hash_table_u64_insert(seen_buf, key, instr);
+            struct preamble_ubo_off_key bkey = {
+               .buf = nir_src_is_const(intr->src[0])
+                         ? nir_src_as_uint(intr->src[0])
+                         : 0ULL,
+               .off_dw = 0U,
+               .is_const = nir_src_is_const(intr->src[0]) ? 1U : 0U,
+            };
+            if (!_mesa_hash_table_search(seen_buf, &bkey)) {
+               struct preamble_ubo_off_key *k =
+                  ralloc(mem_ctx, struct preamble_ubo_off_key);
+               *k = bkey;
+               _mesa_hash_table_insert(seen_buf, k, instr);
                n_ubo++;
             }
             if (nir_src_is_const(intr->src[1])) {
-               uint32_t off_dw = nir_src_as_uint(intr->src[1]) >> 2;
-               uint64_t ok = (key << 32) | (uint64_t)off_dw;
-               if (!_mesa_hash_table_u64_search(seen_off, ok)) {
-                  _mesa_hash_table_u64_insert(seen_off, ok, instr);
+               struct preamble_ubo_off_key okey = {
+                  .buf = bkey.buf,
+                  .off_dw = nir_src_as_uint(intr->src[1]) >> 2,
+                  .is_const = bkey.is_const,
+               };
+               if (!_mesa_hash_table_search(seen_off, &okey)) {
+                  struct preamble_ubo_off_key *k =
+                     ralloc(mem_ctx, struct preamble_ubo_off_key);
+                  *k = okey;
+                  _mesa_hash_table_insert(seen_off, k, instr);
                   n_ubo_off++;
                }
             }

@@ -3321,12 +3321,16 @@ static bool vemit_ld_batch_has_alu_window(const struct vemit_ctx *vc)
       switch (scan->op) {
       case PCO_OP_LD:
       case PCO_OP_LD_BUFFER:
+      case PCO_OP_LD_BOUNDED:
       case PCO_OP_LD_BLOCK:
       case PCO_OP_ST:
       case PCO_OP_ST32:
       case PCO_OP_ST32_BUFFER:
+      case PCO_OP_ST32_REGBL:
       case PCO_OP_ST_LOCAL:
       case PCO_OP_ST_TILED:
+      case PCO_OP_ATOMIC:
+      case PCO_OP_ATOMIC_LOCAL:
       case PCO_OP_BR:
       case PCO_OP_BR_SKIP_NEXT:
       case PCO_OP_CNDST:
@@ -5428,7 +5432,8 @@ static bool vemit_batch_load(struct vemit_ctx *vc, const struct pco_volcanic_dma
       }
       vc->ld_batch_deferred_active = false;
       vc->shader->data.volcanic.dma_load_waits--;
-      if (vc->ld_batch[vc->ld_batch_count - 1].burst_bytes.index == 12U)
+      if (vc->ld_batch[vc->ld_batch_count - 1].burst_bytes.index == 12U ||
+          ld->burst_bytes.index == 12U)
          vc->shader->data.volcanic.batched_xyz_loads++;
    }
    vc->ld_batch_tail = vemit_cur_dword(vc);
@@ -16438,22 +16443,39 @@ imadd64_unfolded:
          addr_off.bank == PCO_VOLCANIC_BANK_TEMP && !bypass && vc->cached_ld;
       if (cached_xyz && vc->wf_tail_enabled) {
          if (!vwf_hazard(&vc->wf[1], (struct vwf_range)VWF_REG(addr_off), false)) {
+            /* Keep W1-to-D0 isolation: never let the W1 republish mov defer
+             * an open D0 load batch, and drain if one was already deferred.
+             */
+            if (vc->ld_batch_deferred_active && !vemit_flush_ld_batch_d0(vc))
+               return false;
+            const bool saved_defer = vc->dma_ld_defer_wait;
+            vc->dma_ld_defer_wait = false;
             unsigned tries = 0U;
             do {
                if (tries++ >= 4U) {
+                  vc->dma_ld_defer_wait = saved_defer;
                   mesa_loge("pco-volcanic: cached_xyz failed to reach active_wf=2 (tail mode, addr_off=%u.%u)",
                             addr_off.bank, addr_off.index);
                   return false;
                }
-               if (!vemit_bit_mov(vc, cc, addr_off, addr_off))
+               if (!vemit_bit_mov(vc, cc, addr_off, addr_off)) {
+                  vc->dma_ld_defer_wait = saved_defer;
                   return false;
+               }
             } while (vc->active_wf != 2U);
+            vc->dma_ld_defer_wait = saved_defer;
          }
       } else if (cached_xyz && vc->wf_batch_limit) {
          if (!vwf_hazard(&vc->wf[1], (struct vwf_range)VWF_REG(addr_off), false)) {
-            if ((vc->active_wf && !vemit_wf_nop(vc, vc->active_wf)) ||
-                !vemit_bit_mov(vc, cc, addr_off, addr_off) ||
-                !vemit_bit_mov(vc, cc, addr_off, addr_off))
+            if (vc->ld_batch_deferred_active && !vemit_flush_ld_batch_d0(vc))
+               return false;
+            const bool saved_defer = vc->dma_ld_defer_wait;
+            vc->dma_ld_defer_wait = false;
+            const bool ok_w1 = (!vc->active_wf || vemit_wf_nop(vc, vc->active_wf)) &&
+                               vemit_bit_mov(vc, cc, addr_off, addr_off) &&
+                               vemit_bit_mov(vc, cc, addr_off, addr_off);
+            vc->dma_ld_defer_wait = saved_defer;
+            if (!ok_w1)
                return false;
          }
       } else if (cached_xyz) {
@@ -16461,16 +16483,25 @@ imadd64_unfolded:
           * an existing W1 producer in place or republish the exact offset
           * through the normal W0/W1 dependency chain.
           */
+         if (vc->active_wf != 2U && vc->ld_batch_deferred_active &&
+             !vemit_flush_ld_batch_d0(vc))
+            return false;
+         const bool saved_defer = vc->dma_ld_defer_wait;
+         vc->dma_ld_defer_wait = false;
          unsigned tries = 0U;
          while (vc->active_wf != 2U) {
             if (tries++ >= 4U) {
+               vc->dma_ld_defer_wait = saved_defer;
                mesa_loge("pco-volcanic: cached_xyz failed to reach active_wf=2 (legacy mode, addr_off=%u.%u)",
                          addr_off.bank, addr_off.index);
                return false;
             }
-            if (!vemit_bit_mov(vc, cc, addr_off, addr_off))
+            if (!vemit_bit_mov(vc, cc, addr_off, addr_off)) {
+               vc->dma_ld_defer_wait = saved_defer;
                return false;
+            }
          }
+         vc->dma_ld_defer_wait = saved_defer;
       }
       const bool gfx_bypass = vc->shader->stage != MESA_SHADER_COMPUTE && bypass;
       struct pco_volcanic_dma ld = {
@@ -20813,7 +20844,7 @@ bool pco_encode_volcanic_shader(pco_ctx *ctx, pco_shader *shader)
       .st_cached = debug_get_bool_option("PVR_VOLCANIC_ST_CACHED", true),
       .dma_ld_alt = compute && debug_get_bool_option("PVR_VOLCANIC_DMA_LD_ALT", false),
       .dma_ld_batch = compute && debug_get_bool_option("PVR_VOLCANIC_DMA_LD_BATCH", true),
-      .dma_ld_defer_wait = compute && !shader->data.cs.global_shmem,
+      .dma_ld_defer_wait = compute,
       .batch_xyz = debug_get_bool_option("PVR_VOLCANIC_BATCH_XYZ", true),
       .dma_batch_max_bytes = (unsigned)debug_get_num_option("PVR_VOLCANIC_DMA_BATCH_MAX_BYTES", 0),
       .dot8_fw = debug_get_bool_option("PVR_VOLCANIC_DOT8_FW", true),

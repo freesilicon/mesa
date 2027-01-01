@@ -2168,7 +2168,7 @@ static bool instr_defs_ssa_val(const pco_instr *instr, unsigned val)
 
 static unsigned volcanic_occ_bucket(unsigned temps)
 {
-   const unsigned base = MAX2(ALIGN_POT(MAX2(temps, 1U), 8U), 32U);
+   const unsigned base = MIN2(MAX2(ALIGN_POT(MAX2(temps, 1U), 8U), 32U), 256U);
    const unsigned occ = pco_volcanic_compute_occ_bucket(base);
    unsigned b = base;
    while (b < 256U && pco_volcanic_compute_occ_bucket(b + 8U) == occ)
@@ -3899,10 +3899,11 @@ static bool schedule_volcanic_vs_ld_block_bases(pco_shader *shader)
                   batch_count++;
                   progress = true;
                }
-               /* vemit_batch_load() flushes before a 12B (3-dword) load,
-                * splitting [4u, 4u, 4u, 3u] into two waits, while a 12B load
-                * at the batch head chains all following 16B loads onto one
-                * wait (matching the existing cached-XYZ head contract).
+               /* On compute with batch_xyz && dma_ld_batch, a follower 12B
+                * (3-dword) load can stay in the active batch when its offset is
+                * already in wf[1]; on VS/FS or when W1 must be republished,
+                * moving the 12B load to the batch head avoids splitting
+                * [4u, 4u, 4u, 3u] into two waits.
                 */
                if (batch_count >= 2U &&
                    pco_ref_get_imm(span_lds[i]->src[1]) != 3U) {

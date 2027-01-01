@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave111-pco-defer-wait-audit-fixes",
+  "wave_kind": "performance",
+  "target_sha": "0465b897973571c4b941e7bb127c3e924e675f21",
+  "hypotheses": [
+    {
+      "id": "h1-cs-defer-wait-and-w1-d0-12b-guard",
+      "title": "Enable dma_ld_defer_wait across compute (including global_shmem) and preserve W1-to-D0 isolation for 12B follower loads",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_ld_batch_has_alu_window,vemit_batch_load,vemit_pco_instr,pco_encode_volcanic_shader",
+      "attribution": "Extends dma_ld_defer_wait from !global_shmem compute to all compute while adding PCO_OP_LD_BOUNDED, PCO_OP_ST32_REGBL, PCO_OP_ATOMIC, and PCO_OP_ATOMIC_LOCAL to vemit_ld_batch_has_alu_window()'s stop list. Activates wait deferral behind >=4 independent ALU ops on DXT d83cb1b8 (11232->11240 +8 B, T=31->31, d0 +1) and DXT f93ab172 (11416->11424 +8 B, T=32->32, d0 +1). Guards follower 12B cached_xyz W1 republish movs by draining any already-deferred batch and temporarily disabling dma_ld_defer_wait during W1 republish, closing the W1-to-D0 deferral race without breaking W110's paired [3u, 3u] batches on DXT ao3_half (sz=10220, T=32 occ=15 preserved). Also counts follower 12B loads alongside head loads in batched_xyz_loads++.",
+      "independent": true
+    },
+    {
+      "id": "h2-occ-bucket-clamp-and-preamble-ubo-key",
+      "title": "Clamp volcanic_occ_bucket() to 256U, fix estimate_volcanic_gfx_sh_usage() ubo offset key wrap, and update stale W1-to-D0 comments",
+      "change_ref": "src/imagination/pco/pco_schedule.c:volcanic_occ_bucket,schedule_volcanic_vs_ld_block_bases;src/imagination/pco/pco_nir_preamble.c:estimate_volcanic_gfx_sh_usage;src/imagination/pco/pco_nir.c",
+      "attribution": "Clamps volcanic_occ_bucket() base to 256U so temps > 256 never report spurious headroom in volcanic_block_headroom(). Replaces (key << 32) | off_dw encoding in estimate_volcanic_gfx_sh_usage() with a padding-free 16-byte struct preamble_ubo_off_key hash table so ubo == 0xFFFFFFFF never wraps onto non-const sentinel 0. Updates stale W1-to-D0 batching comments in pco_nir.c and pco_schedule.c. Adds test_volcanic_w111_batch_samples_and_preamble() covering mixed [4u, 3u] non-W1 follower batching, ubo == 0xFFFFFFFF SH usage estimation, and 4-sample FS cap3 scheduling.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 111 PCO commit 0465b897973571c4b941e7bb127c3e924e675f21 touching src/imagination/pco/{pco_binary_volcanic.c,pco_nir.c,pco_nir_preamble.c,pco_schedule.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination/compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Compute DMA.LD wait deferral across global_shmem shaders (DXT d83cb1b8/f93ab172 +8 B/d0 +1; light_16/taa/ao3_half binaries preserved byte-for-byte with 0 regression vs W194). Rejected candidates measured and dropped: (a) max_samples=4U on FS/VS (regressed pbr_smp[mode=3] d0_drains 2->3 and triggered 6 retry mismatches on 778-FS); (b) VS/FS dma_ld_batch outside ld_block_unguarded (0/778 hits under RBA=1 and broke D0/D1 ping-pong in test_volcanic_gfx_wait_and_f16_tail); (c) straight-line FS ld.block clustering (+2532 B bloat, 0 D0 drop); (d) FS/VS fop_ilp (bkt_up=17 from external SSA input lifetime stretching); (e) FS/VS alu_waves (+356 B, 0 D0/T win); (f) compute ld.buffer batch 3U/4U (DXT ao3_half T 32->34/40, occ 15->12). 778-FS corpus (DXT 71.2.2448.1212 and CXTP 70.3.2448.1042, RBA=1): 0/778 changed, final=+0 (2043492->2043492), all=+0, T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0.",
+    "silicon_profile": "Dual-phone silicon proof of W111 PCO ARM64 build (cand_final.so sha256 5c36003a0c7dffe1b82866043e63d27be8cb3434029d128acd1aa848da1f639b) vs W194 baseline (sha256 d5b2f6fa2ceac1aef35dc8d805daccc3e2557f3dbc101242650eedc2fa9c16e2). CXTP-48-1536 (0x70244810, 1286 MHz locked, HWR 17663->17663): probe_w106_oob_txf 360/0 PASS; probe_w105_tail_vec 43778/0 PASS; probe_w104_ldbounded 130210/0 PASS; probe_w94_g0 0/24 x2 PASS; probe_w92_g0 0/160 x2 PASS; smoke FBCDC=0 & 1 PASS (verify_pixels=1, failures=0, rc=0); fmt 1432 cases / 43 formats / DIFF_BYTES=0 (32468864 B); fsgap 6/6 diff=0.000; probe_w84 306/306 PASS (HASH 98/98 DIFF=0); comp 4/4 diff=0.000 written=100.0; gpu ok=True wedged=False degraded=False. CXTP 8-round ABBA (4 rounds x fwd+rev, p95 of 8 run medians): ao3_half 1.1349->1.1264 ms (-0.75%, p95 1.2371->1.2357 ms, 5/8 wins), light_16 14.3357->14.3936 ms (+0.40%, p95 14.5210->14.7132 ms, 2/8 wins), taa 3.0023->3.0858 ms (+2.78%, p95 3.1195->3.2511 ms, 1/8 wins), bench_ssbo_rba 1.4569->1.4650 ms (+0.55%, p95 1.4802->1.4752 ms, 4/8 wins), bench_ubo_on_ssbo 1.8810->1.8600 ms (-1.11%, p95 2.2780->1.9156 ms, 5/8 wins). DXT-48-1536 (0x71244812, unrooted): probe_w106_oob_txf 360/0 PASS; probe_w105_tail_vec 43778/0 PASS; probe_w104_ldbounded 130210/0 PASS; probe_w94_g0 0/24 x2 PASS; probe_w92_g0 0/160 x2 PASS; smoke FBCDC=0 & 1 PASS (verify_pixels=1, failures=0, rc=0); fmt 1432 cases / 43 formats / DIFF_BYTES=0 (32468864 B); fsgap 6/6 diff=0.000; probe_w84 306/306 PASS (HASH 98/98 DIFF=0); comp 4/4 diff=0.000 written=100.0; gpu ok=True wedged=False degraded=False. DXT 8-round ABBA (4 rounds x fwd+rev, p95 of 8 run medians): ao3_half 6.7443->6.4783 ms (-3.94%, p95 7.0268->6.8942 ms, 3/8 wins), light_16 26.1057->26.2026 ms (+0.37%, p95 26.2809->26.6077 ms, 3/8 wins), taa 7.9772->7.9100 ms (-0.84%, p95 11.0480->11.1597 ms, 5/8 wins), bench_ssbo_rba 2.0638->2.0648 ms (+0.05%, p95 2.0897->2.0995 ms, 3/8 wins), bench_ubo_on_ssbo 3.7830->3.7976 ms (+0.39%, p95 3.8327->3.8892 ms, 4/8 wins). Host MALLOC_PERTURB_=10 meson test: 40/40 OK (0 fail, 0 skip, 0 timeout).",
+    "matched_frame_time_ms": {
+      "baseline_median": 6.7443,
+      "candidate_median": 6.4783,
+      "baseline_tail": 7.0268,
+      "candidate_tail": 6.8942,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "0x70244810 (1286 MHz locked) / 0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run)",
+      "candidate": "0x70244810 (1286 MHz locked) / 0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
