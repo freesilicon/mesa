@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave111-vulkan-desc-mru-memo",
+  "wave_kind": "performance",
+  "target_sha": "71f1ac7f739c66f58dd9c19fad20961a406708e1",
+  "hypotheses": [
+    {
+      "id": "h1-desc-audit-fixes-and-run-coalesce",
+      "title": "Fix W193 P1 null-image VkCopyDescriptorSet, P2 custom border-table index recycle alias and in_memory pck_info write tracking, vectorize bytes_nonzero, and coalesce UpdateDescriptorSets publish runs",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_descriptor_set.c:pvr_volcanic_bytes_nonzero,pvr_volcanic_write_sampler,pvr_volcanic_publish_run_add,pvr_volcanic_UpdateDescriptorSets",
+      "attribution": "Fixes W193 audit P1 (VkCopyDescriptorSet use_shadow_copy skipping non-zero null_image tex_state_mapping words when src mapping is all zero) and P2s (bypassing use_shadow_dst for custom border-color samplers to avoid recycled table index aliasing across differing vk.format; gating storage pck_info elem_wrote_gpu on dst->layout->in_memory). Vectorizes pvr_volcanic_bytes_nonzero() via uint64_t OR-reduction and lifts pvr_volcanic_publish_run + update_gen tracking across pDescriptorWrites[] and pDescriptorCopies[] while keeping a direct single-write fast path. Verified on both 70.3.2448.1042 CXTP and 71.2.2448.1212 DXT drm-shim tests.",
+      "independent": true
+    },
+    {
+      "id": "h2-two-entry-tmpl-mru-and-gfx-read-memo",
+      "title": "Add 2-entry stage descriptor template MRU (prev_*_desc_tmpl) and 4-entry gfx_read_memo in cmd_buffer->caches",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_build_stage_sh_pds,pvr_volcanic_sub_cmd_record_gfx_reads",
+      "attribution": "Baseline user-space simpleperf on DXT-48-1536 (W194 af49ae28) showed bind_pipe_dyn thrashing the 1-entry stage template MRU (pvr_volcanic_build_stage_sh_pds 15.43%, pvr_volcanic_stage_tmpl_matches 3.62%) and rescanning descriptor sets per draw (pvr_volcanic_sub_cmd_record_gfx_reads 4.61% in bind_pipe_dyn, 1.48% in kick_submit_64). Adding prev_fs_desc_tmpl / prev_vs_desc_tmpl eliminates pvr_volcanic_stage_tmpl_matches (3.62%->0%) and cuts build_stage_sh_pds to 11.39%; adding a 4-entry gfx_read_memo (skipping probes when sub->draw_count <= 1U) eliminates sub_cmd_record_gfx_reads from kick_submit_64 (1.48%->0%) and cuts bind_pipe_dyn to 3.90%. Total simpleperf samples drop 26.9% (3014->2204) in bind_pipe_dyn and 26.7% (812->595) in kick_submit_64. Prime-core pinned 8-round ABBA (FBCDC=0, 4x fwd+rev, warmup=4, reps=25, real p95 of 8 run medians): bind_pipe_dyn improves on both DXT-48-1536 (6.8605->6.6848 ms, -2.56%, p95 6.9015->6.7452) and CXTP-48-1536 (5.1589->5.0346 ms, -2.41%, p95 5.2725->5.1241); kick_submit_64 on DXT-48-1536 improves 5.1235->4.4055 ms (-14.01%, p95 8.9099->5.4981); w107/draw_data_200.rec on CXTP-48-1536 improves 0.1154->0.1019 ms (-11.70%, p95 0.1180->0.1040). Verified by 45/45 host imagination tests (MALLOC_PERTURB_=10), 4/4 dual-phone smoke tests (FBCDC=0 and 1, verify_pixels=1, failures=0, logcat clean), and 11/11 exact pixel hash parity on both DXT-48-1536 and CXTP-48-1536.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 71f1ac7f739c66f58dd9c19fad20961a406708e1 touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests and Android ARM64 NDK 27.3 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Alternating-pipeline CPU draw recording (stage descriptor template 1-entry MRU thrashing and redundant per-draw gfx_read descriptor scans in bind_pipe_dyn)",
+    "silicon_profile": "DXT-48-1536 (CPU7 pinned, FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=4, reps=25, real p95 of 8 run medians; corroborated on CXTP-48-1536 CPU6 pinned: bind_pipe_dyn 5.1589->5.0346 ms, -2.41%)",
+    "matched_frame_time_ms": {
+      "baseline_median": 6.8605,
+      "candidate_median": 6.6848,
+      "baseline_tail": 6.9015,
+      "candidate_tail": 6.7452,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 32.5 C / post battery 32.5 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 32.5 C / post battery 32.5 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
