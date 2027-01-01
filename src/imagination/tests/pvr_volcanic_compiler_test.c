@@ -1669,7 +1669,8 @@ static void test_volcanic_fminmax_encoding(pco_ctx *ctx, bool is_max, enum pco_t
 static void test_volcanic_fminmax_nir(pco_ctx *ctx)
 {
    enum { VAR, CONST, NEG_VAR, GUARD, OTHER_GUARD, OTHER_VALUE, ZERO_VAR,
-          BOTH_ABS, ONE_ABS, NEG_ABS, NONNEG_CHAIN };
+          BOTH_ABS, ONE_ABS, ONE_NEG_ABS, NEG_ABS, NONNEG_CHAIN,
+          NONZERO_ADD, NONZERO_MAX, NONZERO_MIN };
    static const struct {
       unsigned kind;
       bool is_max;
@@ -1685,9 +1686,13 @@ static void test_volcanic_fminmax_nir(pco_ctx *ctx)
       { OTHER_GUARD, true, .uses_pred = true }, { OTHER_VALUE, true, .uses_pred = true },
       { ZERO_VAR, true, .uses_pred = true }, { ZERO_VAR, false, .uses_pred = true },
       { BOTH_ABS, true }, { BOTH_ABS, false },
-      { ONE_ABS, true, .uses_pred = true }, { ONE_ABS, false, .uses_pred = true },
-      { NEG_ABS, true, .uses_pred = true }, { NEG_ABS, false, .uses_pred = true },
+      { ONE_ABS, true }, { ONE_ABS, false, .uses_pred = true },
+      { ONE_NEG_ABS, true, .uses_pred = true }, { ONE_NEG_ABS, false },
+      { NEG_ABS, true, .uses_pred = true }, { NEG_ABS, false },
       { NONNEG_CHAIN, true }, { NONNEG_CHAIN, false },
+      { NONZERO_ADD, true }, { NONZERO_ADD, false },
+      { NONZERO_MAX, true }, { NONZERO_MAX, false },
+      { NONZERO_MIN, true }, { NONZERO_MIN, false },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -1712,18 +1717,28 @@ static void test_volcanic_fminmax_nir(pco_ctx *ctx)
             y = nir_fabs(&b, y);
          } else if (kind == ONE_ABS) {
             x = nir_fabs(&b, x);
+         } else if (kind == ONE_NEG_ABS) {
+            x = nir_fneg(&b, nir_fabs(&b, x));
          } else if (kind == NEG_ABS) {
             x = nir_fneg(&b, nir_fabs(&b, x));
             y = nir_fneg(&b, nir_fabs(&b, y));
          } else if (kind == NONNEG_CHAIN) {
             x = nir_fexp2(&b, x);
             y = nir_fadd(&b, nir_fabs(&b, y), nir_fmul(&b, z, z));
+         } else if (kind == NONZERO_ADD) {
+            x = nir_fadd(&b, nir_fabs(&b, x), nir_imm_float(&b, 1.0f));
+         } else if (kind == NONZERO_MAX) {
+            x = nir_fmax(&b, x, nir_imm_float(&b, 1.0f));
+         } else if (kind == NONZERO_MIN) {
+            x = nir_fmin(&b, x, nir_imm_float(&b, -1.0f));
          }
 
          const bool guard = kind == GUARD || kind == OTHER_GUARD || kind == OTHER_VALUE;
          b.fp_math_ctrl = guard ? nir_fp_fast_math : nir_fp_preserve_nan | nir_fp_preserve_inf;
          if (kind == CONST || kind == ZERO_VAR || kind == BOTH_ABS ||
-             kind == ONE_ABS || kind == NEG_ABS || kind == NONNEG_CHAIN)
+             kind == ONE_ABS || kind == ONE_NEG_ABS || kind == NEG_ABS ||
+             kind == NONNEG_CHAIN || kind == NONZERO_ADD ||
+             kind == NONZERO_MAX || kind == NONZERO_MIN)
             b.fp_math_ctrl |= nir_fp_preserve_signed_zero;
          nir_def *s0 = swap ? y : x, *s1 = swap ? x : y;
          nir_def *res = cases[i].is_max ? nir_fmax(&b, s0, s1) : nir_fmin(&b, s0, s1);
@@ -1741,8 +1756,12 @@ static void test_volcanic_fminmax_nir(pco_ctx *ctx)
 
          struct pco_volcanic_fop f;
          unsigned pred_ops;
-         test_check(find_volcanic_fminmax(shader, &f, &pred_ops) == 1, b.shader->info.name);
-         test_check(f.tst_type == (cases[i].is_max ? 3 : 2), b.shader->info.name);
+         unsigned expected_cnt =
+            (kind == NONZERO_MAX || kind == NONZERO_MIN) ? 2U : 1U;
+         test_check(find_volcanic_fminmax(shader, &f, &pred_ops) == expected_cnt,
+                    b.shader->info.name);
+         if (expected_cnt == 1U)
+            test_check(f.tst_type == (cases[i].is_max ? 3 : 2), b.shader->info.name);
          test_check((pred_ops != 0) == cases[i].uses_pred, b.shader->info.name);
          if (kind == CONST) {
             const struct pco_volcanic_reg wins = cases[i].is_max ? f.src0 : f.src2;
@@ -1796,6 +1815,80 @@ static void test_volcanic_fminmax_nir(pco_ctx *ctx)
       const struct pco_volcanic_reg wins = is_max ? f.src0 : f.src2;
       test_check((wins.bank == PCO_VOLCANIC_BANK_SC) == f16_cases[i].value_wins,
                  b.shader->info.name);
+      ralloc_free(b.shader);
+   }
+
+   /* fsign skips the -0.0 check when the input cannot be -0.0 or zero. */
+   for (unsigned tc = 0; tc < 3; ++tc) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "fsign_sz_%u", tc);
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] =
+         b.shader->info.workgroup_size[2] = 1;
+      nir_def *x = nir_load_global_2x32(&b, 1, 32, nir_imm_ivec2(&b, 0x60000, 0),
+                                        .align_mul = 4);
+      if (tc == 1)
+         x = nir_fabs(&b, x);
+      else if (tc == 2)
+         x = nir_fmax(&b, x, nir_imm_float(&b, 1.0f));
+      b.fp_math_ctrl = nir_fp_preserve_nan | nir_fp_preserve_inf | nir_fp_preserve_signed_zero;
+      nir_def *s = nir_fsign(&b, x);
+      nir_alu_instr *s_alu = nir_def_as_alu(s);
+      test_check(pco_nir_lower_alu(b.shader, true),
+                 "pco_nir_lower_alu handles fsign");
+      bool still_sz = nir_alu_instr_is_signed_zero_preserve(s_alu);
+      bool has_m0 = false;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (in, blk) {
+            if (in->type == nir_instr_type_load_const &&
+                nir_instr_as_load_const(in)->value[0].u32 == 0x80000000U)
+               has_m0 = true;
+         }
+      }
+      test_check(!still_sz, "fsign clears preserve_signed_zero");
+      test_check(has_m0 == (tc == 0),
+                 "fsign emits -0.0 compare only when input can be -0.0");
+      ralloc_free(b.shader);
+   }
+
+   /* Surviving NClamp/NMax/NMin NaN-guard selects around fsat fold cleanly. */
+   for (unsigned tc = 0; tc < 3; ++tc) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "fsat_nan_guard_%u", tc);
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] =
+         b.shader->info.workgroup_size[2] = 1;
+      nir_def *x = nir_load_global_2x32(&b, 1, 32, nir_imm_ivec2(&b, 0x60000, 0),
+                                        .align_mul = 4);
+      nir_def *is_nan = nir_fneu(&b, x, x);
+      nir_def *res;
+      if (tc == 0) {
+         res = nir_bcsel(&b, is_nan, nir_imm_float(&b, 1.0f), nir_fsat(&b, x));
+      } else if (tc == 1) {
+         res = nir_bcsel(&b, is_nan, nir_imm_float(&b, 0.0f), nir_fsat(&b, x));
+      } else {
+         nir_def *c = nir_imm_float(&b, 0.05f);
+         res = nir_bcsel(&b, is_nan, c, nir_fsat(&b, nir_fmax(&b, x, c)));
+      }
+      nir_store_global_2x32(&b, res, nir_imm_ivec2(&b, 0x70000, 0),
+                            .write_mask = 1, .align_mul = 4);
+      test_check(pco_nir_opt_volcanic_minmax(b.shader),
+                 "pco_nir_opt_volcanic_minmax folds fsat NaN guard");
+      nir_opt_dce(b.shader);
+      bool has_fneu = false, has_bcsel = false;
+      nir_foreach_block (blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr (in, blk) {
+            if (in->type == nir_instr_type_alu) {
+               nir_op op = nir_instr_as_alu(in)->op;
+               if (op == nir_op_fneu) has_fneu = true;
+               if (op == nir_op_bcsel) has_bcsel = true;
+            }
+         }
+      }
+      test_check(!has_fneu && !has_bcsel,
+                 "fsat NaN guard leaves zero fneu/bcsel");
       ralloc_free(b.shader);
    }
 }
@@ -23046,6 +23139,7 @@ static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 static void test_volcanic_compact_binary(pco_ctx *ctx, bool short_branches);
 static void test_volcanic_ffrc(pco_ctx *dxt_ctx, pco_ctx *cxtp_ctx);
+static void test_volcanic_redundant_mbyp_elim(pco_ctx *ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23298,6 +23392,7 @@ int main(void)
       test_check(csf4_ctx != NULL, "pco_ctx_create csf4");
       test_volcanic_compact_binary(csf4_ctx, false);
       test_volcanic_ffrc(volcanic_ctx, csf4_ctx);
+      test_volcanic_redundant_mbyp_elim(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -40684,4 +40779,40 @@ test_volcanic_ffrc(pco_ctx *dxt_ctx, pco_ctx *cxtp_ctx)
    }
 
    printf("PASS: volcanic_ffrc\n");
+}
+
+static void
+test_volcanic_redundant_mbyp_elim(pco_ctx *ctx)
+{
+   pco_builder b = volcanic_schedule_test_builder(ctx, "redundant_mbyp_elim");
+   pco_shader *shader = b.func->parent_shader;
+   pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+   pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+   pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+   pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+
+   /* 1. Redundant repeat copy of r0 -> r2 is deleted. */
+   pco_mbyp(&b, r2, r0);
+   pco_mbyp(&b, r2, r0);
+   /* 2. Clobber r0, then r2 -> r0 must stay. */
+   pco_fadd(&b, r0, r1, r3);
+   pco_mbyp(&b, r2, r0);
+   /* 3. Redundant copy immediately after setting r2 = r0 is deleted. */
+   pco_mbyp(&b, r2, r0);
+   /* 4. LD with burst_len=4 starting at r0 clobbers r0..r3, so r2 = r0 stays. */
+   pco_ld(&b, r0, pco_ref_drc(0), pco_ref_imm8(4), r1);
+   pco_mbyp(&b, r2, r0);
+
+   pco_post_ra_legalize(shader);
+
+   unsigned mbyps = 0;
+   pco_foreach_block_in_func (blk, b.func) {
+      pco_foreach_instr_in_block (in, blk) {
+         if (in->op == PCO_OP_MBYP)
+            mbyps++;
+      }
+   }
+   test_check(mbyps == 3U, "redundant mbyp elim keeps 3 essential mbyps and drops 2");
+   ralloc_free(shader->nir);
+   printf("PASS: volcanic_redundant_mbyp_elim\n");
 }

@@ -5561,7 +5561,8 @@ static UNUSED pco_instr *trans_merge_halves(trans_ctx *tctx, nir_alu_instr *alu,
 }
 
 /* If both sources are zeros, Volcanic returns the second one. With a constant
- * source, order them so that fmax prefers +0.0 and fmin prefers -0.0.
+ * source or an operand provably unable to lose a signed-zero tie, order them
+ * so that fmax prefers +0.0 and fmin prefers -0.0.
  */
 static bool fminmax_swap_srcs(const trans_ctx *tctx, const nir_alu_instr *alu)
 {
@@ -5577,7 +5578,18 @@ static bool fminmax_swap_srcs(const trans_ctx *tctx, const nir_alu_instr *alu)
       const bool second = nir_alu_src_as_uint(alu->src[i]) != loses_tie;
       return second != (i == 1);
    }
-   return false;
+   if (alu->def.num_components != 1)
+      return false;
+   if (alu->op == nir_op_fmax) {
+      return !pco_nir_fval_cannot_be_neg_zero(alu->src[1].src.ssa,
+                                              alu->src[1].swizzle[0], 0U) &&
+             pco_nir_fval_cannot_be_neg_zero(alu->src[0].src.ssa,
+                                             alu->src[0].swizzle[0], 0U);
+   }
+   return !pco_nir_fval_cannot_be_pos_zero(alu->src[1].src.ssa,
+                                           alu->src[1].swizzle[0], 0U) &&
+          pco_nir_fval_cannot_be_pos_zero(alu->src[0].src.ssa,
+                                          alu->src[0].swizzle[0], 0U);
 }
 
 /**

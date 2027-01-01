@@ -17,8 +17,59 @@
 #include "nir_defines.h"
 #include "pco_internal.h"
 
-static bool fval_cannot_be_neg_zero(const nir_def *def, unsigned comp,
-                                    unsigned depth)
+static bool lc_is_normal_or_inf_nonzero(const nir_load_const_instr *lc,
+                                        unsigned comp, unsigned bits,
+                                        int *sign_out)
+{
+   switch (bits) {
+   case 16: {
+      uint16_t u = lc->value[comp].u16;
+      uint16_t exp = (u >> 10) & 0x1fU;
+      uint16_t man = u & 0x3ffU;
+      if (exp == 0U || (exp == 0x1fU && man != 0U))
+         return false;
+      if (sign_out)
+         *sign_out = (int)((u >> 15) & 1U);
+      return true;
+   }
+   case 32: {
+      uint32_t u = lc->value[comp].u32;
+      uint32_t exp = (u >> 23) & 0xffU;
+      uint32_t man = u & 0x7fffffU;
+      if (exp == 0U || (exp == 0xffU && man != 0U))
+         return false;
+      if (sign_out)
+         *sign_out = (int)((u >> 31) & 1U);
+      return true;
+   }
+   case 64: {
+      uint64_t u = lc->value[comp].u64;
+      uint64_t exp = (u >> 52) & 0x7ffULL;
+      uint64_t man = u & ((1ULL << 52) - 1ULL);
+      if (exp == 0ULL || (exp == 0x7ffULL && man != 0ULL))
+         return false;
+      if (sign_out)
+         *sign_out = (int)((u >> 63) & 1ULL);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool lc_is_signed_normal_or_inf(const nir_def *def, unsigned comp,
+                                       int want_sign)
+{
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_load_const)
+      return false;
+   int s = -1;
+   return lc_is_normal_or_inf_nonzero(nir_instr_as_load_const(instr), comp,
+                                      def->bit_size, &s) && s == want_sign;
+}
+
+bool pco_nir_fval_cannot_be_neg_zero(const nir_def *def, unsigned comp,
+                                     unsigned depth)
 {
    if (depth > 4U)
       return false;
@@ -45,22 +96,176 @@ static bool fval_cannot_be_neg_zero(const nir_def *def, unsigned comp,
    switch (alu->op) {
    case nir_op_fabs:
    case nir_op_fexp2:
+   case nir_op_fsat:
+   case nir_op_u2f16:
+   case nir_op_u2f32:
+   case nir_op_u2f64:
+   case nir_op_i2f16:
+   case nir_op_i2f32:
+   case nir_op_i2f64:
+   case nir_op_b2f16:
+   case nir_op_b2f32:
+   case nir_op_b2f64:
       return true;
+   case nir_op_fneg:
+      return pco_nir_fval_cannot_be_pos_zero(alu->src[0].src.ssa,
+                                             alu->src[0].swizzle[comp],
+                                             depth + 1U);
    case nir_op_fmul:
       return alu->src[0].src.ssa == alu->src[1].src.ssa &&
              alu->src[0].swizzle[comp] == alu->src[1].swizzle[comp];
+   case nir_op_fmax:
+      if (lc_is_signed_normal_or_inf(alu->src[0].src.ssa,
+                                     alu->src[0].swizzle[comp], 0) ||
+          lc_is_signed_normal_or_inf(alu->src[1].src.ssa,
+                                     alu->src[1].swizzle[comp], 0))
+         return true;
+      return pco_nir_fval_cannot_be_neg_zero(alu->src[0].src.ssa,
+                                             alu->src[0].swizzle[comp],
+                                             depth + 1U) &&
+             pco_nir_fval_cannot_be_neg_zero(alu->src[1].src.ssa,
+                                             alu->src[1].swizzle[comp],
+                                             depth + 1U);
    case nir_op_fadd:
    case nir_op_fmin:
-   case nir_op_fmax:
-      return fval_cannot_be_neg_zero(alu->src[0].src.ssa,
-                                     alu->src[0].swizzle[comp], depth + 1U) &&
-             fval_cannot_be_neg_zero(alu->src[1].src.ssa,
-                                     alu->src[1].swizzle[comp], depth + 1U);
+      return pco_nir_fval_cannot_be_neg_zero(alu->src[0].src.ssa,
+                                             alu->src[0].swizzle[comp],
+                                             depth + 1U) &&
+             pco_nir_fval_cannot_be_neg_zero(alu->src[1].src.ssa,
+                                             alu->src[1].swizzle[comp],
+                                             depth + 1U);
    case nir_op_bcsel:
-      return fval_cannot_be_neg_zero(alu->src[1].src.ssa,
-                                     alu->src[1].swizzle[comp], depth + 1U) &&
-             fval_cannot_be_neg_zero(alu->src[2].src.ssa,
-                                     alu->src[2].swizzle[comp], depth + 1U);
+      return pco_nir_fval_cannot_be_neg_zero(alu->src[1].src.ssa,
+                                             alu->src[1].swizzle[comp],
+                                             depth + 1U) &&
+             pco_nir_fval_cannot_be_neg_zero(alu->src[2].src.ssa,
+                                             alu->src[2].swizzle[comp],
+                                             depth + 1U);
+   default:
+      return false;
+   }
+}
+
+bool pco_nir_fval_cannot_be_pos_zero(const nir_def *def, unsigned comp,
+                                     unsigned depth)
+{
+   if (depth > 4U)
+      return false;
+
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const) {
+      const nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+      switch (def->bit_size) {
+      case 16:
+         return (lc->value[comp].u16 & 0x8000U) != 0U;
+      case 32:
+         return (lc->value[comp].u32 & 0x80000000U) != 0U;
+      case 64:
+         return (lc->value[comp].u64 & (1ULL << 63)) != 0ULL;
+      default:
+         return false;
+      }
+   }
+
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_fneg:
+      return pco_nir_fval_cannot_be_neg_zero(alu->src[0].src.ssa,
+                                             alu->src[0].swizzle[comp],
+                                             depth + 1U);
+   case nir_op_fmin:
+      if (lc_is_signed_normal_or_inf(alu->src[0].src.ssa,
+                                     alu->src[0].swizzle[comp], 1) ||
+          lc_is_signed_normal_or_inf(alu->src[1].src.ssa,
+                                     alu->src[1].swizzle[comp], 1))
+         return true;
+      return pco_nir_fval_cannot_be_pos_zero(alu->src[0].src.ssa,
+                                             alu->src[0].swizzle[comp],
+                                             depth + 1U) &&
+             pco_nir_fval_cannot_be_pos_zero(alu->src[1].src.ssa,
+                                             alu->src[1].swizzle[comp],
+                                             depth + 1U);
+   case nir_op_fadd:
+   case nir_op_fmax:
+      return pco_nir_fval_cannot_be_pos_zero(alu->src[0].src.ssa,
+                                             alu->src[0].swizzle[comp],
+                                             depth + 1U) &&
+             pco_nir_fval_cannot_be_pos_zero(alu->src[1].src.ssa,
+                                             alu->src[1].swizzle[comp],
+                                             depth + 1U);
+   case nir_op_bcsel:
+      return pco_nir_fval_cannot_be_pos_zero(alu->src[1].src.ssa,
+                                             alu->src[1].swizzle[comp],
+                                             depth + 1U) &&
+             pco_nir_fval_cannot_be_pos_zero(alu->src[2].src.ssa,
+                                             alu->src[2].swizzle[comp],
+                                             depth + 1U);
+   default:
+      return false;
+   }
+}
+
+bool pco_nir_fval_cannot_be_zero(const nir_def *def, unsigned comp,
+                                 unsigned depth)
+{
+   if (depth > 4U)
+      return false;
+
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const)
+      return lc_is_normal_or_inf_nonzero(nir_instr_as_load_const(instr), comp,
+                                         def->bit_size, NULL);
+
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_fabs:
+   case nir_op_fneg:
+      return pco_nir_fval_cannot_be_zero(alu->src[0].src.ssa,
+                                         alu->src[0].swizzle[comp], depth + 1U);
+   case nir_op_fadd:
+      return (pco_nir_fval_cannot_be_neg_zero(alu->src[0].src.ssa,
+                                              alu->src[0].swizzle[comp],
+                                              depth + 1U) &&
+              lc_is_signed_normal_or_inf(alu->src[1].src.ssa,
+                                         alu->src[1].swizzle[comp], 0)) ||
+             (pco_nir_fval_cannot_be_neg_zero(alu->src[1].src.ssa,
+                                              alu->src[1].swizzle[comp],
+                                              depth + 1U) &&
+              lc_is_signed_normal_or_inf(alu->src[0].src.ssa,
+                                         alu->src[0].swizzle[comp], 0)) ||
+             (pco_nir_fval_cannot_be_pos_zero(alu->src[0].src.ssa,
+                                              alu->src[0].swizzle[comp],
+                                              depth + 1U) &&
+              lc_is_signed_normal_or_inf(alu->src[1].src.ssa,
+                                         alu->src[1].swizzle[comp], 1)) ||
+             (pco_nir_fval_cannot_be_pos_zero(alu->src[1].src.ssa,
+                                              alu->src[1].swizzle[comp],
+                                              depth + 1U) &&
+              lc_is_signed_normal_or_inf(alu->src[0].src.ssa,
+                                         alu->src[0].swizzle[comp], 1));
+   case nir_op_fmax:
+      return lc_is_signed_normal_or_inf(alu->src[0].src.ssa,
+                                        alu->src[0].swizzle[comp], 0) ||
+             lc_is_signed_normal_or_inf(alu->src[1].src.ssa,
+                                        alu->src[1].swizzle[comp], 0);
+   case nir_op_fmin:
+      return lc_is_signed_normal_or_inf(alu->src[0].src.ssa,
+                                        alu->src[0].swizzle[comp], 1) ||
+             lc_is_signed_normal_or_inf(alu->src[1].src.ssa,
+                                        alu->src[1].swizzle[comp], 1);
+   case nir_op_bcsel:
+      return pco_nir_fval_cannot_be_zero(alu->src[1].src.ssa,
+                                         alu->src[1].swizzle[comp],
+                                         depth + 1U) &&
+             pco_nir_fval_cannot_be_zero(alu->src[2].src.ssa,
+                                         alu->src[2].swizzle[comp],
+                                         depth + 1U);
    default:
       return false;
    }
@@ -70,8 +275,30 @@ static bool alu_src_cannot_be_neg_zero(const nir_alu_instr *alu,
                                        unsigned src_idx)
 {
    for (unsigned c = 0; c < alu->def.num_components; c++) {
-      if (!fval_cannot_be_neg_zero(alu->src[src_idx].src.ssa,
-                                   alu->src[src_idx].swizzle[c], 0U))
+      if (!pco_nir_fval_cannot_be_neg_zero(alu->src[src_idx].src.ssa,
+                                           alu->src[src_idx].swizzle[c], 0U))
+         return false;
+   }
+   return true;
+}
+
+static bool alu_src_cannot_be_pos_zero(const nir_alu_instr *alu,
+                                       unsigned src_idx)
+{
+   for (unsigned c = 0; c < alu->def.num_components; c++) {
+      if (!pco_nir_fval_cannot_be_pos_zero(alu->src[src_idx].src.ssa,
+                                           alu->src[src_idx].swizzle[c], 0U))
+         return false;
+   }
+   return true;
+}
+
+static bool alu_src_cannot_be_zero(const nir_alu_instr *alu,
+                                   unsigned src_idx)
+{
+   for (unsigned c = 0; c < alu->def.num_components; c++) {
+      if (!pco_nir_fval_cannot_be_zero(alu->src[src_idx].src.ssa,
+                                       alu->src[src_idx].swizzle[c], 0U))
          return false;
    }
    return true;
@@ -79,7 +306,11 @@ static bool alu_src_cannot_be_neg_zero(const nir_alu_instr *alu,
 
 /* A native fmin or fmax needs help to order zeros of different signs. With a
  * constant source, trans_nir picks the source that wins a tie instead. When
- * neither operand can be -0.0, signed-zero tie-breaking is a no-op.
+ * neither operand can be -0.0 (or both fmin operands cannot be +0.0, or either
+ * operand cannot be zero), signed-zero tie-breaking is a no-op. On 32-bit
+ * Volcanic, if either operand cannot lose the tie, keep preserve_signed_zero
+ * intact and let trans_nir's fminmax_swap_srcs() place it in the tie-winner
+ * slot (src1).
  */
 static bool lower_fminmax_zeros(nir_builder *b, nir_alu_instr *alu)
 {
@@ -89,11 +320,25 @@ static bool lower_fminmax_zeros(nir_builder *b, nir_alu_instr *alu)
         (nir_src_is_const(alu->src[0].src) || nir_src_is_const(alu->src[1].src))))
       return false;
 
-   if (alu_src_cannot_be_neg_zero(alu, 0) &&
-       alu_src_cannot_be_neg_zero(alu, 1)) {
+   if ((alu_src_cannot_be_neg_zero(alu, 0) &&
+        alu_src_cannot_be_neg_zero(alu, 1)) ||
+       (alu->op == nir_op_fmin &&
+        alu_src_cannot_be_pos_zero(alu, 0) &&
+        alu_src_cannot_be_pos_zero(alu, 1)) ||
+       alu_src_cannot_be_zero(alu, 0) ||
+       alu_src_cannot_be_zero(alu, 1)) {
       alu->fp_math_ctrl &= ~nir_fp_preserve_signed_zero;
       return true;
    }
+
+   if (alu->def.bit_size == 32 &&
+       ((alu->op == nir_op_fmax &&
+         (alu_src_cannot_be_neg_zero(alu, 0) ||
+          alu_src_cannot_be_neg_zero(alu, 1))) ||
+        (alu->op == nir_op_fmin &&
+         (alu_src_cannot_be_pos_zero(alu, 0) ||
+          alu_src_cannot_be_pos_zero(alu, 1)))))
+      return false;
 
    const uint32_t old_fp_math_ctrl = b->fp_math_ctrl;
    b->cursor = nir_after_instr(&alu->instr);
@@ -166,6 +411,11 @@ pco_nir_lower_alu_instr(nir_builder *b, nir_alu_instr *alu, void *cb_data)
        */
       if (!nir_alu_instr_is_signed_zero_preserve(alu))
          break;
+
+      if (alu_src_cannot_be_neg_zero(alu, 0) || alu_src_cannot_be_zero(alu, 0)) {
+         alu->fp_math_ctrl &= ~nir_fp_preserve_signed_zero;
+         return true;
+      }
 
       b->fp_math_ctrl = alu->fp_math_ctrl;
       b->cursor = nir_after_instr(&alu->instr);

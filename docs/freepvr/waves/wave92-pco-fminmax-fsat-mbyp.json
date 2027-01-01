@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave92-pco-fminmax-fsat-mbyp",
+  "target_sha": "600033c47271904a81b8172d2049ad6b69e6c39a",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-fminmax-onesided-nonzero-fsign",
+      "title": "Generalize lower_fminmax_zeros(), fminmax_swap_srcs(), and fsign signed-zero checks with non-zero and one-sided tie-winner guards",
+      "change_ref": "src/imagination/pco/pco_nir_alu.c:lower_fminmax_zeros",
+      "attribution": "In the 778-shader FS corpus (post-wave91 #638), 526 sites were already elided by wave91, 0 sites hit fval_cannot_be_zero(), 0 sites hit fsign signed-zero, and 4 sites across 2 GTA shaders (gta_cac48eec, gta_eb9c3275) matched the one-sided Volcanic 32-bit tie-winner slot. Sharing pco_nir_fval_cannot_be_neg_zero(), pco_nir_fval_cannot_be_pos_zero(), and pco_nir_fval_cannot_be_zero() between pco_nir_alu.c and trans_nir's fminmax_swap_srcs() keeps preserve_signed_zero intact through algebraic/minmax passes and places the tie-winner in src1 at translation time. Corpus delta (h1 alone): 6/778 FS changed, 2111504->2111420 bytes (-84 B, worst delta 0 B; gta_cac48eec -40 B, gta_eb9c3275 -32 B, w3_fe7ca99d -12 B), bkt_up=0, spill_up=0, bad=0. DXT-48-1536 (0x71244812) Gate-0 bit-exact probe covering all four (+/-0.0, +/-0.0) combinations plus NaN pairs and one-sided fabs/-fabs orders passed 0/160 mismatches on both FMax/FMin/FClamp and NMax/NMin/NClamp with SignedZeroInfNanPreserve 32. 0x70244810 FFRC gate remains unchanged (device busy with unrelated lease).",
+      "independent": true
+    },
+    {
+      "id": "h2-fsat-nan-guard-folds",
+      "title": "Fold surviving NClamp/NMax/NMin NaN-guard bcsel(fneu(a, a), ...) selects around fsat and affine consumers of fsat",
+      "change_ref": "src/imagination/pco/pco_nir_algebraic.py:opt_volcanic_minmax",
+      "attribution": "Corpus audit of surviving fneu(a, a) selects entering pco_trans_nir found 1844 hits across 187 shaders (including 95 bcsel(fneu(a, a), 1.0, fsat(a)), 16 muls, 13 adds, 12 fmas over fsat(a), and 7 fsat(fmax(a, c)) sites). Gate-0 silicon verification on DXT-48-1536 (0x71244812) confirmed fsat(qNaN/nqNaN/sNaN) == +0.0 and max(min(NaN, 1.0), 0.0) == 1.0 bit-exactly (0/160 mismatches). Adding six guarded algebraic folds in pco_nir_opt_volcanic_minmax (lowering bcsel(fneu(a, a), 1.0, fsat(a)) to two FMOVCs without a predicate compare) reduces 17/778 FS shaders: 2111504->2110428 bytes (-1076 B, worst delta -12 B; w3_9d243f3c -308 B, w3_c6dad1f2 -132 B, w3_07a80a76 -128 B, w3_384b3bfe -120 B, w3_a535f94e -84 B, w3_e4fcbe78 -84 B, w3_36fb854d -12 B), temps 18576->18575 (-1), d0 4424->4423 (-1), nop 4427->4426 (-1), bkt_up=0, spill_up=0, bad=0.",
+      "independent": true
+    },
+    {
+      "id": "h3-post-ra-redundant-mbyp-elim",
+      "title": "Eliminate post-RA locally value-equivalent redundant mbyp copies",
+      "change_ref": "src/imagination/pco/pco_legalize.c:volcanic_elim_redundant_mbyps",
+      "attribution": "After share_vecs() and emit_copies(), RA often reuses the same physical TEMP registers for adjacent SMP coordinate tuples and emits duplicate mbyp rD, src instructions when rD already holds src's exact bit-value. Running a per-block monotonic value-ID tracker right after volcanic_fold_post_ra_mbyps() deletes strictly redundant plain unpredicated 32-bit mbyp copies while conservatively clobbering dest spans (including LD/FITR burst counts) and resetting on CF/side-effect boundaries. Removing redundant writes leaves RA/temp buckets intact and cannot introduce D0 WAR/WAW conflicts. Corpus delta (h3 alone): 54/778 FS changed, 2111504->2110936 bytes (-568 B, worst delta 0 B; gta_604e63e7 -32 B, doom_977e2f84 -24 B, doom_9c831d4c -24 B, doom_bb1e133f -24 B, w3_fe7ca99d -24 B, w3_c6dad1f2 -20 B, doom_18fc461d -12 B), bkt_up=0, spill_up=0, bad=0.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 600033c47271904a81b8172d2049ad6b69e6c39a touching src/imagination/pco/{pco_internal.h,pco_legalize.c,pco_nir_algebraic.py,pco_nir_alu.c,pco_trans_nir.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader code size and instruction count across 74/778 shaders (-1728 B total; w3_9d243f3c -308 B, w3_c6dad1f2 -152 B, w3_07a80a76 -128 B, w3_384b3bfe -120 B, gta_cac48eec -40 B; temps -1, d0 -1, nop -1, worst delta 0 B)",
+    "silicon_profile": "DXT-48-1536 (0x71244812, unrooted, 8 interleaved ABBA paired runs = 4 rounds x fwd+rev, 15 reps/run on final build; real p95 over run medians; thermal cooldown timed out at 55.0C)",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.4942,
+      "candidate_median": 0.4886,
+      "baseline_tail": 0.5712,
+      "candidate_tail": 0.5858,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run, starting soc=55.0C)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run, starting soc=55.0C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

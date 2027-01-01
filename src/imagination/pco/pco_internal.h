@@ -1897,6 +1897,12 @@ bool pco_nir_opt_volcanic_shared_offsets(nir_shader *shader);
 bool pco_nir_lower_alpha_to_coverage(nir_shader *shader);
 bool pco_nir_lower_alpha_to_one(nir_shader *shader);
 bool pco_nir_lower_alu(nir_shader *shader, bool lower_fminmax);
+bool pco_nir_fval_cannot_be_neg_zero(const nir_def *def, unsigned comp,
+                                     unsigned depth);
+bool pco_nir_fval_cannot_be_pos_zero(const nir_def *def, unsigned comp,
+                                     unsigned depth);
+bool pco_nir_fval_cannot_be_zero(const nir_def *def, unsigned comp,
+                                 unsigned depth);
 bool pco_nir_lower_volcanic_fp16(nir_shader *shader);
 /** Shared variables holding cooperative matrix operands during a multiply. */
 #define PCO_CMAT_STAGE_VAR_PREFIX "pco_cmat_stage"
