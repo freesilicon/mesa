@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave112-vulkan-border-submit",
+  "wave_kind": "performance",
+  "target_sha": "aca38c3aee8a63395b9f6867dff638a7a177a28c",
+  "hypotheses": [
+    {
+      "id": "h1-custom-border-shadow-recovery-and-desc-coalesce",
+      "title": "Restore use_shadow_dst for custom border-color samplers via PCO_SAMPLER_META_RSVD1, vectorize zero_changed, fix COMBINED_IMAGE_SAMPLER null-image shadow copy, and coalesce cross-binding publish runs",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_descriptor_set.c:pvr_volcanic_publish_run_add,pvr_volcanic_zero_changed,pvr_volcanic_write_sampler,pvr_volcanic_UpdateDescriptorSets",
+      "attribution": "Encodes (sampler->vk.format != VK_FORMAT_UNDEFINED) in CPU-only PCO_SAMPLER_META_RSVD1 on VK_DESCRIPTOR_TYPE_SAMPLER descriptors so custom border-color samplers regain use_shadow_dst without aliasing recycled border-table indices across differing format lifetimes. Also avoids zero-initializing final_desc before copying *desc, vectorizes pvr_volcanic_zero_changed() via uint64_t OR-reduction, fixes W195 audit P2 for COMBINED_IMAGE_SAMPLER with VK_NULL_HANDLE image + non-null sampler in VkCopyDescriptorSet, and generalizes pvr_volcanic_publish_run to byte offsets [start_off, end_off) to coalesce contiguous writes across adjacent bindings. Recovers W195's desc_img_churn regression cleanly on both phones (8/8 ABBA wins each): DXT-48-1536 1.0336->0.9995 ms (-3.29%, p95 1.0654->1.0222, simpleperf pvr_volcanic_write_sampler 9.11%->6.10%) and CXTP-48-1536 0.8678->0.8242 ms (-5.02%, p95 0.8886->0.8298). Verified by 45/45 host imagination tests (MALLOC_PERTURB_=10) including new destroy+recycle differing-format regression test on both 70.3.2448.1042 and 71.2.2448.1212, 4/4 dual-phone smoke tests (FBCDC=0/1), and 11/11 exact pixel hash parity.",
+      "independent": true
+    },
+    {
+      "id": "h2-mru-checked-fix-scissor-count-and-submit-hints",
+      "title": "Fix mru_checked overwrite in 2-entry stage template MRU, broaden scissor-only fast path for SCISSOR_COUNT, and trim redundant work in submit hot path",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_try_emit_scissor_only_fast;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_submit_graphics_sub_cmd,pvr_volcanic_driver_queue_submit",
+      "attribution": "Fixes W195 audit P2 (mru_checked |= (m == 0U)) to avoid redundant pvr_volcanic_stage_tmpl_matches() calls when both MRU entries pass sys_ok and fail set-match. Broadens pvr_volcanic_try_emit_scissor_only_fast() to cover MESA_VK_DYNAMIC_VP_SCISSOR_COUNT alongside MESA_VK_DYNAMIC_VP_SCISSORS (scissor_count == 1U). Reuses g4a2_bisect_sc, caches pvr_volcanic_fbcdc_storage_needs_moves() across the uncontended single-queue lock loop, guards pvr_volcanic_queue_reap_completed_compute_sync() on active sync pointers, and adds unlikely() hints on cold debug/external/PR submit branches. In prime-core pinned 8-round ABBA (FBCDC=0, 4x fwd+rev, warmup=4, reps=25): w107/ctrl_same_state.rec improves on DXT-48-1536 (0.3020->0.2906 ms, -3.79%, 6/8 wins) and CXTP-48-1536 (0.2813->0.2769 ms, -1.58%, 6/8 wins); w107/sc_noop_reset.rec improves on CXTP-48-1536 (0.3118->0.3026 ms, -2.93%, 6/8 wins). Verified by 4/4 dual-phone smoke tests (FBCDC=0/1, verify_pixels=1, failures=0, logcat clean) and 11/11 exact pixel hash parity on both phones.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit aca38c3aee8a63395b9f6867dff638a7a177a28c touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests and Android ARM64 NDK 27.3 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Descriptor update CPU overhead (custom border-color WC read-back bypass in desc_img_churn and cross-binding pool_mapping publishes)",
+    "silicon_profile": "DXT-48-1536 (CPU7 pinned, FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=4, reps=25, real p95 of 8 run medians; corroborated on CXTP-48-1536 CPU6 pinned: desc_img_churn 0.8678->0.8242 ms, -5.02%, 8/8 wins)",
+    "matched_frame_time_ms": {
+      "baseline_median": 1.0336,
+      "candidate_median": 0.9995,
+      "baseline_tail": 1.0654,
+      "candidate_tail": 1.0222,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 32.2 C / post battery 32.2 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 32.2 C / post battery 32.2 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
