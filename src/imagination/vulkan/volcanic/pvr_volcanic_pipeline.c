@@ -5855,9 +5855,10 @@ struct pvr_vs_eval_memo_entry {
 };
 
 struct pvr_vs_eval_ctx {
+   const nir_shader *nir;
    uint32_t vid;
    uint32_t count;
-   struct pvr_vs_eval_memo_entry entries[192];
+   struct pvr_vs_eval_memo_entry entries[256];
 };
 
 static bool pvr_vs_bits_to_f32(uint32_t bits, float *out)
@@ -5911,10 +5912,26 @@ static bool pvr_vs_eval_scalar(const nir_def *def,
          break;
       }
       if ((intr->intrinsic == nir_intrinsic_load_base_vertex ||
-           intr->intrinsic == nir_intrinsic_load_first_vertex) &&
+           intr->intrinsic == nir_intrinsic_load_first_vertex ||
+           intr->intrinsic == nir_intrinsic_load_instance_id ||
+           intr->intrinsic == nir_intrinsic_load_base_instance) &&
           bs == 32U && comp == 0U) {
-         /* Draw-time guard strictly requires !indexed && first_vertex == 0. */
+         /* Draw-time guard strictly requires !indexed, first_vertex == 0,
+          * instance_count == 1, and first_instance == 0.
+          */
          res = 0U;
+         break;
+      }
+      if (intr->intrinsic == nir_intrinsic_load_constant &&
+          bs == 32U && ctx->nir && ctx->nir->constant_data &&
+          nir_src_is_const(intr->src[0])) {
+         const uint64_t off =
+            (uint64_t)nir_intrinsic_base(intr) +
+            (uint64_t)nir_src_as_uint(intr->src[0]) +
+            (uint64_t)comp * 4ULL;
+         if (off + 4ULL > ctx->nir->constant_data_size)
+            return false;
+         memcpy(&res, (const uint8_t *)ctx->nir->constant_data + off, 4U);
          break;
       }
       return false;
@@ -5986,6 +6003,45 @@ static bool pvr_vs_eval_scalar(const nir_def *def,
              cbs != 1U)
             return false;
          const unsigned branch = (c & 1U) ? 1U : 2U;
+         uint8_t bbs = 0U;
+         if (!pvr_vs_eval_scalar(alu->src[branch].src.ssa,
+                                 alu->src[branch].swizzle[comp],
+                                 ctx, depth + 1U, &res, &bbs) ||
+             bbs != bs)
+            return false;
+         break;
+      }
+      if (alu->op == nir_op_b32csel) {
+         uint32_t c = 0U;
+         uint8_t cbs = 0U;
+         if (!pvr_vs_eval_scalar(alu->src[0].src.ssa,
+                                 alu->src[0].swizzle[comp],
+                                 ctx, depth + 1U, &c, &cbs) ||
+             cbs != 32U)
+            return false;
+         const unsigned branch = (c != 0U) ? 1U : 2U;
+         uint8_t bbs = 0U;
+         if (!pvr_vs_eval_scalar(alu->src[branch].src.ssa,
+                                 alu->src[branch].swizzle[comp],
+                                 ctx, depth + 1U, &res, &bbs) ||
+             bbs != bs)
+            return false;
+         break;
+      }
+      if (alu->op == nir_op_fcsel || alu->op == nir_op_fcsel_gt ||
+          alu->op == nir_op_fcsel_ge) {
+         uint32_t cb = 0U;
+         uint8_t cbs = 0U;
+         float cf = 0.0f;
+         if (!pvr_vs_eval_scalar(alu->src[0].src.ssa,
+                                 alu->src[0].swizzle[comp],
+                                 ctx, depth + 1U, &cb, &cbs) ||
+             cbs != 32U || !pvr_vs_bits_to_f32(cb, &cf))
+            return false;
+         const bool take = (alu->op == nir_op_fcsel)    ? (cf != 0.0f) :
+                           (alu->op == nir_op_fcsel_gt) ? (cf > 0.0f) :
+                                                          (cf >= 0.0f);
+         const unsigned branch = take ? 1U : 2U;
          uint8_t bbs = 0U;
          if (!pvr_vs_eval_scalar(alu->src[branch].src.ssa,
                                  alu->src[branch].swizzle[comp],
@@ -6128,6 +6184,64 @@ static bool pvr_vs_eval_scalar(const nir_def *def,
          if (sbs[0] != 1U || bs != 32U) return false;
          res = s[0] & 1U;
          break;
+      case nir_op_b2i1:
+         if (sbs[0] != 1U || bs != 1U) return false;
+         res = s[0] & 1U;
+         break;
+      case nir_op_bit_count:
+         if (sbs[0] != 32U || bs != 32U) return false;
+         res = (uint32_t)__builtin_popcount(s[0]);
+         break;
+      case nir_op_find_lsb:
+         if (sbs[0] != 32U || bs != 32U) return false;
+         res = (s[0] == 0U) ? ~0U : (uint32_t)__builtin_ctz(s[0]);
+         break;
+      case nir_op_ufind_msb:
+         if (sbs[0] != 32U || bs != 32U) return false;
+         res = (s[0] == 0U) ? ~0U : (uint32_t)(31 - __builtin_clz(s[0]));
+         break;
+      case nir_op_ifind_msb: {
+         if (sbs[0] != 32U || bs != 32U) return false;
+         const uint32_t v = ((int32_t)s[0] < 0) ? ~s[0] : s[0];
+         res = (v == 0U) ? ~0U : (uint32_t)(31 - __builtin_clz(v));
+         break;
+      }
+      case nir_op_bitfield_reverse:
+         if (sbs[0] != 32U || bs != 32U) return false;
+         res = util_bitreverse(s[0]);
+         break;
+      case nir_op_uadd_sat: {
+         if (sbs[0] != 32U || sbs[1] != 32U || bs != 32U) return false;
+         res = (s[0] > UINT32_MAX - s[1]) ? UINT32_MAX : (s[0] + s[1]);
+         break;
+      }
+      case nir_op_usub_sat: {
+         if (sbs[0] != 32U || sbs[1] != 32U || bs != 32U) return false;
+         res = (s[0] < s[1]) ? 0U : (s[0] - s[1]);
+         break;
+      }
+      case nir_op_iadd_sat: {
+         if (sbs[0] != 32U || sbs[1] != 32U || bs != 32U) return false;
+         const int64_t sum = (int64_t)(int32_t)s[0] + (int64_t)(int32_t)s[1];
+         if (sum > INT32_MAX)
+            res = (uint32_t)INT32_MAX;
+         else if (sum < INT32_MIN)
+            res = (uint32_t)INT32_MIN;
+         else
+            res = (uint32_t)(int32_t)sum;
+         break;
+      }
+      case nir_op_isub_sat: {
+         if (sbs[0] != 32U || sbs[1] != 32U || bs != 32U) return false;
+         const int64_t diff = (int64_t)(int32_t)s[0] - (int64_t)(int32_t)s[1];
+         if (diff > INT32_MAX)
+            res = (uint32_t)INT32_MAX;
+         else if (diff < INT32_MIN)
+            res = (uint32_t)INT32_MIN;
+         else
+            res = (uint32_t)(int32_t)diff;
+         break;
+      }
       case nir_op_i2i1:
          if (sbs[0] != 32U || bs != 1U) return false;
          res = (s[0] & 1U);
@@ -6155,17 +6269,29 @@ static bool pvr_vs_eval_scalar(const nir_def *def,
       case nir_op_fmin:
       case nir_op_fmax:
       case nir_op_feq:
+      case nir_op_fequ:
       case nir_op_fneu:
       case nir_op_flt:
-      case nir_op_fge: {
+      case nir_op_fltu:
+      case nir_op_fge:
+      case nir_op_fgeu: {
          float a, b;
          if (sbs[0] != 32U || sbs[1] != 32U ||
              !pvr_vs_bits_to_f32(s[0], &a) || !pvr_vs_bits_to_f32(s[1], &b))
             return false;
-         if (alu->op == nir_op_feq)  { res = (a == b) ? 1U : 0U; break; }
+         if (alu->op == nir_op_feq || alu->op == nir_op_fequ) {
+            res = (a == b) ? 1U : 0U;
+            break;
+         }
          if (alu->op == nir_op_fneu) { res = (a != b) ? 1U : 0U; break; }
-         if (alu->op == nir_op_flt)  { res = (a < b)  ? 1U : 0U; break; }
-         if (alu->op == nir_op_fge)  { res = (a >= b) ? 1U : 0U; break; }
+         if (alu->op == nir_op_flt || alu->op == nir_op_fltu) {
+            res = (a < b) ? 1U : 0U;
+            break;
+         }
+         if (alu->op == nir_op_fge || alu->op == nir_op_fgeu) {
+            res = (a >= b) ? 1U : 0U;
+            break;
+         }
          float out;
          switch (alu->op) {
          case nir_op_fadd: out = a + b; break;
@@ -6405,8 +6531,11 @@ static uint8_t pvr_volcanic_vs_analyze_fullscreen_cover(const nir_shader *nir)
       return 0U;
    if (nir->info.clip_distance_array_size || nir->info.cull_distance_array_size)
       return 0U;
+   /* Point size has no effect on filled triangles (the only topology/mode
+    * accepted by pvr_volcanic_try_elide_fullscreen_color_load()).
+    */
    const uint64_t bad_outputs =
-      VARYING_BIT_PSIZ | VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER |
+      VARYING_BIT_VIEWPORT | VARYING_BIT_LAYER |
       VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1;
    if (nir->info.outputs_written & bad_outputs)
       return 0U;
@@ -6497,7 +6626,7 @@ static uint8_t pvr_volcanic_vs_analyze_fullscreen_cover(const nir_shader *nir)
    double ndc[6][2];
    bool valid[6] = { false, false, false, false, false, false };
    for (uint32_t v = 0U; v < 6U; v++) {
-      struct pvr_vs_eval_ctx ctx = { .vid = v, .count = 0U };
+      struct pvr_vs_eval_ctx ctx = { .nir = nir, .vid = v, .count = 0U };
       float xyzw[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
       bool ok = true;
       for (unsigned c = 0U; c < 4U; c++) {
@@ -6550,6 +6679,11 @@ static uint8_t pvr_volcanic_vs_analyze_fullscreen_cover(const nir_shader *nir)
       if (pvr_vs_poly_covers_ndc_unit_square(strip_quad, 4U, &pos_area)) {
          cover |= pos_area ? PVR_VOLCANIC_FS_COVER_QUAD_POS_AREA
                            : PVR_VOLCANIC_FS_COVER_QUAD_NEG_AREA;
+      }
+      /* For TRIANGLE_FAN (0,1,2) & (0,2,3), boundary loop is (0,1,2,3). */
+      if (pvr_vs_poly_covers_ndc_unit_square(ndc, 4U, &pos_area)) {
+         cover |= pos_area ? PVR_VOLCANIC_FS_COVER_QUAD_FAN_POS_AREA
+                           : PVR_VOLCANIC_FS_COVER_QUAD_FAN_NEG_AREA;
       }
    }
 

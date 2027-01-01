@@ -180,6 +180,27 @@ enum pvr_diag_b2i_rej_bit {
    PVR_DIAG_B2I_REJ_OTHER            = 1U << 26,
 };
 
+/* Bitmask values for fsload_rej_mask (bitwise OR since epoch). */
+enum pvr_diag_fsload_rej_bit {
+   PVR_DIAG_FSLOAD_REJ_SUB_CMD        = 1U << 0,
+   PVR_DIAG_FSLOAD_REJ_DS_CMP         = 1U << 1,
+   PVR_DIAG_FSLOAD_REJ_NO_PIPE_STAGE  = 1U << 2,
+   PVR_DIAG_FSLOAD_REJ_VS_NO_COVER    = 1U << 3,
+   PVR_DIAG_FSLOAD_REJ_VS_STATE       = 1U << 4,
+   PVR_DIAG_FSLOAD_REJ_FS_DISCARD     = 1U << 5,
+   PVR_DIAG_FSLOAD_REJ_FS_CB_DYN      = 1U << 6,
+   PVR_DIAG_FSLOAD_REJ_FS_UNCOND_MASK = 1U << 7,
+   PVR_DIAG_FSLOAD_REJ_DRAW_STATE     = 1U << 8,
+   PVR_DIAG_FSLOAD_REJ_DRAW_INST_FIRST = 1U << 9,
+   PVR_DIAG_FSLOAD_REJ_TOPO_VCNT      = 1U << 10,
+   PVR_DIAG_FSLOAD_REJ_VP_BOUNDS      = 1U << 11,
+   PVR_DIAG_FSLOAD_REJ_CULL_FACING    = 1U << 12,
+   PVR_DIAG_FSLOAD_REJ_AREA_EXTENT    = 1U << 13,
+   PVR_DIAG_FSLOAD_REJ_SCISSOR        = 1U << 14,
+   PVR_DIAG_FSLOAD_REJ_DESC_ALIAS     = 1U << 15,
+   PVR_DIAG_FSLOAD_REJ_CLEAR_INTERACT = 1U << 16,
+};
+
 enum pvr_diag_tess_guard_rsn {
    PVR_DIAG_TG_SAME_CB = 0,
    PVR_DIAG_TG_ORDERED,
@@ -412,6 +433,10 @@ pvr_volcanic_diag_telemetry_spec_rej(uint64_t mask);
 void
 pvr_volcanic_diag_telemetry_b2i_rej(uint64_t mask);
 void
+pvr_volcanic_diag_telemetry_fsload_hit(void);
+void
+pvr_volcanic_diag_telemetry_fsload_rej(uint64_t mask);
+void
 pvr_volcanic_diag_telemetry_tess_ovf(uint64_t patches, uint64_t max_level);
 void
 pvr_volcanic_diag_telemetry_tess_ovf_expand(uint64_t tot_v,
@@ -558,6 +583,18 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
    do { \
       if (pvr_volcanic_diag_telemetry_is_enabled()) \
          pvr_volcanic_diag_telemetry_b2i_rej((_mask)); \
+   } while (0)
+
+#define PVR_DIAG_FSLOAD_HIT_ADD() \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_fsload_hit(); \
+   } while (0)
+
+#define PVR_DIAG_FSLOAD_REJ_ADD(_mask) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_fsload_rej((_mask)); \
    } while (0)
 
 #define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
@@ -740,6 +777,8 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
 #define PVR_DIAG_SPEC_REJ_ADD(_mask) ((void)(_mask))
 #define PVR_DIAG_SPEC_REJ_REC_OR(_sub, _bits) ((void)(_sub), (void)(_bits))
 #define PVR_DIAG_B2I_REJ_ADD(_mask) ((void)(_mask))
+#define PVR_DIAG_FSLOAD_HIT_ADD() ((void)0)
+#define PVR_DIAG_FSLOAD_REJ_ADD(_mask) ((void)(_mask))
 #define PVR_DIAG_IND_TESS_OVF_ADD(_patches, _lvl) \
    ((void)(_patches), (void)(_lvl))
 #define PVR_DIAG_IND_TESS_OVF_EXPAND_ADD(_tot_v, _tot_i, _reg_draws) \
