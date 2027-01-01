@@ -70140,6 +70140,8 @@ run_per_stage_push_and_dyn_set_gen_child(void)
    LOAD_DEV(vkCmdPushConstants);
    LOAD_DEV(vkCmdDraw);
    LOAD_DEV(vkCmdResolveImage);
+   LOAD_DEV(vkGetDeviceQueue);
+   LOAD_DEV(vkQueueSubmit);
 
    const VkFormat rt_fmt = VK_FORMAT_R8G8B8A8_UNORM;
    VkImage rt_img = VK_NULL_HANDLE, ms_img = VK_NULL_HANDLE;
@@ -70603,6 +70605,191 @@ run_per_stage_push_and_dyn_set_gen_child(void)
    assert(fs_tmpl->code_offset != sentinel);
 
    p_vkCmdEndRendering(cb);
+
+   /* (e2) Wave 116: rp_pbe_isp_cache P1 (isp_ctl must not be clobbered on
+    * depth_clear hit), storage_id ldar bypass, and coalesced non-UAB
+    * desc_write_barrier vs immediate UAB barrier. */
+   {
+      struct pvr_device *pdev_w116 = pvr_device_from_handle(device);
+      const VkRenderingAttachmentInfo load_color = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = rt_view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      /* Pass 1 & 2 share rt_view + D32_SFLOAT ds_view (same rp_pbe_isp_cache
+       * key): Pass 1 loads depth (0x7500U), Pass 2 clears depth (must stay
+       * 0x7540U and not be clobbered on cache hit). */
+      VkImage ds_img = VK_NULL_HANDLE;
+      VkDeviceMemory ds_mem = VK_NULL_HANDLE;
+      VkImageView ds_view = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D32_SFLOAT,
+         .extent = { 16U, 16U, 1U }, .mipLevels = 1U, .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+      }, NULL, &ds_img) == VK_SUCCESS);
+      VkMemoryRequirements ds_req;
+      p_vkGetImageMemoryRequirements(device, ds_img, &ds_req);
+      uint32_t ds_midx = UINT32_MAX;
+      for (uint32_t m = 0U; m < mem_props.memoryTypeCount; m++) {
+         if (ds_req.memoryTypeBits & (1U << m)) { ds_midx = m; break; }
+      }
+      assert(ds_midx != UINT32_MAX);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = ds_req.size, .memoryTypeIndex = ds_midx,
+      }, NULL, &ds_mem) == VK_SUCCESS);
+      assert(p_vkBindImageMemory(device, ds_img, ds_mem, 0U) == VK_SUCCESS);
+      assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = ds_img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT,
+         .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0U, 1U, 0U, 1U },
+      }, NULL, &ds_view) == VK_SUCCESS);
+      const VkRenderingAttachmentInfo load_depth = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ds_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo clear_depth = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ds_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue = { .depthStencil = { .depth = 1.0f } },
+      };
+      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = sc, .layerCount = 1U,
+         .colorAttachmentCount = 1U, .pColorAttachments = &load_color,
+         .pDepthAttachment = &load_depth,
+      });
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert((cmd->current_sub_cmd->isp_ctl & 0x40U) == 0U);
+      p_vkCmdEndRendering(cb);
+      /* Flush deferred render so Pass 2 starts a distinct sub_cmd. */
+      const VkImageResolve flush_res = {
+         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 0U, 1U },
+         .extent = { 16U, 16U, 1U },
+      };
+      p_vkCmdResolveImage(cb, ms_img, VK_IMAGE_LAYOUT_GENERAL,
+                          rt_img, VK_IMAGE_LAYOUT_GENERAL, 1U, &flush_res);
+      p_vkCmdBeginRendering(cb, &(VkRenderingInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = sc, .layerCount = 1U,
+         .colorAttachmentCount = 1U, .pColorAttachments = &load_color,
+         .pDepthAttachment = &clear_depth,
+      });
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(cmd->current_sub_cmd->depth_clear &&
+             (cmd->current_sub_cmd->isp_ctl & 0x40U) == 0x40U);
+      p_vkCmdEndRendering(cb);
+      p_vkDestroyImageView(device, ds_view, NULL);
+      p_vkDestroyImage(device, ds_img, NULL);
+      p_vkFreeMemory(device, ds_mem, NULL);
+
+      /* P2 #1: DS alignment injected prior to setup_render_pass_pbe_isp must
+       * not leak into rp_pbe_isp_cache. */
+      assert(cmd->caches && cmd->caches->gfx);
+      assert(cmd->caches->gfx->rp_pbe_isp_cache.load_tile_clip_align_x == 0U &&
+             cmd->caches->gfx->rp_pbe_isp_cache.load_tile_clip_align_y == 0U);
+
+      /* storage_id == 0 short-circuits pvr_volcanic_fbcdc_storage_has_moved(). */
+      struct pvr_image dummy_img = { 0 };
+      dummy_img.fbcdc.home_since = 1U;
+      dummy_img.fbcdc.home_until = UINT32_MAX;
+      assert(!pvr_volcanic_fbcdc_storage_has_moved(&dummy_img));
+      dummy_img.fbcdc.storage_id = 1U;
+      assert(pvr_volcanic_fbcdc_storage_has_moved(&dummy_img));
+
+      /* Coalesced non-UAB desc_write_barrier sets dirty flag until submit;
+       * UAB binding flushes immediately and leaves dirty flag clear. */
+      const bool orig_coh = pdev_w116->ws->features.volcanic_cpu_coherent;
+      pdev_w116->ws->features.volcanic_cpu_coherent = true;
+      pdev_w116->volcanic.desc_write_pending = 0U;
+
+      const VkDescriptorSetLayoutBinding b_ubo = {
+         .binding = 0U, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .descriptorCount = 1U, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      };
+      VkDescriptorSetLayout dsl_reg = VK_NULL_HANDLE, dsl_uab = VK_NULL_HANDLE;
+      assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1U, .pBindings = &b_ubo,
+      }, NULL, &dsl_reg) == VK_SUCCESS);
+      const VkDescriptorBindingFlags uab_flag =
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+      assert(p_vkCreateDescriptorSetLayout(device, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = &(VkDescriptorSetLayoutBindingFlagsCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+            .bindingCount = 1U, .pBindingFlags = &uab_flag,
+         },
+         .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+         .bindingCount = 1U, .pBindings = &b_ubo,
+      }, NULL, &dsl_uab) == VK_SUCCESS);
+      VkDescriptorPool dp_w116 = VK_NULL_HANDLE;
+      assert(p_vkCreateDescriptorPool(device, &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+         .maxSets = 2U, .poolSizeCount = 1U,
+         .pPoolSizes = &(VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2U,
+         },
+      }, NULL, &dp_w116) == VK_SUCCESS);
+      VkDescriptorSet ds_w116[2] = { 0 };
+      assert(p_vkAllocateDescriptorSets(device, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dp_w116, .descriptorSetCount = 2U,
+         .pSetLayouts = (VkDescriptorSetLayout[]){ dsl_reg, dsl_uab },
+      }, ds_w116) == VK_SUCCESS);
+
+      p_vkUpdateDescriptorSets(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds_w116[0], .dstBinding = 0U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &bi_ok,
+      }, 0U, NULL);
+      assert(pdev_w116->volcanic.desc_write_pending == 1U);
+
+      VkQueue q_w116 = VK_NULL_HANDLE;
+      p_vkGetDeviceQueue(device, 0U, 0U, &q_w116);
+      assert(p_vkQueueSubmit(q_w116, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(pdev_w116->volcanic.desc_write_pending == 1U); /* empty submit skipped */
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(p_vkQueueSubmit(q_w116, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U, .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(pdev_w116->volcanic.desc_write_pending == 0U);
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+
+      p_vkUpdateDescriptorSets(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds_w116[1], .dstBinding = 0U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &bi_ok,
+      }, 0U, NULL);
+      assert(pdev_w116->volcanic.desc_write_pending == 0U);
+
+      p_vkDestroyDescriptorPool(device, dp_w116, NULL);
+      p_vkDestroyDescriptorSetLayout(device, dsl_uab, NULL);
+      p_vkDestroyDescriptorSetLayout(device, dsl_reg, NULL);
+      pdev_w116->ws->features.volcanic_cpu_coherent = orig_coh;
+      pdev_w116->volcanic.desc_write_pending = 0U;
+   }
 
    /* (e) Meta-draw (vkCmdResolveImage) saves/restores per-stage gens while
     * keeping cmd->push_const_gen_next strictly monotonic. */

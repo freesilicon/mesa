@@ -66,15 +66,36 @@ struct pvr_volcanic_publish_run {
    size_t end_off;
 };
 
+#define PVR_VOLCANIC_RUN_IMMEDIATE_BIT ((size_t)1U << (sizeof(size_t) * 8U - 1U))
+
+static inline size_t
+pvr_volcanic_publish_run_end(const struct pvr_volcanic_publish_run *run)
+{
+   return run->end_off & ~PVR_VOLCANIC_RUN_IMMEDIATE_BIT;
+}
+
+static inline bool
+pvr_volcanic_publish_run_immediate(const struct pvr_volcanic_publish_run *run)
+{
+   return (run->end_off & PVR_VOLCANIC_RUN_IMMEDIATE_BIT) != 0U;
+}
+
+static inline void
+pvr_volcanic_publish_run_mark_immediate(struct pvr_volcanic_publish_run *run)
+{
+   run->end_off |= PVR_VOLCANIC_RUN_IMMEDIATE_BIT;
+}
+
 static inline void
 pvr_volcanic_publish_run_flush(struct pvr_volcanic_publish_run *run)
 {
-   if (run->end_off > run->start_off) {
+   const size_t end_off = pvr_volcanic_publish_run_end(run);
+   if (end_off > run->start_off) {
       memcpy((uint8_t *)run->set->pool_mapping + run->start_off,
              (const uint8_t *)run->set->mapping + run->start_off,
-             run->end_off - run->start_off);
+             end_off - run->start_off);
       run->start_off = 0;
-      run->end_off = 0;
+      run->end_off &= PVR_VOLCANIC_RUN_IMMEDIATE_BIT;
    }
 }
 
@@ -89,21 +110,23 @@ pvr_volcanic_publish_run_add(struct pvr_volcanic_publish_run *run,
 
    const size_t off = binding->offset + (size_t)elem * binding->stride;
    const size_t end = off + binding->stride;
-   assert(end <= set->size);
+   assert(end <= set->size && !(end & PVR_VOLCANIC_RUN_IMMEDIATE_BIT));
 
-   if (run->end_off > run->start_off && run->set == set) {
-      if (off == run->end_off) {
-         run->end_off = end;
+   const size_t imm = run->end_off & PVR_VOLCANIC_RUN_IMMEDIATE_BIT;
+   const size_t cur_end = run->end_off & ~PVR_VOLCANIC_RUN_IMMEDIATE_BIT;
+   if (cur_end > run->start_off && run->set == set) {
+      if (off == cur_end) {
+         run->end_off = end | imm;
          return;
       }
-      if (off >= run->start_off && end <= run->end_off)
+      if (off >= run->start_off && end <= cur_end)
          return;
    }
 
    pvr_volcanic_publish_run_flush(run);
    run->set = set;
    run->start_off = off;
-   run->end_off = end;
+   run->end_off = end | imm;
 }
 
 static uint8_t *
@@ -129,8 +152,23 @@ pvr_volcanic_binding_elem_count(
    return binding->descriptor_count;
 }
 
-static inline void pvr_volcanic_desc_write_barrier(void)
+#define PVR_VOLCANIC_DESC_IMMEDIATE_BARRIER_FLAGS \
+   (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | \
+    VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)
+
+static inline void
+pvr_volcanic_desc_write_barrier(struct pvr_device *device, bool immediate)
 {
+   if (likely(device && device->ws &&
+              device->ws->features.volcanic_cpu_coherent && !immediate)) {
+      /* On Cortex-X925, stlr avoids dsb/dmb ishst's store-buffer drain while
+       * preserving inner-shareable release ordering with the submit-time
+       * acquire/acq_rel exchange + dsb ishst.
+       */
+      __atomic_store_n(&device->volcanic.desc_write_pending, 1U,
+                       __ATOMIC_RELEASE);
+      return;
+   }
 #if defined(__aarch64__)
    __asm__ volatile("dsb ishst" ::: "memory");
 #else
@@ -360,8 +398,11 @@ static bool pvr_volcanic_write_sampler_at(
             (sampler && sampler->vk.format != VK_FORMAT_UNDEFINED) ? 1U : 0U;
       dst_changed = pvr_volcanic_copy_changed(dst + offset, &final_desc,
                                               sizeof(final_desc));
-      if (use_shadow_dst && !dst_changed)
-         dst_nonzero = pvr_volcanic_bytes_nonzero(&final_desc, sizeof(final_desc));
+      if (use_shadow_dst && !dst_changed) {
+         dst_nonzero = (final_desc.words[0] | final_desc.words[1]) != 0U ||
+                       pvr_volcanic_bytes_nonzero(&final_desc,
+                                                  sizeof(final_desc));
+      }
       changed |= dst_changed;
    }
 
@@ -906,10 +947,16 @@ static bool pvr_volcanic_write_image(
       state.words[1] |= addr;
    }
 
+   const bool storage_mip_rebased =
+      desc_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+      iview && iview->vk.base_mip_level &&
+      (iview->vk.format == VK_FORMAT_R32_UINT ||
+       iview->vk.format == VK_FORMAT_R32_SINT);
    uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
    const bool use_shadow_img =
       set->pool_mapping != NULL && dst &&
-      binding->stride >= sizeof(state) && !is_mutable && iview != NULL;
+      binding->stride >= sizeof(state) && !is_mutable && iview != NULL &&
+      !storage_mip_rebased;
    bool img_dst_changed = false;
    if (dst) {
       if (binding->stride >= sizeof(state)) {
@@ -936,10 +983,7 @@ static bool pvr_volcanic_write_image(
              * allocation lies in one device heap. Save the delta for static
              * TPU uploads.
              */
-            if (desc_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
-                iview->vk.base_mip_level &&
-                (iview->vk.format == VK_FORMAT_R32_UINT ||
-                 iview->vk.format == VK_FORMAT_R32_SINT)) {
+            if (storage_mip_rebased) {
                const struct pvr_image *image = pvr_image_view_get_image(iview);
                const uint32_t offset =
                   image->planes[0].mip_levels[iview->vk.base_mip_level].offset;
@@ -1283,6 +1327,8 @@ pvr_volcanic_write_descriptor_set_batched(struct pvr_device *device,
                                                    write->dstArrayElement,
                                                    block->pData,
                                                    write->descriptorCount)) {
+         if (binding->flags & PVR_VOLCANIC_DESC_IMMEDIATE_BARRIER_FLAGS)
+            pvr_volcanic_publish_run_mark_immediate(run);
          pvr_volcanic_mark_dirty_set(last_dirty_set, set);
          return true;
       }
@@ -1364,6 +1410,8 @@ pvr_volcanic_write_descriptor_set_batched(struct pvr_device *device,
       }
       if (elem_changed) {
          changed = true;
+         if (binding->flags & PVR_VOLCANIC_DESC_IMMEDIATE_BARRIER_FLAGS)
+            pvr_volcanic_publish_run_mark_immediate(run);
          pvr_volcanic_publish_run_add(run, set, binding, elem);
       }
    }
@@ -1372,9 +1420,11 @@ pvr_volcanic_write_descriptor_set_batched(struct pvr_device *device,
    return changed;
 }
 
-bool pvr_volcanic_write_descriptor_set(struct pvr_device *device,
-                                       struct pvr_descriptor_set *set,
-                                       const VkWriteDescriptorSet *write)
+static inline bool
+pvr_volcanic_write_descriptor_set_ex(struct pvr_device *device,
+                                     struct pvr_descriptor_set *set,
+                                     const VkWriteDescriptorSet *write,
+                                     bool *needs_immediate_barrier)
 {
    struct pvr_volcanic_publish_run run = { 0 };
    struct pvr_descriptor_set *last_dirty_set = NULL;
@@ -1383,7 +1433,16 @@ bool pvr_volcanic_write_descriptor_set(struct pvr_device *device,
    pvr_volcanic_publish_run_flush(&run);
    if (last_dirty_set)
       last_dirty_set->update_gen++;
+   if (needs_immediate_barrier)
+      *needs_immediate_barrier = pvr_volcanic_publish_run_immediate(&run);
    return changed;
+}
+
+bool pvr_volcanic_write_descriptor_set(struct pvr_device *device,
+                                       struct pvr_descriptor_set *set,
+                                       const VkWriteDescriptorSet *write)
+{
+   return pvr_volcanic_write_descriptor_set_ex(device, set, write, NULL);
 }
 
 void PVR_PER_ARCH(UpdateDescriptorSets)(
@@ -1397,10 +1456,12 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
    if (likely(descriptorWriteCount == 1U && descriptorCopyCount == 0U)) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[0];
       VK_FROM_HANDLE(pvr_descriptor_set, set, write->dstSet);
-      if (pvr_volcanic_write_descriptor_set(device, set, write) &&
+      bool needs_immediate = false;
+      if (pvr_volcanic_write_descriptor_set_ex(device, set, write,
+                                               &needs_immediate) &&
           write->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
           write->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
-         pvr_volcanic_desc_write_barrier();
+         pvr_volcanic_desc_write_barrier(device, needs_immediate);
       }
       return;
    }
@@ -1654,6 +1715,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                pvr_volcanic_mark_dirty_set(&last_dirty_set, dst);
                if (elem_wrote_gpu) {
                   wrote_gpu_mem = true;
+                  if (db->flags & PVR_VOLCANIC_DESC_IMMEDIATE_BARRIER_FLAGS)
+                     pvr_volcanic_publish_run_mark_immediate(&run);
                   pvr_volcanic_publish_run_add(&run, dst, db, di);
                }
             }
@@ -1665,7 +1728,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
    if (last_dirty_set)
       last_dirty_set->update_gen++;
    if (wrote_gpu_mem)
-      pvr_volcanic_desc_write_barrier();
+      pvr_volcanic_desc_write_barrier(device,
+                                      pvr_volcanic_publish_run_immediate(&run));
 }
 
 bool pvr_volcanic_update_descriptor_set_with_template(
@@ -1680,6 +1744,7 @@ bool pvr_volcanic_update_descriptor_set_with_template(
    struct pvr_volcanic_publish_run run = { 0 };
    bool changed = false;
    bool wrote_gpu_mem = false;
+   bool needs_immediate = false;
 
    for (uint32_t i = 0; i < templ->entry_count; i++) {
       const struct vk_descriptor_template_entry *entry = &templ->entries[i];
@@ -1695,6 +1760,8 @@ bool pvr_volcanic_update_descriptor_set_with_template(
                                              data, entry->array_count)) {
             changed = true;
             wrote_gpu_mem = true;
+            if (binding->flags & PVR_VOLCANIC_DESC_IMMEDIATE_BARRIER_FLAGS)
+               needs_immediate = true;
          }
          continue;
       }
@@ -1789,6 +1856,8 @@ bool pvr_volcanic_update_descriptor_set_with_template(
          }
          if (elem_changed) {
             changed = true;
+            if (binding->flags & PVR_VOLCANIC_DESC_IMMEDIATE_BARRIER_FLAGS)
+               needs_immediate = true;
             pvr_volcanic_publish_run_add(&run, set, binding, elem);
          }
       }
@@ -1797,8 +1866,9 @@ bool pvr_volcanic_update_descriptor_set_with_template(
    pvr_volcanic_publish_run_flush(&run);
    if (changed)
       set->update_gen++;
-   if (wrote_gpu_mem)
-      pvr_volcanic_desc_write_barrier();
+   if (wrote_gpu_mem &&
+       ((set->pool && set->pool->pvr_bo) || set->tex_state_bo))
+      pvr_volcanic_desc_write_barrier(device, needs_immediate);
    return changed;
 }
 

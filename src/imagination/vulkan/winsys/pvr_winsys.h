@@ -565,6 +565,7 @@ struct pvr_winsys {
    struct {
       bool supports_threaded_submit : 1;
       bool volcanic_direct_kmd_info : 1;
+      bool volcanic_cpu_coherent : 1;
    } features;
 
    bool is_volcanic;

@@ -3336,12 +3336,22 @@ void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(
          assert(count <= PVR_MAX_DYNAMIC_BUFFERS);
          assert(dyn_off + count <= pBindDescriptorSetsInfo->dynamicOffsetCount);
          const uint32_t *offsets = pBindDescriptorSetsInfo->pDynamicOffsets + dyn_off;
-         if (bind_compute)
-            memcpy(cmd_buffer->compute_dynamic_offsets[set_idx], offsets,
-                   count * sizeof(*offsets));
+         if (bind_compute) {
+            if (likely(count == 1U))
+               cmd_buffer->compute_dynamic_offsets[set_idx][0] = offsets[0];
+            else
+               memcpy(cmd_buffer->compute_dynamic_offsets[set_idx], offsets,
+                      count * sizeof(*offsets));
+         }
          if (bind_gfx) {
-            if (memcmp(cmd_buffer->draw.gfx_dynamic_offsets[set_idx], offsets,
-                       count * sizeof(*offsets)) != 0) {
+            if (likely(count == 1U)) {
+               if (cmd_buffer->draw.gfx_dynamic_offsets[set_idx][0] != offsets[0]) {
+                  cmd_buffer->draw.gfx_dynamic_offsets[set_idx][0] = offsets[0];
+                  cmd_buffer->draw.dyn_offset_gen[set_idx]++;
+                  pvr_volcanic_invalidate_draw_clean_keep_mru(cmd_buffer);
+               }
+            } else if (memcmp(cmd_buffer->draw.gfx_dynamic_offsets[set_idx],
+                              offsets, count * sizeof(*offsets)) != 0) {
                memcpy(cmd_buffer->draw.gfx_dynamic_offsets[set_idx], offsets,
                       count * sizeof(*offsets));
                cmd_buffer->draw.dyn_offset_gen[set_idx]++;
@@ -14564,7 +14574,6 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       if (match) {
          for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++)
             sub_cmd->color_formats[i] = rp_entry->img_format[i];
-         sub_cmd->isp_ctl = rp_entry->isp_ctl;
          sub_cmd->isp_xtp_pipe_enable = rp_entry->isp_xtp_pipe_enable;
          memcpy(sub_cmd->pbe_state_words, rp_entry->pbe_state_words,
                 sizeof(sub_cmd->pbe_state_words));
@@ -14639,6 +14648,8 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
    uint8_t rt_accum_dwords[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS] = { 0 };
    struct pvr_volcanic_eot_rt eot_rts[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS] = { 0 };
    uint32_t eot_rt_count = 0U;
+   uint16_t color_align_x = 0U;
+   uint16_t color_align_y = 0U;
 
    for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
       const struct pvr_image_view *iview = cmd_buffer->color_views[i];
@@ -14678,10 +14689,12 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       pbe_info.maxclip_x = MAX2(x1 - 1, 0);
       pbe_info.maxclip_y = MAX2(y1 - 1, 0);
       if (img->fbcdc.bound) {
+         color_align_x = MAX2(color_align_x, (uint16_t)img->fbcdc.store_w);
+         color_align_y = MAX2(color_align_y, (uint16_t)img->fbcdc.store_h);
          sub_cmd->load_tile_clip_align_x =
-            MAX2(sub_cmd->load_tile_clip_align_x, (uint16_t)img->fbcdc.store_w);
+            MAX2(sub_cmd->load_tile_clip_align_x, color_align_x);
          sub_cmd->load_tile_clip_align_y =
-            MAX2(sub_cmd->load_tile_clip_align_y, (uint16_t)img->fbcdc.store_h);
+            MAX2(sub_cmd->load_tile_clip_align_y, color_align_y);
       }
       if (iview->vk.base_mip_level == 0U) {
          pvr_volcanic_fbcdc_adjust_pbe_clip(
@@ -14929,14 +14942,13 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       rp_entry->max_fs_shared_dwords = sub_cmd->max_fs_shared_dwords;
       rp_entry->pout_dwords = sub_cmd->pout_dwords;
       rp_entry->has_color_views = (color_views != NULL);
-      rp_entry->isp_ctl = sub_cmd->isp_ctl;
       rp_entry->isp_xtp_pipe_enable = sub_cmd->isp_xtp_pipe_enable;
       memcpy(rp_entry->pbe_state_words, sub_cmd->pbe_state_words,
              sizeof(rp_entry->pbe_state_words));
       memcpy(rp_entry->pbe_reg_words, sub_cmd->pbe_reg_words,
              sizeof(rp_entry->pbe_reg_words));
-      rp_entry->load_tile_clip_align_x = sub_cmd->load_tile_clip_align_x;
-      rp_entry->load_tile_clip_align_y = sub_cmd->load_tile_clip_align_y;
+      rp_entry->load_tile_clip_align_x = color_align_x;
+      rp_entry->load_tile_clip_align_y = color_align_y;
       rp_entry->eot_pds_data_offset = sub_cmd->eot_pds_data_offset;
       rp_entry->eot_usc_dwords = sub_cmd->eot_usc_dwords;
       if (sub_cmd->eot_usc_dwords) {
@@ -18437,7 +18449,7 @@ pvr_volcanic_dyn_dirty_any(const struct vk_dynamic_graphics_state *dyn)
    return false;
 }
 
-static inline bool
+static inline bool __attribute__((always_inline))
 pvr_volcanic_draw_mru_dyn_offsets_match(
    const struct pvr_volcanic_draw_mru_entry *e,
    const struct pvr_volcanic_draw_state *draw)
@@ -18659,19 +18671,29 @@ pvr_volcanic_try_emit_draw_mru(
       bool desc_ok = true;
       bool dyn_gen_diff = false;
       uint32_t dmask = e->desc_mask;
-      while (dmask) {
-         const uint32_t s = u_bit_scan(&dmask);
+      if (likely(util_is_power_of_two_nonzero(dmask))) {
+         const uint32_t s = ffs(dmask) - 1U;
          const struct pvr_descriptor_set *set = cmd_buffer->draw.gfx_desc_sets[s];
          if (set != e->desc_sets[s] ||
-             (set && set->update_gen != e->desc_gens[s])) {
-            desc_ok = false;
-            break;
+             (set && set->update_gen != e->desc_gens[s]))
+            continue;
+         dyn_gen_diff =
+            cmd_buffer->draw.dyn_offset_gen[s] != e->dyn_offset_gens[s];
+      } else {
+         while (dmask) {
+            const uint32_t s = u_bit_scan(&dmask);
+            const struct pvr_descriptor_set *set = cmd_buffer->draw.gfx_desc_sets[s];
+            if (set != e->desc_sets[s] ||
+                (set && set->update_gen != e->desc_gens[s])) {
+               desc_ok = false;
+               break;
+            }
+            if (cmd_buffer->draw.dyn_offset_gen[s] != e->dyn_offset_gens[s])
+               dyn_gen_diff = true;
          }
-         if (cmd_buffer->draw.dyn_offset_gen[s] != e->dyn_offset_gens[s])
-            dyn_gen_diff = true;
+         if (!desc_ok)
+            continue;
       }
-      if (!desc_ok)
-         continue;
       if (dyn_gen_diff &&
           (!e->dyn_offsets_valid ||
            !pvr_volcanic_draw_mru_dyn_offsets_match(e, &cmd_buffer->draw)))
@@ -18912,13 +18934,22 @@ pvr_volcanic_try_emit_draw_mru(
       sub_cmd->last_clean_sc_fast_ok = false;
 
       uint32_t dmask = entry->desc_mask;
-      while (dmask) {
-         const uint32_t s = u_bit_scan(&dmask);
+      if (likely(util_is_power_of_two_nonzero(dmask))) {
+         const uint32_t s = ffs(dmask) - 1U;
          const uint32_t cur_dyn_gen = cmd_buffer->draw.dyn_offset_gen[s];
          sub_cmd->last_clean_desc_sets[s] = entry->desc_sets[s];
          sub_cmd->last_clean_desc_gens[s] = entry->desc_gens[s];
          sub_cmd->last_clean_dyn_offset_gens[s] = cur_dyn_gen;
          entry->dyn_offset_gens[s] = cur_dyn_gen;
+      } else {
+         while (dmask) {
+            const uint32_t s = u_bit_scan(&dmask);
+            const uint32_t cur_dyn_gen = cmd_buffer->draw.dyn_offset_gen[s];
+            sub_cmd->last_clean_desc_sets[s] = entry->desc_sets[s];
+            sub_cmd->last_clean_desc_gens[s] = entry->desc_gens[s];
+            sub_cmd->last_clean_dyn_offset_gens[s] = cur_dyn_gen;
+            entry->dyn_offset_gens[s] = cur_dyn_gen;
+         }
       }
       uint32_t next_gen = ++cmd_buffer->draw_state_clean_gen_next;
       if (unlikely(next_gen == 0U))

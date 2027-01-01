@@ -401,6 +401,11 @@ struct pvr_device {
 
       /* Opt-in host-side draw/dispatch/barrier attribution (NULL when off). */
       struct pvr_volcanic_draw_attr *draw_attr;
+
+      /* Atomic dirty flag for coalescing non-UAB descriptor write barriers
+       * on CPU-coherent Volcanic mappings until the next queue submit.
+       */
+      _Alignas(64) uint32_t desc_write_pending;
    } volcanic;
 
    /* Compute shaders for queries. */

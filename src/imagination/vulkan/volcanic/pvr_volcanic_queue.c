@@ -8931,6 +8931,21 @@ pvr_volcanic_fbcdc_storage_idle_queues(struct pvr_queue *queue,
    return VK_SUCCESS;
 }
 
+static inline void
+pvr_volcanic_desc_write_flush(struct pvr_device *device)
+{
+   if (__atomic_load_n(&device->volcanic.desc_write_pending,
+                       __ATOMIC_ACQUIRE) &&
+       __atomic_exchange_n(&device->volcanic.desc_write_pending, 0U,
+                           __ATOMIC_ACQ_REL)) {
+#if defined(__aarch64__)
+      __asm__ volatile("dsb ishst" ::: "memory");
+#else
+      __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+   }
+}
+
 static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
                                                  struct vk_queue_submit *submit)
 {
@@ -8943,6 +8958,8 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
    bool last_kick_was_gfx = false;
    uint64_t last_gfx_seq = 0ULL;
    bool has_detached_wait_payload = false;
+   if (submit->command_buffer_count > 0U || submit->signal_count > 0U)
+      pvr_volcanic_desc_write_flush(device);
    for (uint32_t i = 0U; i < submit->wait_count; i++) {
       if (submit->_wait_temps[i] != NULL) {
          has_detached_wait_payload = true;

@@ -2434,7 +2434,6 @@ struct pvr_volcanic_rp_pbe_isp_cache_entry {
    uint32_t pout_dwords;
    bool has_color_views;
    /* Cached outputs */
-   uint32_t isp_ctl;
    uint32_t isp_xtp_pipe_enable;
    uint32_t pbe_state_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
    uint64_t pbe_reg_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
