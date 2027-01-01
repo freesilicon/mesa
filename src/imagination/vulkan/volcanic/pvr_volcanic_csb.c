@@ -2006,6 +2006,7 @@ uint32_t pvr_volcanic_ppp_update(const uint32_t *words,
    /* Keep the PDS shader table and optional PDS data addr paired when either
     * changes.
     */
+   assert(hdr.pres_pds_shader_table_fsr);
    const uint32_t pds_len = 1U + hdr.pres_pds_data_addr;
    if (words[idx] != prev[idx] ||
        words[idx + pds_len - 1U] != prev[idx + pds_len - 1U]) {
