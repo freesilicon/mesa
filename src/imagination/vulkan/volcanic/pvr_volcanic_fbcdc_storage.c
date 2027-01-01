@@ -116,7 +116,7 @@ storage_table(const struct pvr_volcanic_cmd_buffer *cmd)
 }
 
 static struct pvr_volcanic_fbcdc_shadow_state *
-find_state(struct pvr_volcanic_cmd_buffer *cmd, uint32_t id)
+find_state(const struct pvr_volcanic_cmd_buffer *cmd, uint32_t id)
 {
    util_dynarray_foreach (&cmd->fbcdc_shadows,
                           struct pvr_volcanic_fbcdc_shadow_state,
@@ -501,6 +501,43 @@ static void flush_all_uab_only(struct pvr_volcanic_cmd_buffer *cmd,
       if (image)
          copy_image_flags(cmd, sync, image, false, PVR_FBCDC_COPY_UAB_ONLY);
    }
+}
+
+bool
+pvr_volcanic_fbcdc_storage_has_dirty_attachment(
+   const struct pvr_volcanic_cmd_buffer *cmd,
+   const struct pvr_image_view *const *color_views,
+   uint32_t color_count,
+   const struct pvr_image_view *ds_view)
+{
+   if (!cmd->dirty_fbcdc_shadows)
+      return false;
+
+   for (uint32_t i = 0U; i < color_count; i++) {
+      if (!color_views[i])
+         continue;
+      const struct pvr_image *img = pvr_image_view_get_image(color_views[i]);
+      const uint32_t id = img->fbcdc.shadow_of
+                             ? img->fbcdc.shadow_of->fbcdc.storage_id
+                             : img->fbcdc.storage_id;
+      if (!id)
+         continue;
+      const struct pvr_volcanic_fbcdc_shadow_state *state = find_state(cmd, id);
+      if (state && state->dirty && !state->moved)
+         return true;
+   }
+   if (ds_view) {
+      const struct pvr_image *img = pvr_image_view_get_image(ds_view);
+      const uint32_t id = img->fbcdc.shadow_of
+                             ? img->fbcdc.shadow_of->fbcdc.storage_id
+                             : img->fbcdc.storage_id;
+      if (id) {
+         const struct pvr_volcanic_fbcdc_shadow_state *state = find_state(cmd, id);
+         if (state && state->dirty && !state->moved)
+            return true;
+      }
+   }
+   return false;
 }
 
 void pvr_volcanic_fbcdc_storage_flush(struct pvr_volcanic_cmd_buffer *cmd)

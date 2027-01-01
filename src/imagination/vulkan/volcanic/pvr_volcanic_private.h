@@ -467,6 +467,7 @@ struct pvr_volcanic_pipeline {
          bool fs_uses_discard;
          bool fs_writes_memory;
          bool vs_writes_memory;
+         bool pre_raster_writes_memory;
          bool vs_reads_global_mem;
          /* The vertex shader uses descriptors other than uniform buffers. */
          bool vs_uses_non_ubo_desc;
@@ -1431,6 +1432,14 @@ enum pvr_volcanic_spec_load_mode {
    PVR_VOLCANIC_SPEC_LOAD_BLOCKED,
 };
 
+enum pvr_volcanic_write_src_bit {
+   PVR_VOLCANIC_WRITE_SRC_VS         = BITFIELD_BIT(0),
+   PVR_VOLCANIC_WRITE_SRC_PRE_RASTER = BITFIELD_BIT(1),
+   PVR_VOLCANIC_WRITE_SRC_FS         = BITFIELD_BIT(2),
+   PVR_VOLCANIC_WRITE_SRC_XFB        = BITFIELD_BIT(3),
+   PVR_VOLCANIC_WRITE_SRC_UNKNOWN    = BITFIELD_BIT(4),
+};
+
 struct pvr_volcanic_sub_cmd {
    struct list_head link;
    enum pvr_sub_cmd_type type;
@@ -1489,6 +1498,8 @@ struct pvr_volcanic_sub_cmd {
    uint32_t tess_grid_vbos;
    bool has_xfb_writes;
    bool has_mem_write;
+   uint8_t write_src_mask;
+   uint8_t color_written_mask;
    bool has_mid_rp_barrier;
    bool serial_indirect;
    bool spec_tess_hw_ind;
@@ -2429,10 +2440,10 @@ struct pvr_volcanic_cmd_buffer {
     * commands of secondary command buffers are replayed.
     */
    uint8_t dyn_defer_block;
-   /* An earlier job of the current dynamic render may have written memory from
-    * a shader, without a wait before the geometry of the open job.
+   /* Per-stage shader/XFB write mask from earlier jobs of the current dynamic
+    * render, without a wait before the geometry of the open job.
     */
-   bool render_mem_write_pending;
+   uint8_t render_write_src_mask;
    /* struct pvr_volcanic_query_op, to write once the deferred render ends. */
    struct util_dynarray deferred_timestamps;
    bool geom_wait_frag_pending;

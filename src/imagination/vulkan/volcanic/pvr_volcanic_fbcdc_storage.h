@@ -104,6 +104,15 @@ struct pvr_image *pvr_volcanic_fbcdc_storage_begin_render_pass(
    VkSubpassContents contents);
 
 /* Make all compressed images up to date. */
+/* Returns true if any non-moved dirty FBCDC storage shadow matches one of the
+ * supplied render attachments.
+ */
+bool
+pvr_volcanic_fbcdc_storage_has_dirty_attachment(
+   const struct pvr_volcanic_cmd_buffer *cmd,
+   const struct pvr_image_view *const *color_views,
+   uint32_t color_count,
+   const struct pvr_image_view *ds_view);
 void pvr_volcanic_fbcdc_storage_flush(struct pvr_volcanic_cmd_buffer *cmd);
 void pvr_volcanic_fbcdc_storage_end(struct pvr_volcanic_cmd_buffer *cmd);
 
