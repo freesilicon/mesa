@@ -1233,9 +1233,9 @@ static bool schedule_volcanic_samples(pco_block *block, bool allow_vreg_stage,
          continue;
       }
 
-      /* Bound both lookahead and register pressure. Cap batches at 3 samples
-       * (at most 12 RGBA channels live) to stay below the ~20-temp occupancy
-       * cliff on Volcanic C-Series while still hiding D0 fetch latency.
+      /* Bound both lookahead and register pressure. Graphics batches stay
+       * capped at 3 samples (at most 12 RGBA channels live); compute allows
+       * up to 4 samples (16 RGBA channels, still under the 6-op D0 cap).
        */
       pco_instr *pending[48] = { first };
       unsigned count = 1, samples = 1, end = 1;
@@ -4396,7 +4396,7 @@ bool pco_schedule(pco_shader *shader)
       bool sample_progress = false;
       const bool is_compute = shader->stage == MESA_SHADER_COMPUTE;
       const bool allow_vreg = !shader->data.volcanic.disable_sample_vreg_alias;
-      const unsigned max_samples = is_compute ? 2U : 3U;
+      const unsigned max_samples = is_compute ? 4U : 3U;
       pco_foreach_func_in_shader (func, shader) {
          pco_foreach_block_in_func (block, func)
             sample_progress |= schedule_volcanic_samples(block, allow_vreg,
