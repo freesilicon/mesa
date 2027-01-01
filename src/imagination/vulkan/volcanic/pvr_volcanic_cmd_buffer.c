@@ -22017,6 +22017,10 @@ pvr_volcanic_tess_hw_indirect_per_patch_bytes(
    uint64_t coord_bytes = 0ULL;
    uint64_t idx_bytes = 0ULL;
    uint64_t tes_bytes = 0ULL;
+   uint64_t vs_scratch_bytes = 0ULL;
+   uint64_t patch_buf_bytes = 0ULL;
+   const uint64_t patch_desc_bytes =
+      sizeof(struct pvr_volcanic_tess_patch_desc);
    uint64_t sum = 0ULL;
    if (__builtin_mul_overflow((uint64_t)max_vtx, 16ULL, &coord_bytes) ||
        __builtin_mul_overflow(pipe->graphics.tess_point_mode
@@ -22027,8 +22031,17 @@ pvr_volcanic_tess_hw_indirect_per_patch_bytes(
                                  ? 0ULL
                                  : (uint64_t)max_vtx,
                               (uint64_t)tes_stride_bytes, &tes_bytes) ||
+       __builtin_mul_overflow(pipe->graphics.tess_use_global_vs
+                                 ? (uint64_t)MAX2(pipe->graphics.tess_vs_out_dwords, 1U)
+                                 : 0ULL,
+                              32ULL * 4ULL, &vs_scratch_bytes) ||
+       __builtin_mul_overflow((uint64_t)MAX2(pipe->graphics.tess_patch_stride_dw, 4U),
+                              4ULL, &patch_buf_bytes) ||
        __builtin_add_overflow(coord_bytes, idx_bytes, &sum) ||
-       __builtin_add_overflow(sum, tes_bytes, &sum))
+       __builtin_add_overflow(sum, tes_bytes, &sum) ||
+       __builtin_add_overflow(sum, vs_scratch_bytes, &sum) ||
+       __builtin_add_overflow(sum, patch_buf_bytes, &sum) ||
+       __builtin_add_overflow(sum, patch_desc_bytes, &sum))
       return false;
    *bytes_out = sum;
    return true;
