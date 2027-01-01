@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave103-vulkan-geom-queue",
+  "target_sha": "e2509cc146d67c2dec1146241b41447399d0a592",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-storage-texel-buffer-copy-range",
+      "title": "Preserve STORAGE_TEXEL_BUFFER descriptor ranges in vkCopyDescriptorSet",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_descriptor_set.c:pvr_volcanic_copy_descriptor_set",
+      "attribution": "Fixes the P1 soundness bug where vkCopyDescriptorSet omitted VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER when copying sampled_image_addrs/sizes, leaving destination slots at (0, 0) or stale ranges and bypassing color-load elision aliasing checks. Verified by a new drm-shim regression test covering STORAGE_TEXEL_BUFFER vkCopyDescriptorSet.",
+      "independent": true
+    },
+    {
+      "id": "h2-queue-idle-latch-and-empty-gwf",
+      "title": "Clear volcanic_saw_gs_pre_compute on queue idle and honor geom_wait_frag on empty gfx skips",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_QueueWaitIdle",
+      "attribution": "Clears queue->volcanic_saw_gs_pre_compute in QueueWaitIdle when completed_seq >= submit_seq and no compute/gfx lanes remain open, re-enabling true cross-submit signal_sync_frag elision (!next) after idle. Also adds !next->geom_wait_frag to both empty-graphics skip loops in pvr_volcanic_sub_cmd_precedes_indep_gs_pre_compute() and pvr_volcanic_sub_cmd_is_submit_tail(). Verified by drm-shim unit tests and 45/45 host imagination suite PASS.",
+      "independent": true
+    },
+    {
+      "id": "h3-general-ppp-delta-and-depthonly-fs",
+      "title": "Generalize TA_STATE_HEADER PPP delta updates and suppress side-effect-free FS in depth-only passes",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_csb.c:pvr_volcanic_ppp_update",
+      "attribution": "Extends pvr_volcanic_ppp_update() to emit partial TA_STATE_HEADER updates for any changed PPP section (region_clip 23->3 dw, single-word fields such as ppp_ctrl/outselects/isp 23->2 dw, viewport 23->7 dw, stream_out_program 23->3 dw), and suppresses side-effect-free fragment shaders in depth/stencil-only primary passes (tag_write_disable=true, OPAQUE passtype, triangle merging enabled, skipping FS shared PDS upload and PPP delta words). Verified pixel-exact by exhaustive 32-shape PPP unit tests, depth-only drm-shim tests, smoke FBCDC=0/1 PASS (failures=0) on both DXT-48-1536 (0x71244812) and CXTP-48-1536 (0x70244810), and geom_shadow_bench --verify exact hash parity on both GPUs. 8-round ABBA 2048x2048x4 shadow microbenchmark on DXT-48-1536 (FBCDC=0, 4x fwd+rev, warmup=4, reps=25, real p95 of 8 run medians): shadow_rc_churn 4.386 -> 4.380 ms (-0.13%, p95 4.400 -> 4.409 ms), shadow_cull_churn 14.380 -> 14.377 ms (-0.02%, p95 14.441 -> 14.444 ms), ctrl_same_state 20.157 -> 20.044 ms (-0.56%, p95 20.280 -> 20.196 ms), shadow_noop_fs 46.449 -> 47.513 ms (+2.29%, p95 47.317 -> 48.225 ms; follow-up 4-round null/noop/heavy_fs probe matched within 45.1-48.5 ms).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit e2509cc146d67c2dec1146241b41447399d0a592 touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Depth-only 2048x2048 shadow passes (882 draws/pass, 4 passes/submit, uncompressed FBCDC=0)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=4, reps=25, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 4.386,
+      "candidate_median": 4.380,
+      "baseline_tail": 4.400,
+      "candidate_tail": 4.409,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 27.8 C / post battery 27.9 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 27.8 C / post battery 27.9 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
