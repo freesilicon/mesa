@@ -70468,6 +70468,61 @@ run_per_stage_push_and_dyn_set_gen_child(void)
    p_vkCmdPushConstants(cb, pl_both, VK_SHADER_STAGE_FRAGMENT_BIT, 16U, sizeof(fs_b), fs_b);
    p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
 
+   /* (a5) Wave 115: draw_mru P1/P2 fixes (dyn_offset_gens refresh, self-
+    * transition preserves delta, cross-sub_cmd aliasing rejected, outer-if
+    * miss clears last_slot/ver) and rp_pbe_isp_cache populates cleanly. */
+   {
+      struct pvr_volcanic_cmd_gfx_caches *gfx_a5 = cmd->caches->gfx;
+      assert(gfx_a5 && gfx_a5->draw_mru_last_slot < PVR_VOLCANIC_DRAW_MRU_ENTRIES);
+      const uint8_t slot_a5 = gfx_a5->draw_mru_last_slot;
+      struct pvr_volcanic_draw_mru_entry *e_a5 = &gfx_a5->draw_mru[slot_a5];
+      assert(e_a5->mru_gen == cmd->draw_mru_gen && e_a5->sub == cmd->current_sub_cmd);
+
+      /* P2 #2: dyn_gen_diff value-match refreshes entry->dyn_offset_gens[1]. */
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_both, 1U, 1U, &ds1, 1U, &d1_alt);
+      p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_both, 1U, 1U, &ds1, 1U, &d1);
+      const uint32_t expected_dyn_gen_a5 = cmd->draw.dyn_offset_gen[1];
+      assert(e_a5->dyn_offset_gens[1] != expected_dyn_gen_a5);
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(e_a5->dyn_offset_gens[1] == expected_dyn_gen_a5);
+
+      /* P2 #1: self-transition A -> A must not overwrite cross-entry delta. */
+      const uint8_t fake_prev_slot = (uint8_t)((slot_a5 + 1U) & (PVR_VOLCANIC_DRAW_MRU_ENTRIES - 1U));
+      e_a5->delta_valid = true;
+      e_a5->delta_from_slot = fake_prev_slot;
+      e_a5->delta_from_ver = 0x12345U;
+      e_a5->delta_count = 3U;
+      e_a5->delta_pds_only = true;
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(e_a5->delta_valid &&
+             e_a5->delta_from_slot == fake_prev_slot &&
+             e_a5->delta_from_ver == 0x12345U &&
+             e_a5->delta_count == 3U);
+
+      /* P1 Bug B: cross-sub_cmd aliasing rejected when draw_mru[prev].sub != sub_cmd. */
+      struct pvr_volcanic_sub_cmd *orig_sub_a5 = cmd->current_sub_cmd;
+      struct pvr_volcanic_draw_mru_entry *prev_e_a5 = &gfx_a5->draw_mru[fake_prev_slot];
+      prev_e_a5->valid_gen = cmd->cache_gen;
+      prev_e_a5->mru_gen = cmd->draw_mru_gen;
+      prev_e_a5->ppp_ver = 0x12345U;
+      prev_e_a5->sub = (struct pvr_volcanic_sub_cmd *)((uintptr_t)orig_sub_a5 ^ 0x10U);
+      gfx_a5->draw_mru_last_slot = fake_prev_slot;
+      gfx_a5->draw_mru_last_ver = 0x12345U;
+      e_a5->delta_addr = PVR_DEV_ADDR(0xdeadbeef00ULL);
+      e_a5->delta_count = 3U;
+      const uint32_t saved_ppp_a5 = orig_sub_a5->ppp_state_count;
+      p_vkCmdDraw(cb, 3U, 1U, 0U, 0U);
+      assert(orig_sub_a5->ppp_state_count == saved_ppp_a5);
+      prev_e_a5->valid_gen = 0U;
+      prev_e_a5->mru_gen = 0U;
+      prev_e_a5->sub = NULL;
+
+      /* Restore clean state for subsequent subtest. */
+      e_a5->delta_valid = false;
+      gfx_a5->draw_mru_last_slot = slot_a5;
+      gfx_a5->draw_mru_last_ver = e_a5->ppp_ver;
+   }
+
    /* (c) Unrecognized / ALL / ALL_GRAPHICS / 0 stageFlags fail closed and bump both. */
    const VkShaderStageFlags fail_closed_flags[] = {
       0U,

@@ -298,18 +298,18 @@ static bool pvr_volcanic_write_buffer_desc(
  */
 #define SAMPLER_BORDER_HAS_FORMAT PCO_SAMPLER_META_RSVD1
 
-static bool pvr_volcanic_write_sampler(
+static bool pvr_volcanic_write_sampler_at(
    struct pvr_descriptor_set *set,
    const struct pvr_descriptor_set_layout_binding *binding,
    uint32_t elem,
+   uint8_t *dst,
+   uint8_t *tex_dst,
    const struct pvr_sampler *sampler,
    VkFormat format,
    VkDescriptorType desc_type,
    bool zero_mutable)
 {
    bool changed = false;
-   uint8_t *dst = pvr_volcanic_desc_dst(set, binding, elem);
-   uint8_t *tex_dst = pvr_volcanic_tex_state_dst(set, binding, elem);
    const size_t offset = desc_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
                             ? sizeof(struct pvr_image_descriptor) : 0;
    const struct pvr_sampler_descriptor *desc = sampler ? &sampler->descriptor : NULL;
@@ -415,6 +415,21 @@ static bool pvr_volcanic_write_sampler(
    if (zero_mutable && binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
       changed |= pvr_volcanic_set_mutable_type(set, binding, elem, desc_type);
    return changed;
+}
+
+static inline bool pvr_volcanic_write_sampler(
+   struct pvr_descriptor_set *set,
+   const struct pvr_descriptor_set_layout_binding *binding,
+   uint32_t elem,
+   const struct pvr_sampler *sampler,
+   VkFormat format,
+   VkDescriptorType desc_type,
+   bool zero_mutable)
+{
+   return pvr_volcanic_write_sampler_at(set, binding, elem,
+                                        pvr_volcanic_desc_dst(set, binding, elem),
+                                        pvr_volcanic_tex_state_dst(set, binding, elem),
+                                        sampler, format, desc_type, zero_mutable);
 }
 
 static uint32_t
@@ -717,6 +732,8 @@ static bool pvr_volcanic_set_fbcdc_storage_ref(
    uint32_t elem,
    uint32_t ref)
 {
+   if (!ref && !set->fbcdc_storage_refs_used)
+      return false;
    if (!pvr_volcanic_tracks_fbcdc_storage(set, binding)) {
       /* An untracked descriptor referring to a storage-capable FBCDC image. */
       if (ref && device->volcanic.fbcdc_table) {
@@ -967,8 +984,6 @@ static bool pvr_volcanic_write_image(
       if (use_shadow_img) {
          if (img_dst_changed)
             memcpy(tex_dst, &state, sizeof(state));
-         else if (!pvr_volcanic_bytes_nonzero(&state, sizeof(state)))
-            changed |= pvr_volcanic_copy_changed(tex_dst, &state, sizeof(state));
       } else if (iview) {
          changed |= pvr_volcanic_copy_changed(tex_dst, &state, sizeof(state));
       } else if ((desc_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
@@ -1119,8 +1134,6 @@ static bool pvr_volcanic_write_combined(
       if (use_shadow_img) {
          if (img_dst_changed)
             memcpy(tex_dst, &state, img_sz);
-         else if (!pvr_volcanic_bytes_nonzero(&state, img_sz))
-            changed |= pvr_volcanic_copy_changed(tex_dst, &state, img_sz);
       } else if (iview) {
          changed |= pvr_volcanic_copy_changed(tex_dst, &state, img_sz);
       } else if (device && device->null_state.zero_bo) {
@@ -1149,11 +1162,11 @@ static bool pvr_volcanic_write_combined(
 
    if (binding->immutable_samplers)
       sampler = binding->immutable_samplers[elem];
-   changed |= pvr_volcanic_write_sampler(set, binding, elem, sampler,
-                                         iview ? iview->vk.format
-                                               : VK_FORMAT_UNDEFINED,
-                                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                         false);
+   changed |= pvr_volcanic_write_sampler_at(
+      set, binding, elem, dst, tex_dst, sampler,
+      iview ? iview->vk.format : VK_FORMAT_UNDEFINED,
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      false);
 
    if (is_mutable)
       changed |= pvr_volcanic_set_mutable_type(
@@ -1278,6 +1291,7 @@ pvr_volcanic_write_descriptor_set_batched(struct pvr_device *device,
 
    uint32_t elem = write->dstArrayElement;
    bool changed = false;
+
    for (uint32_t j = 0; j < write->descriptorCount; j++, elem++) {
       if (!pvr_volcanic_descriptor_element(set, &binding, &elem))
          break;
@@ -1286,7 +1300,8 @@ pvr_volcanic_write_descriptor_set_batched(struct pvr_device *device,
       switch (write->descriptorType) {
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
       case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-         if (binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+         if (binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+             set->fbcdc_storage_refs_used) {
             elem_changed |= pvr_volcanic_set_fbcdc_storage_ref(
                device, set, binding, elem, 0U);
          }
@@ -1299,7 +1314,8 @@ pvr_volcanic_write_descriptor_set_batched(struct pvr_device *device,
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
-         if (binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+         if (binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+             set->fbcdc_storage_refs_used) {
             elem_changed |= pvr_volcanic_set_fbcdc_storage_ref(
                device, set, binding, elem, 0U);
          }
@@ -1311,7 +1327,8 @@ pvr_volcanic_write_descriptor_set_batched(struct pvr_device *device,
       case VK_DESCRIPTOR_TYPE_SAMPLER: {
          if (binding->immutable_samplers)
             break;
-         if (binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) {
+         if (binding->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+             set->fbcdc_storage_refs_used) {
             elem_changed |= pvr_volcanic_set_fbcdc_storage_ref(
                device, set, binding, elem, 0U);
          }
