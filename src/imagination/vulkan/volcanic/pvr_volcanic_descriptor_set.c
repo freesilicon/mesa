@@ -78,19 +78,21 @@ pvr_volcanic_publish_run_flush(struct pvr_volcanic_publish_run *run)
 
 static inline void
 pvr_volcanic_publish_run_add(struct pvr_volcanic_publish_run *run,
+                             struct pvr_descriptor_set *set,
                              const struct pvr_descriptor_set_layout_binding *binding,
                              uint32_t elem)
 {
-   if (!run->set->pool_mapping || binding->offset == ~0U || !binding->stride)
+   if (!set->pool_mapping || binding->offset == ~0U || !binding->stride)
       return;
 
-   if (run->len && run->binding == binding &&
+   if (run->len && run->set == set && run->binding == binding &&
        elem > run->start && elem - run->start == run->len) {
       run->len++;
       return;
    }
 
    pvr_volcanic_publish_run_flush(run);
+   run->set = set;
    run->binding = binding;
    run->start = elem;
    run->len = 1;
@@ -151,11 +153,16 @@ static inline bool
 pvr_volcanic_bytes_nonzero(const void *ptr, size_t len)
 {
    const uint8_t *p = (const uint8_t *)ptr;
-   for (size_t i = 0; i < len; i++) {
-      if (p[i])
-         return true;
+   uint64_t acc = 0ULL;
+   size_t i = 0U;
+   for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t)) {
+      uint64_t w;
+      memcpy(&w, p + i, sizeof(w));
+      acc |= w;
    }
-   return false;
+   for (; i < len; i++)
+      acc |= p[i];
+   return acc != 0ULL;
 }
 
 static inline bool
@@ -317,7 +324,8 @@ static bool pvr_volcanic_write_sampler(
       set->pool_mapping != NULL && dst &&
       binding->stride >= offset + sizeof(*desc) &&
       binding->type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
-      desc != NULL;
+      desc != NULL &&
+      !vk_border_color_is_custom(sampler->vk.border_color);
    bool dst_changed = false;
    bool dst_nonzero = false;
 
@@ -1212,9 +1220,23 @@ static bool pvr_volcanic_write_inline_block(
    return changed;
 }
 
-bool pvr_volcanic_write_descriptor_set(struct pvr_device *device,
-                                       struct pvr_descriptor_set *set,
-                                       const VkWriteDescriptorSet *write)
+static inline void
+pvr_volcanic_mark_dirty_set(struct pvr_descriptor_set **last_dirty_set,
+                            struct pvr_descriptor_set *set)
+{
+   if (*last_dirty_set != set) {
+      if (*last_dirty_set)
+         (*last_dirty_set)->update_gen++;
+      *last_dirty_set = set;
+   }
+}
+
+static inline bool
+pvr_volcanic_write_descriptor_set_batched(struct pvr_device *device,
+                                          struct pvr_descriptor_set *set,
+                                          const VkWriteDescriptorSet *write,
+                                          struct pvr_volcanic_publish_run *run,
+                                          struct pvr_descriptor_set **last_dirty_set)
 {
    if (!set || !set->layout || !write)
       return false;
@@ -1227,19 +1249,19 @@ bool pvr_volcanic_write_descriptor_set(struct pvr_device *device,
       &layout->bindings[write->dstBinding];
 
    if (write->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+      pvr_volcanic_publish_run_flush(run);
       const VkWriteDescriptorSetInlineUniformBlock *block =
          vk_find_struct_const(write->pNext, WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
       if (block && pvr_volcanic_write_inline_block(set, binding,
                                                    write->dstArrayElement,
                                                    block->pData,
                                                    write->descriptorCount)) {
-         set->update_gen++;
+         pvr_volcanic_mark_dirty_set(last_dirty_set, set);
          return true;
       }
       return false;
    }
 
-   struct pvr_volcanic_publish_run run = { .set = set };
    uint32_t elem = write->dstArrayElement;
    bool changed = false;
    for (uint32_t j = 0; j < write->descriptorCount; j++, elem++) {
@@ -1311,12 +1333,25 @@ bool pvr_volcanic_write_descriptor_set(struct pvr_device *device,
       }
       if (elem_changed) {
          changed = true;
-         pvr_volcanic_publish_run_add(&run, binding, elem);
+         pvr_volcanic_publish_run_add(run, set, binding, elem);
       }
    }
-   pvr_volcanic_publish_run_flush(&run);
    if (changed)
-      set->update_gen++;
+      pvr_volcanic_mark_dirty_set(last_dirty_set, set);
+   return changed;
+}
+
+bool pvr_volcanic_write_descriptor_set(struct pvr_device *device,
+                                       struct pvr_descriptor_set *set,
+                                       const VkWriteDescriptorSet *write)
+{
+   struct pvr_volcanic_publish_run run = { 0 };
+   struct pvr_descriptor_set *last_dirty_set = NULL;
+   const bool changed = pvr_volcanic_write_descriptor_set_batched(
+      device, set, write, &run, &last_dirty_set);
+   pvr_volcanic_publish_run_flush(&run);
+   if (last_dirty_set)
+      last_dirty_set->update_gen++;
    return changed;
 }
 
@@ -1328,12 +1363,25 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
    const VkCopyDescriptorSet *pDescriptorCopies)
 {
    VK_FROM_HANDLE(pvr_device, device, _device);
+   if (likely(descriptorWriteCount == 1U && descriptorCopyCount == 0U)) {
+      const VkWriteDescriptorSet *write = &pDescriptorWrites[0];
+      VK_FROM_HANDLE(pvr_descriptor_set, set, write->dstSet);
+      if (pvr_volcanic_write_descriptor_set(device, set, write) &&
+          write->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
+          write->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+         pvr_volcanic_desc_write_barrier();
+      }
+      return;
+   }
+   struct pvr_volcanic_publish_run run = { 0 };
+   struct pvr_descriptor_set *last_dirty_set = NULL;
    bool wrote_gpu_mem = false;
 
    for (uint32_t i = 0; i < descriptorWriteCount; i++) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[i];
       VK_FROM_HANDLE(pvr_descriptor_set, set, write->dstSet);
-      if (pvr_volcanic_write_descriptor_set(device, set, write) &&
+      if (pvr_volcanic_write_descriptor_set_batched(device, set, write, &run,
+                                                    &last_dirty_set) &&
           write->descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
           write->descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
          wrote_gpu_mem = true;
@@ -1356,18 +1404,18 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
       const struct pvr_descriptor_set_layout_binding *db =
          &dst->layout->bindings[copy->dstBinding];
 
-      struct pvr_volcanic_publish_run run = { .set = dst };
-      bool copy_changed = false;
       uint32_t si = copy->srcArrayElement, di = copy->dstArrayElement;
       for (unsigned j = 0; j < copy->descriptorCount; j++, si++, di++) {
          if (!pvr_volcanic_descriptor_element(src, &sb, &si) ||
              !pvr_volcanic_descriptor_element(dst, &db, &di))
             break;
          if (sb->dynamic_buffer_idx != ~0U && db->dynamic_buffer_idx != ~0U) {
-            copy_changed |= pvr_volcanic_copy_changed(
-               &dst->dynamic_buffers[db->dynamic_buffer_idx + di],
-               &src->dynamic_buffers[sb->dynamic_buffer_idx + si],
-               sizeof(dst->dynamic_buffers[0]));
+            if (pvr_volcanic_copy_changed(
+                   &dst->dynamic_buffers[db->dynamic_buffer_idx + di],
+                   &src->dynamic_buffers[sb->dynamic_buffer_idx + si],
+                   sizeof(dst->dynamic_buffers[0]))) {
+               pvr_volcanic_mark_dirty_set(&last_dirty_set, dst);
+            }
          } else {
             const bool src_mutable = sb->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
             const bool dst_mutable = db->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
@@ -1379,39 +1427,42 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                src_mutable && src_type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
             bool elem_changed = false;
             bool elem_wrote_gpu = false;
+            bool dst_bytes_changed = false;
+            size_t copy_size = 0;
 
             uint8_t *src_ptr = pvr_volcanic_desc_dst(src, sb, si);
             uint8_t *dst_ptr = pvr_volcanic_desc_dst(dst, db, di);
             if (src_unset) {
                if (dst_ptr && db->stride) {
-                  elem_changed |= pvr_volcanic_zero_changed(dst_ptr, db->stride);
-                  elem_wrote_gpu |= elem_changed;
+                  dst_bytes_changed = pvr_volcanic_zero_changed(dst_ptr, db->stride);
+                  elem_changed |= dst_bytes_changed;
+                  elem_wrote_gpu |= dst_bytes_changed;
                }
             } else if (src_ptr && dst_ptr) {
-               size_t size = 0;
                if (src_type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
                    !vk_descriptor_type_is_dynamic(src_type)) {
-                  size = (!src_mutable && !dst_mutable && sb->stride == db->stride)
-                            ? db->stride
-                            : pvr_descriptor_size(src_type);
-                  size = MIN2(size, MIN2(sb->stride, db->stride));
+                  copy_size = (!src_mutable && !dst_mutable && sb->stride == db->stride)
+                                 ? db->stride
+                                 : pvr_descriptor_size(src_type);
+                  copy_size = MIN2(copy_size, MIN2(sb->stride, db->stride));
                }
                if (db->immutable_samplers)
-                  size = db->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                            ? sizeof(struct pvr_image_descriptor) : 0;
+                  copy_size = db->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                 ? sizeof(struct pvr_image_descriptor) : 0;
                if (dst_mutable && db->stride) {
-                  if (size) {
-                     elem_changed |= pvr_volcanic_copy_changed(dst_ptr, src_ptr, size);
-                     if (db->stride > size)
-                        elem_changed |= pvr_volcanic_zero_changed(
-                           dst_ptr + size, db->stride - size);
+                  if (copy_size) {
+                     dst_bytes_changed |= pvr_volcanic_copy_changed(dst_ptr, src_ptr, copy_size);
+                     if (db->stride > copy_size)
+                        dst_bytes_changed |= pvr_volcanic_zero_changed(
+                           dst_ptr + copy_size, db->stride - copy_size);
                   } else {
-                     elem_changed |= pvr_volcanic_zero_changed(dst_ptr, db->stride);
+                     dst_bytes_changed |= pvr_volcanic_zero_changed(dst_ptr, db->stride);
                   }
-               } else if (size) {
-                  elem_changed |= pvr_volcanic_copy_changed(dst_ptr, src_ptr, size);
+               } else if (copy_size) {
+                  dst_bytes_changed = pvr_volcanic_copy_changed(dst_ptr, src_ptr, copy_size);
                }
-               elem_wrote_gpu |= elem_changed;
+               elem_changed |= dst_bytes_changed;
+               elem_wrote_gpu |= dst_bytes_changed;
             }
 
             const bool use_shadow_copy =
@@ -1444,9 +1495,21 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                   tex_size = db->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
                                 ? sizeof(struct pvr_image_descriptor) : 0;
                if (use_shadow_copy) {
-                  if (elem_changed && tex_size) {
+                  /* A NULL image/combined descriptor has all-zero mapping bytes
+                   * while tex_state_mapping holds non-zero null_image words.
+                   * Fall back to comparing tex_state when src mapping is zero
+                   * so copying into a freshly zeroed dst preserves null_image.
+                   */
+                  if (dst_bytes_changed && tex_size) {
                      memcpy(dst_tex_ptr, src_tex_ptr, tex_size);
                      elem_wrote_gpu = true;
+                  } else if (tex_size &&
+                             (!src_ptr || !copy_size ||
+                              !pvr_volcanic_bytes_nonzero(src_ptr, copy_size))) {
+                     bool tc = pvr_volcanic_copy_changed(dst_tex_ptr, src_tex_ptr,
+                                                         tex_size);
+                     elem_changed |= tc;
+                     elem_wrote_gpu |= tc;
                   }
                } else if (dst_mutable) {
                   if (tex_size) {
@@ -1530,7 +1593,8 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                bool pck_changed = pvr_volcanic_set_storage_pck_info(
                   device, dst, db, di, pck_info, image_size, dst_type);
                elem_changed |= pck_changed;
-               elem_wrote_gpu |= pck_changed;
+               if (dst->layout->in_memory)
+                  elem_wrote_gpu |= pck_changed;
             }
             if (dst_mutable)
                elem_changed |= pvr_volcanic_set_mutable_type(dst, db, di, src_type);
@@ -1550,19 +1614,19 @@ void PVR_PER_ARCH(UpdateDescriptorSets)(
                   ? src->fbcdc_storage_refs[src_ref_slot]
                   : 0U);
             if (elem_changed) {
-               copy_changed = true;
+               pvr_volcanic_mark_dirty_set(&last_dirty_set, dst);
                if (elem_wrote_gpu) {
                   wrote_gpu_mem = true;
-                  pvr_volcanic_publish_run_add(&run, db, di);
+                  pvr_volcanic_publish_run_add(&run, dst, db, di);
                }
             }
          }
       }
-      pvr_volcanic_publish_run_flush(&run);
-      if (copy_changed)
-         dst->update_gen++;
    }
 
+   pvr_volcanic_publish_run_flush(&run);
+   if (last_dirty_set)
+      last_dirty_set->update_gen++;
    if (wrote_gpu_mem)
       pvr_volcanic_desc_write_barrier();
 }
@@ -1688,7 +1752,7 @@ bool pvr_volcanic_update_descriptor_set_with_template(
          }
          if (elem_changed) {
             changed = true;
-            pvr_volcanic_publish_run_add(&run, binding, elem);
+            pvr_volcanic_publish_run_add(&run, set, binding, elem);
          }
       }
    }

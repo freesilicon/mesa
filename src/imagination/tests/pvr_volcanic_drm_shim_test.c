@@ -81289,6 +81289,169 @@ run_wave107_ta_cpu_fast_child(void)
       p_vkDestroyIV(device, iv_b, NULL);
    }
 
+   /* Wave 111: P1 null-image VkCopyDescriptorSet + coalesced batch updates. */
+   {
+      PFN_vkCreateDescriptorSetLayout p_vkCreateDSL =
+         (PFN_vkCreateDescriptorSetLayout)p_vkGetDeviceProcAddr(device, "vkCreateDescriptorSetLayout");
+      PFN_vkDestroyDescriptorSetLayout p_vkDestroyDSL =
+         (PFN_vkDestroyDescriptorSetLayout)p_vkGetDeviceProcAddr(device, "vkDestroyDescriptorSetLayout");
+      PFN_vkCreateDescriptorPool p_vkCreateDP =
+         (PFN_vkCreateDescriptorPool)p_vkGetDeviceProcAddr(device, "vkCreateDescriptorPool");
+      PFN_vkDestroyDescriptorPool p_vkDestroyDP =
+         (PFN_vkDestroyDescriptorPool)p_vkGetDeviceProcAddr(device, "vkDestroyDescriptorPool");
+      PFN_vkAllocateDescriptorSets p_vkAllocDS =
+         (PFN_vkAllocateDescriptorSets)p_vkGetDeviceProcAddr(device, "vkAllocateDescriptorSets");
+      PFN_vkUpdateDescriptorSets p_vkUpdateDS =
+         (PFN_vkUpdateDescriptorSets)p_vkGetDeviceProcAddr(device, "vkUpdateDescriptorSets");
+      PFN_vkCreateImageView p_vkCreateIV =
+         (PFN_vkCreateImageView)p_vkGetDeviceProcAddr(device, "vkCreateImageView");
+      PFN_vkDestroyImageView p_vkDestroyIV =
+         (PFN_vkDestroyImageView)p_vkGetDeviceProcAddr(device, "vkDestroyImageView");
+      PFN_vkCreateSampler p_vkCreateSampler =
+         (PFN_vkCreateSampler)p_vkGetDeviceProcAddr(device, "vkCreateSampler");
+      PFN_vkDestroySampler p_vkDestroySampler =
+         (PFN_vkDestroySampler)p_vkGetDeviceProcAddr(device, "vkDestroySampler");
+
+      VkImageView iv_b = VK_NULL_HANDLE;
+      assert(p_vkCreateIV(device, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = cimg,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .components = { .r = VK_COMPONENT_SWIZZLE_B, .g = VK_COMPONENT_SWIZZLE_G,
+                         .b = VK_COMPONENT_SWIZZLE_R, .a = VK_COMPONENT_SWIZZLE_A },
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+      }, NULL, &iv_b) == VK_SUCCESS);
+
+      VkSampler smp = VK_NULL_HANDLE;
+      assert(p_vkCreateSampler(device, &(VkSamplerCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_NEAREST,
+         .minFilter = VK_FILTER_NEAREST,
+         .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+      }, NULL, &smp) == VK_SUCCESS);
+
+      VkDescriptorSetLayoutBinding bind = {
+         .binding = 0U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .descriptorCount = 4U,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      };
+      VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+      assert(p_vkCreateDSL(device, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1U,
+         .pBindings = &bind,
+      }, NULL, &dsl) == VK_SUCCESS);
+
+      VkDescriptorPool dp = VK_NULL_HANDLE;
+      assert(p_vkCreateDP(device, &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 3U,
+         .poolSizeCount = 1U,
+         .pPoolSizes = &(VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 12U },
+      }, NULL, &dp) == VK_SUCCESS);
+
+      VkDescriptorSetLayout dsls[3] = { dsl, dsl, dsl };
+      VkDescriptorSet dss[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+      assert(p_vkAllocDS(device, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dp,
+         .descriptorSetCount = 3U,
+         .pSetLayouts = dsls,
+      }, dss) == VK_SUCCESS);
+
+      struct pvr_descriptor_set *s_src = pvr_descriptor_set_from_handle(dss[0]);
+      struct pvr_descriptor_set *s_dst = pvr_descriptor_set_from_handle(dss[1]);
+      struct pvr_descriptor_set *s_batch = pvr_descriptor_set_from_handle(dss[2]);
+
+      /* P1: null SAMPLED_IMAGE copy into freshly zeroed dst preserves null_image. */
+      VkDescriptorImageInfo ii_null = {
+         VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+      };
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = dss[0], .dstBinding = 0U, .dstArrayElement = 0U,
+         .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &ii_null,
+      }, 0U, NULL);
+      const uint32_t dst_gen0 = s_dst->update_gen;
+      p_vkUpdateDS(device, 0U, NULL, 1U, &(VkCopyDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+         .srcSet = dss[0], .srcBinding = 0U, .srcArrayElement = 0U,
+         .dstSet = dss[1], .dstBinding = 0U, .dstArrayElement = 0U,
+         .descriptorCount = 1U,
+      });
+      if (s_src->tex_state_mapping && s_dst->tex_state_mapping) {
+         assert(memcmp(s_dst->tex_state_mapping, s_src->tex_state_mapping,
+                       sizeof(struct pvr_image_descriptor)) == 0);
+         uint8_t zero_img[sizeof(struct pvr_image_descriptor)] = { 0 };
+         if (memcmp(s_src->tex_state_mapping, zero_img, sizeof(zero_img)) != 0)
+            assert(s_dst->update_gen == dst_gen0 + 1U);
+      }
+
+      /* Coalesced multi-write across contiguous elements bumps update_gen once. */
+      VkDescriptorImageInfo ii0 = { VK_NULL_HANDLE, civ, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo ii1 = { VK_NULL_HANDLE, iv_b, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkWriteDescriptorSet ws[4];
+      for (uint32_t i = 0U; i < 4U; i++) {
+         ws[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = dss[2], .dstBinding = 0U, .dstArrayElement = i,
+            .descriptorCount = 1U,
+            .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            .pImageInfo = (i & 1U) ? &ii1 : &ii0,
+         };
+      }
+      const uint32_t batch_gen0 = s_batch->update_gen;
+      p_vkUpdateDS(device, 4U, ws, 0U, NULL);
+      assert(s_batch->update_gen == batch_gen0 + 1U);
+      if (s_batch->pool_mapping && s_batch->mapping) {
+         assert(memcmp(s_batch->pool_mapping, s_batch->mapping,
+                       4U * s_batch->layout->bindings[0].stride) == 0);
+      }
+      if (s_batch->tex_state_mapping && s_batch->mapping) {
+         const struct pvr_descriptor_set_layout_binding *b =
+            &s_batch->layout->bindings[0];
+         for (uint32_t i = 0U; i < 4U; i++) {
+            const struct pvr_image_descriptor *m = (const void *)(
+               (const uint8_t *)s_batch->mapping + b->offset + i * b->stride);
+            const struct pvr_image_descriptor *t = (const void *)(
+               (const uint8_t *)s_batch->tex_state_mapping +
+               b->tex_state_offset + i * b->tex_state_stride);
+            assert(memcmp(t->words, m->words, sizeof(t->words)) == 0);
+         }
+      }
+
+      /* Coalesced multi-copy across contiguous elements bumps update_gen once. */
+      VkCopyDescriptorSet cps[2];
+      for (uint32_t i = 0U; i < 2U; i++) {
+         cps[i] = (VkCopyDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+            .srcSet = dss[2], .srcBinding = 0U, .srcArrayElement = i,
+            .dstSet = dss[1], .dstBinding = 0U, .dstArrayElement = 1U + i,
+            .descriptorCount = 1U,
+         };
+      }
+      const uint32_t dst_gen1 = s_dst->update_gen;
+      p_vkUpdateDS(device, 0U, NULL, 2U, cps);
+      assert(s_dst->update_gen == dst_gen1 + 1U);
+      if (s_dst->pool_mapping && s_dst->mapping) {
+         const struct pvr_descriptor_set_layout_binding *b =
+            &s_dst->layout->bindings[0];
+         assert(memcmp((const uint8_t *)s_dst->pool_mapping + b->offset + b->stride,
+                       (const uint8_t *)s_batch->mapping + b->offset,
+                       2U * b->stride) == 0);
+      }
+
+      p_vkDestroyDP(device, dp, NULL);
+      p_vkDestroyDSL(device, dsl, NULL);
+      p_vkDestroySampler(device, smp, NULL);
+      p_vkDestroyIV(device, iv_b, NULL);
+   }
+
    p_vkDestroyPipeline(device, pipe, NULL);
    p_vkDestroyPipelineLayout(device, pl, NULL);
    p_vkDestroyShaderModule(device, fs_mod, NULL);
