@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave110-vulkan-desc-wc-shadow",
+  "target_sha": "5c74373514221d9c8658db0f83458372de4dd60a",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-skip-wc-tex-state-readbacks",
+      "title": "Eliminate uncached write-combined GPU memory read-backs on tex_state_mapping via cached CPU shadow descriptor comparison",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_descriptor_set.c:pvr_volcanic_write_sampler,pvr_volcanic_write_combined,pvr_volcanic_write_image,pvr_volcanic_write_buffer_view",
+      "attribution": "Baseline user-space simpleperf on DXT-48-1536 (W192 7af9b579) revealed pvr_volcanic_write_sampler at 67.99% CPU and pvr_volcanic_write_combined at 17.20% CPU in desc_img_churn because pvr_volcanic_copy_changed() ran memcmp() directly against uncached write-combined tex_state_bo memory on every descriptor update. Using the cached CPU shadow copy (set->pool_mapping != NULL) as the change source and switching tex_dst updates to write-only memcpy (or skipping WC access completely when unchanged and non-zero) drops simpleperf CPU share to 6.47% (write_sampler) and 2.99% (write_combined). Prime-core pinned 8-round ABBA (FBCDC=0, 4x fwd+rev, warmup=4, reps=25, real p95 of 8 run medians): DXT-48-1536 (CPU7 3.782 GHz, battery 32.3->32.3 C) desc_img_churn 5.1905->0.9904 ms (-80.92%, 5.24x, p95 5.3550->1.0112); CXTP-48-1536 (CPU6 4.109 GHz, battery 25.5->25.7 C) desc_img_churn 5.3220->0.8362 ms (-84.29%, 6.36x, p95 5.6489->0.8466).",
+      "independent": true
+    },
+    {
+      "id": "h2-copy-descriptor-update-gen",
+      "title": "Gate VkCopyDescriptorSet dst->update_gen++ and GPU publish on actual state change",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_descriptor_set.c:pvr_volcanic_UpdateDescriptorSets,pvr_volcanic_set_storage_pck_info",
+      "attribution": "UpdateDescriptorSets previously incremented dst->update_gen++ unconditionally on every VkCopyDescriptorSet before bounds checking or byte comparison, causing spurious last_clean_desc_gens[] invalidations and unnecessary DSB barriers. Returning bool from pvr_volcanic_set_storage_pck_info() and comparing copied bytes/side-arrays keeps update_gen invariant on out-of-bounds and redundant copies (verified on both 70.3.2448.1042 CXTP and 71.2.2448.1212 DXT drm-shim tests).",
+      "independent": true
+    },
+    {
+      "id": "h3-inline-dce-pack-fs-meta-mru-release",
+      "title": "Inline DCE draw/PPP pack helpers, use fast CSB alloc, gate fs_meta MRU on dynamic_color_write_enable, skip dead release scrubs, and deduplicate tile-size lookup",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_pack_dce_ppp_state_update_fast,pvr_volcanic_pack_dce_draw_fast,pvr_volcanic_build_stage_sh_pds,pvr_volcanic_cmd_buffer_reset_state_ex,pvr_volcanic_compute_region_clip_tiles",
+      "attribution": "Baseline simpleperf on bind_pipe_dyn showed out-of-line pvr_volcanic_pack_dce_draw (1.10%) and pvr_volcanic_csb_alloc_dwords (1.10%); both disappear from candidate simpleperf. Prime-core pinned 8-round ABBA: bind_pipe_dyn improves on both DXT-48-1536 (6.9430->6.8884 ms, -0.79%, p95 7.0587->6.9577) and CXTP-48-1536 (5.2887->5.2252 ms, -1.20%, p95 5.3361->5.2804); w107_ta_cpu_bench on DXT-48-1536 improves sc_churn_same_tile rec 0.7705->0.7440 (-3.45%), sc_churn_cross_tile rec 0.9682->0.9522 (-1.65%), indexed_160 rec 0.3259->0.3224 (-1.07%), and draw_data_200 rec 0.1903->0.1886 (-0.89%). Verified by 45/45 host imagination tests (MALLOC_PERTURB_=10), 4/4 dual-phone smoke tests (FBCDC=0 and 1 on both DXT-48-1536 and CXTP-48-1536, verify_pixels=1, failures=0, logcat clean), and exact pixel hash parity across all 11 w107/w110 workloads on both devices (validating W189/W191/W192 on CXTP-48-1536 as well).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 5c74373514221d9c8658db0f83458372de4dd60a touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests and Android ARM64 NDK 27.3 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "4096 combined image sampler descriptor updates (desc_img_churn: WC tex_state_bo read-back stall in pvr_volcanic_write_sampler/write_combined)",
+    "silicon_profile": "DXT-48-1536 (CPU7 pinned 3.782 GHz, FBCDC=0, 4 rounds x fwd+rev = 8 paired runs, warmup=4, reps=25, real p95 of 8 run medians; corroborated on CXTP-48-1536 CPU6 pinned 4.109 GHz: 5.3220->0.8362 ms, -84.29%)",
+    "matched_frame_time_ms": {
+      "baseline_median": 5.1905,
+      "candidate_median": 0.9904,
+      "baseline_tail": 5.3550,
+      "candidate_tail": 1.0112,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 32.3 C / post battery 32.3 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 32.3 C / post battery 32.3 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
