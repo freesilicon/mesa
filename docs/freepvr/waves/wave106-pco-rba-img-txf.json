@@ -1,0 +1,67 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave106-pco-rba-img-txf",
+  "wave_kind": "performance",
+  "target_sha": "5755e98f22cda03be1bf6a94c84c95c54127a363",
+  "hypotheses": [
+    {
+      "id": "h1-compact-ld-block",
+      "title": "Compact branchless vemit_ld_block() and pin live avail scratch temp",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_ld_block,vemit_alloc_scratch_temp",
+      "attribution": "Drops redundant fmov.p0 avail=0 and trailing cmp avail!=0 in vemit_ld_block() by gating DMA.LD.p0 directly on offset < limit before zeroing dst (vemit_fmov_raw() preserves hardware p0; all callers guarantee 4-byte aligned offset and limit = size & -4). Pins avail in vemit_ctx.pinned_scratch_temp and skips pinned/masked slots in vemit_alloc_scratch_temp() so the 4-slot scratch ring cannot alias live scratch temps across helper calls. Isolated impact: 468365d4 game mode -1652 B CXTP / -1648 B DXT, 2b206baa -184 B, d83cb1b8/f93ab172 -60 B each, and 778-FS corpus 53/53 changed shrunk -6336 B final / -16352 B all variants (bkt_up=0, spill_up=0, bad=0).",
+      "independent": true
+    },
+    {
+      "id": "h2-dense-guarded-span-gate",
+      "title": "Gate vtry_emit_ld_block_guarded_span() on span density",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vtry_emit_ld_block_guarded_span",
+      "attribution": "Tracks last_ld_span_len and skips CNDST/CNDEF/CNDEND fast/slow diamond duplication when non_ld_ops > (ld_count >= 3 ? 4 : 2), keeping tight bone-matrix/burst spans on the fast path while preventing bloated diamonds on sparse spans. Combined with h1 cuts 468365d4 game mode 44448->37776 B (-6672 B, -15.0%) CXTP / 44588->38252 B (-6336 B, -14.2%) DXT, 2b206baa 13852->13076 B (-776 B, -5.6%) CXTP / 13892->13116 B (-776 B, -5.6%) DXT, and 778-FS corpus 53/53 changed shrunk -20156 B final / -51036 B all variants (worst_final=-16 B, bkt_up=0, spill_up=0, bad=0).",
+      "independent": true
+    },
+    {
+      "id": "h3-shiftfree-swiz-oob",
+      "title": "Use shift-free iand+ieq in compute volcanic_swiz_oob_value()",
+      "change_ref": "src/imagination/pco/pco_nir_lower_null_descriptors.c:volcanic_swiz_oob_value",
+      "attribution": "Uses nir_iand_imm(w0_lo, 7<<shift) + nir_ieq_imm(..., 4<<shift) for compute as well as fragment robustImageAccess2 OOB swizzle decoding, dropping per-channel shift chains. Cuts 2b206baa game mode ig 1249->1219 (-30) and -396 B, 468365d4 ig 3027->2977 (-50) / 3081->3031 (-50), and 03d3b3b0 DXT 23156->23136 B (-20 B, ig -11). Note: 03d3b3b0 CXTP crossed USC shareds 107->112 (+1112 B, ig -18). Bit-parallel xor-0x4920 and chained per-dim bcsel experiments were rejected after regressing target shaders.",
+      "independent": true
+    },
+    {
+      "id": "h4-w184-audit-fixes-and-tests",
+      "title": "Fix W184 P2 audit findings and add Wave 106 regression tests",
+      "change_ref": "src/imagination/pco/pco_nir.c:volcanic_block_ssbo,lower_volcanic_bounded_ssbo_load;src/imagination/pco/pco_schedule.c:pco_instr_blocks_ld_merge;src/imagination/tests/pvr_volcanic_compiler_test.c:test_volcanic_w106_rba_img_txf_and_ld_block",
+      "attribution": "Rejects ACCESS_COHERENT|ACCESS_VOLATILE in volcanic_block_ssbo() and lower_volcanic_bounded_ssbo_load() to match volcanic_bounded_ubo(), adds PCO_OP_WOP and PCO_OP_WDF to pco_instr_blocks_ld_merge(), and adds test_volcanic_w106_rba_img_txf_and_ld_block() covering compact ld.block, sparse span rejection, coherent/volatile SSBO exclusion, shift-free compute swiz_oob, and wop/wdf ld.buffer barriers.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 106 PCO commit 5755e98f22cda03be1bf6a94c84c95c54127a363 touching src/imagination/pco/{pco_binary_volcanic.c,pco_nir.c,pco_nir_lower_null_descriptors.c,pco_schedule.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination/compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Target compute shaders vs e344d18d (game mode, robustBufferAccess=1 + robustImageAccess2=1 + nullDescriptor=1): 468365d4 CXTP 44448->37776 B (-6672 B, -15.0%, ig 3027->2977 [-50], wdf 185, T 73), DXT 44588->38252 B (-6336 B, -14.2%, ig 3081->3031 [-50], wdf 190, T 76); 2b206baa CXTP 13852->13076 B (-776 B, -5.6%, ig 1249->1219 [-30], wdf 55, T 77), DXT 13892->13116 B (-776 B, -5.6%, ig 1249->1219 [-30], wdf 55, T 77); d83cb1b8 CXTP 10940->10880 B (-60 B), DXT 11304->11244 B (-60 B); f93ab172 CXTP 11232->11172 B (-60 B), DXT 11488->11428 B (-60 B); 03d3b3b0 CXTP 22668->23780 B (+1112 B, ig 1793->1775 [-18]), DXT 23156->23136 B (-20 B, ig 1860->1849 [-11]). default and uab modes byte-exact across all 5 targets on CXTP & DXT. 778-FS corpus (DXT 71.2.2448.1212 and CXTP 70.3.2448.1042, robustBufferAccess=1): 53/778 changed (all 53 shrunk), final_delta=-20156 B (2066524->2046368), all_delta=-51036 B (4815416->4764380), worst_final=-16 B, worst_all=-16 B, temps=+0, spill=+0, scratch=+0, d0=+1, nop=+1, bkt_up=0, spill_up=0, bad=0.",
+    "silicon_profile": "Dual-device verification on Wave 106 PCO ARM64 build (sha256 a3a4a3b73cbd3a2933b4b94574a019b4d90918db915e3016dbfe46ba730699e2) vs W184 baseline (sha256 e47054a0ecb5e9a58dde2e8b460c871848710c3656ebd83884fbff4b47e9c377). OOB texelFetch/robustImageAccess2 + swizzle probe (rgba8, swiz 1rg1/0110, rg8 no-alpha, multitap, r8_uint, nullDescriptor, baseMipLevel=1): 0x70244810 checks=360 fails=0 PASS; 0x71244812 checks=360 fails=0 PASS. Partial-tail vec2/vec3(start=0,1)/vec4 RBA probe: 0x70244810 checks=43778 fails=0 PASS; 0x71244812 checks=43778 fails=0 PASS. probe_w104_ldbounded: 0x70244810 checks=130210 fails=0 PASS (HWR 17663->17663, +0); 0x71244812 checks=130210 fails=0 PASS. 0x70244810 (locked 1286 MHz, HWR +0): probe_w94_g0 0/24 x2, smoke FBCDC=0/1 PASS (verify_pixels=1, failures=0), fmt 1432/43 guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0), 8-round RBA ABBA (15 reps/run, real p95 over 8 run medians): bench_ssbo_rba 0.9149->0.8812 ms (-3.69%, p95 0.9512->0.8846 ms, 8/8 wins), bench_ubo_on_ssbo 1.2086->1.2071 ms (-0.12%, p95 1.2311->1.2220 ms, 5/8 wins). 0x71244812 (8 interleaved ABBA runs, 15 reps/run, real p95 over 8 run medians): probe_w94_g0 0/24 x2, probe_w92_g0 GATE0_BAD=0/160 x2, smoke FBCDC=0/1 PASS (verify_pixels=1, failures=0), fmt 1432/43 guard-bytes-changed 0 (32468864 B, DIFF_BYTES=0), probe_w84 306/306 PASS (HASH 98/98 DIFF=0), fsgap 6/6 diff=0.000, comp 4/4 self=0.000 cross=0.000 max=0.000 written=100.0, bench_ssbo_rba 2.6436->2.4709 ms (-6.53%, p95 2.7806->3.0120 ms, 6/8 wins), bench_ubo_on_ssbo 3.8121->3.8586 ms (+1.22%, p95 3.8981->4.2024 ms, 4/8 wins). Host MALLOC_PERTURB_=10 meson test: 40/40 OK (39/40 initial + pvr_volcanic_compiler 1/1 OK after fixing test #4 nir_tex_src_backend1 setup, 0 fail, 0 skip, 0 timeout).",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.9149,
+      "candidate_median": 0.8812,
+      "baseline_tail": 0.9512,
+      "candidate_tail": 0.8846,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "0x70244810 locked 1286 MHz ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); 0x71244812 unrooted ABBA interleaved paired runs",
+      "candidate": "0x70244810 locked 1286 MHz ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run); 0x71244812 unrooted ABBA interleaved paired runs",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
