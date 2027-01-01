@@ -23025,6 +23025,7 @@ static void test_volcanic_bool_not_folds(pco_ctx *ctx);
 static void test_volcanic_local_shmem_vec3_addr(pco_ctx *ctx);
 static void test_volcanic_i0i1_fop_wf(pco_ctx *ctx);
 static void test_volcanic_compact_binary(pco_ctx *ctx, bool short_branches);
+static void test_volcanic_ffrc(pco_ctx *dxt_ctx, pco_ctx *cxtp_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23276,6 +23277,7 @@ int main(void)
       pco_ctx *csf4_ctx = pco_ctx_create(&csf4_info, &runtime_info, NULL);
       test_check(csf4_ctx != NULL, "pco_ctx_create csf4");
       test_volcanic_compact_binary(csf4_ctx, false);
+      test_volcanic_ffrc(volcanic_ctx, csf4_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -40553,4 +40555,113 @@ test_volcanic_compact_binary(pco_ctx *ctx, bool short_branches)
               "compact_br uses 2 dwords past the limit");
 
    printf("PASS: volcanic_compact_binary\n");
+}
+
+static unsigned
+count_volcanic_ffrc_packets(pco_shader *sh)
+{
+   const uint32_t *w = pco_shader_binary_data(sh);
+   const unsigned dw = pco_shader_binary_size(sh) / sizeof(uint32_t);
+   unsigned count = 0U;
+   for (unsigned off = 0U, len; off < dw; off += len) {
+      len = pco_volcanic_packet_len(w + off, dw - off);
+      assert(len);
+      struct pco_volcanic_fop dec;
+      if (pco_volcanic_decode_fop(w + off, dw - off, &dec, NULL) &&
+          dec.op == PCO_VOLCANIC_FOP_FFRC) {
+         test_check(dec.dst0_fmt == PCO_VOLCANIC_FOP_FMT_F32 &&
+                    dec.src0_fmt == PCO_VOLCANIC_FOP_FMT_F32 &&
+                    dec.src1_fmt == PCO_VOLCANIC_FOP_FMT_F32 &&
+                    dec.src2_fmt == PCO_VOLCANIC_FOP_FMT_F32 &&
+                    dec.src1.bank == PCO_VOLCANIC_BANK_SC && dec.src1.index == 0U &&
+                    dec.src2.bank == PCO_VOLCANIC_BANK_SC && dec.src2.index == 0U,
+                    "FFRC packet uses F32 formats and SC0 in src1/src2");
+         count++;
+      }
+   }
+   return count;
+}
+
+static void
+test_volcanic_ffrc(pco_ctx *dxt_ctx, pco_ctx *cxtp_ctx)
+{
+   /* 1. Direct encode/decode round-trip for PCO_VOLCANIC_FOP_FFRC (raw 0x7). */
+   struct pco_volcanic_fop ffrc = {
+      .op = PCO_VOLCANIC_FOP_FFRC,
+      .cc = PCO_VOLCANIC_CC_EXEC_MASK,
+      .sf = PCO_VOLCANIC_SF_NONE,
+      .dst0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1U),
+      .dst1 = pco_vreg_none(),
+      .src0 = pco_vreg(PCO_VOLCANIC_BANK_TEMP, 1U),
+      .src1 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+      .src2 = pco_vreg(PCO_VOLCANIC_BANK_SC, 0U),
+      .dst0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+      .src0_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+      .src1_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+      .src2_fmt = PCO_VOLCANIC_FOP_FMT_F32,
+   };
+   uint32_t w[4] = { 0 };
+   unsigned len = pco_volcanic_encode_fop(&ffrc, w);
+   test_check(len == 1U, "FFRC temp->temp encodes to 1 dword");
+   test_check(((w[0] >> 7) & 1U) == 1U &&
+              ((w[0] >> 13) & 1U) == 1U &&
+              ((w[0] >> 17) & 1U) == 1U,
+              "FFRC raw opcode low bits W0[7,13,17] are 1,1,1");
+   struct pco_volcanic_fop dec;
+   unsigned dlen = 0U;
+   test_check(pco_volcanic_decode_fop(w, len, &dec, &dlen) &&
+              dlen == 1U &&
+              dec.op == PCO_VOLCANIC_FOP_FFRC &&
+              dec.dst0.bank == PCO_VOLCANIC_BANK_TEMP && dec.dst0.index == 1U &&
+              dec.src0.bank == PCO_VOLCANIC_BANK_TEMP && dec.src0.index == 1U &&
+              dec.src1.bank == PCO_VOLCANIC_BANK_SC && dec.src1.index == 0U &&
+              dec.src2.bank == PCO_VOLCANIC_BANK_SC && dec.src2.index == 0U,
+              "FFRC decode round-trip matches");
+
+   /* 2. End-to-end single-use ffract fusion vs multi-use fflr vs unverified 0x70244810. */
+   for (unsigned tc = 0U; tc < 4U; tc++) {
+      void *mem_ctx = ralloc_context(NULL);
+      pco_ctx *ctx = (tc == 3U) ? cxtp_ctx : dxt_ctx;
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     pco_ctx_nir_options(ctx),
+                                                     "volcanic_ffrc");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *off = nir_ishl_imm(&b, lane, 2);
+      nir_def *in = nir_load_global_2x32(&b, 1, 32,
+         nir_vec2(&b, off, nir_imm_int(&b, 0)), .align_mul = 4);
+      nir_def *x = nir_fadd(&b, in, nir_imm_float(&b, 0.25f));
+      nir_def *out;
+      if (tc == 0U || tc == 3U) {
+         out = nir_ffract(&b, x);
+      } else if (tc == 1U) {
+         nir_def *flr = nir_ffloor(&b, x);
+         nir_def *frac = nir_fsub(&b, x, flr);
+         out = nir_fadd(&b, frac, flr);
+      } else {
+         out = nir_fround_even(&b, x);
+      }
+      nir_store_global_2x32(&b, out,
+         nir_vec2(&b, off, nir_imm_int(&b, 1)), .write_mask = 1, .align_mul = 4);
+
+      pco_data d = { 0 };
+      pco_shader *sh = compile_compute_end_to_end(ctx, b.shader, &d, mem_ctx);
+      test_check(pco_shader_encode_status(sh) == PCO_ENCODE_STATUS_OK,
+                 "volcanic_ffrc shader encodes cleanly");
+
+      unsigned ffrc_cnt = count_volcanic_ffrc_packets(sh);
+      if (tc == 0U)
+         test_check(ffrc_cnt == 1U, "single-use ffract emits 1 FFRC on 0x71244812");
+      else if (tc == 1U)
+         test_check(ffrc_cnt == 0U, "multi-use fflr stays unfused on 0x71244812");
+      else if (tc == 2U)
+         test_check(ffrc_cnt == 1U, "fround_even fuses single-use even_temp ffract into 1 FFRC on 0x71244812");
+      else
+         test_check(ffrc_cnt == 0U, "0x70244810 emits 0 FFRC until verified");
+      ralloc_free(mem_ctx);
+   }
+
+   printf("PASS: volcanic_ffrc\n");
 }

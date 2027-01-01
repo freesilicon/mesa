@@ -1316,6 +1316,7 @@ static bool volcanic_op_allows_direct_vreg_dest(enum pco_op op)
    case PCO_OP_FMUL:
    case PCO_OP_FMAD:
    case PCO_OP_FFLR:
+   case PCO_OP_FFRC:
    case PCO_OP_FADD_HALF:
    case PCO_OP_IADD32:
    case PCO_OP_IMUL32:
@@ -2184,6 +2185,105 @@ bool pco_volcanic_opt_cse_vecs(pco_shader *shader)
       }
 
       ralloc_free(repl);
+   }
+
+   return progress;
+}
+
+/**
+ * \brief Fuses single-use fflr(x) + fadd(x, -fflr(x)) into native Volcanic FFRC.
+ *
+ * Keeping multi-use fflr unfused preserves shared floor values and avoids
+ * register-pressure and RA alignment churn in shaders that reuse fflr(x).
+ *
+ * \param[in,out] shader PCO shader.
+ * \return True if the pass made progress.
+ */
+bool pco_volcanic_opt_ffrc(pco_shader *shader)
+{
+   bool progress = false;
+
+   pco_foreach_func_in_shader (func, shader) {
+      if (!func->next_ssa)
+         continue;
+
+      unsigned *uses = rzalloc_array_size(NULL, sizeof(*uses), func->next_ssa);
+      pco_instr **fflr_defs =
+         rzalloc_array_size(uses, sizeof(*fflr_defs), func->next_ssa);
+
+      pco_foreach_instr_in_func (instr, func) {
+         pco_foreach_instr_src_ssa (psrc, instr) {
+            if (psrc->val < func->next_ssa)
+               uses[psrc->val]++;
+         }
+
+         if (instr->op == PCO_OP_FFLR && instr->num_dests == 1 &&
+             pco_ref_is_ssa(instr->dest[0]) &&
+             instr->dest[0].val < func->next_ssa &&
+             instr->dest[0].bits == PCO_BITS_32 &&
+             pco_ref_get_chans(instr->dest[0]) == 1 &&
+             instr->src[0].bits == PCO_BITS_32 &&
+             pco_ref_get_chans(instr->src[0]) == 1 &&
+             !pco_ref_is_imm(instr->src[0]) &&
+             !pco_ref_has_mods_set(instr->src[0]) &&
+             pco_instr_has_default_exec(instr) &&
+             (!pco_instr_has_rpt(instr) || pco_instr_get_rpt(instr) <= 1) &&
+             (!pco_instr_has_sat(instr) || !pco_instr_get_sat(instr)) &&
+             (!pco_instr_has_end(instr) || !pco_instr_get_end(instr))) {
+            fflr_defs[instr->dest[0].val] = instr;
+         }
+      }
+
+      pco_foreach_block_in_func (block, func) {
+         pco_foreach_instr_in_block_safe (instr, block) {
+            if (instr->op != PCO_OP_FADD || instr->num_dests != 1 ||
+                instr->num_srcs != 2 ||
+                !pco_ref_is_ssa(instr->dest[0]) ||
+                instr->dest[0].bits != PCO_BITS_32 ||
+                pco_ref_get_chans(instr->dest[0]) != 1 ||
+                !pco_instr_has_default_exec(instr) ||
+                (pco_instr_has_rpt(instr) && pco_instr_get_rpt(instr) > 1) ||
+                (pco_instr_has_sat(instr) && pco_instr_get_sat(instr)) ||
+                (pco_instr_has_roundzero(instr) && pco_instr_get_roundzero(instr)) ||
+                (pco_instr_has_end(instr) && pco_instr_get_end(instr)) ||
+                (pco_instr_has_olchk(instr) && pco_instr_get_olchk(instr)) ||
+                (pco_instr_has_atom(instr) && pco_instr_get_atom(instr)))
+               continue;
+
+            int flr_idx = -1;
+            for (unsigned i = 0; i < 2; i++) {
+               pco_ref s_flr = instr->src[i];
+               pco_ref s_x = instr->src[1 - i];
+               if (!pco_ref_is_ssa(s_flr) || s_flr.val >= func->next_ssa)
+                  continue;
+               if (!s_flr.neg || s_flr.abs || s_flr.flr ||
+                   s_flr.oneminus || s_flr.clamp)
+                  continue;
+               if (uses[s_flr.val] != 1U)
+                  continue;
+               pco_instr *fdef = fflr_defs[s_flr.val];
+               if (!fdef || fdef->parent_block != block)
+                  continue;
+               if (!volcanic_ref_exact_eq(s_x, fdef->src[0]))
+                  continue;
+               flr_idx = (int)i;
+               break;
+            }
+
+            if (flr_idx < 0)
+               continue;
+
+            pco_ref x_ref = instr->src[1 - flr_idx];
+            pco_builder b = pco_builder_create(func, pco_cursor_before_instr(instr));
+            pco_ffrc(&b, instr->dest[0], x_ref);
+            fflr_defs[instr->src[flr_idx].val] = NULL;
+            pco_instr_delete(instr);
+            /* pco_dce removes the now-dead single-use fflr safely. */
+            progress = true;
+         }
+      }
+
+      ralloc_free(uses);
    }
 
    return progress;

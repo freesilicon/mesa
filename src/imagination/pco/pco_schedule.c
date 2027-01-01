@@ -907,6 +907,7 @@ static bool in_sample_window(const pco_instr *instr, bool allow_vreg_stage)
    case PCO_OP_FNEG:
    case PCO_OP_FABS:
    case PCO_OP_FFLR:
+   case PCO_OP_FFRC:
    case PCO_OP_FCEIL:
    case PCO_OP_FSIGN:
    case PCO_OP_ISIGN:
@@ -1070,6 +1071,7 @@ static bool is_volcanic_ssa_fop(const pco_instr *instr, const pco_block *block)
       return false;
    if (instr->op != PCO_OP_FADD && instr->op != PCO_OP_FMUL &&
        instr->op != PCO_OP_FMAD && instr->op != PCO_OP_FFLR &&
+       instr->op != PCO_OP_FFRC &&
        !(instr->op == PCO_OP_MOVI32 && pco_ref_is_imm(instr->src[0])))
       return false;
    if (instr->num_dests != 1 || !pco_ref_is_ssa(instr->dest[0]) ||
@@ -1523,6 +1525,7 @@ static bool volcanic_instr_preserves_p0(const pco_instr *instr)
    case PCO_OP_FLOGCN:
    case PCO_OP_FEXP:
    case PCO_OP_FFLR:
+   case PCO_OP_FFRC:
    case PCO_OP_FCEIL:
    case PCO_OP_FDSX:
    case PCO_OP_FDSXF:
@@ -3307,6 +3310,7 @@ static bool is_vs_ld_block_span_safe(const pco_instr *in, bool *pred_live)
    case PCO_OP_UNPCK:
    case PCO_OP_FCEIL:
    case PCO_OP_FFLR:
+   case PCO_OP_FFRC:
    case PCO_OP_FRCP:
    case PCO_OP_FRED:
    case PCO_OP_FRSQ:

@@ -1590,6 +1590,7 @@ static bool volcanic_op_keeps_d0_open(enum pco_op op)
    case PCO_OP_FNEG:
    case PCO_OP_FABS:
    case PCO_OP_FFLR:
+   case PCO_OP_FFRC:
    case PCO_OP_FCEIL:
    case PCO_OP_FSIGN:
    case PCO_OP_ISIGN:
