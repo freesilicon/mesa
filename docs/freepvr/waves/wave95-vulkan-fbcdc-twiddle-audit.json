@@ -1,0 +1,67 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave95-vulkan-fbcdc-twiddle-audit",
+  "target_sha": "3e2a2de1a894d785905724218d493d86ee47e472",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-fbcdc-mip-array-ds-color",
+      "title": "Widen FBCDC eligibility to multi-format mip/array D/S and mip+array color images",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_fbcdc.c:pvr_volcanic_fbcdc_setup_internal_image;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_setup_sub_cmd_zls,pvr_volcanic_setup_render_pass_pbe_isp",
+      "attribution": "Extends FBCDC to arrayed and mipmapped D16/D32F/D24S8/X8D24/D32FS8 and combined mip+array color images with !mip_depth_ok on packed_8x8, u_minify ZLS dimensions, base_mip_level == 0 guard on both pad_w/pad_h branches, per-subresource stencil sls_off, and tile/block offset alignment assertions. Passed 27/27 silicon subresource and #627 clear-attachments->load-op checks on DXT-48-1536 under both FBCDC=0 and FBCDC=1 plus smoke FBCDC=0 and FBCDC=1; CXTP-48-1536 real FBCDC=1 Gate-0 pending device lock release.",
+      "independent": true
+    },
+    {
+      "id": "h2-twiddle-fast-8b-and-hash-split",
+      "title": "Add shuffle-free TWIDDLE_FAST_8B (4x2 tile) and split twiddle fast profiler hash",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c:build_twiddle_fast_copy_cs,pvr_volcanic_ensure_twiddle_fast_copy;src/imagination/vulkan/pvr_device.h;src/imagination/vulkan/volcanic/pvr_volcanic_diag_telemetry.h",
+      "attribution": "Adds a shuffle-free 4x2 (64B/thread) fast path for 8B formats (RGBA16F/RG32F/BC1/BC4) across l2t/t2l/t2t and separates PVR_KICK_HASH_TWIDDLE_COPY_FAST (0xc0917204) from generic PVR_KICK_HASH_TWIDDLE_COPY (0xc0917201). Verified byte-exact on DXT-48-1536 across POT, rectangular, and odd-tail copies (tw8_t2t 3.2776 -> 3.2155 ms, -1.9%, p95 3.8572 -> 3.8902 ms, 5/8 wins; tw8_l2t 3.3833 -> 3.4070 ms, +0.7%, 3/8; tw8_t2l noisy at 3.8392 -> 4.6823 ms, 2/8). Isolated H-T1 4-load hoisting was evaluated and dropped (2/8 wins on both 4B and 8B t2t).",
+      "independent": true
+    },
+    {
+      "id": "h3-unused-to-a-defer-end",
+      "title": "Enable UNUSED->A merged legacy subpasses in pass->can_defer_end",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_pass.c:CreateRenderPass2;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:describe_legacy_render",
+      "attribution": "Tracks the first non-UNUSED DS attachment across merged legacy subpasses in both CreateRenderPass2 and describe_legacy_render() so UNUSED->A passes can defer end and coalesce safely without losing ZLS load/store/clear state. Evaluated fbcdc_storage.c empty-sub defer and retained !has_fused_fbcdc_recompress because deferred shadow copies could overwrite a fused recompress source. Verified by host drm-shim tests (45/45).",
+      "independent": true
+    },
+    {
+      "id": "h4-wave94-95-audit-hardening-and-telemetry",
+      "title": "Harden DS-IA checks, atomic guard ordering, GPL TB epilogue cache/link, tess pool cap, and tess_blk telemetry",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:dyn_local_read_pipe_ok;src/imagination/vulkan/volcanic/pvr_volcanic_pipeline.c:pvr_volcanic_gpl_build_fs_epilog;src/imagination/vulkan/volcanic/pvr_volcanic_private.h;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c;src/imagination/vulkan/pvr_wsi.c;src/imagination/vulkan/volcanic/pvr_volcanic_diag_telemetry.h;src/imagination/vulkan/volcanic/pvr_volcanic_diag_telemetry.c",
+      "attribution": "Fails closed in dyn_local_read_pipe_ok() when dynamic input attachment maps bind depth_att or stencil_att; adds acquire/release ordering on volcanic_tess_ovf_guard_count across queue.c and pvr_wsi.c; adds non-adjacent BO-manifest deduplication; adds per-reason tess-guard block telemetry (tess_blk) inside ind_rsn; fixes #643 GPL FS epilogue TB cache-key omission and partial-TB link update; raises PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES from 24 MiB to 96 MiB to stop steady-state #636 tess pool GEM alloc/free thrash. Verified by 45/45 host tests, fmt 1432 cases (0 diff), fsgap 6/6 (diff=0.000), and probe_w84 98/98 hashes (0 diff).",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 3e2a2de1a894d785905724218d493d86ee47e472 touching src/imagination/vulkan/pvr_device.h, src/imagination/vulkan/pvr_wsi.c, src/imagination/vulkan/volcanic/pvr_volcanic_{cmd_buffer,diag_telemetry,fbcdc,pass,pipeline,queue,transfer}.c, src/imagination/vulkan/volcanic/pvr_volcanic_{diag_telemetry,private}.h, and src/imagination/tests/pvr_volcanic_{diag_telemetry,drm_shim}_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "2D 8B twiddled-to-twiddled copy throughput (tw8_t2t, 4 x 16 MB = 64 MB/submit)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=6, reps=25, real p95 of 8 run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 3.2776,
+      "candidate_median": 3.2155,
+      "baseline_tail": 3.8572,
+      "candidate_tail": 3.8902,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 32.5 C / skin 35.58 C / max_soc 55.0 C, post battery 32.7 C / skin 38.59 C / max_soc 55.0 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 32.5 C / skin 35.58 C / max_soc 55.0 C, post battery 32.7 C / skin 38.59 C / max_soc 55.0 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
