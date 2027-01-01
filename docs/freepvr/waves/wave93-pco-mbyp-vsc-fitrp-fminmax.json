@@ -1,0 +1,53 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave93-pco-mbyp-vsc-fitrp-fminmax",
+  "target_sha": "77bc4d0d3991e3758d2cb0c59d472640aafc56a8",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-fminmax-mbyp-hardening-and-vsc-mov",
+      "title": "Fix fminmax signed-zero and mbyp clobber edge bugs, track vsc* and MOV/MOVI32",
+      "change_ref": "src/imagination/pco/pco_legalize.c:volcanic_elim_redundant_mbyps",
+      "attribution": "Fixes five #639 correctness/perf defects: (1) pco_nir_alu.c adds fval_is_nonneg()/fval_is_nonpos() (excluding i2f*, fneg(i2f*), and NaN constants) for nir_op_fadd in cannot_be_zero/cannot_be_neg_zero/cannot_be_pos_zero, fixing a reproduced DXT-48-1536 (0x71244812) miscompile where min(-i2f(-1)-1.0, -0.0) returned +0.0 instead of -0.0; (2) lower_fminmax_zeros() restricts its one-sided fast path to num_components == 1 to match fminmax_swap_srcs(); (3) const_finite_nonneg() and const_in_unit() in pco_nir_algebraic.py reject -0.0f by sign bit; (4) mbyp_val_clobber_dests() reads FITRP itr_count from src[3] instead of src[2] (stopping full-table wipes on perspective interpolation), converts LD_LOCAL bits to dwords, bounds SMP via src[5], resets on indexed dests, and scales 64-bit dest spans; (5) tracks PCO_REG_CLASS_VOLCANIC_CONST (vsc*), PCO_OP_MOV, and PCO_OP_MOVI32. Isolated 778-FS corpus vs 4b398552: vsc+fixes alone 61/778 changed, 2109776->2109028 B (-748 B), d0 -2, nop -2, worst -4 B; adding MOV/MOVI32 yields 74/778 changed, 2109776->2106916 B (-2860 B, -2112 B extra), bkt_up=0, spill_up=0, bad=0. Non-SSA vsc* in pco_ra.c vec_src_origin() yielded 0 B delta on corpus and was dropped.",
+      "independent": true
+    },
+    {
+      "id": "h2-fminmax-const-nan-guard-folds",
+      "title": "Fold surviving NaN-guard selects around fmul(fmin(a, 1.0), b) and fadd(fmax(a, 0.0), b)",
+      "change_ref": "src/imagination/pco/pco_nir_algebraic.py:opt_volcanic_minmax",
+      "attribution": "Final-NIR scan across 778 FS shaders identified 141 surviving bcsel(fneu(a, a), 1.442695, fmul(fmin(a, 1.0), 1.442695)) sites across 68 shaders and 112 surviving bcsel(fneu(a, a), 1.0, fadd(fmax(a, 0.0), 1.0)) sites across 6 shaders. Adding two provably NaN-and-signed-zero exact folds in pco_nir_opt_volcanic_minmax removes these predicate compares and selects. Corpus delta (h1+h2 vs h1 alone): 74/778 changed, 2109028->2102988 B (-6040 B, worst -16 B; w3_f5dddef9 -624 B, w3_b2e26acd -592 B, w3_e4fcbe78 -572 B, w3_a5cfbc24 -560 B, w3_218f7f46 -556 B, w3_0e93bf75 -368 B, gta_051a8706 -80 B), bkt_up=0, spill_up=0, bad=0. DXT-48-1536 (0x71244812) probe_w93_g0 verified 125/128 bit-exact (remaining 3 are identical pre-existing hardware FTZ subnormal flushes vs base) and probe_w92_g0 verified 0/160 mismatches on both F* and N* variants.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 77bc4d0d3991e3758d2cb0c59d472640aafc56a8 touching src/imagination/pco/{pco_legalize.c,pco_nir_algebraic.py,pco_nir_alu.c} and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader code size and instruction count across 147/778 shaders (-8900 B total: 2109776->2100876 B; w3_f5dddef9 -624 B, w3_b2e26acd -592 B, w3_e4fcbe78 -572 B, w3_a5cfbc24 -560 B, w3_218f7f46 -556 B, w3_0e93bf75 -376 B, w3_4ec6b9a6 -188 B, pd_all -168 B; d0 -2, nop -2, worst delta -4 B)",
+    "silicon_profile": "DXT-48-1536 (0x71244812, unrooted, 8 interleaved ABBA paired runs = 4 rounds x fwd+rev, 15 reps/run on final build; real p95 over run medians)",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.2268,
+      "candidate_median": 0.2235,
+      "baseline_tail": 0.2390,
+      "candidate_tail": 0.2530,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired runs (8 paired runs: 4 rounds x fwd+rev, 15 reps/run)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

@@ -1902,6 +1902,10 @@ static bool mbyp_val_key(pco_ref ref, uint32_t *kind_out, uint32_t *key_out)
       *kind_out = 5U;
       *key_out = ref.val;
       return true;
+   case PCO_REG_CLASS_VOLCANIC_CONST:
+      *kind_out = 7U;
+      *key_out = ref.val;
+      return true;
    default:
       return false;
    }
@@ -1958,17 +1962,33 @@ static bool mbyp_val_clobber_dests(struct mbyp_val_entry *tab, unsigned *cnt,
    case PCO_OP_LD_BOUNDED:
    case PCO_OP_LD_BUFFER:
    case PCO_OP_LD_BLOCK:
-   case PCO_OP_LD_LOCAL:
    case PCO_OP_LD_REGBL:
       if (instr->num_srcs < 2U || !pco_ref_is_imm(instr->src[1]))
          return false;
       extra = MAX2(pco_ref_get_imm(instr->src[1]), 1U);
       break;
+   case PCO_OP_LD_LOCAL:
+      if (instr->num_srcs < 2U || !pco_ref_is_imm(instr->src[1]))
+         return false;
+      extra = MAX2(DIV_ROUND_UP(pco_ref_get_imm(instr->src[1]), 32U), 1U);
+      break;
    case PCO_OP_FITR:
-   case PCO_OP_FITRP:
       if (instr->num_srcs < 3U || !pco_ref_is_imm(instr->src[2]))
          return false;
       extra = MAX2(pco_ref_get_imm(instr->src[2]), 1U);
+      break;
+   case PCO_OP_FITRP:
+      if (instr->num_srcs < 4U || !pco_ref_is_imm(instr->src[3]))
+         return false;
+      extra = MAX2(pco_ref_get_imm(instr->src[3]), 1U);
+      break;
+   case PCO_OP_SMP:
+      if (instr->num_srcs > 5U && pco_ref_is_imm(instr->src[5])) {
+         unsigned chans = pco_ref_get_imm(instr->src[5]);
+         extra = (chans >= 1U && chans <= 4U) ? chans : 4U;
+      } else {
+         extra = 4U;
+      }
       break;
    default:
       break;
@@ -1977,7 +1997,11 @@ static bool mbyp_val_clobber_dests(struct mbyp_val_entry *tab, unsigned *cnt,
    unsigned rpt = pco_instr_has_rpt(instr) ? MAX2(pco_instr_get_rpt(instr), 1U) : 1U;
    for (unsigned d = 0U; d < instr->num_dests; ++d) {
       pco_ref dst = instr->dest[d];
-      if (pco_ref_is_null(dst) || !pco_ref_is_reg(dst))
+      if (pco_ref_is_null(dst))
+         continue;
+      if (pco_ref_is_idx_reg(dst))
+         return false;
+      if (!pco_ref_is_reg(dst))
          continue;
       uint32_t kind = 0U;
       switch (pco_ref_get_reg_class(dst)) {
@@ -1986,10 +2010,12 @@ static bool mbyp_val_clobber_dests(struct mbyp_val_entry *tab, unsigned *cnt,
       case PCO_REG_CLASS_VTXIN: kind = 3U; break;
       case PCO_REG_CLASS_COEFF: kind = 4U; break;
       case PCO_REG_CLASS_CONST: kind = 5U; break;
+      case PCO_REG_CLASS_VOLCANIC_CONST: kind = 7U; break;
       default: continue;
       }
       unsigned chans = MAX2(pco_ref_get_chans(dst), 1U);
-      unsigned span = MAX2(chans, extra) * rpt;
+      unsigned dwords = chans * DIV_ROUND_UP(pco_ref_get_bits(dst), 32U);
+      unsigned span = MAX2(dwords, extra) * rpt;
       mbyp_val_clobber_kind_range(tab, cnt, kind, dst.val, span);
    }
    return true;
@@ -2013,7 +2039,9 @@ static bool volcanic_elim_redundant_mbyps(pco_shader *shader)
                cnt = 0U;
                continue;
             }
-            if (instr->op == PCO_OP_MBYP && instr->num_dests == 1U &&
+            if ((instr->op == PCO_OP_MBYP || instr->op == PCO_OP_MOV ||
+                 instr->op == PCO_OP_MOVI32) &&
+                instr->num_dests == 1U &&
                 instr->num_srcs == 1U &&
                 pco_instr_has_default_exec(instr) &&
                 (!pco_instr_has_rpt(instr) || pco_instr_get_rpt(instr) == 1U) &&
