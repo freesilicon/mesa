@@ -41732,7 +41732,9 @@ static void check_fbcdc_array_depth(void)
       { VK_FORMAT_R8G8B8A8_UNORM, 128U, 128U, 6U, 1U, col_usage, 0U },
       { VK_FORMAT_R8G8B8A8_UNORM, 4096U, 4096U, 1U, 512U, col_usage, 0U },
       { VK_FORMAT_D16_UNORM, 4U, 4U, 1U, 6U, ds_usage, 0U },
+      { VK_FORMAT_D16_UNORM, 100U, 60U, 2U, 1U, ds_usage, 0U },
       { VK_FORMAT_D32_SFLOAT, 4096U, 4096U, 1U, 512U, ds_usage, 0U },
+      { VK_FORMAT_D32_SFLOAT_S8_UINT, 80U, 80U, 2U, 1U, ds_usage, 0U },
       { VK_FORMAT_D32_SFLOAT_S8_UINT, 128U, 128U, 5U, 1U, ds_usage, 0U },
    };
    const struct {

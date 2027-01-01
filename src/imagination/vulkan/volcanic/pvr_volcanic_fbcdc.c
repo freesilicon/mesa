@@ -448,6 +448,18 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
        */
       if ((uint64_t)min_phys_w * min_phys_h * cpp < VOLCANIC_FBCDC_TILE_BYTES)
          FBCDC_REJ(PVR_DA_FBCDC_REJ_MIP);
+      /* ZLS operates on whole blocks without level>0 pad_w/pad_h expansion, so
+       * reject mipmapped D/S images whose minified mip extents are not
+       * tile-aligned.
+       */
+      if (mip_depth_ok) {
+         for (uint32_t m = 1U; m <= last_mip; m++) {
+            const uint32_t mw = u_minify(image->vk.extent.width, m);
+            const uint32_t mh = u_minify(image->vk.extent.height, m);
+            if ((mw & (block_w - 1U)) != 0U || (mh & (block_h - 1U)) != 0U)
+               FBCDC_REJ(PVR_DA_FBCDC_REJ_MIP);
+         }
+      }
    }
    const uint64_t layer_bytes =
       align64((uint64_t)phys_w * phys_h * cpp, VOLCANIC_FBCDC_TILE_BYTES);
