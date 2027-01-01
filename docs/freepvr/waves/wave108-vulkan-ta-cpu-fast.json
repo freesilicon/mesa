@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave108-vulkan-ta-cpu-fast",
+  "target_sha": "f5c983142aee1251b66ddb766652e518e9c5ddd0",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-fs-sysval-mru-clean-gen-and-scissor-fast",
+      "title": "Enable SH PDS 1-entry MRU, draw_state_clean_gen, and scissor-only fast path for FS sysval/meta/blend shaders",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_build_stage_sh_pds,pvr_volcanic_emit_dce_draw_common",
+      "attribution": "Relaxes tmpl->fast_mru_ok to !scratch_size && !spill_size && !sg_shmem_size and validates fs_front_face_op, fs_meta, fs_fragcoord_vp, and fs_blend_consts inside pvr_volcanic_build_stage_sh_pds() 1-entry MRU check (falling through cleanly on mismatch without jumping to have_tmpl_miss with uninitialized locals). Previously simpleperf on DXT-48-1536 proved that gl_FragDepth/FS sysval pipelines bypassed the SH PDS MRU fast path (16-17% CPU), draw_state_clean_gen (50%+ CPU), and Wave 107's pvr_volcanic_try_emit_scissor_only_fast() (0% hit rate) on 100% of draws. With this fix, 8-round ABBA on DXT-48-1536 (FBCDC=0, 4x fwd+rev, warmup=4, reps=25, real p95 of 8 run medians, battery 31.7->31.7 C) improves every workload: sc_churn_cross_tile rec 15.801->5.204 ms (-67.07%, p95 16.276->5.702 ms; e2e 22.979->12.090 ms -47.39%), sc_churn_same_tile rec 14.727->4.816 ms (-67.30%, p95 14.961->5.198 ms; e2e 18.930->8.889 ms -53.04%), ctrl_same_state rec 6.993->2.278 ms (-67.43%, p95 8.368->2.573 ms; e2e 26.657->21.646 ms -18.80%), sc_noop_reset rec 7.291->2.532 ms (-65.27%, p95 7.955->3.169 ms; e2e 27.043->22.104 ms -18.26%), indexed_160 rec 4.244->1.544 ms (-63.61%, p95 5.372->1.728 ms; e2e 14.818->11.881 ms -19.82%), draw_data_200 rec 3.736->1.500 ms (-59.85%, p95 3.921->1.553 ms; e2e 5.485->3.251 ms -40.73%).",
+      "independent": true
+    },
+    {
+      "id": "h2-lazy-draw-data-cache-256-256",
+      "title": "Move indexed/non-indexed draw-data caches (256/256) into lazy sub-table and pack indexed entry to 48 B",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_cmd_draw_data_caches,pvr_volcanic_indexed_draw_cache_entry",
+      "attribution": "Widens DRAW_DATA_CACHE_SIZE 64->256 and NON_IDX_CACHE_SIZE 32->256 inside a lazily-allocated struct pvr_volcanic_cmd_draw_data_caches table (allocated only on 1-entry MRU miss) and packs struct pvr_volcanic_indexed_draw_cache_entry to 48 B (36 live bytes, valid_gen before addr). Shrinks sizeof(struct pvr_volcanic_cmd_gfx_caches) to 11,824 B (well under the 20,480 B static_assert) and eliminates draw-data thrash across indexed_160 and draw_data_200. Verified by check_wave107_ta_cpu_fast() on both 70.3.2448.1042 (CXTP) and 71.2.2448.1212 (DXT).",
+      "independent": true
+    },
+    {
+      "id": "h3-scissor-tile-box-fast-path-and-inline-csb",
+      "title": "Cache region-clip tile box, inline deferred CSB bump and scissor packet packing, and align sc_fast_ok guard",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_try_emit_scissor_only_fast,pvr_volcanic_csb_alloc_dwords_fast",
+      "attribution": "Caches last_clean_rc_32x32, full_r/full_b, and last_clean_rc_{left,right,top,bottom} on sub_cmd to skip volcanic_get_tile_size_xy(), contained pvr_volcanic_sub_cmd_extend_bbox(), and unchanged TA_REGION_CLIP0/1 pack/upload. Adds always-inline pvr_volcanic_csb_alloc_dwords_fast() for PVR_CMD_STREAM_TYPE_GRAPHICS_DEFERRED, inlines DCE_SCISSOR_HDR/RECT/DBIAS_EMIT packing, aligns last_clean_sc_fast_ok guard with !has_gs && !is_tess && !split_instances, and switches remaining dce_arg_desc fallbacks to pvr_volcanic_cmd_upload_shared_fast(). Verified by host imagination tests (MALLOC_PERTURB_=10, 44/45 initial + pvr_volcanic_drm_shim 1/1 after test-only pointer-type fix), DXT-48-1536 live smoke FBCDC=0/1 PASS, and exact hash parity across all 6 workloads. Note: CXTP-48-1536 device was offline during this run; CXTP was verified via host drm-shim 70.3.2448.1042.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit f5c983142aee1251b66ddb766652e518e9c5ddd0 touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests and Android ARM64 NDK 27.3 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "2048-draw dynamic scissor churn CPU recording loop (256x256 RGBA8, gl_FragDepth FS, 4 rotating quadrant scissors)",
+    "silicon_profile": "DXT-48-1536, FBCDC=0, unlocked clock (4 rounds x fwd+rev = 8 paired runs, warmup=4, reps=25, real p95 of 8 run medians; CXTP-48-1536 device offline, verified via host drm-shim 70.3.2448.1042)",
+    "matched_frame_time_ms": {
+      "baseline_median": 15.801,
+      "candidate_median": 5.204,
+      "baseline_tail": 16.276,
+      "candidate_tail": 5.702,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 31.7 C / post battery 31.7 C)",
+      "candidate": "ABBA interleaved (4 rounds x fwd+rev = 8 paired runs, pre battery 31.7 C / post battery 31.7 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

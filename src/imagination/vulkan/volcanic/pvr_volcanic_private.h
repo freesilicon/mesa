@@ -1750,6 +1750,13 @@ struct pvr_volcanic_sub_cmd {
    uint16_t last_clean_vp_max_x;
    uint16_t last_clean_vp_min_y;
    uint16_t last_clean_vp_max_y;
+   uint16_t last_clean_rc_full_r;
+   uint16_t last_clean_rc_full_b;
+   uint16_t last_clean_rc_left;
+   uint16_t last_clean_rc_right;
+   uint16_t last_clean_rc_top;
+   uint16_t last_clean_rc_bottom;
+   bool last_clean_rc_32x32;
    VkRect2D last_clean_area;
 
    /* The kick writes an imported/exported BO (attachment or CDM destination). */
@@ -2145,9 +2152,9 @@ struct pvr_volcanic_slot_bo {
 #define PVR_VOLCANIC_PS_ENTRY_CACHE_SIZE 256U
 #define PVR_VOLCANIC_PS_ENTRY_CACHE_BUCKETS (PVR_VOLCANIC_PS_ENTRY_CACHE_SIZE / PVR_VOLCANIC_PS_ENTRY_CACHE_WAYS)
 #define PVR_VOLCANIC_DRAW_DATA_CACHE_WAYS 2U
-#define PVR_VOLCANIC_DRAW_DATA_CACHE_SIZE 64U
+#define PVR_VOLCANIC_DRAW_DATA_CACHE_SIZE 256U
 #define PVR_VOLCANIC_DRAW_DATA_CACHE_BUCKETS (PVR_VOLCANIC_DRAW_DATA_CACHE_SIZE / PVR_VOLCANIC_DRAW_DATA_CACHE_WAYS)
-#define PVR_VOLCANIC_NON_IDX_CACHE_SIZE 32U
+#define PVR_VOLCANIC_NON_IDX_CACHE_SIZE 256U
 #define PVR_VOLCANIC_NON_IDX_CACHE_BUCKETS (PVR_VOLCANIC_NON_IDX_CACHE_SIZE / PVR_VOLCANIC_DRAW_DATA_CACHE_WAYS)
 #define PVR_VOLCANIC_RECORDED_BO_CACHE_SIZE 512U
 #define PVR_VOLCANIC_RECORDED_BO_CACHE_BUCKETS (PVR_VOLCANIC_RECORDED_BO_CACHE_SIZE / 2U)
@@ -2230,10 +2237,13 @@ struct pvr_volcanic_ps_entry_cache_entry {
 };
 
 struct pvr_volcanic_indexed_draw_cache_entry {
-   struct pvr_volcanic_dce_indexed_draw_data draw;
-   pvr_dev_addr_t addr;
+   /* Store only the 36 live bytes (index_buffer_va .. first_instance),
+    * excluding trailing 4-byte padding in pvr_volcanic_dce_indexed_draw_data.
+    * Place valid_gen before addr so the entry packs cleanly to 48 bytes.
+    */
+   uint32_t draw_words[9];
    uint32_t valid_gen;
-   uint32_t pad;
+   pvr_dev_addr_t addr;
 };
 
 struct pvr_volcanic_non_indexed_draw_cache_entry {
@@ -2241,6 +2251,15 @@ struct pvr_volcanic_non_indexed_draw_cache_entry {
    pvr_dev_addr_t addr;
    uint32_t valid_gen;
    uint32_t pad;
+};
+
+struct pvr_volcanic_cmd_draw_data_caches {
+   struct pvr_volcanic_indexed_draw_cache_entry
+      indexed_draw_cache[PVR_VOLCANIC_DRAW_DATA_CACHE_SIZE];
+   uint32_t indexed_draw_cache_next;
+   struct pvr_volcanic_non_indexed_draw_cache_entry
+      non_indexed_draw_cache[PVR_VOLCANIC_NON_IDX_CACHE_SIZE];
+   uint32_t non_indexed_draw_cache_next;
 };
 
 struct pvr_volcanic_last_vbo_pds {
@@ -2286,15 +2305,9 @@ struct pvr_volcanic_cmd_gfx_caches {
    struct pvr_volcanic_ps_entry_cache_entry
       ps_entry_cache[PVR_VOLCANIC_PS_ENTRY_CACHE_SIZE];
    uint32_t ps_entry_cache_next;
-   struct pvr_volcanic_indexed_draw_cache_entry
-      indexed_draw_cache[PVR_VOLCANIC_DRAW_DATA_CACHE_SIZE];
-   uint32_t indexed_draw_cache_next;
    struct pvr_volcanic_dce_non_indexed_draw_data last_non_indexed_draw;
    pvr_dev_addr_t last_non_indexed_draw_addr;
    uint32_t last_non_indexed_draw_valid_gen;
-   struct pvr_volcanic_non_indexed_draw_cache_entry
-      non_indexed_draw_cache[PVR_VOLCANIC_NON_IDX_CACHE_SIZE];
-   uint32_t non_indexed_draw_cache_next;
 };
 
 struct pvr_volcanic_cmd_tex_caches {
@@ -2312,6 +2325,7 @@ struct pvr_volcanic_cmd_cs_caches {
 
 struct pvr_volcanic_cmd_draw_caches {
    struct pvr_volcanic_cmd_gfx_caches *gfx;
+   struct pvr_volcanic_cmd_draw_data_caches *draw_data;
    struct pvr_volcanic_cmd_stage_caches *vs_stage;
    struct pvr_volcanic_cmd_stage_caches *fs_stage;
    struct pvr_volcanic_cmd_vbo_caches *vbo;

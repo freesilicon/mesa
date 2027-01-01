@@ -81085,14 +81085,36 @@ run_wave107_ta_cpu_fast_child(void)
       const struct VOLCANIC_TA_REGION_CLIP1 rc1 =
          pvr_csb_unpack(&sub->last_ppp_words[rc_idx + 1U], TA_REGION_CLIP1);
       assert(rc0.left == 0U && rc0.right == 0U && rc1.top == 0U && rc1.bottom == 0U);
+      assert(sub->last_clean_rc_left == 0U && sub->last_clean_rc_right == 0U &&
+             sub->last_clean_rc_top == 0U && sub->last_clean_rc_bottom == 0U);
+      assert(sub->last_clean_draw_gen != 0U);
+      assert(sub->last_clean_draw_gen == cmd->draw_state_clean_gen);
    }
 
-   /* Exercise non-indexed draw_data cache (32) and upload chunk roll. */
+   /* Exercise lazy 256/256 draw_data cache and upload chunk roll. */
+   static_assert(PVR_VOLCANIC_DRAW_DATA_CACHE_SIZE == 256U,
+                 "indexed draw_data cache must stay at 256 entries");
+   static_assert(PVR_VOLCANIC_NON_IDX_CACHE_SIZE == 256U,
+                 "non-indexed draw_data cache must stay at 256 entries");
+   static_assert(sizeof(struct pvr_volcanic_indexed_draw_cache_entry) == 48U,
+                 "indexed draw_data cache entry must exclude trailing padding");
+   static_assert(sizeof(struct pvr_volcanic_cmd_gfx_caches) <= 20480U,
+                 "cmd_gfx_caches core must stay lazy and compact");
    for (uint32_t i = 0U; i < 300U; i++)
       p_vkCmdDraw(cb, 3U, 1U, i, 0U);
+   assert(cmd->caches != NULL && cmd->caches->draw_data != NULL);
    assert(cmd->shared_regs_upload.bo != NULL &&
           cmd->shared_regs_upload.map_base != NULL &&
           cmd->shared_regs_upload.bo_size == cmd->shared_regs_upload.bo->size);
+   /* Re-issuing 64 distinct draws from the tail of the 256-entry 2-way table
+    * should hit overwhelmingly without thrashing (allow rare 2-way conflicts).
+    */
+   const uint32_t up_off_before = cmd->shared_regs_upload.next_offset;
+   struct pvr_suballoc_bo *const up_bo_before = cmd->shared_regs_upload.bo;
+   for (uint32_t i = 236U; i < 300U; i++)
+      p_vkCmdDraw(cb, 3U, 1U, i, 0U);
+   assert(cmd->shared_regs_upload.bo == up_bo_before);
+   assert(cmd->shared_regs_upload.next_offset - up_off_before <= 8U * 16U);
    q_prev = (uint32_t)(sub->control_stream.deferred_cs_mem.size / sizeof(uint64_t));
 
    /* Viewport change exits scissor-only fast path cleanly. */
