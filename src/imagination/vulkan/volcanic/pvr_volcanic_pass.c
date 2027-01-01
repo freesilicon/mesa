@@ -1162,6 +1162,8 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
        !pass->geom_chain_dep &&
        pCreateInfo->pSubpasses) {
       const struct pvr_volcanic_subpass *sp0 = &pass->subpasses[0];
+      uint32_t group_ds_idx = sp0->depth_stencil_attachment;
+      VkImageLayout group_ds_layout = sp0->ds_layout;
       bool ok = sp0->view_mask == 0U &&
                 sp0->input_attachment_count == 0U &&
                 sp0->ds_resolve_aspects == 0U &&
@@ -1178,10 +1180,16 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
              pCreateInfo->pSubpasses[s].colorAttachmentCount >
                 PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS ||
              sp->color_attachment_count != sp0->color_attachment_count ||
-             (sp->depth_stencil_attachment != sp0->depth_stencil_attachment &&
-              sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED)) {
+             (sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED &&
+              group_ds_idx != VK_ATTACHMENT_UNUSED &&
+              sp->depth_stencil_attachment != group_ds_idx)) {
             ok = false;
             break;
+         }
+         if (group_ds_idx == VK_ATTACHMENT_UNUSED &&
+             sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
+            group_ds_idx = sp->depth_stencil_attachment;
+            group_ds_layout = sp->ds_layout;
          }
          for (uint32_t c = 0U; c < sp->color_attachment_count; c++) {
             if (sp->color_attachments[c] != sp0->color_attachments[c] ||
@@ -1210,12 +1218,11 @@ VkResult PVR_PER_ARCH(CreateRenderPass2)(
                 pass->attachments[idx].final_layout))
             ok = false;
       }
-      if (ok && sp0->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
-         const uint32_t ds_idx = sp0->depth_stencil_attachment;
-         if (ds_idx >= pass->attachment_count ||
-             !pvr_volcanic_ds_att_layout_is_compatible(sp0->ds_layout) ||
+      if (ok && group_ds_idx != VK_ATTACHMENT_UNUSED) {
+         if (group_ds_idx >= pass->attachment_count ||
+             !pvr_volcanic_ds_att_layout_is_compatible(group_ds_layout) ||
              !pvr_volcanic_ds_att_layout_is_compatible(
-                pass->attachments[ds_idx].final_layout))
+                pass->attachments[group_ds_idx].final_layout))
             ok = false;
       }
       pass->can_defer_end = ok;

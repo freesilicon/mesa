@@ -4793,6 +4793,11 @@ dyn_local_read_pipe_ok(const struct pvr_volcanic_cmd_buffer *cmd,
                    MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP)) {
       const struct vk_input_attachment_location_state *ial =
          &cmd->vk.dynamic_graphics_state.ial;
+      if ((ial->depth_att != MESA_VK_ATTACHMENT_NO_INDEX &&
+           ial->depth_att != MESA_VK_ATTACHMENT_UNUSED) ||
+          (ial->stencil_att != MESA_VK_ATTACHMENT_NO_INDEX &&
+           ial->stencil_att != MESA_VK_ATTACHMENT_UNUSED))
+         return false;
       for (uint32_t a = 0U; a < rt_count; a++) {
          const uint8_t dyn_idx = ial->color_map[a];
          if (dyn_idx == MESA_VK_ATTACHMENT_UNUSED) {
@@ -13772,7 +13777,12 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
             sub_cmd->color_load_mask & BITFIELD_BIT(i),
             &pbe_info);
       }
-      assert(!img->fbcdc.bound || layout.offset < img->fbcdc.data_bytes);
+      assert(!img->fbcdc.bound ||
+             (layout.offset < img->fbcdc.data_bytes &&
+              (layout.offset &
+               ((img->fbcdc.packed_8x8 ? (4ULL * VOLCANIC_FBCDC_TILE_BYTES)
+                                       : (uint64_t)VOLCANIC_FBCDC_TILE_BYTES) -
+                1U)) == 0U));
       pbe_info.surface_addr =
          img->fbcdc.bound
             ? PVR_DEV_ADDR_OFFSET(img->fbcdc.encoded_addr, layout.offset)
@@ -19148,10 +19158,14 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
       const unsigned block_h = ds_img->fbcdc.store_h;
       x0 &= ~(int64_t)(block_w - 1U);
       y0 &= ~(int64_t)(block_h - 1U);
-      const uint32_t zls_w = ds_img->fbcdc.pad_w ? ds_img->fbcdc.pad_w
-                                                : extent.width;
-      const uint32_t zls_h = ds_img->fbcdc.pad_h ? ds_img->fbcdc.pad_h
-                                                : extent.height;
+      const uint32_t zls_w =
+         (ds_view->vk.base_mip_level == 0U && ds_img->fbcdc.pad_w)
+            ? ds_img->fbcdc.pad_w
+            : extent.width;
+      const uint32_t zls_h =
+         (ds_view->vk.base_mip_level == 0U && ds_img->fbcdc.pad_h)
+            ? ds_img->fbcdc.pad_h
+            : extent.height;
       x1 = MIN2(ALIGN_POT(x1, block_w), zls_w);
       y1 = MIN2(ALIGN_POT(y1, block_h), zls_h);
       if (sub_cmd->depth_clear)
@@ -19162,8 +19176,8 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
       sub_cmd->depth_dont_care = sub_cmd->stencil_dont_care = false;
       sub_cmd->depth_load = sub_cmd->has_depth_buffer;
       sub_cmd->stencil_load = sub_cmd->has_stencil_buffer;
-   } else if (ds_img->fbcdc.bound && ds_img->fbcdc.pad_w &&
-              ds_img->fbcdc.pad_h) {
+   } else if (ds_view->vk.base_mip_level == 0U && ds_img->fbcdc.bound &&
+              ds_img->fbcdc.pad_w && ds_img->fbcdc.pad_h) {
       if (x1 == (int64_t)extent.width)
          x1 = ds_img->fbcdc.pad_w;
       if (y1 == (int64_t)extent.height)
@@ -19225,11 +19239,15 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
       .s_fbc_or_flush = false,
       .size_x_log2 = util_logbase2_ceil(
          (ds_img->fbcdc.bound && twiddled)
-            ? ds_img->planes[0].physical_extent.width
+            ? MAX2(u_minify(ds_img->planes[0].physical_extent.width,
+                            ds_view->vk.base_mip_level),
+                   1U)
             : extent.width),
       .size_y_log2 = util_logbase2_ceil(
          (ds_img->fbcdc.bound && twiddled)
-            ? ds_img->planes[0].physical_extent.height
+            ? MAX2(u_minify(ds_img->planes[0].physical_extent.height,
+                            ds_view->vk.base_mip_level),
+                   1U)
             : extent.height),
       .twiddled = twiddled,
       .fbcdc_enable = ds_img->fbcdc.bound,
@@ -19240,7 +19258,12 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
       .stride_pixels = (uint16_t)stride_pixels,
    };
 
-   assert(!ds_img->fbcdc.bound || ds_layout.offset < ds_img->fbcdc.data_bytes);
+   assert(!ds_img->fbcdc.bound ||
+          (ds_layout.offset < ds_img->fbcdc.data_bytes &&
+           (ds_layout.offset &
+            ((ds_img->fbcdc.packed_8x8 ? (4ULL * VOLCANIC_FBCDC_TILE_BYTES)
+                                       : (uint64_t)VOLCANIC_FBCDC_TILE_BYTES) -
+             1U)) == 0U));
    const pvr_dev_addr_t ds_addr =
       ds_img->fbcdc.bound
          ? PVR_DEV_ADDR_OFFSET(ds_img->fbcdc.encoded_addr, ds_layout.offset)
@@ -19250,10 +19273,21 @@ pvr_volcanic_setup_sub_cmd_zls(struct pvr_volcanic_sub_cmd *sub_cmd,
    sub_cmd->zls_array_pitch = (uint32_t)ds_layout.arrayPitch;
    if (split_ds) {
       const struct pvr_image_plane *stencil = &ds_img->planes[1];
-      sub_cmd->sls_ds_addr = ds_img->fbcdc.bound
-                                ? ds_img->fbcdc.stencil.encoded_addr
-                                : PVR_DEV_ADDR_OFFSET(ds_img->dev_addr,
-                                                      stencil->offset);
+      const uint64_t sls_off =
+         stencil->mip_levels[ds_view->vk.base_mip_level].offset +
+         (uint64_t)(ds_view->vk.base_array_layer + sub_cmd->view_index) *
+            stencil->layer_size;
+      assert(!ds_img->fbcdc.bound ||
+             (sls_off < ds_img->fbcdc.stencil.data_bytes &&
+              (sls_off &
+               ((ds_img->fbcdc.stencil.packed_8x8
+                    ? (4ULL * VOLCANIC_FBCDC_TILE_BYTES)
+                    : (uint64_t)VOLCANIC_FBCDC_TILE_BYTES) -
+                1U)) == 0U));
+      sub_cmd->sls_ds_addr =
+         ds_img->fbcdc.bound
+            ? PVR_DEV_ADDR_OFFSET(ds_img->fbcdc.stencil.encoded_addr, sls_off)
+            : PVR_DEV_ADDR_OFFSET(ds_img->dev_addr, stencil->offset + sls_off);
       sub_cmd->sls_array_pitch = (uint32_t)stencil->layer_size;
    } else {
       sub_cmd->sls_ds_addr = sub_cmd->zls_ds_addr;
@@ -19858,8 +19892,16 @@ describe_legacy_render(const struct pvr_volcanic_cmd_buffer *cmd,
       has_view = true;
    }
 
-   if (sp->depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
-      const uint32_t ds_idx = sp->depth_stencil_attachment;
+   uint32_t ds_idx = sp->depth_stencil_attachment;
+   if (ds_idx == VK_ATTACHMENT_UNUSED) {
+      for (uint32_t g = 1U; g < pass->subpass_count; g++) {
+         if (pass->subpasses[g].depth_stencil_attachment != VK_ATTACHMENT_UNUSED) {
+            ds_idx = pass->subpasses[g].depth_stencil_attachment;
+            break;
+         }
+      }
+   }
+   if (ds_idx != VK_ATTACHMENT_UNUSED) {
       if (ds_idx >= pass->attachment_count || ds_idx >= view_count)
          return false;
       const struct pvr_image_view *ds_iv =

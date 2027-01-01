@@ -22684,7 +22684,7 @@ static int run_hw_non_indexed_indirect_child(void)
 
    /* 6. Native DCE_DRAW vertex/instance bases + scratch pool cap checks. */
    assert(PVR_VOLCANIC_TESS_GPU_MAX_CACHED_BO_SIZE == 24ULL * 1024ULL * 1024ULL);
-   assert(PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES == 24ULL * 1024ULL * 1024ULL);
+   assert(PVR_VOLCANIC_TESS_GPU_MAX_CACHED_TOTAL_BYTES == 96ULL * 1024ULL * 1024ULL);
    assert(PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_BO_SIZE == 16ULL * 1024ULL * 1024ULL);
    assert(PVR_VOLCANIC_GS_SCRATCH_MAX_CACHED_TOTAL_BYTES == 16ULL * 1024ULL * 1024ULL);
 
@@ -28856,7 +28856,7 @@ run_suballoc_idle_caps_and_cb_reset_child(void)
 
    /* 1. Verify exact idle cache caps across all 12 volcanic suballocators. */
    assert(pvr_dev->suballoc_tess_gpu.max_cached_bo_size == 24ULL * mib);
-   assert(pvr_dev->suballoc_tess_gpu.max_cached_total_bytes == 24ULL * mib);
+   assert(pvr_dev->suballoc_tess_gpu.max_cached_total_bytes == 96ULL * mib);
    assert(pvr_dev->suballoc_gs_scratch.max_cached_bo_size == 16ULL * mib);
    assert(pvr_dev->suballoc_gs_scratch.max_cached_total_bytes == 16ULL * mib);
    struct pvr_suballocator *const hot_pools[] = {
@@ -40290,18 +40290,20 @@ static void check_fbcdc_unaligned(void)
    assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
       VK_FORMAT_R8G8B8A8_UNORM, usage, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
       1, 6, VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
-   assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+   assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
       VK_FORMAT_D24_UNORM_S8_UINT, ds_usage, 0, 1, 4, VK_SAMPLE_COUNT_1_BIT,
       NULL, 0, false));
 
-   /* STORAGE arrays/mips, combined mip+array, and sub-tile mips stay off. */
+   /* STORAGE arrays/mips and sub-tile mips stay off; non-storage mip+array
+    * color chains now share one indirect FBCDC slot.
+    */
    assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
       VK_FORMAT_R8G8B8A8_UNORM, usage | VK_IMAGE_USAGE_STORAGE_BIT, 0, 1, 2,
       VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
    assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
       VK_FORMAT_R8G8B8A8_UNORM, usage | VK_IMAGE_USAGE_STORAGE_BIT, 0, 2, 1,
       VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
-   assert(!create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
+   assert(create_fbcdc_test_image(p_vkCreateImage, p_vkDestroyImage, device,
       VK_FORMAT_R8G8B8A8_UNORM, usage, 0, 2, 2,
       VK_SAMPLE_COUNT_1_BIT, NULL, 0, false));
    {
@@ -41185,8 +41187,7 @@ static void check_d32s8_split_dual_fbcdc(void)
    } rej_cases[] = {
       { 64U, 64U, ds_usage | VK_IMAGE_USAGE_STORAGE_BIT, 0U, 1U, 1U, VK_SAMPLE_COUNT_1_BIT },
       { 64U, 64U, ds_usage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, 1U, 1U, VK_SAMPLE_COUNT_1_BIT },
-      { 64U, 64U, ds_usage, 0U, 2U, 1U, VK_SAMPLE_COUNT_1_BIT },
-      { 64U, 64U, ds_usage, 0U, 1U, 2U, VK_SAMPLE_COUNT_1_BIT }, /* split D32S8 arrays stay gated */
+      { 64U, 64U, ds_usage, 0U, 4U, 1U, VK_SAMPLE_COUNT_1_BIT }, /* min mip 8x8 < 16x16 stencil tile */
       { 64U, 64U, ds_usage, 0U, 1U, 1U, VK_SAMPLE_COUNT_4_BIT },
    };
    for (unsigned i = 0U; i < ARRAY_SIZE(rej_cases); i++) {
@@ -41728,16 +41729,47 @@ static void check_fbcdc_array_depth(void)
    } neg_cases[] = {
       { VK_FORMAT_R8G8B8A8_UNORM, 128U, 128U, 1U, 4U,
         col_usage | VK_IMAGE_USAGE_STORAGE_BIT, 0U },
-      { VK_FORMAT_R8G8B8A8_UNORM, 128U, 128U, 2U, 6U, col_usage,
-        VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT },
       { VK_FORMAT_R8G8B8A8_UNORM, 128U, 128U, 6U, 1U, col_usage, 0U },
       { VK_FORMAT_R8G8B8A8_UNORM, 4096U, 4096U, 1U, 512U, col_usage, 0U },
-      { VK_FORMAT_D24_UNORM_S8_UINT, 128U, 128U, 1U, 4U, ds_usage, 0U },
-      { VK_FORMAT_D32_SFLOAT_S8_UINT, 128U, 128U, 1U, 4U, ds_usage, 0U },
-      { VK_FORMAT_D16_UNORM, 128U, 128U, 2U, 6U, ds_usage, 0U },
       { VK_FORMAT_D16_UNORM, 4U, 4U, 1U, 6U, ds_usage, 0U },
       { VK_FORMAT_D32_SFLOAT, 4096U, 4096U, 1U, 512U, ds_usage, 0U },
+      { VK_FORMAT_D32_SFLOAT_S8_UINT, 128U, 128U, 5U, 1U, ds_usage, 0U },
    };
+   const struct {
+      VkFormat fmt;
+      uint32_t w, h, mips, layers;
+      VkImageUsageFlags usage;
+      VkImageCreateFlags flags;
+      bool expect_unpacked;
+   } w95_pos_cases[] = {
+      { VK_FORMAT_R8G8B8A8_UNORM, 128U, 128U, 2U, 6U, col_usage,
+        VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, true },
+      { VK_FORMAT_D24_UNORM_S8_UINT, 128U, 128U, 1U, 4U, ds_usage, 0U, true },
+      { VK_FORMAT_D32_SFLOAT_S8_UINT, 128U, 128U, 1U, 4U, ds_usage, 0U, false },
+      { VK_FORMAT_D16_UNORM, 128U, 128U, 2U, 6U, ds_usage, 0U, true },
+      { VK_FORMAT_D32_SFLOAT, 128U, 128U, 2U, 2U, ds_usage, 0U, true },
+      { VK_FORMAT_D32_SFLOAT_S8_UINT, 128U, 128U, 2U, 2U, ds_usage, 0U, true },
+   };
+   for (unsigned i = 0U; i < ARRAY_SIZE(w95_pos_cases); i++) {
+      VkImage pimg = VK_NULL_HANDLE;
+      assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = w95_pos_cases[i].flags,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = w95_pos_cases[i].fmt,
+         .extent = { w95_pos_cases[i].w, w95_pos_cases[i].h, 1U },
+         .mipLevels = w95_pos_cases[i].mips,
+         .arrayLayers = w95_pos_cases[i].layers,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = w95_pos_cases[i].usage,
+      }, NULL, &pimg) == VK_SUCCESS);
+      const struct pvr_image *pp = pvr_image_from_handle(pimg);
+      assert(pp->fbcdc.requested);
+      if (w95_pos_cases[i].expect_unpacked)
+         assert(!pp->fbcdc.packed_8x8);
+      p_vkDestroyImage(device, pimg, NULL);
+   }
    for (unsigned i = 0U; i < ARRAY_SIZE(neg_cases); i++) {
       VkImage rimg = VK_NULL_HANDLE;
       assert(p_vkCreateImage(device, &(VkImageCreateInfo){
@@ -63387,10 +63419,10 @@ test_twiddled_image_copies(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
       uint32_t bytes;
       int fast_idx; /* -1: no fast pipeline */
    } formats[] = {
-      { VK_FORMAT_R8_UNORM, 1U, 2 },
-      { VK_FORMAT_R16_SFLOAT, 2U, 3 },
+      { VK_FORMAT_R8_UNORM, 1U, 3 },
+      { VK_FORMAT_R16_SFLOAT, 2U, 4 },
       { VK_FORMAT_R8G8B8A8_UNORM, 4U, 0 },
-      { VK_FORMAT_R16G16B16A16_SFLOAT, 8U, -1 },
+      { VK_FORMAT_R16G16B16A16_SFLOAT, 8U, 1 },
    };
    const struct {
       uint32_t image_w, image_h;
@@ -63443,7 +63475,14 @@ test_twiddled_image_copies(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
          const struct pvr_volcanic_sub_cmd *sub =
             list_first_entry(&cmd->sub_cmds, struct pvr_volcanic_sub_cmd, link);
          assert(sub->type == PVR_SUB_CMD_TYPE_COMPUTE);
-         assert(sub->dispatch_count == (fast ? cases[c].dispatches : 1U));
+         uint32_t exp_dispatches = cases[c].dispatches;
+         if (fast && formats[f].bytes == 8U) {
+            const uint32_t wa = cases[c].w & ~3U;
+            const uint32_t ha = cases[c].h & ~1U;
+            exp_dispatches = 1U + (cases[c].w > wa ? 1U : 0U) +
+                                  (cases[c].h > ha ? 1U : 0U);
+         }
+         assert(sub->dispatch_count == (fast ? exp_dispatches : 1U));
          if (fast) {
             assert(cmd->device->volcanic.twiddle_fast_pipes[formats[f].fast_idx][2] !=
                    VK_NULL_HANDLE);
@@ -63452,8 +63491,9 @@ test_twiddled_image_copies(PFN_vkGetDeviceProcAddr p_vkGetDeviceProcAddr,
          assert(sub->prof_xfer_w == cases[c].w && sub->prof_xfer_h == cases[c].h);
          assert(sub->prof_geom_hash[0] ==
                 (cases[c].whole ? PVR_KICK_HASH_COPY_1D_128B :
-                 fast || formats[f].bytes >= 4U ? PVR_KICK_HASH_TWIDDLE_COPY :
-                                                  PVR_KICK_HASH_SUBDWORD_TWIDDLE));
+                 fast ? PVR_KICK_HASH_TWIDDLE_COPY_FAST :
+                 formats[f].bytes >= 4U ? PVR_KICK_HASH_TWIDDLE_COPY :
+                                          PVR_KICK_HASH_SUBDWORD_TWIDDLE));
          const uint32_t texels = cases[c].whole ? 128U * 128U
                                                 : cases[c].w * cases[c].h;
          assert(sub->prof_xfer_bytes == (uint64_t)texels * 2U * formats[f].bytes);
@@ -63513,7 +63553,8 @@ run_twiddle_vec_and_copy3d_128b_child(void)
       PVR_KICK_HASH_COPY_OCC_32, PVR_KICK_HASH_COPY_OCC_64,
       PVR_KICK_HASH_COPY_OCC_32_AVAIL, PVR_KICK_HASH_COPY_OCC_64_AVAIL,
       PVR_KICK_HASH_PACK_IDX_IND,
-      PVR_KICK_HASH_TWIDDLE_COPY, PVR_KICK_HASH_SUBDWORD_TWIDDLE,
+      PVR_KICK_HASH_TWIDDLE_COPY, PVR_KICK_HASH_TWIDDLE_COPY_FAST,
+      PVR_KICK_HASH_SUBDWORD_TWIDDLE,
       PVR_KICK_HASH_PACKED_DS_I2I,
       PVR_KICK_HASH_FBCDC_RAW_I2I,
       PVR_KICK_HASH_FBCDC_RAW_I2I_NIR,
@@ -63892,12 +63933,12 @@ run_twiddle_vec_and_copy3d_128b_child(void)
    sc = list_first_entry(&drv_cb->sub_cmds, struct pvr_volcanic_sub_cmd, link);
    assert(sc->type == PVR_SUB_CMD_TYPE_COMPUTE && !sc->uses_barrier);
 #ifdef PVR_VOLCANIC_DIAG_TELEMETRY
-   assert(sc->prof_geom_hash[0] == PVR_KICK_HASH_TWIDDLE_COPY);
+   assert(sc->prof_geom_hash[0] == PVR_KICK_HASH_TWIDDLE_COPY_FAST);
    assert(sc->prof_xfer_bytes == 64U * 64U * 4U);
 #endif
    assert(pvr_dev->volcanic.twiddle_fast_pipes[0][0] != VK_NULL_HANDLE);
    assert(pvr_volcanic_pipeline_from_handle(pvr_dev->volcanic.twiddle_fast_pipes[0][0])
-             ->compute.prof_hash == PVR_KICK_HASH_TWIDDLE_COPY);
+             ->compute.prof_hash == PVR_KICK_HASH_TWIDDLE_COPY_FAST);
 
    /* Non-tile-aligned region >= 64x64 with 16B-aligned row pitch splits into
     * fast aligned interior + disjoint remainder strips (3 dispatches for odd
@@ -77507,7 +77548,7 @@ run_wave93_cal_localread_merge_child(void)
    }, NULL, &rp_none_ds) == VK_SUCCESS);
    const struct pvr_volcanic_render_pass *p_nd = pvr_volcanic_render_pass_from_handle(rp_none_ds);
    assert(p_nd->subpasses[1].merges_with_prev);
-   assert(!p_nd->can_defer_end);
+   assert(p_nd->can_defer_end);
 
    /* Negative guard: DS A -> UNUSED -> DS B must NOT merge B with A. */
    const VkAttachmentDescription atts_cdd[3] = { att_c, att_d, att_d };
@@ -77583,8 +77624,11 @@ run_wave93_cal_localread_merge_child(void)
       .clearValueCount = 2, .pClearValues = cv2,
    }, VK_SUBPASS_CONTENTS_INLINE);
    assert(cb_obj->ds_view != NULL);
+   assert(cb_obj->dyn_defer.eligible);
+   assert(cb_obj->dyn_defer.desc.depth.view != VK_NULL_HANDLE);
    p_vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
    p_vkCmdEndRenderPass(cmd);
+   assert(cb_obj->dyn_defer.pending);
    assert(p_vkEndCommandBuffer(cmd) == VK_SUCCESS);
 
    p_vkDestroyPipeline(device, pipe_rp0, NULL);

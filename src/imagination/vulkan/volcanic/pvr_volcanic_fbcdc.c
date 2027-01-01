@@ -315,17 +315,21 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    const bool is_ds = vk_format_is_depth_or_stencil(image->vk.format);
    const bool storage =
       (image->vk.usage | image->vk.stencil_usage) & VK_IMAGE_USAGE_STORAGE_BIT;
+   const bool ds_multi_fmt_ok =
+      image->vk.format == VK_FORMAT_D16_UNORM ||
+      image->vk.format == VK_FORMAT_D32_SFLOAT ||
+      image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT ||
+      image->vk.format == VK_FORMAT_X8_D24_UNORM_PACK32 ||
+      image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
    const bool array_depth_ok =
-      image->vk.array_layers > 1U &&
-      (image->vk.format == VK_FORMAT_D16_UNORM ||
-       image->vk.format == VK_FORMAT_D32_SFLOAT);
+      image->vk.array_layers > 1U && !storage && ds_multi_fmt_ok;
+   const bool mip_depth_ok =
+      image->vk.mip_levels > 1U && !storage && ds_multi_fmt_ok;
    const bool array_color_ok =
-      image->vk.array_layers > 1U && image->vk.mip_levels == 1U &&
-      !is_ds && !storage;
+      image->vk.array_layers > 1U && !is_ds && !storage;
    const bool mip_color_ok =
-      image->vk.mip_levels > 1U && image->vk.array_layers == 1U &&
-      !is_ds && !storage;
-   if (image->vk.mip_levels != 1U && !mip_color_ok)
+      image->vk.mip_levels > 1U && !is_ds && !storage;
+   if (image->vk.mip_levels != 1U && !mip_color_ok && !mip_depth_ok)
       FBCDC_REJ(PVR_DA_FBCDC_REJ_MIP);
    if (image->vk.array_layers != 1U && !array_depth_ok && !array_color_ok)
       FBCDC_REJ(PVR_DA_FBCDC_REJ_ARRAY);
@@ -433,7 +437,7 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
 
    const uint32_t phys_w = util_next_power_of_two(image->vk.extent.width);
    const uint32_t phys_h = util_next_power_of_two(image->vk.extent.height);
-   if (mip_color_ok) {
+   if (mip_color_ok || mip_depth_ok) {
       const uint32_t last_mip = image->vk.mip_levels - 1U;
       const uint32_t min_phys_w = u_minify(phys_w, last_mip);
       const uint32_t min_phys_h = u_minify(phys_h, last_mip);
@@ -448,7 +452,9 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    const uint64_t layer_bytes =
       align64((uint64_t)phys_w * phys_h * cpp, VOLCANIC_FBCDC_TILE_BYTES);
    uint64_t total_data_bytes = 0U;
-   const uint64_t mult = mip_color_ok ? 2ULL : (uint64_t)image->vk.array_layers;
+   const uint64_t mult =
+      ((mip_color_ok || mip_depth_ok) ? 2ULL : 1ULL) *
+      (uint64_t)image->vk.array_layers;
    if (!phys_w || !phys_h || layer_bytes == 0U || layer_bytes > UINT32_MAX ||
        __builtin_mul_overflow(layer_bytes, mult, &total_data_bytes) ||
        total_data_bytes == 0U ||
@@ -480,6 +486,7 @@ bool pvr_volcanic_fbcdc_setup_internal_image(const struct pvr_device *device,
    pvr_volcanic_fbcdc_packed_block_dims(cpp * 8U, &packed_w, &packed_h);
    image->fbcdc.packed_8x8 =
       !mip_color_ok &&
+      !mip_depth_ok &&
       (!is_ds || is_depth_only) &&
       image->vk.extent.width > 8U && image->vk.extent.height > 8U &&
       image->vk.extent.width >= packed_w &&

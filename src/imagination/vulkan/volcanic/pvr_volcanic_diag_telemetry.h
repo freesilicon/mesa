@@ -180,6 +180,24 @@ enum pvr_diag_b2i_rej_bit {
    PVR_DIAG_B2I_REJ_OTHER            = 1U << 26,
 };
 
+enum pvr_diag_tess_guard_rsn {
+   PVR_DIAG_TG_SAME_CB = 0,
+   PVR_DIAG_TG_ORDERED,
+   PVR_DIAG_TG_MEM_WRITE,
+   PVR_DIAG_TG_NON_GFX,
+   PVR_DIAG_TG_WAIT_IDLE,
+   PVR_DIAG_TG_CPU_ARG,
+   PVR_DIAG_TG_VIS_TEST,
+   PVR_DIAG_TG_NO_FRAG_WR,
+   PVR_DIAG_TG_GFX_RD_UNK,
+   PVR_DIAG_TG_SRC_WR_UNK,
+   PVR_DIAG_TG_OVL_WW,
+   PVR_DIAG_TG_OVL_RW,
+   PVR_DIAG_TG_POLL_ERR,
+   PVR_DIAG_TG_EVICT_CAP,
+   PVR_DIAG_TG_RSN_COUNT,
+};
+
 enum pvr_diag_compile_stage {
    PVR_DIAG_STAGE_NONE = 0,
    PVR_DIAG_STAGE_VERT = 1,
@@ -294,6 +312,7 @@ enum pvr_kick_origin {
 #define PVR_KICK_HASH_TWIDDLE_COPY      0xc0917201U
 #define PVR_KICK_HASH_SUBDWORD_TWIDDLE  0xc0917202U
 #define PVR_KICK_HASH_PACKED_DS_I2I     0xc0917203U
+#define PVR_KICK_HASH_TWIDDLE_COPY_FAST 0xc0917204U
 #define PVR_KICK_HASH_FBCDC_RAW_I2I       0xc091fb01U
 #define PVR_KICK_HASH_FBCDC_RAW_I2I_NIR   0xc091fb02U
 #define PVR_KICK_HASH_FBCDC_RAW_I2I_NIR16 0xc091fb03U
@@ -408,6 +427,8 @@ void
 pvr_volcanic_diag_telemetry_tess_replay(void);
 void
 pvr_volcanic_diag_telemetry_tess_cdm_fallback(void);
+void
+pvr_volcanic_diag_telemetry_tess_guard_blk(enum pvr_diag_tess_guard_rsn reason);
 
 void pvr_volcanic_diag_telemetry_present(void);
 void pvr_volcanic_diag_telemetry_compile_begin(enum pvr_diag_compile_stage stage,
@@ -582,6 +603,12 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
          pvr_volcanic_diag_telemetry_tess_cdm_fallback(); \
    } while (0)
 
+#define PVR_DIAG_TESS_GUARD_BLK_ADD(_rsn) \
+   do { \
+      if (pvr_volcanic_diag_telemetry_is_enabled()) \
+         pvr_volcanic_diag_telemetry_tess_guard_blk((_rsn)); \
+   } while (0)
+
 #define PVR_DIAG_ACQUIRE() pvr_volcanic_diag_telemetry_acquire()
 #define PVR_DIAG_RELEASE() pvr_volcanic_diag_telemetry_release()
 
@@ -722,6 +749,7 @@ pvr_diag_fence_wait_suppress_guard_cleanup(
 #define PVR_DIAG_TESS_OVF_TRUE_ADD() ((void)0)
 #define PVR_DIAG_TESS_REPLAY_ADD() ((void)0)
 #define PVR_DIAG_TESS_CDM_FALLBACK_ADD() ((void)0)
+#define PVR_DIAG_TESS_GUARD_BLK_ADD(_rsn) ((void)(_rsn))
 
 static inline struct pvr_kick_prof *pvr_kick_prof_create(void)
 {

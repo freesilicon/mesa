@@ -5254,6 +5254,7 @@ static void twiddle_fast_st128(nir_builder *b, nir_def *val,
 
 /* Specialized branchless 2D twiddle fast paths (non-coherent 128-bit bursts):
  *   TWIDDLE_FAST_4B:  4x4 tile (4x ld128 <-> 4x st128, row-pair streaming)
+ *   TWIDDLE_FAST_8B:  4x2 tile (4x ld128 <-> 4x st128, shuffle-free 64B block)
  *   TWIDDLE_FAST_16B: 2x1 tile (2x ld128 <-> 2x st128, contiguous 32B pair)
  *   TWIDDLE_FAST_1B and _2B: 8x8 and 8x4 tiles, only for dir 2. In Morton
  *   order these are 64 contiguous bytes on both sides, so they are copied like
@@ -5262,6 +5263,7 @@ static void twiddle_fast_st128(nir_builder *b, nir_def *val,
  */
 enum twiddle_fast_elem {
    TWIDDLE_FAST_4B,
+   TWIDDLE_FAST_8B,
    TWIDDLE_FAST_16B,
    TWIDDLE_FAST_1B,
    TWIDDLE_FAST_2B,
@@ -5274,6 +5276,7 @@ static const struct {
    uint8_t tile_h_shift;
 } twiddle_fast_elems[] = {
    [TWIDDLE_FAST_4B] = { 2U, 2U, 2U },
+   [TWIDDLE_FAST_8B] = { 3U, 2U, 1U },
    [TWIDDLE_FAST_16B] = { 4U, 1U, 0U },
    [TWIDDLE_FAST_1B] = { 0U, 3U, 3U },
    [TWIDDLE_FAST_2B] = { 1U, 3U, 2U },
@@ -5338,7 +5341,41 @@ static nir_shader *build_twiddle_fast_copy_cs(unsigned elem_idx, unsigned dir)
                                       nir_iadd(&b, dx0, x), nir_iadd(&b, dy0, y),
                                       elem_shift, dst_tw);
 
-      if (elem_idx != TWIDDLE_FAST_16B) {
+      if (elem_idx == TWIDDLE_FAST_8B) {
+         /* 4x2 tile of 8B elements: each 16B chunk is already contiguous in
+          * both linear and Morton layouts (0,1,4,5 on row 0; 2,3,6,7 on row 1).
+          */
+         if (dir == 0U) {
+            nir_def *s1 = nir_build_addr_iadd(&b, sa, nir_address_format_2x32bit_global, nir_var_mem_global, src_rp);
+            nir_def *r0 = twiddle_fast_ld128(&b, sa, 0U);
+            nir_def *r2 = twiddle_fast_ld128(&b, s1, 0U);
+            twiddle_fast_st128(&b, r0, da, 0U);
+            twiddle_fast_st128(&b, r2, da, 16U);
+            nir_def *r1 = twiddle_fast_ld128(&b, sa, 16U);
+            nir_def *r3 = twiddle_fast_ld128(&b, s1, 16U);
+            twiddle_fast_st128(&b, r1, da, 32U);
+            twiddle_fast_st128(&b, r3, da, 48U);
+         } else if (dir == 1U) {
+            nir_def *d1 = nir_build_addr_iadd(&b, da, nir_address_format_2x32bit_global, nir_var_mem_global, dst_rp);
+            nir_def *t0 = twiddle_fast_ld128(&b, sa, 0U);
+            nir_def *t1 = twiddle_fast_ld128(&b, sa, 16U);
+            twiddle_fast_st128(&b, t0, da, 0U);
+            twiddle_fast_st128(&b, t1, d1, 0U);
+            nir_def *t2 = twiddle_fast_ld128(&b, sa, 32U);
+            nir_def *t3 = twiddle_fast_ld128(&b, sa, 48U);
+            twiddle_fast_st128(&b, t2, da, 16U);
+            twiddle_fast_st128(&b, t3, d1, 16U);
+         } else {
+            nir_def *t0 = twiddle_fast_ld128(&b, sa, 0U);
+            nir_def *t1 = twiddle_fast_ld128(&b, sa, 16U);
+            twiddle_fast_st128(&b, t0, da, 0U);
+            twiddle_fast_st128(&b, t1, da, 16U);
+            nir_def *t2 = twiddle_fast_ld128(&b, sa, 32U);
+            nir_def *t3 = twiddle_fast_ld128(&b, sa, 48U);
+            twiddle_fast_st128(&b, t2, da, 32U);
+            twiddle_fast_st128(&b, t3, da, 48U);
+         }
+      } else if (elem_idx != TWIDDLE_FAST_16B) {
          if (dir == 0U) {
             nir_def *s1 = nir_build_addr_iadd(&b, sa, nir_address_format_2x32bit_global, nir_var_mem_global, src_rp);
             nir_def *s2 = nir_build_addr_iadd(&b, s1, nir_address_format_2x32bit_global, nir_var_mem_global, src_rp);
@@ -5493,7 +5530,7 @@ static bool pvr_volcanic_ensure_twiddle_fast_copy(struct pvr_device *device,
       struct pvr_volcanic_pipeline *pipe =
          pvr_volcanic_pipeline_from_handle(*slot);
       if (pipe)
-         pipe->compute.prof_hash = PVR_KICK_HASH_TWIDDLE_COPY;
+         pipe->compute.prof_hash = PVR_KICK_HASH_TWIDDLE_COPY_FAST;
    }
    simple_mtx_unlock(&device->volcanic.gpu_xfer_mtx);
    return res == VK_SUCCESS;
@@ -5517,6 +5554,8 @@ static bool pvr_volcanic_try_dispatch_twiddle_fast(
    unsigned elem_idx;
    if (elem_bytes == 4U)
       elem_idx = TWIDDLE_FAST_4B;
+   else if (elem_bytes == 8U)
+      elem_idx = TWIDDLE_FAST_8B;
    else if (elem_bytes == 16U)
       elem_idx = TWIDDLE_FAST_16B;
    else if (!src_tw || !dst_tw)

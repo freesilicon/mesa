@@ -6799,7 +6799,14 @@ static VkResult pvr_volcanic_alloc_submit_bo_batch(
              !cmd_buffer->submit_bo_manifest)
             continue;
          struct pvr_volcanic_bo_manifest *m = cmd_buffer->submit_bo_manifest;
-         if (dst > 0U && batch->manifests[dst - 1U] == m)
+         bool dup = false;
+         for (uint32_t j = 0U; j < dst; j++) {
+            if (batch->manifests[j] == m) {
+               dup = true;
+               break;
+            }
+         }
+         if (dup)
             continue;
          pvr_volcanic_bo_manifest_ref(m);
          batch->manifests[dst++] = m;
@@ -8203,13 +8210,21 @@ pvr_volcanic_tess_guard_conflicts_sub_cmd(
    if (guard->recorded == cmd_buffer &&
        (!same_queue ||
         guard->submit_id != submit_id ||
-        guard->submit_cb_idx != submit_cb_idx))
+        guard->submit_cb_idx != submit_cb_idx)) {
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_SAME_CB);
       return true;
+   }
 
-   if (ordered || sub_cmd->has_mem_write || sub_cmd->has_storage_image_write ||
-       sub_cmd->has_xfb_writes || sub_cmd->writes_external_bo ||
-       sub_cmd->writes_imported_bo)
+   if (ordered) {
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_ORDERED);
       return true;
+   }
+   if (sub_cmd->has_mem_write || sub_cmd->has_storage_image_write ||
+       sub_cmd->has_xfb_writes || sub_cmd->writes_external_bo ||
+       sub_cmd->writes_imported_bo) {
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_MEM_WRITE);
+      return true;
+   }
 
    /* Geometry/tess pre-compute passes write only their own fresh scratch BOs
     * (never app memory or attachments), so they cannot race with a replay.
@@ -8224,15 +8239,35 @@ pvr_volcanic_tess_guard_conflicts_sub_cmd(
     * attachments AND all sampled/texel descriptor reads are proven disjoint
     * from the guarded pass's written attachments (fail-closed on any unknown).
     */
-   if (sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS ||
-       sub_cmd->wait_idle_before || sub_cmd->wait_idle_after ||
-       needs_cpu_arg_wait ||
-       sub_cmd->vis_test_base.addr != 0ULL ||
-       !sub_cmd->frag_writes_recorded || sub_cmd->frag_writes_unknown ||
-       sub_cmd->gfx_read_unknown ||
-       !guard->source || !guard->source->frag_writes_recorded ||
-       guard->source->frag_writes_unknown)
+   if (sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS) {
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_NON_GFX);
       return true;
+   }
+   if (sub_cmd->wait_idle_before || sub_cmd->wait_idle_after) {
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_WAIT_IDLE);
+      return true;
+   }
+   if (needs_cpu_arg_wait) {
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_CPU_ARG);
+      return true;
+   }
+   if (sub_cmd->vis_test_base.addr != 0ULL) {
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_VIS_TEST);
+      return true;
+   }
+   if (!sub_cmd->frag_writes_recorded || sub_cmd->frag_writes_unknown) {
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_NO_FRAG_WR);
+      return true;
+   }
+   if (sub_cmd->gfx_read_unknown) {
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_GFX_RD_UNK);
+      return true;
+   }
+   if (!guard->source || !guard->source->frag_writes_recorded ||
+       guard->source->frag_writes_unknown) {
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_SRC_WR_UNK);
+      return true;
+   }
 
    const struct pvr_volcanic_sub_cmd *src = guard->source;
    if (pvr_volcanic_range_sets_overlap(src->frag_writes_count,
@@ -8240,16 +8275,20 @@ pvr_volcanic_tess_guard_conflicts_sub_cmd(
                                        src->frag_writes_ends,
                                        sub_cmd->frag_writes_count,
                                        sub_cmd->frag_writes_addrs,
-                                       sub_cmd->frag_writes_ends))
+                                       sub_cmd->frag_writes_ends)) {
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_OVL_WW);
       return true;
+   }
 
    if (pvr_volcanic_range_sets_overlap(src->frag_writes_count,
                                        src->frag_writes_addrs,
                                        src->frag_writes_ends,
                                        sub_cmd->gfx_read_count,
                                        sub_cmd->gfx_read_addrs,
-                                       sub_cmd->gfx_read_ends))
+                                       sub_cmd->gfx_read_ends)) {
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_OVL_RW);
       return true;
+   }
 
    return false;
 }
@@ -8400,7 +8439,8 @@ pvr_volcanic_drain_tess_guard_lists(struct pvr_queue *queue,
             }
          }
          list_del(&guard->link);
-         p_atomic_dec(&queue->volcanic_tess_ovf_guard_count);
+         __atomic_sub_fetch(&queue->volcanic_tess_ovf_guard_count, 1,
+                            __ATOMIC_RELEASE);
          pvr_volcanic_free_tess_guard(device, guard);
       }
       if (!submit_mtx_held)
@@ -8414,7 +8454,8 @@ pvr_volcanic_drain_tess_guard_lists(struct pvr_queue *queue,
       if (cdm_only && PVR_DIAG_ENABLED())
          PVR_DIAG_TESS_CDM_READY_ADD();
       list_del(&guard->link);
-      p_atomic_dec(&queue->volcanic_tess_ovf_guard_count);
+      __atomic_sub_fetch(&queue->volcanic_tess_ovf_guard_count, 1,
+                         __ATOMIC_RELEASE);
       pvr_volcanic_free_tess_guard(device, guard);
    }
    return result;
@@ -8426,7 +8467,8 @@ pvr_volcanic_queue_resolve_tess_guards_ex(struct pvr_queue *queue,
                                           bool cdm_only,
                                           bool submit_mtx_held)
 {
-   if (p_atomic_read(&queue->volcanic_tess_ovf_guard_count) == 0)
+   if (__atomic_load_n(&queue->volcanic_tess_ovf_guard_count,
+                       __ATOMIC_ACQUIRE) == 0)
       return VK_SUCCESS;
 
    struct list_head to_free;
@@ -8496,7 +8538,8 @@ pvr_volcanic_queue_resolve_tess_guards_for_submit(
    const struct vk_queue_submit *submit,
    bool has_wait_semaphores)
 {
-   if (p_atomic_read(&other->volcanic_tess_ovf_guard_count) == 0)
+   if (__atomic_load_n(&other->volcanic_tess_ovf_guard_count,
+                       __ATOMIC_ACQUIRE) == 0)
       return VK_SUCCESS;
 
    /* Wait semaphores may order this submit after a guard on `other` without
@@ -8580,7 +8623,8 @@ pvr_volcanic_queue_resolve_tess_guards_for_sub_cmd(
    uint64_t submit_id,
    uint32_t submit_cb_idx)
 {
-   if (p_atomic_read(&queue->volcanic_tess_ovf_guard_count) == 0)
+   if (__atomic_load_n(&queue->volcanic_tess_ovf_guard_count,
+                       __ATOMIC_ACQUIRE) == 0)
       return VK_SUCCESS;
 
    /* Resolve only guards that conflict with sub_cmd, opportunistically reap
@@ -8616,6 +8660,7 @@ pvr_volcanic_queue_resolve_tess_guards_for_sub_cmd(
                                  ? 1
                                  : pvr_sync_fd_poll_ready(guard->cdm_sync_fd);
          if (poll_ret < 0) {
+            PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_POLL_ERR);
             list_del(&guard->link);
             list_addtail(&guard->link, &to_replay);
          } else if (poll_ret > 0 && !pvr_volcanic_tess_guard_overflowed(guard)) {
@@ -8632,6 +8677,7 @@ pvr_volcanic_queue_resolve_tess_guards_for_sub_cmd(
          list_first_entry(&queue->volcanic_tess_ovf_guards,
                           struct pvr_volcanic_tess_ovf_guard,
                           link);
+      PVR_DIAG_TESS_GUARD_BLK_ADD(PVR_DIAG_TG_EVICT_CAP);
       list_del(&oldest->link);
       list_addtail(&oldest->link, &to_evict);
       remaining--;
@@ -8774,7 +8820,8 @@ pvr_volcanic_submit_speculative_tess(struct pvr_queue *queue,
    };
    simple_mtx_lock(&queue->volcanic_tess_ovf_guard_mtx);
    list_addtail(&guard->link, &queue->volcanic_tess_ovf_guards);
-   p_atomic_inc(&queue->volcanic_tess_ovf_guard_count);
+   __atomic_add_fetch(&queue->volcanic_tess_ovf_guard_count, 1,
+                      __ATOMIC_RELEASE);
    simple_mtx_unlock(&queue->volcanic_tess_ovf_guard_mtx);
    return VK_SUCCESS;
 }
@@ -9010,7 +9057,8 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
           * (which never perform the CPU arg wait), and provably disjoint
           * graphics passes continue without stalling on cdm_sync_fd.
           */
-         if (p_atomic_read(&queue->volcanic_tess_ovf_guard_count) > 0) {
+         if (__atomic_load_n(&queue->volcanic_tess_ovf_guard_count,
+                             __ATOMIC_ACQUIRE) > 0) {
             const bool guard_ordered =
                pvr_volcanic_sub_cmd_is_guard_ordered(sub_cmd);
             const bool guard_needs_cpu_arg_wait =
