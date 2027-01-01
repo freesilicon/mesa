@@ -1,0 +1,46 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave85-pco-merge-break",
+  "target_sha": "ff814bb32e655d6bec7cbc3013e616c63273f8ad",
+  "wave_kind": "performance",
+  "hypotheses": [
+    {
+      "id": "h1-merge-break-with-exit-test",
+      "title": "Merge the last break of short loops with their exit test",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vloop_merge_break",
+      "attribution": "A search loop updated the execution mask twice per iteration, for the break and for the exit test, and had a predicated move which only matters for lanes leaving the loop. Collecting both conditions in P0 leaves one update, and the move goes behind the loop. w3_c6dad1f2 on DXT-48-1536: 12.7779 -> 12.1452 ms (-4.95%, 8/8 pairs). A development build was faster at each of four code alignments (-1.5% to -8.6%, 8/8 pairs). It is the only one of 778 corpus fragment shaders which changes.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit ff814bb32e655d6bec7cbc3013e616c63273f8ad touching src/imagination/pco/pco_binary_volcanic.c and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host imagination unit tests and Android ARM64 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "fragment shader w3_c6dad1f2 (slowest of the 11 measured game shaders; it has a short texture search loop with two exits)",
+    "silicon_profile": "DXT-48-1536 (CSF5, unrooted, 4 rounds x fwd+rev = 8 paired runs, 48 reps; p95 is taken over the medians of the 8 runs)",
+    "matched_frame_time_ms": {
+      "baseline_median": 12.7779,
+      "candidate_median": 12.1452,
+      "baseline_tail": 13.6011,
+      "candidate_tail": 13.2394,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "unrooted DXT-48-1536 ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "candidate": "unrooted DXT-48-1536 ABBA interleaved paired rounds (4 rounds x fwd+rev = 8 runs, 48 reps)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
