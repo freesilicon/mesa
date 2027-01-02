@@ -16062,12 +16062,14 @@ static int run_cs_shareds_over_128_and_512(const char *bvnc)
                        pc->compute.const_pool_count * sizeof(uint32_t)) == 0);
          assert(pw->compute.usc_base_shareds == pc->compute.usc_base_shareds);
          assert(pw->compute.usc_shareds == pc->compute.usc_shareds);
+         const bool has_var_payload =
+            pc->compute.ubo_sh_span_count > 0U || pc->compute.const_pool_count > 0U;
          p_vkDestroyPipeline(device, cp_warm, NULL);
          p_vkDestroyPipeline(device, cp_cold, NULL);
          p_vkDestroyPipelineCache(device, warm_c, NULL);
 
          /* Truncated inside variable ubo_sh_spans/const_pool payload must miss. */
-         if (pc->compute.ubo_sh_span_count > 0U || pc->compute.const_pool_count > 0U) {
+         if (has_var_payload) {
             uint8_t *mut = malloc(csz);
             assert(mut != NULL);
             memcpy(mut, cblob, csz);

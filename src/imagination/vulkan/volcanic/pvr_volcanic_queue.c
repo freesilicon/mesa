@@ -888,6 +888,8 @@ void pvr_volcanic_shmem_pool_fini(struct pvr_device *device)
          }
       }
       device->compute_shmem_idle_count = 0U;
+      __atomic_store_n(&device->compute_shmem_inflight_count, 0U,
+                       __ATOMIC_RELEASE);
       return;
    }
 
@@ -915,6 +917,8 @@ void pvr_volcanic_shmem_pool_fini(struct pvr_device *device)
       pvr_volcanic_shmem_slot_destroy(device, slot);
    }
    device->compute_shmem_idle_count = 0U;
+   __atomic_store_n(&device->compute_shmem_inflight_count, 0U,
+                    __ATOMIC_RELEASE);
 }
 
 void pvr_volcanic_shmem_pool_free_unquiesced_host(struct pvr_device *device)
@@ -994,6 +998,8 @@ static VkResult pvr_volcanic_shmem_pool_retire(struct pvr_device *device)
                close(slot->sync_fd);
                slot->sync_fd = -1;
                list_del(&slot->link);
+               __atomic_sub_fetch(&device->compute_shmem_inflight_count, 1U,
+                                  __ATOMIC_RELEASE);
                list_addtail(&slot->link, &device->compute_shmem_pinned_slots);
                fence_error = true;
                break;
@@ -1002,6 +1008,8 @@ static VkResult pvr_volcanic_shmem_pool_retire(struct pvr_device *device)
             slot->sync_fd = -1;
          }
          list_del(&slot->link);
+         __atomic_sub_fetch(&device->compute_shmem_inflight_count, 1U,
+                            __ATOMIC_RELEASE);
          list_addtail(&slot->link, &to_retire);
       }
    }
@@ -3078,6 +3086,8 @@ static VkResult pvr_volcanic_submit_compute_on_ctx(
          list_addtail(
             &shmem_slot->link,
             &device->compute_shmem_inflight_slots[queue_index_in_family]);
+         __atomic_add_fetch(&device->compute_shmem_inflight_count, 1U,
+                            __ATOMIC_RELEASE);
          simple_mtx_unlock(&device->compute_shmem_pool_mtx);
       } else if (exp_res == VK_SUCCESS) {
          /* Already-signaled sync_file (-1): work is complete, recycle slot. */
@@ -7246,26 +7256,29 @@ VkResult pvr_volcanic_device_check_status(struct vk_device *vk_device)
    if (lost_result != VK_SUCCESS)
       return lost_result;
 
-   simple_mtx_lock(&device->compute_shmem_pool_mtx);
-   for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++) {
-      list_for_each_entry (struct pvr_volcanic_shmem_slot,
-                           slot,
-                           &device->compute_shmem_inflight_slots[q],
-                           link) {
-         if (slot->sync_fd >= 0) {
-            int poll_ret = pvr_sync_fd_poll_ready(slot->sync_fd);
-            if (poll_ret == 0)
-               break;
-            if (poll_ret < 0) {
-               simple_mtx_unlock(&device->compute_shmem_pool_mtx);
-               pvr_volcanic_mark_unquiesced_loss(device);
-               return vk_device_set_lost(vk_device,
-                                         "compute shared-memory slot fence error");
+   if (unlikely(__atomic_load_n(&device->compute_shmem_inflight_count,
+                                __ATOMIC_ACQUIRE) > 0U)) {
+      simple_mtx_lock(&device->compute_shmem_pool_mtx);
+      for (unsigned q = 0U; q < ARRAY_SIZE(device->compute_shmem_inflight_slots); q++) {
+         list_for_each_entry (struct pvr_volcanic_shmem_slot,
+                              slot,
+                              &device->compute_shmem_inflight_slots[q],
+                              link) {
+            if (slot->sync_fd >= 0) {
+               int poll_ret = pvr_sync_fd_poll_ready(slot->sync_fd);
+               if (poll_ret == 0)
+                  break;
+               if (poll_ret < 0) {
+                  simple_mtx_unlock(&device->compute_shmem_pool_mtx);
+                  pvr_volcanic_mark_unquiesced_loss(device);
+                  return vk_device_set_lost(vk_device,
+                                            "compute shared-memory slot fence error");
+               }
             }
          }
       }
+      simple_mtx_unlock(&device->compute_shmem_pool_mtx);
    }
-   simple_mtx_unlock(&device->compute_shmem_pool_mtx);
 
    if (device->queues) {
       for (uint32_t q = 0U; q < device->queue_count; q++) {

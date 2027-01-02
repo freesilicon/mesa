@@ -1620,7 +1620,6 @@ struct pvr_volcanic_sub_cmd {
    uint16_t draw_bbox_max_y;
    uint16_t load_tile_clip_align_x;
    uint16_t load_tile_clip_align_y;
-   VkFormat color_formats[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t pout_dwords;
    uint32_t max_fs_shared_dwords;
    uint32_t usc_pixel_output_ctrl;
@@ -1651,7 +1650,6 @@ struct pvr_volcanic_sub_cmd {
    uint64_t isp_zlsctl;
    uint64_t zls_words[3];
    uint64_t pr_isp_zlsctl;
-   uint64_t pr_zls_words[3];
    pvr_dev_addr_t zls_ds_addr;
    uint32_t zls_array_pitch;
    pvr_dev_addr_t sls_ds_addr;
@@ -1675,17 +1673,12 @@ struct pvr_volcanic_sub_cmd {
    bool gfx_read_unknown;
    uint8_t gfx_read_count;
    uint32_t clear_value_count;
-   VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t isp_ctl;
    uint32_t isp_xtp_pipe_enable;
-   uint32_t pbe_state_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
-   uint64_t pbe_reg_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
    uint64_t pds_bgnd[3];
    uint64_t pds_pr_bgnd[3];
-   uint32_t usc_clear_register[8];
    bool hw_color_clear_active;
    bool needs_bgnd_color_clear;
-   uint32_t bgnd_pds_blob[9];
    uint32_t eot_pds_data_offset;
    uint32_t eot_usc_dwords;
    uint32_t bgnd_usc_dwords;
@@ -1805,10 +1798,18 @@ struct pvr_volcanic_sub_cmd {
    bool cdm_batch_independent;
 
    /* Cold scratch arrays kept at the end so alloc_sub_cmd() only zeroes the
-    * prefix below. Every array here is guarded by its length or valid flag.
+    * prefix below. Every array here is guarded by its length/valid flag or
+    * unconditionally initialized by pvr_volcanic_setup_render_pass_pbe_isp().
     */
    uint64_t written_image_addrs[8];
    uint64_t written_image_ends[8];
+   VkFormat color_formats[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint32_t pbe_state_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
+   uint64_t pbe_reg_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
+   uint32_t usc_clear_register[8];
+   uint32_t bgnd_pds_blob[9];
+   uint64_t pr_zls_words[3];
    uint32_t eot_usc_words[PVR_VOLCANIC_EOT_USC_MAX_DW];
    uint32_t bgnd_usc_words[PVR_VOLCANIC_BGND_USC_MAX_DW];
    uint32_t last_ppp_words[PVR_VOLCANIC_MAX_PPP_DWORDS];
@@ -2414,7 +2415,6 @@ struct pvr_volcanic_draw_mru_entry {
 
 struct pvr_volcanic_rp_pbe_isp_cache_entry {
    uint32_t valid_gen;
-   const struct pvr_rt_dataset *rt_dataset;
    const struct pvr_image_view *color_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint64_t img_dev_addr[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint64_t fbcdc_encoded_addr[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
@@ -2437,6 +2437,9 @@ struct pvr_volcanic_rp_pbe_isp_cache_entry {
    uint32_t max_fs_shared_dwords;
    uint32_t pout_dwords;
    bool has_color_views;
+   uint8_t rt_pout_or_tb[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint8_t mrt_tile_buffer_regs;
+   bool mrt_is_default;
    /* Cached outputs */
    uint32_t isp_xtp_pipe_enable;
    uint32_t pbe_state_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
@@ -2804,6 +2807,8 @@ struct pvr_volcanic_cmd_buffer {
 #define PVR_VOLCANIC_RESET_XFB_QUERY           BITFIELD_BIT(3)
 #define PVR_VOLCANIC_RESET_TESS_GRID           BITFIELD_BIT(4)
 #define PVR_VOLCANIC_RESET_COLOR_VIEWS         BITFIELD_BIT(5)
+#define PVR_VOLCANIC_RESET_XFB                 BITFIELD_BIT(6)
+#define PVR_VOLCANIC_RESET_COMPUTE_DESCS       BITFIELD_BIT(7)
 
 VK_DEFINE_HANDLE_CASTS(pvr_volcanic_cmd_buffer,
                        vk.base,
@@ -3727,6 +3732,22 @@ pvr_volcanic_alloc_mrt_layout(const struct pvr_device_info *dev_info,
    memset(out, 0, sizeof(*out));
    const uint32_t max_out_regs =
       (dev_info && PVR_HAS_FEATURE(dev_info, eight_output_registers)) ? 8U : 4U;
+   if (likely(rt_count == 1U)) {
+      const VkFormat fmt = formats[0];
+      if (likely(fmt != VK_FORMAT_UNDEFINED)) {
+         const uint32_t fmt_dwords = pvr_volcanic_get_pbe_accum_dwords_fast(fmt);
+         const uint32_t dwords = CLAMP(fmt_dwords, 1U, max_out_regs);
+         out->rts[0] = (struct pvr_volcanic_mrt_rt){
+            .in_tile_buffer = false,
+            .pout_or_tb = 0U,
+            .offset_dw = 0U,
+            .dwords = (uint8_t)dwords,
+         };
+         out->onchip_dwords = dwords;
+         out->tile_buffer_regs = dwords;
+      }
+      return;
+   }
    const unsigned count = MIN2(rt_count, PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS);
 
    uint32_t onchip_mask = 0U;

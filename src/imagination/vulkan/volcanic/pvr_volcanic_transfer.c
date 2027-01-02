@@ -1298,9 +1298,9 @@ static void copy_slice(const struct transfer_surface *src,
                             : extent.width;
    for (uint32_t y = 0; y < extent.height; y++) {
       for (uint32_t x = 0; x < extent.width; x += step) {
-         memcpy(surface_ptr(dst, dl, doff.z, doff.y + y, doff.x + x),
-                surface_ptr(src, sl, so.z, so.y + y, so.x + x),
-                (size_t)step * src->copy_bytes);
+         memmove(surface_ptr(dst, dl, doff.z, doff.y + y, doff.x + x),
+                 surface_ptr(src, sl, so.z, so.y + y, so.x + x),
+                 (size_t)step * src->copy_bytes);
       }
    }
 }
@@ -2134,7 +2134,8 @@ static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
          return VK_ERROR_UNKNOWN;
       if (modified_out && r->size > 0)
          *modified_out = true;
-      memcpy(dst->data + dst_off, src->data + src_off, r->size);
+      if (r->size > 0)
+         memmove(dst->data + dst_off, src->data + src_off, r->size);
       break;
    }
    case PVR_VOLCANIC_TRANSFER_OP_COPY_IMAGE:

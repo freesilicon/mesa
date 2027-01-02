@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave118-vulkan-transfer-submit",
+  "wave_kind": "performance",
+  "target_sha": "dd639828215ffbaf8fa468bb221cdb320f080de9",
+  "hypotheses": [
+    {
+      "id": "h1-direct-draw-and-bind-desc-fast-paths",
+      "title": "Add direct CmdDraw/CmdDrawIndexed and CmdBindDescriptorSets fast paths and fix dmask == 0 branch layout",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:CmdBindDescriptorSets,pvr_volcanic_bind_descriptor_sets,CmdDraw,CmdDrawIndexed,pvr_volcanic_cmd_has_fbcdc_storage_images,pvr_volcanic_emit_dce_draw_common,pvr_volcanic_draw_mru_upload_arg_desc_fallback",
+      "attribution": "Implements PVR_PER_ARCH(CmdBindDescriptorSets) directly (sharing an always_inline helper with CmdBindDescriptorSets2KHR) to eliminate the vk_common_CmdBindDescriptorSets double dispatch trampoline. Adds direct primary single-view non-tess/non-GS/non-XFB fast paths in CmdDraw and CmdDrawIndexed with an inline zero-shadow FBCDC storage-image guard, bypassing 5 nested draw-setup frames. Fixes the dmask == 0 branch layout in pvr_volcanic_emit_dce_draw_common() and outlines the arg_desc fallback. Measured in exact-HEAD 8-round pinned ABBA (FBCDC=0, warmup=4, reps=25, real linear p95 of 8 medians): CXTP-48-1536 (CPU6, 1286 MHz locked, 28.5->28.7 C) draw_data_200_rec 0.3891->0.3207 ms (-17.57%, p95 0.4218->0.3310, 8/8 wins), draw_data_200_e2e 3.9802->3.9187 ms (-1.55%, p95 4.0341->4.0071, 6/8), indexed_160_rec 0.3952->0.3427 ms (-13.30%, p95 0.4194->0.3543, 7/8), indexed_160_e2e 3.7511->3.6789 ms (-1.93%, 6/8), sc_churn_cross_tile_rec 0.9087->0.8460 ms (-6.89%, p95 0.9431->0.8621, 7/8), sc_churn_same_tile_rec 0.4307->0.3611 ms (-16.16%, 7/8), sc_churn_same_tile_e2e 0.9226->0.8612 ms (-6.66%, 7/8), sc_noop_reset_rec 0.3051->0.2092 ms (-31.42%, p95 0.3276->0.2412, 7/8), ctrl_same_state_rec 0.3009->0.2289 ms (-23.91%, p95 0.3217->0.2641, 8/8), bind_pipe_dyn 3.9592->3.8694 ms (-2.27%, p95 4.0362->3.9549, 7/8); DXT-48-1536 (CPU7, 28.2->28.2 C) bind_pipe_dyn 5.0551->4.3644 ms (-13.66%, 6/8), draw_data_200_rec 0.4861->0.3392 ms (-30.21%, p95 0.4980->0.3705, 7/8), indexed_160_rec 0.3304->0.2249 ms (-31.93%, p95 0.4177->0.3206, 7/8), sc_churn_cross_tile_rec 0.8089->0.6922 ms (-14.43%, 8/8), sc_churn_cross_tile_e2e 3.4700->3.3461 ms (-3.57%, 8/8), sc_churn_same_tile_rec 0.6794->0.5688 ms (-16.28%, 8/8), sc_churn_same_tile_e2e 2.3476->2.2365 ms (-4.73%, 8/8), sc_noop_reset_rec 0.3874->0.2916 ms (-24.73%, 8/8), ctrl_same_state_rec 0.3630->0.2555 ms (-29.62%, 8/8).",
+      "independent": true
+    },
+    {
+      "id": "h2-rp-pbe-isp-cache-and-sub-cmd-reset",
+      "title": "Enable rp_pbe_isp_cache for precomputed_mrt, shrink alloc_sub_cmd zeroing, and trim CB reset/fence mutex overhead",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_sub_cmd,pvr_volcanic_rp_pbe_isp_cache_entry,pvr_volcanic_alloc_mrt_layout;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_cmd_buffer_reset_state_ex,describe_dyn_render,pvr_volcanic_begin_render_pass_common;src/imagination/vulkan/pvr_device.h:pvr_device;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_device_check_status",
+      "attribution": "Enables rp_pbe_isp_cache when precomputed_mrt has num_tile_buffers == 0U (CmdBeginRendering and CmdBeginRenderPass2), keying on rt_pout_or_tb, mrt_tile_buffer_regs, and mrt_is_default while removing the unused rt_dataset pointer key so cache hits persist across rotating overflow RT datasets, and guards clear_color copies on color_clear_mask. Moves 7 cold RP-setup arrays (540 B) past written_image_addrs in pvr_volcanic_sub_cmd to reduce alloc_sub_cmd() memset while keeping last_vs_sh_qws and last_vs_qws hot. Trims pvr_volcanic_cmd_buffer_reset_state_ex() (inlined deferred graphics CSB finish, scalar dyn_defer resets, dirty-flag guards for XFB and compute descriptors, single-RT MRT fast path) and guards compute_shmem_pool_mtx in pvr_volcanic_device_check_status() with an atomic inflight counter so graphics-only vkWaitForFences skips taking the compute shmem mutex. Measured on exact HEAD: DXT-48-1536 kick_submit_64 10.8894->4.9463 ms (-54.58% bimodal GPU DVFS, p95 11.4314->10.7034, 7/8 wins); CXTP-48-1536 draw_data_200_e2e -1.55% (6/8), indexed_160_e2e -1.93% (6/8), sc_noop_reset_e2e -3.27% (7/8), ctrl_same_state_e2e -2.35% (6/8). Abandoned experimental per-CB last_rt_dataset pinning after it broke overflow RT round-robin and regressed kick_submit_64.",
+      "independent": true
+    },
+    {
+      "id": "h3-asan-ubsan-and-audit-hardening",
+      "title": "Fix ASAN/UBSAN findings across transfer/cmd_buffer/query/tests and fold ILP32/SMP audit cleanups",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c:execute_op,copy_slice;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_build_stage_sh_pds,pvr_volcanic_emit_bgnd_load_usc;src/imagination/vulkan/pvr_query.c:pvr_write_query_to_buffer;src/imagination/vulkan/volcanic/pvr_volcanic_private.h:pvr_volcanic_draw_mru_entry;src/imagination/tests/pvr_volcanic_drm_shim_test.c:run_cs_shareds_over_128_and_512;src/imagination/tests/vk_volcanic_dxvk_zink_smoke.c:run_descriptor_indexing_tests,main",
+      "attribution": "Fixes pre-existing ASAN memcpy-param-overlap in pvr_volcanic_transfer.c (COPY_BUFFER and copy_slice switched from memcpy to memmove), UBSAN uninitialized bool load of pc_only_probed after goto have_tmpl_miss in pvr_volcanic_build_stage_sh_pds() (removing unused label have_tmpl), UBSAN misaligned uint32_t/uint64_t stores in pvr_write_query_to_buffer() via memcpy, and pre-existing test-code ASAN issues in pvr_volcanic_drm_shim_test.c (use-after-free after vkDestroyPipeline) and vk_volcanic_dxvk_zink_smoke.c (stack-buffer-overflow on ssbo_vals and xfb_zero_init). Folds ILP32-safe LP64 gating on STATIC_ASSERT(sizeof(pvr_volcanic_draw_mru_entry) == 512U) and relaxes background-load SMP length assertions to accept 2-dword or 3-dword encodings. Verified by 45/45 host imagination tests (MALLOC_PERTURB_=10 and 121), 4/4 full ASAN+UBSAN suites PASS (pvr_volcanic_drm_shim 57.53s, pvr_volcanic_matrix_drm_shim, pvr_volcanic_desc_publish, vk_volcanic_dxvk_zink_smoke_cpu_xfer), all 8 Android ARM64 LL-NDK ELF gates, and FBCDC=0 & FBCDC=1 --verify-pixels smoke + 11/11 pixel hash parity on both DXT-48-1536 and CXTP-48-1536.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit dd639828215ffbaf8fa468bb221cdb320f080de9 touching src/imagination/vulkan/ and src/imagination/tests/.",
+      "Re-run host imagination unit tests, ASAN+UBSAN drm-shim suite, and Android ARM64 NDK 27.3 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Direct draw call setup depth, vk_common_CmdBindDescriptorSets trampoline overhead, bypassed rp_pbe_isp_cache on dynamic rendering/precomputed_mrt, alloc_sub_cmd cold zeroing, and command-buffer reset/fence mutex overhead",
+    "silicon_profile": "Dual-GPU exact-HEAD prime-core pinned 8-round ABBA (FBCDC=0, 4 fwd+4 rev = 8 paired runs, warmup=4, reps=25, real linear p95 of 8 run medians): CXTP-48-1536 (CPU6, 1286 MHz locked, 28.5->28.7 C) draw_data_200_rec 0.3891->0.3207 ms (-17.57%, p95 0.4218->0.3310, 8/8 wins), draw_data_200_e2e 3.9802->3.9187 ms (-1.55%, p95 4.0341->4.0071, 6/8), indexed_160_rec 0.3952->0.3427 ms (-13.30%, p95 0.4194->0.3543, 7/8), indexed_160_e2e 3.7511->3.6789 ms (-1.93%, p95 3.8266->3.7432, 6/8), sc_churn_cross_tile_rec 0.9087->0.8460 ms (-6.89%, p95 0.9431->0.8621, 7/8), sc_churn_cross_tile_e2e 3.6440->3.6174 ms (-0.73%, p95 3.7087->3.6443, 5/8), sc_churn_same_tile_rec 0.4307->0.3611 ms (-16.16%, 7/8), sc_churn_same_tile_e2e 0.9226->0.8612 ms (-6.66%, 7/8), sc_noop_reset_rec 0.3051->0.2092 ms (-31.42%, p95 0.3276->0.2412, 7/8), sc_noop_reset_e2e 3.9794->3.8491 ms (-3.27%, p95 4.0359->3.9577, 7/8), ctrl_same_state_rec 0.3009->0.2289 ms (-23.91%, p95 0.3217->0.2641, 8/8), ctrl_same_state_e2e 3.9988->3.9048 ms (-2.35%, p95 4.0364->4.0204, 6/8), bind_pipe_dyn 3.9592->3.8694 ms (-2.27%, p95 4.0362->3.9549, 7/8), desc_img_churn 0.5645->0.5563 ms (-1.44%, p95 0.6918->0.6363), desc_ubo_noop 0.1004->0.1003 ms (-0.15%), desc_ubo_churn 0.7209->0.7576 ms (+5.10%, p95 0.8881->0.8776, 4/8), kick_submit_64 4.8704->5.3171 ms (+9.17%, 4/8 split); DXT-48-1536 (CPU7, 28.2->28.2 C) bind_pipe_dyn 5.0551->4.3644 ms (-13.66%, 6/8), kick_submit_64 10.8894->4.9463 ms (-54.58% bimodal GPU DVFS, p95 11.4314->10.7034, 7/8), draw_data_200_rec 0.4861->0.3392 ms (-30.21%, p95 0.4980->0.3705, 7/8), draw_data_200_e2e 6.5192->6.3971 ms (-1.87%, p95 7.0930->6.4835, 7/8), indexed_160_rec 0.3304->0.2249 ms (-31.93%, p95 0.4177->0.3206, 7/8), indexed_160_e2e 4.9591->4.4813 ms (-9.63%, 6/8), sc_churn_cross_tile_rec 0.8089->0.6922 ms (-14.43%, p95 0.8288->0.6978, 8/8), sc_churn_cross_tile_e2e 3.4700->3.3461 ms (-3.57%, p95 3.6980->3.3691, 8/8), sc_churn_same_tile_rec 0.6794->0.5688 ms (-16.28%, p95 0.6904->0.5805, 8/8), sc_churn_same_tile_e2e 2.3476->2.2365 ms (-4.73%, p95 2.3938->2.2609, 8/8), sc_noop_reset_rec 0.3874->0.2916 ms (-24.73%, p95 0.4123->0.2942, 8/8), ctrl_same_state_rec 0.3630->0.2555 ms (-29.62%, p95 0.3703->0.2590, 8/8), desc_ubo_noop 0.1492->0.1481 ms (-0.70%), desc_ubo_churn 0.8165->0.8174 ms (+0.10%, 5/8), desc_img_churn 0.6237->0.6291 ms (+0.87%)",
+    "matched_frame_time_ms": {
+      "baseline_median": 0.3891,
+      "candidate_median": 0.3207,
+      "baseline_tail": 0.4218,
+      "candidate_tail": 0.3310,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (CXTP-48-1536 28.5 C pre / 28.7 C post; DXT-48-1536 28.2 C pre / 28.2 C post)",
+      "candidate": "ABBA interleaved (CXTP-48-1536 28.5 C pre / 28.7 C post; DXT-48-1536 28.2 C pre / 28.2 C post)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

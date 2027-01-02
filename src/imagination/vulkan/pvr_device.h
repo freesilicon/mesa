@@ -165,6 +165,7 @@ struct pvr_device {
    struct list_head compute_shmem_inflight_slots[PVR_MAX_QUEUES];
    struct list_head compute_shmem_pinned_slots;
    unsigned compute_shmem_idle_count;
+   uint32_t compute_shmem_inflight_count;
    bool compute_spill_debug_pending;
    struct {
       /* Backs spilled registers and private memory of all command buffers, see
