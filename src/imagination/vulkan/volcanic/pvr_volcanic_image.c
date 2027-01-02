@@ -378,6 +378,8 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
    /* Precompute non-shadow sampled byte range so vkUpdateDescriptorSets can
     * avoid recomputing view subresource bounds on every descriptor churn.
     */
+   iview->sampled_border_bank =
+      (uint8_t)pvr_volcanic_border_bank(iview->vk.format);
    iview->sampled_range_valid = false;
    if (!image->has_bptc_shadow && !image->fbcdc.storage) {
       uint64_t r_addr = 0U;

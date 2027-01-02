@@ -2248,15 +2248,24 @@ pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
             count = end - i;
          }
       }
-      if (count == 1)
-         transfer_op_buffer_range(op, true, &src_off, &src_size, &src_preserve);
-      transfer_op_buffer_range(op, false, &dst_off, &dst_size, &dst_preserve);
-      if (count > 1 &&
-          (op->kind == PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER ||
-           op->kind == PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER ||
-           op->kind == PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER)) {
+      const bool coalesced_cpu_buf =
+         count > 1 &&
+         (op->kind == PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER ||
+          op->kind == PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER ||
+          op->kind == PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER);
+      if (coalesced_cpu_buf) {
+         VK_FROM_HANDLE(pvr_buffer, sb, op->src_buffer);
+         VK_FROM_HANDLE(pvr_buffer, db, op->dst_buffer);
+         src_off = 0U;
+         src_size = sb ? sb->vk.size : 0U;
+         dst_off = 0U;
+         dst_size = db ? db->vk.size : 0U;
          src_preserve = true;
          dst_preserve = true;
+      } else {
+         if (count == 1)
+            transfer_op_buffer_range(op, true, &src_off, &src_size, &src_preserve);
+         transfer_op_buffer_range(op, false, &dst_off, &dst_size, &dst_preserve);
       }
 
       VkResult result = transfer_map(device,

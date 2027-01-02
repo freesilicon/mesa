@@ -5773,15 +5773,21 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          fprintf(stderr, "\n");
       }
       if (sub_cmd->last_ppp_count > 0U) {
-         fprintf(stderr,
-                 "[pvr-volcanic]   pstbl(va=0x%" PRIx64 "): %016" PRIx64
-                 " %016" PRIx64 "\n[pvr-volcanic]   fs_blob(9dw):",
-                 sub_cmd->last_ps_entry_va,
-                 sub_cmd->last_ps_entry[0],
-                 sub_cmd->last_ps_entry[1]);
-         for (uint32_t f = 0U; f < ARRAY_SIZE(sub_cmd->last_fs_pds_blob); f++)
-            fprintf(stderr, " %08x", sub_cmd->last_fs_pds_blob[f]);
-         fprintf(stderr, "\n[pvr-volcanic]   ppp(%udw):", sub_cmd->last_ppp_count);
+         if (sub_cmd->last_ps_entry_va != 0ULL) {
+            fprintf(stderr,
+                    "[pvr-volcanic]   pstbl(va=0x%" PRIx64 "): %016" PRIx64
+                    " %016" PRIx64 "\n",
+                    sub_cmd->last_ps_entry_va,
+                    sub_cmd->last_ps_entry[0],
+                    sub_cmd->last_ps_entry[1]);
+         }
+         if (sub_cmd->last_ppp_has_fs_pds) {
+            fprintf(stderr, "[pvr-volcanic]   fs_blob(9dw):");
+            for (uint32_t f = 0U; f < ARRAY_SIZE(sub_cmd->last_fs_pds_blob); f++)
+               fprintf(stderr, " %08x", sub_cmd->last_fs_pds_blob[f]);
+            fprintf(stderr, "\n");
+         }
+         fprintf(stderr, "[pvr-volcanic]   ppp(%udw):", sub_cmd->last_ppp_count);
          for (uint32_t p = 0U; p < sub_cmd->last_ppp_count; p++)
             fprintf(stderr, " %08x", sub_cmd->last_ppp_words[p]);
          fprintf(stderr, "\n");
@@ -9156,8 +9162,9 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
             if (result != VK_SUCCESS)
                goto out;
          }
-         uint32_t da_join_reasons = sub_cmd->da_wait_reasons;
-         if (unlikely(device->volcanic.draw_attr) && ordered) {
+         const bool da_on = unlikely(device->volcanic.draw_attr != NULL);
+         uint32_t da_join_reasons = da_on ? sub_cmd->da_wait_reasons : 0U;
+         if (da_on && ordered) {
             if (sub_cmd->type == PVR_SUB_CMD_TYPE_EVENT)
                da_join_reasons |= PVR_DA_BLK_EVENT;
             else if (sub_cmd->type == PVR_SUB_CMD_TYPE_TRANSFER)
@@ -9193,8 +9200,10 @@ static VkResult pvr_volcanic_driver_queue_submit(struct vk_queue *vk_queue,
          }
          pvr_volcanic_queue_join_lanes_reason(
             device, queue, wait_lanes, da_join_reasons,
-            sub_cmd->da_wait_src_stage, sub_cmd->da_wait_dst_stage,
-            sub_cmd->da_wait_src_access, sub_cmd->da_wait_dst_access);
+            da_on ? sub_cmd->da_wait_src_stage : 0ULL,
+            da_on ? sub_cmd->da_wait_dst_stage : 0ULL,
+            da_on ? sub_cmd->da_wait_src_access : 0ULL,
+            da_on ? sub_cmd->da_wait_dst_access : 0ULL);
          if (sub_cmd->type == PVR_SUB_CMD_TYPE_COMPUTE) {
             /* Pass 1.5 resets draw_cmd headers (including chunk_patch_start/end)
              * on the GPU ahead of Pass 2 via the CDM fence, so resubmitting a
