@@ -297,8 +297,9 @@ const_finite_nonneg(const nir_search_state *state, const nir_alu_instr *instr,
       if (!nir_src_is_const(instr->src[src].src))
          return false;
       uint32_t u = nir_src_comp_as_uint(instr->src[src].src, swizzle[i]);
-      float f = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
-      if (!isfinite(f) || (u & 0x80000000U))
+      uint32_t mag = u & 0x7fffffffU;
+      if ((u & 0x80000000U) || (mag != 0U && mag < 0x00800000U) ||
+          mag >= 0x7f800000U)
          return false;
    }
    return true;
@@ -313,8 +314,9 @@ const_finite_not_negzero(const nir_search_state *state,
       if (!nir_src_is_const(instr->src[src].src))
          return false;
       uint32_t u = nir_src_comp_as_uint(instr->src[src].src, swizzle[i]);
-      float f = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
-      if (!isfinite(f) || u == 0x80000000U)
+      uint32_t mag = u & 0x7fffffffU;
+      if (u == 0x80000000U || (mag != 0U && mag < 0x00800000U) ||
+          mag >= 0x7f800000U)
          return false;
    }
    return true;
