@@ -329,8 +329,9 @@ const_finite(const nir_search_state *state, const nir_alu_instr *instr,
    for (unsigned i = 0; i < num_components; i++) {
       if (!nir_src_is_const(instr->src[src].src))
          return false;
-      float f = nir_src_comp_as_float(instr->src[src].src, swizzle[i]);
-      if (!isfinite(f))
+      uint32_t u = nir_src_comp_as_uint(instr->src[src].src, swizzle[i]);
+      uint32_t mag = u & 0x7fffffffU;
+      if ((mag != 0U && mag < 0x00800000U) || mag >= 0x7f800000U)
          return false;
    }
    return true;
