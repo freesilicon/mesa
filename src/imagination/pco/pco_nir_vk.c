@@ -307,10 +307,11 @@ lower_image_derefs(nir_builder *b, nir_intrinsic_instr *intr, pco_data *data)
             ia_idx += (unsigned)elem_idx;
             onchip = data->fs.ia_formats[ia_idx] != PIPE_FORMAT_NONE;
 
-            bool is_stencil = data->fs.ia_has_stencil & BITFIELD_BIT(ia_idx);
-            is_stencil &= glsl_get_sampler_result_type(
-                             glsl_without_array_or_matrix(var->type)) !=
-                          GLSL_TYPE_FLOAT;
+            bool is_stencil =
+               (data->fs.ia_has_stencil & BITFIELD_BIT(ia_idx)) &&
+               glsl_get_sampler_result_type(
+                  glsl_without_array_or_matrix(deref->type)) !=
+                  GLSL_TYPE_FLOAT;
             onchip &= !is_stencil;
          }
       }

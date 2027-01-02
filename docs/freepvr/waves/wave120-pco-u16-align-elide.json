@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave120-pco-u16-align-elide",
+  "wave_kind": "performance",
+  "target_sha": "be621f07a46f252eed49a68460c34d7ac0224527",
+  "hypotheses": [
+    {
+      "id": "h1-u16-u8-shr-ubfe-and-post-fence-elide",
+      "title": "Elide redundant SHR+AND/UBFE masks, compact U16.h1/U8.b3 and high-reg SHR 16/24 extracts, and re-elide ISA_MOV/ITR/DMA after fence patching",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vtry_emit_shr_and_bit,vemit_pco_instr,vcompact_elide_only,vcompact_binary,vcompact_int",
+      "attribution": "Extends vtry_emit_shr_and_bit() to detect redundant shift masks ((mask_imm & (UINT32_MAX >> sh_imm)) == (UINT32_MAX >> sh_imm)), emitting 2-3 dw plain BIT_LUT16 LSR (src2=SC[0], lut=0xaaaa) for TEMP[0..63]/SC or ISA_INT MOV_TEST U16 .h1 / U8 .b3 for VI/SLOT/INTERNAL/TEMP>=64, and generalizes the mask_reg==NONE fallback to cover U16 .h1 and U8 .b3. Compacts standalone high-register PCO_OP_SHIFT(SHR, 16|24) on TEMP>=64/VI>=64 to ISA_INT MOV_TEST U16 .h1 / U8 .b3, and compacts constant PCO_OP_UBFE redundant masks (off+width>=32) and byte-lane extracts (off=8|16, width=8). Adds vcompact_elide_only() in vcompact_binary() to re-run pco_volcanic_pack_elide(..., min_words=1) on ISA_MOV, ISA_ITR, and ISA_DMA after fence patching clears trailing words. Note: backward-branch loop-header 16B alignment in vcompact_layout() was evaluated unconfounded on both DXT-48-1536 and CXTP-48-1536 silicon and measured flat (+0.00% DXT / +0.06% CXTP), so it was rejected.",
+      "independent": true
+    },
+    {
+      "id": "h2-gfx-3in-bit-lut16-fusion",
+      "title": "Fuse consecutive non-compute PCO_OP_LOGICAL pairs into <= 3 dw 3-input BIT_LUT16 packets and add vresolve_const_u32() to logiop+shift fusion",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vtry_emit_logical_logical_bit,vtry_emit_logiop_shift_bit,vemit_pco_instr",
+      "attribution": "Adds vtry_emit_logical_logical_bit() fusing consecutive PCO_OP_LOGICAL pairs on graphics stages (stage != MESA_SHADER_COMPUTE; gated off on compute after silicon profiling showed 3-TEMP read-port bank stalls on hot compute loops) into a single <= 3 dw 3-input BIT_LUT16 packet using the silicon-proven mask_en=1, mask_mode=0, tst_op0=2, src_sel=3 encoding across all 6 operand permutations (rejecting odd LUTs and SH operands). Adds vresolve_const_u32() support to vtry_emit_logiop_shift_bit(). Combined with h1/h3 on the 778-FS corpus (DXT-48-1536 71.2.2448.1212 & CXTP-48-1536 70.3.2448.1042, RBA=1): changed=256/778, final -2956 B (2019356->2016400), all -5692 B (4476060->4470368), T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0, wf=+0, wa=+0 (top shrinkers: w3_367038d0 -52 B, gta_58ae9570 -36 B, gta_950b5a6e -36 B, gta_3045f3fb -32 B, gta_362ee78e/gta_8961e99f/gta_9796bc81/gta_c32e98db/gta_c5e1a52b/gta_e9d8c758 -28 B).",
+      "independent": true
+    },
+    {
+      "id": "h3-w212-audit-soundness-and-pco-nir-vk-fixes",
+      "title": "Fix PCO dead-temp EXEC_MASK/ALWAYS & cc matching soundness, F32 subnormal FTZ guards, vemit_int dst1 guard, and pco_nir_vk is_stencil deref->type",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vreg_dead_after_instr_cc,vemit_int,vcompact_int,vtry_emit_shr_and_bit,vtry_emit_xnor_logical,vtry_emit_shl_logiop_bit,vtry_emit_logiop_shift_bit;src/imagination/pco/pco_nir_algebraic.py:const_finite_nonneg,const_finite_not_negzero;src/imagination/pco/pco_nir_vk.c:lower_image_derefs",
+      "attribution": "Fixes W212-P2-1 and W212-P2-2 by adding vreg_dead_after_instr_cc() (preventing EXEC_MASK writes from killing ALWAYS producers), adopting it in vtry_emit_shr_and_bit(), and requiring strict ncc == cc across vtry_emit_xnor_logical(), vtry_emit_logical_logical_bit(), vtry_emit_shl_logiop_bit(), and vtry_emit_logiop_shift_bit(). Fixes W212-Nit-1 (retain U32-normalized wrapping INT.MUL/MAD state on byte-length tie in vcompact_int() with explicit !src0_neg && !src1_neg), W212-Nit-2 (reject F32 subnormals 0 < mag < 0x00800000 under Volcanic HW FTZ in const_finite_nonneg and const_finite_not_negzero), W210-Nit-1 (guard vemit_int() ADD/MUL/MAD pre-emission swaps on dst1 == NONE), and pco_nir_vk.c:310-314 (short-circuit is_stencil on ia_has_stencil and inspect deref->type). Covered by 6 unit tests in test_volcanic_w120_u16_elide_bit3_audit().",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 120 PCO commit f68a73f4bb13370e7dca91d6a9ead208a1d6dbea touching src/imagination/pco/pco_binary_volcanic.c, src/imagination/pco/pco_nir_algebraic.py, src/imagination/pco/pco_nir_vk.c, and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Redundant shift-mask BIT encodings, uncompacted U16.h1/U8.b3 and constant UBFE extracts, trailing words left after fence patching on ISA_MOV/ITR/DMA, serial graphics logical pairs, plus W212 dead-temp/predication/FTZ/pco_nir_vk soundness guards. Host 778-FS corpus vs e5d0eb8e (both DXT-48-1536 71.2.2448.1212 & CXTP-48-1536 70.3.2448.1042, RBA=1): changed=256/778, final -2956 B (2019356->2016400), all -5692 B (4476060->4470368), T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0, wf=+0, wa=+0. Host imagination test suite (MALLOC_PERTURB_=10, MESA_SHADER_CACHE_DISABLE=true): 45/45 PASS (0 fail, 0 skip, 0 timeout); debugoptimized (-Db_ndebug=false) pvr_volcanic_desc_publish PASS and matrix #66 PASS. Android ARM64 NDK 27.3.13750724 build passed all LL-NDK ELF, 16 KiB PT_LOAD, BTI+PAC, symbols-check, and 16 KiB zipalign gates.",
+    "silicon_profile": "Dual-phone silicon proof of W120 PCO ARM64 build at f68a73f4 (cand.so sha256 b3155f6d50987f96917bd4595e4ea4f40a06645439a137670b22ec08f200f855) vs e5d0eb8e baseline (base.so sha256 a2bafb5885bc0967560100fe120d2882e7ec1b8b780252f632dd04c692453ddc). CXTP-48-1536 (0x70244810, 1286 MHz locked, prime core pinned taskset 40, VOTES_RESTORED=1286000000 1286000000, gpu ok=True wedged=False degraded=False pre & post): smoke FBCDC=1 & FBCDC=0 PASS (verify_pixels=1, failures=0, rc=0); fmt 1136/1136 cases / 43/43 formats wrong=0 guard-bytes-changed=0 FMT_CMP=EXACT; comp 3/3 (light_16, ao3_half, taa) cross=0.000 max=0.000 written=100.0 CMP=EXACT; fsgap 4/4 (gta_d16be1d9, w3_af00d4e5, w3_da53153c, doom_18fc461d) diff=0.000 max=0.000. CXTP 8-round ABBA (4 rounds x fwd+rev, 15 reps/run, linear p95 of 8 run medians, batt 26.0->27.6 C, bad_diff=0): taa 3.0625->2.9804 ms (-2.68%, p95 3.1074->3.1045 ms [-0.09%], 5/8 wins), ao3_half 1.1617->1.1402 ms (-1.85%, p95 1.2768->1.2426 ms [-2.68%], 3/8 wins), w3_af00d4e5 4.0082->3.9937 ms (-0.36%, p95 4.0182->4.0128 ms [-0.13%], 5/8 wins), gta_d16be1d9 7.1273->7.1029 ms (-0.34%, p95 7.1450->7.1507 ms [+0.08%], 4/8 wins), w3_da53153c 3.7066->3.7039 ms (-0.07%, p95 3.8934->3.8279 ms [-1.68%], 3/8 wins), doom_18fc461d 3.3371->3.3406 ms (+0.10%, p95 3.3429->3.3458 ms [+0.09%], 3/8 wins), light_16 14.1047->14.1319 ms (+0.19%, p95 14.3150->14.3910 ms [+0.53%], 3/8 wins). DXT-48-1536 (0x71244812, unrooted, prime core pinned taskset 80, gpu ok=True wedged=False degraded=False pre & post): smoke FBCDC=1 & FBCDC=0 PASS (verify_pixels=1, failures=0, rc=0); fmt 1136/1136 cases / 43/43 formats wrong=0 guard-bytes-changed=0 FMT_CMP=EXACT; comp 3/3 cross=0.000 max=0.000 written=100.0 CMP=EXACT; fsgap 4/4 diff=0.000 max=0.000. DXT 8-round ABBA (4 rounds x fwd+rev, 15 reps/run, linear p95 of 8 run medians, batt 25.4->26.1 C, bad_diff=0): ao3_half 6.4656->6.3582 ms (-1.66%, p95 6.8732->6.7911 ms [-1.19%], 7/8 wins), doom_18fc461d 4.2332->4.1757 ms (-1.36%, p95 4.4797->4.4899 ms [+0.23%], 6/8 wins), taa 10.9598->10.9077 ms (-0.48%, p95 11.0869->11.1064 ms [+0.18%], 4/8 wins), w3_af00d4e5 4.3554->4.3790 ms (+0.54%, p95 4.5566->4.5438 ms [-0.28%], 3/8 wins), light_16 26.1116->26.2556 ms (+0.55%, p95 27.8423->27.8962 ms [+0.19%], 4/8 wins), w3_da53153c 4.1329->4.1662 ms (+0.81%, p95 4.1783->4.2024 ms [+0.58%], 3/8 wins), gta_d16be1d9 9.0335->9.2222 ms (+2.09% unrooted DVFS swing, p95 10.0112->10.2188 ms [+2.07%], 3/8 wins). Merged W213 (735f5b46) + Wave 120 PCO (f68a73f4) ARM64 build at merge be621f07 (sha256 663bcaeec07da9139aae3b925176a7f4c69ed3e7d8f67afc303d1cbe66ae9dec, all LL-NDK ELF/16 KiB PT_LOAD/BTI+PAC/symbols-check/zipalign gates PASS): 4/4 smoke FBCDC=0 & 1 PASS (verify_pixels=1, failures=0, gpu ok=True wedged=False degraded=False pre & post) on both 0x71244812 and 0x70244810; host MALLOC_PERTURB_=10 imagination suite 45/45 PASS; debugoptimized pvr_volcanic_desc_publish PASS and matrix #66 PASS.",
+    "matched_frame_time_ms": {
+      "baseline_median": 1.1617,
+      "candidate_median": 1.1402,
+      "baseline_tail": 1.2768,
+      "candidate_tail": 1.2426,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "0x70244810 locked 1286 MHz & 0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, prime core pinned, batt 25.4-27.6 C)",
+      "candidate": "0x70244810 locked 1286 MHz & 0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, prime core pinned, batt 25.4-27.6 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
