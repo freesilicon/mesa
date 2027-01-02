@@ -1059,6 +1059,332 @@ test_dynamic_only_template(const struct test_vk *tv)
 }
 
 static void
+test_template_fast_paths_parity(const struct test_vk *tv)
+{
+   /* Create 2 sampled images + views, 2 regular samplers, 1 border-adjust
+    * sampler (OPAQUE_BLACK), and 1 immutable sampler.
+    */
+   VkImage imgs[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   VkDeviceMemory img_mems[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   VkImageView views[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   const VkFormat formats[2] = {
+      VK_FORMAT_R8G8B8A8_UNORM,
+      VK_FORMAT_R16G16B16A16_SFLOAT,
+   };
+   for (unsigned i = 0; i < 2; i++) {
+      assert(tv->CreateImage(tv->device, &(VkImageCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = formats[i],
+         .extent = { 32U + i * 16U, 32U, 1U },
+         .mipLevels = 1U,
+         .arrayLayers = 1U,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                  VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      }, NULL, &imgs[i]) == VK_SUCCESS);
+
+      VkMemoryRequirements req;
+      tv->GetImageMemoryRequirements(tv->device, imgs[i], &req);
+      uint32_t midx = 0U;
+      for (; midx < tv->mem_props.memoryTypeCount; midx++) {
+         if (req.memoryTypeBits & (1U << midx))
+            break;
+      }
+      assert(midx < tv->mem_props.memoryTypeCount);
+      assert(tv->AllocateMemory(tv->device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = req.size,
+         .memoryTypeIndex = midx,
+      }, NULL, &img_mems[i]) == VK_SUCCESS);
+      assert(tv->BindImageMemory(tv->device, imgs[i], img_mems[i], 0U) == VK_SUCCESS);
+      assert(tv->CreateImageView(tv->device, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = imgs[i],
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = formats[i],
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+      }, NULL, &views[i]) == VK_SUCCESS);
+   }
+
+   VkSampler smp_a = VK_NULL_HANDLE, smp_b = VK_NULL_HANDLE;
+   VkSampler smp_border = VK_NULL_HANDLE, smp_immut = VK_NULL_HANDLE;
+   assert(tv->CreateSampler(tv->device, &(VkSamplerCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_NEAREST,
+      .minFilter = VK_FILTER_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+   }, NULL, &smp_a) == VK_SUCCESS);
+   assert(tv->CreateSampler(tv->device, &(VkSamplerCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+   }, NULL, &smp_b) == VK_SUCCESS);
+   assert(tv->CreateSampler(tv->device, &(VkSamplerCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+   }, NULL, &smp_border) == VK_SUCCESS);
+   assert(tv->CreateSampler(tv->device, &(VkSamplerCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+   }, NULL, &smp_immut) == VK_SUCCESS);
+
+   const VkDescriptorSetLayoutBinding bindings[6] = {
+      { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      { 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      { 3, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      { 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      { 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &smp_immut },
+   };
+   VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+   assert(tv->CreateDescriptorSetLayout(tv->device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = ARRAY_SIZE(bindings),
+      .pBindings = bindings,
+   }, NULL, &layout) == VK_SUCCESS);
+
+   const VkDescriptorPoolSize psizes[5] = {
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 },
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 },
+      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4 },
+      { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 2 },
+      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6 },
+   };
+   VkDescriptorPool pool = VK_NULL_HANDLE;
+   assert(tv->CreateDescriptorPool(tv->device, &(VkDescriptorPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 2,
+      .poolSizeCount = ARRAY_SIZE(psizes),
+      .pPoolSizes = psizes,
+   }, NULL, &pool) == VK_SUCCESS);
+
+   VkDescriptorSet sets[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   const VkDescriptorSetLayout layouts[2] = { layout, layout };
+   assert(tv->AllocateDescriptorSets(tv->device, &(VkDescriptorSetAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = pool,
+      .descriptorSetCount = 2,
+      .pSetLayouts = layouts,
+   }, sets) == VK_SUCCESS);
+
+   struct pvr_descriptor_set *drv_tmpl = pvr_descriptor_set_from_handle(sets[0]);
+   struct pvr_descriptor_set *drv_ref = pvr_descriptor_set_from_handle(sets[1]);
+   assert(drv_tmpl->pool_mapping != NULL && drv_ref->pool_mapping != NULL);
+
+   struct payload {
+      VkDescriptorBufferInfo ubos[2];
+      VkDescriptorBufferInfo ssbo;
+      VkDescriptorImageInfo sampled[2];
+      VkDescriptorImageInfo input_att;
+      VkDescriptorImageInfo combined[2];
+      VkDescriptorImageInfo combined_immut;
+   };
+   const VkDescriptorUpdateTemplateEntry entries[6] = {
+      { 0, 0, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, offsetof(struct payload, ubos), sizeof(VkDescriptorBufferInfo) },
+      { 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, offsetof(struct payload, ssbo), sizeof(VkDescriptorBufferInfo) },
+      { 2, 0, 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, offsetof(struct payload, sampled), sizeof(VkDescriptorImageInfo) },
+      { 3, 0, 1, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, offsetof(struct payload, input_att), sizeof(VkDescriptorImageInfo) },
+      { 4, 0, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, offsetof(struct payload, combined), sizeof(VkDescriptorImageInfo) },
+      { 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, offsetof(struct payload, combined_immut), sizeof(VkDescriptorImageInfo) },
+   };
+   VkDescriptorUpdateTemplate tmpl = VK_NULL_HANDLE;
+   assert(tv->CreateDescriptorUpdateTemplate(tv->device, &(VkDescriptorUpdateTemplateCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+      .descriptorUpdateEntryCount = ARRAY_SIZE(entries),
+      .pDescriptorUpdateEntries = entries,
+      .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+      .descriptorSetLayout = layout,
+   }, NULL, &tmpl) == VK_SUCCESS);
+
+   struct payload p = {
+      .ubos = { { tv->buf, 0, 128 }, { tv->buf, 256, 64 } },
+      .ssbo = { tv->buf, 512, 256 },
+      .sampled = {
+         { VK_NULL_HANDLE, views[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+         { VK_NULL_HANDLE, views[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+      },
+      .input_att = { VK_NULL_HANDLE, views[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+      .combined = {
+         { smp_a, views[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+         { smp_b, views[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+      },
+      .combined_immut = { VK_NULL_HANDLE, views[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+   };
+
+   const uint64_t gen0 = drv_tmpl->update_gen;
+   tv->UpdateDescriptorSetWithTemplate(tv->device, sets[0], tmpl, &p);
+   assert(drv_tmpl->update_gen == gen0 + 1U);
+
+   const VkWriteDescriptorSet ref_writes[6] = {
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[1], .dstBinding = 0, .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = p.ubos },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[1], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &p.ssbo },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[1], .dstBinding = 2, .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = p.sampled },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[1], .dstBinding = 3, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, .pImageInfo = &p.input_att },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[1], .dstBinding = 4, .descriptorCount = 2, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = p.combined },
+      { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[1], .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &p.combined_immut },
+   };
+   tv->UpdateDescriptorSets(tv->device, ARRAY_SIZE(ref_writes), ref_writes, 0, NULL);
+
+   assert(memcmp(drv_tmpl->mapping, drv_ref->mapping, drv_tmpl->size) == 0);
+   assert(memcmp(drv_tmpl->pool_mapping, drv_ref->pool_mapping, drv_tmpl->size) == 0);
+   if (drv_tmpl->tex_state_size) {
+      assert(memcmp(drv_tmpl->tex_state_mapping, drv_ref->tex_state_mapping,
+                    drv_tmpl->tex_state_size) == 0);
+   }
+   assert(drv_tmpl->sampled_image_count == drv_ref->sampled_image_count);
+   for (uint32_t s = 0; s < drv_tmpl->sampled_image_count; s++) {
+      assert(drv_tmpl->sampled_image_addrs[s] == drv_ref->sampled_image_addrs[s]);
+      assert(drv_tmpl->sampled_image_sizes[s] == drv_ref->sampled_image_sizes[s]);
+   }
+
+   /* Exact repeat must be a no-op (no update_gen bump). */
+   tv->UpdateDescriptorSetWithTemplate(tv->device, sets[0], tmpl, &p);
+   assert(drv_tmpl->update_gen == gen0 + 1U);
+
+   /* Churn buffers, images, samplers, and immutable view format; verify parity. */
+   p.ubos[0] = (VkDescriptorBufferInfo){ tv->buf, 64, 192 };
+   p.sampled[0].imageView = views[1];
+   p.sampled[1].imageView = views[0];
+   p.input_att.imageView = views[1];
+   p.combined[0] = (VkDescriptorImageInfo){ smp_b, views[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+   p.combined[1] = (VkDescriptorImageInfo){ smp_a, views[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+   p.combined_immut.imageView = views[1];
+
+   tv->UpdateDescriptorSetWithTemplate(tv->device, sets[0], tmpl, &p);
+   assert(drv_tmpl->update_gen == gen0 + 2U);
+   tv->UpdateDescriptorSets(tv->device, ARRAY_SIZE(ref_writes), ref_writes, 0, NULL);
+   assert(memcmp(drv_tmpl->mapping, drv_ref->mapping, drv_tmpl->size) == 0);
+   assert(memcmp(drv_tmpl->pool_mapping, drv_ref->pool_mapping, drv_tmpl->size) == 0);
+   if (drv_tmpl->tex_state_size) {
+      assert(memcmp(drv_tmpl->tex_state_mapping, drv_ref->tex_state_mapping,
+                    drv_tmpl->tex_state_size) == 0);
+   }
+   for (uint32_t s = 0; s < drv_tmpl->sampled_image_count; s++) {
+      assert(drv_tmpl->sampled_image_addrs[s] == drv_ref->sampled_image_addrs[s]);
+      assert(drv_tmpl->sampled_image_sizes[s] == drv_ref->sampled_image_sizes[s]);
+   }
+
+   /* Per-element fallback parity: NULL buffer, NULL imageView, border-adjust sampler. */
+   p.ssbo = (VkDescriptorBufferInfo){ VK_NULL_HANDLE, 0, VK_WHOLE_SIZE };
+   p.sampled[1].imageView = VK_NULL_HANDLE;
+   p.combined[0] = (VkDescriptorImageInfo){ smp_border, views[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+   tv->UpdateDescriptorSetWithTemplate(tv->device, sets[0], tmpl, &p);
+   assert(drv_tmpl->update_gen == gen0 + 3U);
+   tv->UpdateDescriptorSets(tv->device, ARRAY_SIZE(ref_writes), ref_writes, 0, NULL);
+   assert(memcmp(drv_tmpl->mapping, drv_ref->mapping, drv_tmpl->size) == 0);
+   assert(memcmp(drv_tmpl->pool_mapping, drv_ref->pool_mapping, drv_tmpl->size) == 0);
+   if (drv_tmpl->tex_state_size) {
+      assert(memcmp(drv_tmpl->tex_state_mapping, drv_ref->tex_state_mapping,
+                    drv_tmpl->tex_state_size) == 0);
+   }
+   for (uint32_t s = 0; s < drv_tmpl->sampled_image_count; s++) {
+      assert(drv_tmpl->sampled_image_addrs[s] == drv_ref->sampled_image_addrs[s]);
+      assert(drv_tmpl->sampled_image_sizes[s] == drv_ref->sampled_image_sizes[s]);
+   }
+
+   /* Also verify UAB (pool_mapping == NULL) template parity + no-op stability. */
+   const VkDescriptorSetLayoutBinding uab_bindings[3] = {
+      { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+      { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
+   };
+   const VkDescriptorBindingFlags uab_flags[3] = {
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+   };
+   VkDescriptorSetLayout uab_layout = VK_NULL_HANDLE;
+   assert(tv->CreateDescriptorSetLayout(tv->device, &(VkDescriptorSetLayoutCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &(VkDescriptorSetLayoutBindingFlagsCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 3, .pBindingFlags = uab_flags,
+      },
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      .bindingCount = 3, .pBindings = uab_bindings,
+   }, NULL, &uab_layout) == VK_SUCCESS);
+   const VkDescriptorPoolSize uab_ps[3] = {
+      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
+      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 },
+      { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 },
+   };
+   VkDescriptorPool uab_pool = VK_NULL_HANDLE;
+   assert(tv->CreateDescriptorPool(tv->device, &(VkDescriptorPoolCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+      .maxSets = 1, .poolSizeCount = 3, .pPoolSizes = uab_ps,
+   }, NULL, &uab_pool) == VK_SUCCESS);
+   VkDescriptorSet uab_set = VK_NULL_HANDLE;
+   assert(tv->AllocateDescriptorSets(tv->device, &(VkDescriptorSetAllocateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = uab_pool, .descriptorSetCount = 1, .pSetLayouts = &uab_layout,
+   }, &uab_set) == VK_SUCCESS);
+   struct pvr_descriptor_set *drv_uab = pvr_descriptor_set_from_handle(uab_set);
+   assert(drv_uab->pool_mapping == NULL);
+
+   struct uab_payload {
+      VkDescriptorBufferInfo ubo;
+      VkDescriptorImageInfo img;
+      VkDescriptorImageInfo comb;
+   } up = {
+      .ubo = { tv->buf, 0, 128 },
+      .img = { VK_NULL_HANDLE, views[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+      .comb = { smp_a, views[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+   };
+   const VkDescriptorUpdateTemplateEntry uab_entries[3] = {
+      { 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, offsetof(struct uab_payload, ubo), sizeof(VkDescriptorBufferInfo) },
+      { 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, offsetof(struct uab_payload, img), sizeof(VkDescriptorImageInfo) },
+      { 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, offsetof(struct uab_payload, comb), sizeof(VkDescriptorImageInfo) },
+   };
+   VkDescriptorUpdateTemplate uab_tmpl = VK_NULL_HANDLE;
+   assert(tv->CreateDescriptorUpdateTemplate(tv->device, &(VkDescriptorUpdateTemplateCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+      .descriptorUpdateEntryCount = 3,
+      .pDescriptorUpdateEntries = uab_entries,
+      .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+      .descriptorSetLayout = uab_layout,
+   }, NULL, &uab_tmpl) == VK_SUCCESS);
+
+   const uint64_t ugen0 = drv_uab->update_gen;
+   tv->UpdateDescriptorSetWithTemplate(tv->device, uab_set, uab_tmpl, &up);
+   assert(drv_uab->update_gen == ugen0 + 1U);
+   tv->UpdateDescriptorSetWithTemplate(tv->device, uab_set, uab_tmpl, &up);
+   assert(drv_uab->update_gen == ugen0 + 1U);
+
+   tv->DestroyDescriptorUpdateTemplate(tv->device, uab_tmpl, NULL);
+   tv->DestroyDescriptorPool(tv->device, uab_pool, NULL);
+   tv->DestroyDescriptorSetLayout(tv->device, uab_layout, NULL);
+
+   tv->DestroyDescriptorUpdateTemplate(tv->device, tmpl, NULL);
+   tv->DestroyDescriptorPool(tv->device, pool, NULL);
+   tv->DestroyDescriptorSetLayout(tv->device, layout, NULL);
+   tv->DestroySampler(tv->device, smp_immut, NULL);
+   tv->DestroySampler(tv->device, smp_border, NULL);
+   tv->DestroySampler(tv->device, smp_b, NULL);
+   tv->DestroySampler(tv->device, smp_a, NULL);
+   for (unsigned i = 0; i < 2; i++) {
+      tv->DestroyImageView(tv->device, views[i], NULL);
+      tv->DestroyImage(tv->device, imgs[i], NULL);
+      tv->FreeMemory(tv->device, img_mems[i], NULL);
+   }
+   printf("PASS: template fast paths parity (UBO/SSBO/sampled/IA/combined/immut/fallbacks/UAB)\n");
+}
+
+static void
 bench_contiguous_writes(const struct test_vk *tv)
 {
    const VkDescriptorType type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1252,6 +1578,7 @@ main(void)
    test_pool_mapping_null_fast_path(&tv);
    test_compact_fbcdc_slot_offsets_and_refs(&tv);
    test_dynamic_only_template(&tv);
+   test_template_fast_paths_parity(&tv);
    if (getenv("PVR_DESC_PUBLISH_BENCH"))
       bench_contiguous_writes(&tv);
 

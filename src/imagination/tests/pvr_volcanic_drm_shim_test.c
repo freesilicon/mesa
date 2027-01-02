@@ -70700,8 +70700,13 @@ run_per_stage_push_and_dyn_set_gen_child(void)
       /* P2 #1: DS alignment injected prior to setup_render_pass_pbe_isp must
        * not leak into rp_pbe_isp_cache. */
       assert(cmd->caches && cmd->caches->gfx);
-      assert(cmd->caches->gfx->rp_pbe_isp_cache.load_tile_clip_align_x == 0U &&
-             cmd->caches->gfx->rp_pbe_isp_cache.load_tile_clip_align_y == 0U);
+      {
+         const uint8_t last_rp_slot =
+            cmd->caches->gfx->rp_pbe_isp_cache_last_slot;
+         assert(last_rp_slot < PVR_VOLCANIC_RP_PBE_ISP_CACHE_SIZE);
+         assert(cmd->caches->gfx->rp_pbe_isp_cache[last_rp_slot].load_tile_clip_align_x == 0U &&
+                cmd->caches->gfx->rp_pbe_isp_cache[last_rp_slot].load_tile_clip_align_y == 0U);
+      }
 
       /* storage_id == 0 short-circuits pvr_volcanic_fbcdc_storage_has_moved(). */
       struct pvr_image dummy_img = { 0 };
@@ -70791,6 +70796,118 @@ run_per_stage_push_and_dyn_set_gen_child(void)
       p_vkDestroyDescriptorSetLayout(device, dsl_reg, NULL);
       pdev_w116->ws->features.volcanic_cpu_coherent = orig_coh;
       pdev_w116->volcanic.desc_write_pending = 0U;
+   }
+
+   /* (e3) Wave 121: 4-entry MRU rp_pbe_isp_cache A<->B ping-pong hits &
+    * 5-pass LRU eviction (cb was freshly reset & begun at end of (e2)). */
+   {
+      VkImage rts[5] = { 0 };
+      VkDeviceMemory rt_mems[5] = { 0 };
+      VkImageView rt_views[5] = { 0 };
+      const struct pvr_image_view *pvr_views[5] = { 0 };
+      for (uint32_t k = 0U; k < 5U; k++) {
+         assert(p_vkCreateImage(device, &(VkImageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = { 16U, 16U, 1U }, .mipLevels = 1U, .arrayLayers = 1U,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         }, NULL, &rts[k]) == VK_SUCCESS);
+         VkMemoryRequirements rreq;
+         p_vkGetImageMemoryRequirements(device, rts[k], &rreq);
+         uint32_t rmidx = UINT32_MAX;
+         for (uint32_t m = 0U; m < mem_props.memoryTypeCount; m++) {
+            if (rreq.memoryTypeBits & (1U << m)) { rmidx = m; break; }
+         }
+         assert(rmidx != UINT32_MAX);
+         assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = rreq.size, .memoryTypeIndex = rmidx,
+         }, NULL, &rt_mems[k]) == VK_SUCCESS);
+         assert(p_vkBindImageMemory(device, rts[k], rt_mems[k], 0U) == VK_SUCCESS);
+         assert(p_vkCreateImageView(device, &(VkImageViewCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = rts[k], .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+         }, NULL, &rt_views[k]) == VK_SUCCESS);
+         pvr_views[k] = pvr_image_view_from_handle(rt_views[k]);
+      }
+
+      /* Helper macro to record one distinct graphics sub_cmd targeting rt_views[idx]. */
+#define RUN_RP_PASS(idx, out_eot_off) do { \
+         const VkRenderingAttachmentInfo att_k = { \
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, \
+            .imageView = rt_views[(idx)], \
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, \
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, \
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE, \
+            .clearValue = { .color = { .float32 = { 0.1f * (float)((idx) + 1U), 0.0f, 0.0f, 1.0f } } }, \
+         }; \
+         p_vkCmdBeginRendering(cb, &(VkRenderingInfo){ \
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, \
+            .renderArea = sc, .layerCount = 1U, \
+            .colorAttachmentCount = 1U, .pColorAttachments = &att_k, \
+         }); \
+         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_both); \
+         p_vkCmdDraw(cb, 3U, 1U, 0U, 0U); \
+         (out_eot_off) = cmd->current_sub_cmd->eot_pds_data_offset; \
+         p_vkCmdEndRendering(cb); \
+      } while (0)
+
+      uint32_t eot_a0 = 0U, eot_b0 = 0U, eot_a1 = 0U, eot_b1 = 0U;
+      uint32_t eot_c = 0U, eot_d = 0U, eot_a2 = 0U, eot_e = 0U;
+      struct pvr_volcanic_cmd_gfx_caches *gfx = cmd->caches->gfx;
+
+      /* Pass A (miss -> slot 0), Pass B (miss -> slot 1). */
+      RUN_RP_PASS(0U, eot_a0);
+      RUN_RP_PASS(1U, eot_b0);
+      uint32_t valid_cnt = 0U;
+      for (uint32_t s = 0U; s < PVR_VOLCANIC_RP_PBE_ISP_CACHE_SIZE; s++)
+         if (gfx->rp_pbe_isp_cache[s].valid_gen == cmd->cache_gen)
+            valid_cnt++;
+      assert(valid_cnt == 2U);
+
+      /* A<->B ping-pong: both MUST hit cached entries with identical eot_pds_data_offset. */
+      RUN_RP_PASS(0U, eot_a1);
+      assert(eot_a1 == eot_a0);
+      RUN_RP_PASS(1U, eot_b1);
+      assert(eot_b1 == eot_b0);
+      valid_cnt = 0U;
+      for (uint32_t s = 0U; s < PVR_VOLCANIC_RP_PBE_ISP_CACHE_SIZE; s++)
+         if (gfx->rp_pbe_isp_cache[s].valid_gen == cmd->cache_gen)
+            valid_cnt++;
+      assert(valid_cnt == 2U);
+
+      /* Fill slots 2 & 3 with C & D, then touch A so B becomes LRU. */
+      RUN_RP_PASS(2U, eot_c);
+      RUN_RP_PASS(3U, eot_d);
+      RUN_RP_PASS(0U, eot_a2);
+      assert(eot_a2 == eot_a0);
+      (void)eot_c;
+      (void)eot_d;
+
+      /* Pass E must evict LRU (B = pvr_views[1]) while keeping A, C, D, E resident. */
+      RUN_RP_PASS(4U, eot_e);
+      (void)eot_e;
+#undef RUN_RP_PASS
+
+      bool has_view[5] = { false, false, false, false, false };
+      for (uint32_t s = 0U; s < PVR_VOLCANIC_RP_PBE_ISP_CACHE_SIZE; s++) {
+         assert(gfx->rp_pbe_isp_cache[s].valid_gen == cmd->cache_gen);
+         for (uint32_t k = 0U; k < 5U; k++) {
+            if (gfx->rp_pbe_isp_cache[s].color_views[0] == pvr_views[k])
+               has_view[k] = true;
+         }
+      }
+      assert(has_view[0] && !has_view[1] && has_view[2] && has_view[3] && has_view[4]);
+
+      for (uint32_t k = 0U; k < 5U; k++) {
+         p_vkDestroyImageView(device, rt_views[k], NULL);
+         p_vkDestroyImage(device, rts[k], NULL);
+         p_vkFreeMemory(device, rt_mems[k], NULL);
+      }
    }
 
    /* (e) Meta-draw (vkCmdResolveImage) saves/restores per-stage gens while

@@ -2433,51 +2433,49 @@ struct pvr_volcanic_draw_mru_entry {
 };
 
 #define PVR_VOLCANIC_RP_PBE_ISP_USC_CACHE_DW 64U
+#define PVR_VOLCANIC_RP_PBE_ISP_CACHE_SIZE 4U
 
 struct pvr_volcanic_rp_pbe_isp_cache_entry {
+   /* Hot fast-filter key fields packed into the first cache line (bytes 0..31). */
    uint32_t valid_gen;
+   uint32_t mru_gen;
+   uint64_t dims_key; /* width | ((uint64_t)height << 32) */
+   uint32_t mask_key; /* view | (load << 8) | (store << 16) | (clear << 24) */
+   uint32_t view_index;
    const struct pvr_image_view *color_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint64_t img_dev_addr[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint64_t fbcdc_encoded_addr[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint64_t pbe_reg_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
+   uint64_t pds_bgnd[3];
+   uint64_t pds_pr_bgnd[3];
+   pvr_dev_addr_t bgnd_tex_state_addr;
    VkFormat img_format[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    VkExtent3D img_extent[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
-   uint32_t img_base_mip[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t img_base_layer[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
-   uint8_t fbcdc_bound[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
-   uint8_t fbcdc_tile_shape[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    VkClearColorValue clear_color[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    VkRect2D render_area;
    VkFormat ds_format;
-   uint32_t width;
-   uint32_t height;
-   uint32_t view_index;
    uint32_t samples;
-   uint32_t color_load_mask;
-   uint32_t color_store_mask;
-   uint32_t color_clear_mask;
    uint32_t max_fs_shared_dwords;
    uint32_t pout_dwords;
-   bool has_color_views;
-   uint8_t rt_pout_or_tb[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
-   uint8_t mrt_tile_buffer_regs;
-   bool mrt_is_default;
    /* Cached outputs */
    uint32_t isp_xtp_pipe_enable;
    uint32_t pbe_state_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
-   uint64_t pbe_reg_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];
+   uint32_t eot_pds_data_offset;
+   uint32_t eot_usc_words[PVR_VOLCANIC_RP_PBE_ISP_USC_CACHE_DW];
+   uint32_t usc_clear_register[8];
+   uint32_t bgnd_pds_blob[9];
    uint16_t load_tile_clip_align_x;
    uint16_t load_tile_clip_align_y;
-   uint32_t eot_pds_data_offset;
-   uint32_t eot_usc_dwords;
-   uint32_t eot_usc_words[PVR_VOLCANIC_RP_PBE_ISP_USC_CACHE_DW];
-   uint64_t pds_bgnd[3];
-   uint64_t pds_pr_bgnd[3];
-   uint32_t usc_clear_register[8];
+   uint8_t img_base_mip[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint8_t fbcdc_bound[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint8_t fbcdc_tile_shape[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint8_t rt_pout_or_tb[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
+   uint8_t mrt_tile_buffer_regs;
+   uint8_t eot_usc_dwords;
+   bool has_color_views;
+   bool mrt_is_default;
    bool hw_color_clear_active;
-   uint32_t bgnd_pds_blob[9];
-   uint32_t bgnd_usc_dwords;
-   uint32_t bgnd_usc_words[PVR_VOLCANIC_RP_PBE_ISP_USC_CACHE_DW];
-   pvr_dev_addr_t bgnd_tex_state_addr;
 };
 
 struct pvr_volcanic_cmd_gfx_caches {
@@ -2498,7 +2496,10 @@ struct pvr_volcanic_cmd_gfx_caches {
    uint8_t draw_mru_last_slot;
    uint8_t draw_mru_next;
    /* Cold per-render-pass memo placed after hot draw_mru fields. */
-   struct pvr_volcanic_rp_pbe_isp_cache_entry rp_pbe_isp_cache;
+   struct pvr_volcanic_rp_pbe_isp_cache_entry
+      rp_pbe_isp_cache[PVR_VOLCANIC_RP_PBE_ISP_CACHE_SIZE];
+   uint32_t rp_pbe_isp_cache_mru_gen;
+   uint8_t rp_pbe_isp_cache_last_slot;
 };
 
 struct pvr_volcanic_cmd_tex_caches {

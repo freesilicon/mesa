@@ -1738,7 +1738,12 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
                   gfx->ps_entry_cache[i].valid_gen = 0U;
                for (uint32_t i = 0U; i < PVR_VOLCANIC_RC_PPP_CACHE_SIZE; i++)
                   gfx->rc_ppp_cache[i].valid_gen = 0U;
-               gfx->rp_pbe_isp_cache.valid_gen = 0U;
+               for (uint32_t i = 0U; i < PVR_VOLCANIC_RP_PBE_ISP_CACHE_SIZE; i++) {
+                  gfx->rp_pbe_isp_cache[i].valid_gen = 0U;
+                  gfx->rp_pbe_isp_cache[i].mru_gen = 0U;
+               }
+               gfx->rp_pbe_isp_cache_mru_gen = 0U;
+               gfx->rp_pbe_isp_cache_last_slot = 0U;
                gfx->last_non_indexed_draw_valid_gen = 0U;
                for (uint32_t i = 0U; i < PVR_VOLCANIC_DRAW_MRU_ENTRIES; i++) {
                   gfx->draw_mru[i].valid_gen = 0U;
@@ -14693,136 +14698,21 @@ pvr_volcanic_emit_bgnd_load_object(struct pvr_volcanic_cmd_buffer *cmd_buffer,
    }
 }
 
-static void pvr_volcanic_setup_render_pass_pbe_isp(
+static __attribute__((noinline)) void
+pvr_volcanic_setup_render_pass_pbe_isp_slow(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
-   struct pvr_rt_dataset *rt_dataset,
-   const struct pvr_image_view * const color_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS],
-   uint32_t width,
-   uint32_t height,
-   const struct pvr_volcanic_mrt_layout *precomputed_mrt)
+   bool has_color_views,
+   uint64_t dims_key,
+   uint32_t mask_key,
+   uint32_t cache_gen,
+   const struct pvr_volcanic_mrt_layout *precomputed_mrt,
+   struct pvr_volcanic_cmd_gfx_caches *rp_gfx,
+   uint32_t rp_victim_slot)
 {
    struct pvr_device *device = cmd_buffer->device;
-
-   for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++)
-      cmd_buffer->color_views[i] = color_views ? color_views[i] : NULL;
-   if (color_views)
-      cmd_buffer->reset_dirty_flags |= PVR_VOLCANIC_RESET_COLOR_VIEWS;
-   sub_cmd->rt_dataset = rt_dataset;
-   sub_cmd->fb_width = width;
-   sub_cmd->fb_height = height;
-   sub_cmd->isp_ctl = pvr_volcanic_pack_cr_isp_ctl(
-      pvr_volcanic_calc_tiles_in_flight(sub_cmd->max_fs_shared_dwords,
-                                        sub_cmd->pout_dwords,
-                                        sub_cmd->samples),
-      pvr_volcanic_sub_cmd_isp_mode_ctl(sub_cmd));
-   /* Opt-in G4-A.2 IPP-stall bisect modes (strictly NO-OP when unset). */
-   const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(cmd_buffer->device);
-   if (unlikely(g4a2_bisect != NULL))
-      pvr_volcanic_log_bisect_rp(g4a2_bisect);
-
-   const uint32_t cache_gen = cmd_buffer->cache_gen;
-   const bool can_memo =
-      g4a2_bisect == NULL &&
-      (!precomputed_mrt || precomputed_mrt->num_tile_buffers == 0U) &&
-      !sub_cmd->needs_bgnd_color_clear &&
-      sub_cmd->layers == 1U &&
-      cache_gen != 0U;
-   struct pvr_volcanic_cmd_draw_caches *rp_caches =
-      can_memo ? pvr_volcanic_cmd_ensure_gfx_caches(cmd_buffer) : NULL;
    struct pvr_volcanic_rp_pbe_isp_cache_entry *rp_entry =
-      rp_caches ? &rp_caches->gfx->rp_pbe_isp_cache : NULL;
-   if (rp_entry &&
-       rp_entry->valid_gen == cache_gen &&
-       rp_entry->width == width &&
-       rp_entry->height == height &&
-       rp_entry->view_index == sub_cmd->view_index &&
-       rp_entry->ds_format == sub_cmd->ds_format &&
-       rp_entry->samples == sub_cmd->samples &&
-       rp_entry->color_load_mask == sub_cmd->color_load_mask &&
-       rp_entry->color_store_mask == sub_cmd->color_store_mask &&
-       rp_entry->color_clear_mask == sub_cmd->color_clear_mask &&
-       rp_entry->max_fs_shared_dwords == sub_cmd->max_fs_shared_dwords &&
-       rp_entry->pout_dwords == sub_cmd->pout_dwords &&
-       rp_entry->has_color_views == (color_views != NULL) &&
-       (precomputed_mrt
-           ? (rp_entry->mrt_tile_buffer_regs ==
-              (uint8_t)precomputed_mrt->tile_buffer_regs)
-           : rp_entry->mrt_is_default) &&
-       memcmp(&rp_entry->render_area, &sub_cmd->render_area,
-              sizeof(rp_entry->render_area)) == 0) {
-      bool match = true;
-      for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
-         const struct pvr_image_view *iview = cmd_buffer->color_views[i];
-         if (rp_entry->color_views[i] != iview) {
-            match = false;
-            break;
-         }
-         if (!iview)
-            continue;
-         if (precomputed_mrt &&
-             rp_entry->rt_pout_or_tb[i] != precomputed_mrt->rts[i].pout_or_tb) {
-            match = false;
-            break;
-         }
-         const struct pvr_image *img = pvr_image_view_get_image(iview);
-         if (rp_entry->img_dev_addr[i] != img->dev_addr.addr ||
-             rp_entry->fbcdc_bound[i] != (uint8_t)img->fbcdc.bound ||
-             rp_entry->fbcdc_encoded_addr[i] != img->fbcdc.encoded_addr.addr ||
-             rp_entry->fbcdc_tile_shape[i] != (uint8_t)img->fbcdc.tile_shape ||
-             rp_entry->img_format[i] != iview->vk.format ||
-             rp_entry->img_base_mip[i] != iview->vk.base_mip_level ||
-             rp_entry->img_base_layer[i] != iview->vk.base_array_layer ||
-             memcmp(&rp_entry->img_extent[i], &iview->vk.extent,
-                    sizeof(iview->vk.extent)) != 0) {
-            match = false;
-            break;
-         }
-         if ((sub_cmd->color_clear_mask & BITFIELD_BIT(i)) &&
-             memcmp(&rp_entry->clear_color[i], &sub_cmd->clear_values[i].color,
-                    sizeof(VkClearColorValue)) != 0) {
-            match = false;
-            break;
-         }
-      }
-      if (match) {
-         for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++)
-            sub_cmd->color_formats[i] = rp_entry->img_format[i];
-         sub_cmd->isp_xtp_pipe_enable = rp_entry->isp_xtp_pipe_enable;
-         memcpy(sub_cmd->pbe_state_words, rp_entry->pbe_state_words,
-                sizeof(sub_cmd->pbe_state_words));
-         memcpy(sub_cmd->pbe_reg_words, rp_entry->pbe_reg_words,
-                sizeof(sub_cmd->pbe_reg_words));
-         sub_cmd->load_tile_clip_align_x =
-            MAX2(sub_cmd->load_tile_clip_align_x,
-                 rp_entry->load_tile_clip_align_x);
-         sub_cmd->load_tile_clip_align_y =
-            MAX2(sub_cmd->load_tile_clip_align_y,
-                 rp_entry->load_tile_clip_align_y);
-         sub_cmd->eot_pds_data_offset = rp_entry->eot_pds_data_offset;
-         sub_cmd->eot_usc_dwords = rp_entry->eot_usc_dwords;
-         if (rp_entry->eot_usc_dwords) {
-            memcpy(sub_cmd->eot_usc_words, rp_entry->eot_usc_words,
-                   PVR_DW_TO_BYTES(rp_entry->eot_usc_dwords));
-         }
-         memcpy(sub_cmd->pds_bgnd, rp_entry->pds_bgnd,
-                sizeof(sub_cmd->pds_bgnd));
-         memcpy(sub_cmd->pds_pr_bgnd, rp_entry->pds_pr_bgnd,
-                sizeof(sub_cmd->pds_pr_bgnd));
-         memcpy(sub_cmd->usc_clear_register, rp_entry->usc_clear_register,
-                sizeof(sub_cmd->usc_clear_register));
-         sub_cmd->hw_color_clear_active = rp_entry->hw_color_clear_active;
-         memcpy(sub_cmd->bgnd_pds_blob, rp_entry->bgnd_pds_blob,
-                sizeof(sub_cmd->bgnd_pds_blob));
-         sub_cmd->bgnd_usc_dwords = rp_entry->bgnd_usc_dwords;
-         if (rp_entry->bgnd_usc_dwords) {
-            memcpy(sub_cmd->bgnd_usc_words, rp_entry->bgnd_usc_words,
-                   PVR_DW_TO_BYTES(rp_entry->bgnd_usc_dwords));
-         }
-         sub_cmd->bgnd_tex_state_addr = rp_entry->bgnd_tex_state_addr;
-         return;
-      }
-   }
+      rp_gfx ? &rp_gfx->rp_pbe_isp_cache[rp_victim_slot] : NULL;
 
    struct pvr_volcanic_mrt_layout mrt;
    if (precomputed_mrt) {
@@ -15122,8 +15012,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
        cmd_buffer->status == VK_SUCCESS &&
        mrt.num_tile_buffers == 0U &&
        (active_clear_mask == 0U || sub_cmd->hw_color_clear_active) &&
-       sub_cmd->eot_usc_dwords <= PVR_VOLCANIC_RP_PBE_ISP_USC_CACHE_DW &&
-       sub_cmd->bgnd_usc_dwords <= PVR_VOLCANIC_RP_PBE_ISP_USC_CACHE_DW) {
+       sub_cmd->eot_usc_dwords <= PVR_VOLCANIC_RP_PBE_ISP_USC_CACHE_DW) {
       rp_entry->valid_gen = 0U;
       bool mrt_is_default = (precomputed_mrt == NULL);
       for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
@@ -15138,7 +15027,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
             rp_entry->fbcdc_tile_shape[i] = (uint8_t)img->fbcdc.tile_shape;
             rp_entry->img_format[i] = iview->vk.format;
             rp_entry->img_extent[i] = iview->vk.extent;
-            rp_entry->img_base_mip[i] = iview->vk.base_mip_level;
+            rp_entry->img_base_mip[i] = (uint8_t)iview->vk.base_mip_level;
             rp_entry->img_base_layer[i] = iview->vk.base_array_layer;
             if (sub_cmd->color_clear_mask & BITFIELD_BIT(i))
                rp_entry->clear_color[i] = sub_cmd->clear_values[i].color;
@@ -15152,16 +15041,13 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       rp_entry->mrt_is_default = mrt_is_default;
       rp_entry->render_area = sub_cmd->render_area;
       rp_entry->ds_format = sub_cmd->ds_format;
-      rp_entry->width = width;
-      rp_entry->height = height;
+      rp_entry->dims_key = dims_key;
+      rp_entry->mask_key = mask_key;
       rp_entry->view_index = sub_cmd->view_index;
       rp_entry->samples = sub_cmd->samples;
-      rp_entry->color_load_mask = sub_cmd->color_load_mask;
-      rp_entry->color_store_mask = sub_cmd->color_store_mask;
-      rp_entry->color_clear_mask = sub_cmd->color_clear_mask;
       rp_entry->max_fs_shared_dwords = sub_cmd->max_fs_shared_dwords;
       rp_entry->pout_dwords = sub_cmd->pout_dwords;
-      rp_entry->has_color_views = (color_views != NULL);
+      rp_entry->has_color_views = has_color_views;
       rp_entry->isp_xtp_pipe_enable = sub_cmd->isp_xtp_pipe_enable;
       memcpy(rp_entry->pbe_state_words, sub_cmd->pbe_state_words,
              sizeof(rp_entry->pbe_state_words));
@@ -15170,7 +15056,8 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       rp_entry->load_tile_clip_align_x = color_align_x;
       rp_entry->load_tile_clip_align_y = color_align_y;
       rp_entry->eot_pds_data_offset = sub_cmd->eot_pds_data_offset;
-      rp_entry->eot_usc_dwords = sub_cmd->eot_usc_dwords;
+      STATIC_ASSERT(PVR_VOLCANIC_RP_PBE_ISP_USC_CACHE_DW <= UINT8_MAX);
+      rp_entry->eot_usc_dwords = (uint8_t)sub_cmd->eot_usc_dwords;
       if (sub_cmd->eot_usc_dwords) {
          memcpy(rp_entry->eot_usc_words, sub_cmd->eot_usc_words,
                 PVR_DW_TO_BYTES(sub_cmd->eot_usc_dwords));
@@ -15184,14 +15071,196 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
       rp_entry->hw_color_clear_active = sub_cmd->hw_color_clear_active;
       memcpy(rp_entry->bgnd_pds_blob, sub_cmd->bgnd_pds_blob,
              sizeof(rp_entry->bgnd_pds_blob));
-      rp_entry->bgnd_usc_dwords = sub_cmd->bgnd_usc_dwords;
-      if (sub_cmd->bgnd_usc_dwords) {
-         memcpy(rp_entry->bgnd_usc_words, sub_cmd->bgnd_usc_words,
-                PVR_DW_TO_BYTES(sub_cmd->bgnd_usc_dwords));
-      }
       rp_entry->bgnd_tex_state_addr = sub_cmd->bgnd_tex_state_addr;
+      rp_entry->mru_gen = ++rp_gfx->rp_pbe_isp_cache_mru_gen;
       rp_entry->valid_gen = cache_gen;
+      rp_gfx->rp_pbe_isp_cache_last_slot = (uint8_t)rp_victim_slot;
    }
+}
+
+static void pvr_volcanic_setup_render_pass_pbe_isp(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   struct pvr_rt_dataset *rt_dataset,
+   const struct pvr_image_view * const color_views[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS],
+   uint32_t width,
+   uint32_t height,
+   const struct pvr_volcanic_mrt_layout *precomputed_mrt)
+{
+   STATIC_ASSERT(PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS == 8U);
+   STATIC_ASSERT(PVR_VOLCANIC_RP_PBE_ISP_CACHE_SIZE > 0U &&
+                 (PVR_VOLCANIC_RP_PBE_ISP_CACHE_SIZE &
+                  (PVR_VOLCANIC_RP_PBE_ISP_CACHE_SIZE - 1U)) == 0U);
+
+   uint32_t view_mask = 0U;
+   if (color_views) {
+      for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
+         const struct pvr_image_view *v = color_views[i];
+         cmd_buffer->color_views[i] = v;
+         if (v)
+            view_mask |= BITFIELD_BIT(i);
+      }
+      cmd_buffer->reset_dirty_flags |= PVR_VOLCANIC_RESET_COLOR_VIEWS;
+   } else {
+      memset(cmd_buffer->color_views, 0, sizeof(cmd_buffer->color_views));
+   }
+   sub_cmd->rt_dataset = rt_dataset;
+   sub_cmd->fb_width = width;
+   sub_cmd->fb_height = height;
+   sub_cmd->isp_ctl = pvr_volcanic_pack_cr_isp_ctl(
+      pvr_volcanic_calc_tiles_in_flight(sub_cmd->max_fs_shared_dwords,
+                                        sub_cmd->pout_dwords,
+                                        sub_cmd->samples),
+      pvr_volcanic_sub_cmd_isp_mode_ctl(sub_cmd));
+   /* Opt-in G4-A.2 IPP-stall bisect modes (strictly NO-OP when unset). */
+   const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(cmd_buffer->device);
+   if (unlikely(g4a2_bisect != NULL))
+      pvr_volcanic_log_bisect_rp(g4a2_bisect);
+
+   const uint32_t cache_gen = cmd_buffer->cache_gen;
+   const uint64_t dims_key = ((uint64_t)height << 32) | (uint64_t)width;
+   const uint32_t clear_mask = sub_cmd->color_clear_mask;
+   const uint32_t mask_key =
+      (view_mask & 0xffU) |
+      ((sub_cmd->color_load_mask & 0xffU) << 8) |
+      ((sub_cmd->color_store_mask & 0xffU) << 16) |
+      ((clear_mask & 0xffU) << 24);
+   const bool has_color_views = (color_views != NULL);
+   const bool can_memo =
+      g4a2_bisect == NULL &&
+      !PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM) &&
+      (!precomputed_mrt || precomputed_mrt->num_tile_buffers == 0U) &&
+      !sub_cmd->needs_bgnd_color_clear &&
+      sub_cmd->layers == 1U &&
+      cache_gen != 0U &&
+      (sub_cmd->color_load_mask | sub_cmd->color_store_mask | clear_mask) <= 0xffU;
+   struct pvr_volcanic_cmd_draw_caches *rp_caches =
+      can_memo ? pvr_volcanic_cmd_ensure_gfx_caches(cmd_buffer) : NULL;
+   struct pvr_volcanic_cmd_gfx_caches *rp_gfx =
+      rp_caches ? rp_caches->gfx : NULL;
+   uint32_t rp_victim_slot = 0U;
+
+   if (likely(rp_gfx != NULL)) {
+      const uint32_t last_slot =
+         rp_gfx->rp_pbe_isp_cache_last_slot &
+         (PVR_VOLCANIC_RP_PBE_ISP_CACHE_SIZE - 1U);
+      const struct pvr_image_view *const view0 = cmd_buffer->color_views[0];
+      bool found_empty = false;
+      uint32_t best_lru_gen = UINT32_MAX;
+
+      for (uint32_t step = 0U; step < PVR_VOLCANIC_RP_PBE_ISP_CACHE_SIZE; step++) {
+         /* Probe last_slot, then last_slot ^ 1 so A<->B ping-pong hits in 2
+          * probes without touching unused slots 2..3, while still visiting all
+          * 4 slots bijectively for 3-4 target passes.
+          */
+         const uint32_t slot = last_slot ^ step;
+         struct pvr_volcanic_rp_pbe_isp_cache_entry *e =
+            &rp_gfx->rp_pbe_isp_cache[slot];
+         if (e->valid_gen != cache_gen) {
+            if (!found_empty) {
+               rp_victim_slot = slot;
+               found_empty = true;
+            }
+            continue;
+         }
+         if (!found_empty && e->mru_gen < best_lru_gen) {
+            best_lru_gen = e->mru_gen;
+            rp_victim_slot = slot;
+         }
+         /* Fast cache-line-0 scalar pre-filter for ping-pong/multi-pass lookups. */
+         if (e->color_views[0] != view0 ||
+             e->dims_key != dims_key ||
+             e->mask_key != mask_key)
+            continue;
+         if (e->view_index != sub_cmd->view_index ||
+             e->ds_format != sub_cmd->ds_format ||
+             e->samples != sub_cmd->samples ||
+             e->max_fs_shared_dwords != sub_cmd->max_fs_shared_dwords ||
+             e->pout_dwords != sub_cmd->pout_dwords ||
+             e->has_color_views != has_color_views ||
+             !(precomputed_mrt
+                  ? (e->mrt_tile_buffer_regs ==
+                     (uint8_t)precomputed_mrt->tile_buffer_regs)
+                  : e->mrt_is_default) ||
+             memcmp(&e->render_area, &sub_cmd->render_area,
+                    sizeof(e->render_area)) != 0)
+            continue;
+
+         bool match = true;
+         uint32_t m = view_mask;
+         while (m) {
+            const uint32_t i = u_bit_scan(&m);
+            const struct pvr_image_view *iview = cmd_buffer->color_views[i];
+            if (e->color_views[i] != iview) {
+               match = false;
+               break;
+            }
+            if (precomputed_mrt &&
+                e->rt_pout_or_tb[i] != precomputed_mrt->rts[i].pout_or_tb) {
+               match = false;
+               break;
+            }
+            const struct pvr_image *img = pvr_image_view_get_image(iview);
+            if (e->img_dev_addr[i] != img->dev_addr.addr ||
+                e->fbcdc_bound[i] != (uint8_t)img->fbcdc.bound ||
+                e->fbcdc_encoded_addr[i] != img->fbcdc.encoded_addr.addr ||
+                e->fbcdc_tile_shape[i] != (uint8_t)img->fbcdc.tile_shape ||
+                e->img_format[i] != iview->vk.format ||
+                e->img_base_mip[i] != iview->vk.base_mip_level ||
+                e->img_base_layer[i] != iview->vk.base_array_layer ||
+                memcmp(&e->img_extent[i], &iview->vk.extent,
+                       sizeof(iview->vk.extent)) != 0) {
+               match = false;
+               break;
+            }
+            if ((clear_mask & BITFIELD_BIT(i)) &&
+                memcmp(&e->clear_color[i], &sub_cmd->clear_values[i].color,
+                       sizeof(VkClearColorValue)) != 0) {
+               match = false;
+               break;
+            }
+         }
+         if (likely(match)) {
+            e->mru_gen = ++rp_gfx->rp_pbe_isp_cache_mru_gen;
+            rp_gfx->rp_pbe_isp_cache_last_slot = (uint8_t)slot;
+            memcpy(sub_cmd->color_formats, e->img_format,
+                   sizeof(sub_cmd->color_formats));
+            sub_cmd->isp_xtp_pipe_enable = e->isp_xtp_pipe_enable;
+            memcpy(sub_cmd->pbe_state_words, e->pbe_state_words,
+                   sizeof(sub_cmd->pbe_state_words));
+            memcpy(sub_cmd->pbe_reg_words, e->pbe_reg_words,
+                   sizeof(sub_cmd->pbe_reg_words));
+            sub_cmd->load_tile_clip_align_x =
+               MAX2(sub_cmd->load_tile_clip_align_x,
+                    e->load_tile_clip_align_x);
+            sub_cmd->load_tile_clip_align_y =
+               MAX2(sub_cmd->load_tile_clip_align_y,
+                    e->load_tile_clip_align_y);
+            sub_cmd->eot_pds_data_offset = e->eot_pds_data_offset;
+            sub_cmd->eot_usc_dwords = e->eot_usc_dwords;
+            if (e->eot_usc_dwords) {
+               memcpy(sub_cmd->eot_usc_words, e->eot_usc_words,
+                      PVR_DW_TO_BYTES(e->eot_usc_dwords));
+            }
+            memcpy(sub_cmd->pds_bgnd, e->pds_bgnd,
+                   sizeof(sub_cmd->pds_bgnd));
+            memcpy(sub_cmd->pds_pr_bgnd, e->pds_pr_bgnd,
+                   sizeof(sub_cmd->pds_pr_bgnd));
+            memcpy(sub_cmd->usc_clear_register, e->usc_clear_register,
+                   sizeof(sub_cmd->usc_clear_register));
+            sub_cmd->hw_color_clear_active = e->hw_color_clear_active;
+            memcpy(sub_cmd->bgnd_pds_blob, e->bgnd_pds_blob,
+                   sizeof(sub_cmd->bgnd_pds_blob));
+            sub_cmd->bgnd_usc_dwords = 0U;
+            sub_cmd->bgnd_tex_state_addr = e->bgnd_tex_state_addr;
+            return;
+         }
+      }
+   }
+
+   pvr_volcanic_setup_render_pass_pbe_isp_slow(
+      cmd_buffer, sub_cmd, has_color_views, dims_key, mask_key, cache_gen,
+      precomputed_mrt, rp_gfx, rp_victim_slot);
 }
 
 static bool pvr_volcanic_upload_sh_dma_pds(
