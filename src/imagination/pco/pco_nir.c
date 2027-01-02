@@ -10461,12 +10461,11 @@ volcanic_alu_const_f32(const nir_alu_src *src, float *f_out)
    if (!nir_src_is_const(src->src))
       return false;
    uint32_t u = nir_src_comp_as_uint(src->src, src->swizzle[0]);
-   if (u == 0x80000000U)
+   uint32_t mag = u & 0x7fffffffU;
+   if ((mag != 0U && mag < 0x00800000U) || mag >= 0x7f800000U || u == 0x80000000U)
       return false;
    float f;
    memcpy(&f, &u, sizeof(f));
-   if (!isfinite(f))
-      return false;
    *f_out = f;
    return true;
 }
