@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave119-pco-isa-elide-s8-bfi",
+  "wave_kind": "performance",
+  "target_sha": "4a9d271efa3c8f28a2ee0cd3d1729920779d1c89",
+  "hypotheses": [
+    {
+      "id": "h1-s8-neg-lane-and-int-u32-wrap-elide",
+      "title": "Compact negative S8 lane 1..3 SC constants, normalize 32-bit wrapping INT.MUL/MAD formats to U32 (3->2 dw), and audit remaining ISA min_words floors",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:pco_volcanic_sc_lookup_s8_neg_b0,vcompact_int_try_s8_neg,vcompact_int,vemit_int_add_u8_sc,vemit_int_mov_u8_sc",
+      "attribution": "Extends pco_volcanic_sc_lookup_s8_neg_b0() and vcompact_int_try_s8_neg() from U8-only to both U8 (1..127) and S8 (val != 0 && val != 0x80), rewriting the 7 negative S8 lane 1..3 SC constants (-112, -72, -64, -16, -4, -3, -2) into negated positive S8.b0 operands, and extends vemit_int_add_u8_sc()/vemit_int_mov_u8_sc() to emit negative -128..-1 immediates via S8 SC instead of CTRL.LIMM. In vcompact_int(), normalizes 32-bit wrapping S32->U32 formats on INT.MUL/MAD (when !abs && !neg) and unused src2_fmt->U8 on INT.ADD, clearing Word 2 bit 0 (int_s2fmt_bits[1]) for 3->2 dw trailing-word elision. Audits ISA_MOV/ISA_DMA/ISA_ITR/ISA_PSB_WR/ISA_DOT8 pack_elide floors: MOV/DMA/ITR/PSB_WR already use min_words=1 with 0 un-elided default trailing words across the 778-FS corpus, while DOT8 keeps dot8_fw ? 3 : 2. Combined with h2/h3 on the 778-FS corpus (DXT-48-1536 71.2.2448.1212 & CXTP-48-1536 70.3.2448.1042, RBA=1): changed=75/778, final -2200 B (2021556->2019356), all -4832 B (4480892->4476060), T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0, wf=+0, wa=+0 (top shrinkers: w3_f63ce947 -176 B, w3_e4fcbe78 -92 B, doom_08851f23 -80 B, w3_4e194e04 -76 B, w3_61958dcb -76 B, doom_44a3579d -60 B, doom_28bcbd70 -56 B).",
+      "independent": true
+    },
+    {
+      "id": "h2-bfi-int-sh-reuse-and-bit-shift-fusion",
+      "title": "Reuse int_sh cache in PCO_OP_BFI, compact 4-dw BIT NOT to 2-3 dw XOR SC[36], and fuse LSL+logiop and logiop+shift into single BIT_LUT16 packets",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_bit,vtry_emit_shl_logiop_bit,vtry_emit_logiop_shift_bit,vemit_pco_instr",
+      "attribution": "Removes PCO_OP_BFI's redundant manual vemit_sh_to_int() so vemit_bit() delegates to vemit_stage_sh_to_int() (hitting the per-block int_sh[] cache and const_pool demotion). Rewrites 4-dw BIT_LUT16 NOT (lut=0x5555/0x3333) to 2-3 dw XOR with SC[36] (lut=0x6666). Adds vtry_emit_shl_logiop_bit() fusing PCO_OP_SHIFT(LSL)+PCO_OP_LOGICAL(OR/AND/XOR) via pre-LUT LSL (src_sel=2, tst_op0=2, sft2_mode=8) and vtry_emit_logiop_shift_bit() fusing PCO_OP_LOGICAL(AND/OR/XOR)+PCO_OP_SHIFT(LSL/SHR/ASR) via post-LUT shift (mask_mode=4, tst_op0=4, src_sel=3, sh_c=1..3), both guarded against elided_shift_sh_instr/elided_instr and predicated dead-temp kills. Restricts BIT_LUT16 wf_tail coalescing to unshifted src_sel==3 && sft2_mode==0 ops.",
+      "independent": true
+    },
+    {
+      "id": "h3-w210-audit-p2-soundness-fixes",
+      "title": "Reject F32 subnormals under HW FTZ in NIR min/max and clamp folds, and harden vtry_emit_shr_and_bit ref/predicated-kill guards",
+      "change_ref": "src/imagination/pco/pco_nir_algebraic.py:const_finite_nonzero;src/imagination/pco/pco_nir.c:volcanic_alu_const_f32;src/imagination/pco/pco_binary_volcanic.c:vtry_emit_shr_and_bit",
+      "attribution": "Tightens const_finite_nonzero (pco_nir_algebraic.py) and volcanic_alu_const_f32 (pco_nir.c) to reject F32 subnormals (0 < mag < 0x00800000) that flush to zero on Volcanic hardware, preventing invalid bcsel->fmin/fmax and nested clamp folding. Gates speculative vmap_ref(instr->src[0]) behind pco_ref_is_reg() and requires unconditional exec_cnd (ALWAYS or EXEC_MASK) before treating a subsequent write as a dead-temp kill in vtry_emit_shr_and_bit() (plus elided_shift_sh_instr/elided_instr guards and SSBO invalidation). Covered by 7 new unit tests in test_volcanic_w119_elide_s8neg_bfi_bitfuse().",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 119 PCO commit 4a9d271efa3c8f28a2ee0cd3d1729920779d1c89 touching src/imagination/pco/pco_binary_volcanic.c, src/imagination/pco/pco_nir.c, src/imagination/pco/pco_nir_algebraic.py, and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "3-dword INT.MUL/MAD S32 wrapping encodings, uncompacted negative S8 lane 1..3 SC immediates, redundant BFI SH-to-INTERNAL staging, 4-dword BIT NOT (0x5555/0x3333) encodings, serial shift+logical / logical+shift BIT pairs, plus W210 subnormal FTZ and predicated-kill soundness guards. Host 778-FS corpus vs W210 (0dd1308b, both DXT-48-1536 71.2.2448.1212 & CXTP-48-1536 70.3.2448.1042, RBA=1): changed=75/778, final -2200 B (2021556->2019356), all -4832 B (4480892->4476060), T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0, wf=+0, wa=+0. Host imagination test suite (MALLOC_PERTURB_=10, MESA_SHADER_CACHE_DISABLE=true): 45/45 PASS (0 fail, 0 skip, 0 timeout); debugoptimized (-Db_ndebug=false) matrix #66 (129 vtxins) PASS. Android ARM64 NDK 27.3.13750724 build passed all LL-NDK ELF, 16 KiB PT_LOAD, BTI+PAC, symbols-check, and 16 KiB zipalign gates.",
+    "silicon_profile": "Dual-phone silicon proof of W119 PCO ARM64 build (cand.so sha256 d04ea412fec7692cd8c7d0348b161a0068cf2374e4776409ee1950ca48a6ca7d) vs W210 baseline (base.so sha256 96beaf164883ffb3820f0d8d0ba74d63178137f6fd9e0ff55423169da55d2c15). CXTP-48-1536 (0x70244810, 1286 MHz locked, prime core pinned taskset 40, VOTES_RESTORED=1286000000 1286000000, gpu ok=True wedged=False degraded=False pre & post): smoke FBCDC=1 & FBCDC=0 PASS (verify_pixels=1, failures=0, rc=0); fmt 1136/1136 cases / 43/43 formats wrong=0 guard-bytes-changed=0 FMT_CMP=EXACT; comp 3/3 (light_16, ao3_half, taa) cross=0.000 max=0.000 written=100.0 CMP=EXACT; fsgap 4/4 (gta_d16be1d9, w3_af00d4e5, w3_da53153c, doom_18fc461d) diff=0.000 max=0.000. CXTP 8-round ABBA (4 rounds x fwd+rev, 15 reps/run, linear p95 of 8 run medians, batt 26.3->27.8 C, bad_diff=0): ao3_half 1.1357->1.1295 ms (-0.54%, p95 1.2815->1.2149 ms [-5.20%], 5/8 wins), w3_da53153c 3.6959->3.6879 ms (-0.22%, p95 3.8821->3.6970 ms [-4.77%], 5/8 wins), doom_18fc461d 3.3472->3.3452 ms (-0.06%, p95 3.3592->3.3482 ms [-0.33%], 5/8 wins), light_16 14.1840->14.1822 ms (-0.01%, p95 14.2937->14.2849 ms [-0.06%], 5/8 wins), taa 2.9899->2.9920 ms (+0.07%, p95 3.0447->3.0931 ms [+1.59%], 4/8 wins), gta_d16be1d9 7.0776->7.1086 ms (+0.44%, p95 7.1267->7.1384 ms [+0.16%], 3/8 wins), w3_af00d4e5 3.9935->4.0128 ms (+0.48%, p95 4.0086->4.0221 ms [+0.34%], 3/8 wins). DXT-48-1536 (0x71244812, unrooted, prime core pinned taskset 80, gpu ok=True wedged=False degraded=False pre & post): smoke FBCDC=1 & FBCDC=0 PASS (verify_pixels=1, failures=0, rc=0); fmt 1136/1136 cases / 43/43 formats wrong=0 guard-bytes-changed=0 FMT_CMP=EXACT; comp 3/3 cross=0.000 max=0.000 written=100.0 CMP=EXACT; fsgap 4/4 diff=0.000 max=0.000. DXT 8-round ABBA (4 rounds x fwd+rev, 15 reps/run, linear p95 of 8 run medians, batt 25.7->26.4 C, bad_diff=0): ao3_half 6.2001->5.8401 ms (-5.81%, p95 6.6760->6.8490 ms [+2.59%], 4/8 wins), light_16 26.2435->26.1950 ms (-0.18%, p95 27.6783->27.6529 ms [-0.09%], 4/8 wins), doom_18fc461d 4.2188->4.2117 ms (-0.17%, p95 4.2754->4.2249 ms [-1.18%], 5/8 wins), w3_da53153c 4.1829->4.1807 ms (-0.05%, p95 4.2350->4.2731 ms [+0.90%], 2/8 wins), taa 10.7574->10.7713 ms (+0.13%, p95 11.1018->10.9211 ms [-1.63%], 5/8 wins), gta_d16be1d9 9.7557->9.7731 ms (+0.18%, p95 11.6885->11.5648 ms [-1.06%], 7/8 wins), w3_af00d4e5 4.3292->4.3424 ms (+0.30%, p95 4.3886->4.3717 ms [-0.38%], 4/8 wins).",
+    "matched_frame_time_ms": {
+      "baseline_median": 1.1357,
+      "candidate_median": 1.1295,
+      "baseline_tail": 1.2815,
+      "candidate_tail": 1.2149,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "0x70244810 locked 1286 MHz & 0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, prime core pinned, batt 25.7-27.8 C)",
+      "candidate": "0x70244810 locked 1286 MHz & 0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, prime core pinned, batt 25.7-27.8 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
