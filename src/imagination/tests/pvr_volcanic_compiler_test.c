@@ -23313,6 +23313,7 @@ static void test_volcanic_w117_smp2dw_s8neg_alg(pco_ctx *volcanic_ctx);
 static void test_volcanic_w118_legalize_bit_u8_alg(pco_ctx *volcanic_ctx);
 static void test_volcanic_w119_elide_s8neg_bfi_bitfuse(pco_ctx *volcanic_ctx);
 static void test_volcanic_w120_u16_elide_bit3_audit(pco_ctx *volcanic_ctx);
+static void test_volcanic_w121_ldbounded_ibfe_audit(pco_ctx *volcanic_ctx);
 static void test_volcanic_fs_ld_block_12b_batch(pco_ctx *volcanic_ctx);
 
 void test_volcanic_robust_ubo(pco_ctx *ctx);
@@ -23594,6 +23595,7 @@ int main(void)
       test_volcanic_w118_legalize_bit_u8_alg(volcanic_ctx);
       test_volcanic_w119_elide_s8neg_bfi_bitfuse(volcanic_ctx);
       test_volcanic_w120_u16_elide_bit3_audit(volcanic_ctx);
+      test_volcanic_w121_ldbounded_ibfe_audit(volcanic_ctx);
       ralloc_free(csf4_ctx);
    }
    test_volcanic_dxvk_zink_shaders(volcanic_ctx);
@@ -27318,19 +27320,22 @@ int main(void)
          bool expect_lsr;
       };
       const struct pco_ibfe_case pcases[] = {
-         { "const_w0",       true,  4U,  0U, 1U, 0U, 0U, 0U, false, false, false },
-         { "const_off32",    true, 32U,  4U, 1U, 0U, 0U, 0U, false, false, false },
-         { "const_w32",      true,  0U, 32U, 1U, 0U, 0U, 0U, false, false, false },
-         { "const_sum32",    true, 16U, 16U, 1U, 0U, 0U, 0U, false, true,  false },
-         { "const_sum_gt32", true, 28U,  8U, 1U, 0U, 0U, 0U, false, true,  false },
-         { "const_mid",      true,  8U,  8U, 1U, 0U, 0U, 0U, true,  true,  false },
-         { "const_lsb1",     true,  0U,  1U, 1U, 0U, 0U, 0U, true,  true,  false },
-         { "const_msb1",     true, 31U,  1U, 1U, 0U, 0U, 0U, false, true,  false },
-         { "const_alias",    true,  8U,  8U, 0U, 0U, 0U, 0U, true,  true,  false },
-         { "dyn_distinct",  false,  0U,  0U, 3U, 0U, 1U, 2U, true,  true,  true  },
-         { "dyn_alias_val", false,  0U,  0U, 0U, 0U, 1U, 2U, true,  true,  true  },
-         { "dyn_alias_off", false,  0U,  0U, 1U, 0U, 1U, 2U, true,  true,  true  },
-         { "dyn_alias_wid", false,  0U,  0U, 2U, 0U, 1U, 2U, true,  true,  true  },
+         { "const_w0",          true,  4U,  0U, 1U, 0U, 0U, 0U, false, false, false },
+         { "const_off32",       true, 32U,  4U, 1U, 0U, 0U, 0U, false, false, false },
+         { "const_w32",         true,  0U, 32U, 1U, 0U, 0U, 0U, false, false, false },
+         { "const_sum32",       true, 16U, 16U, 1U, 0U, 0U, 0U, false, true,  false },
+         { "const_sum_gt32",    true, 28U,  8U, 1U, 0U, 0U, 0U, false, true,  false },
+         { "const_s8_b0",       true,  0U,  8U, 1U, 0U, 0U, 0U, false, false, false },
+         { "const_mid",         true,  8U,  8U, 1U, 0U, 0U, 0U, false, false, false },
+         { "const_s16_h0",      true,  0U, 16U, 1U, 0U, 0U, 0U, false, false, false },
+         { "const_mid_unalign", true,  5U,  7U, 1U, 0U, 0U, 0U, true,  true,  false },
+         { "const_lsb1",        true,  0U,  1U, 1U, 0U, 0U, 0U, true,  true,  false },
+         { "const_msb1",        true, 31U,  1U, 1U, 0U, 0U, 0U, false, true,  false },
+         { "const_alias",       true,  8U,  8U, 0U, 0U, 0U, 0U, false, false, false },
+         { "dyn_distinct",     false,  0U,  0U, 3U, 0U, 1U, 2U, true,  true,  true  },
+         { "dyn_alias_val",    false,  0U,  0U, 0U, 0U, 1U, 2U, true,  true,  true  },
+         { "dyn_alias_off",    false,  0U,  0U, 1U, 0U, 1U, 2U, true,  true,  true  },
+         { "dyn_alias_wid",    false,  0U,  0U, 2U, 0U, 1U, 2U, true,  true,  true  },
       };
       static const uint32_t vals[] = {
          0x00000000U, 0xffffffffU, 0x80000000U, 0x7fffffffU,
@@ -27465,9 +27470,17 @@ int main(void)
                         else if (iv.src1.bank == PCO_VOLCANIC_BANK_SC) bb = pco_volcanic_sc_table[iv.src1.index];
                         else if (iv.src1.bank == PCO_VOLCANIC_BANK_SH) bb = shareds[iv.src1.index];
                         else if (iv.src1.bank == PCO_VOLCANIC_BANK_INTERNAL) bb = internals[iv.src1.index];
+                        if (iv.src0_fmt == PCO_VOLCANIC_INT_FMT_S8)
+                           a = (uint32_t)(int32_t)(int8_t)((a >> (iv.src0_elem * 8U)) & 0xffU);
+                        else if (iv.src0_fmt == PCO_VOLCANIC_INT_FMT_U8)
+                           a = (a >> (iv.src0_elem * 8U)) & 0xffU;
+                        else if (iv.src0_fmt == PCO_VOLCANIC_INT_FMT_S16)
+                           a = (uint32_t)(int32_t)(int16_t)((a >> ((iv.src0_elem & 1U) * 16U)) & 0xffffU);
+                        else if (iv.src0_fmt == PCO_VOLCANIC_INT_FMT_U16)
+                           a = (a >> ((iv.src0_elem & 1U) * 16U)) & 0xffffU;
                         if (iv.src0_neg) a = 0U - a;
                         if (iv.src1_neg) bb = 0U - bb;
-                        uint32_t r = a + bb;
+                        uint32_t r = (iv.res_fmt == PCO_VOLCANIC_INT_ALU_MOV_TEST) ? a : (a + bb);
                         if (iv.dst0.bank == PCO_VOLCANIC_BANK_TEMP) temps[iv.dst0.index] = r;
                         else if (iv.dst0.bank == PCO_VOLCANIC_BANK_INTERNAL) internals[iv.dst0.index] = r;
                      } else if (pco_volcanic_decode_bit(words + w, len, &bv, NULL)) {
@@ -46313,4 +46326,330 @@ test_volcanic_w120_u16_elide_bit3_audit(pco_ctx *volcanic_ctx)
    }
 
    printf("PASS: volcanic_w120_u16_elide_bit3_audit\n");
+}
+
+static void
+test_volcanic_w121_ldbounded_ibfe_audit(pco_ctx *volcanic_ctx)
+{
+   /* 1. Rank #4 Phase A: LD_BOUNDED span-head promotion into >=2 LD_BLOCK
+    * span (both static offset and dynamic base as in hot light loops).
+    */
+   for (unsigned dyn = 0U; dyn < 2U; ++dyn) {
+      pco_builder pb = volcanic_schedule_test_builder(
+         volcanic_ctx, dyn ? "w121_ldbounded_head_dyn" : "w121_ldbounded_head_const");
+      pco_shader *shader = pb.func->parent_shader;
+      shader->stage = MESA_SHADER_COMPUTE;
+      pco_ref sh_base = pco_ref_hwreg_vec(16, PCO_REG_CLASS_SHARED, 2);
+      pco_ref sh_sz = pco_ref_hwreg(18, PCO_REG_CLASS_SHARED);
+      pco_ref r_lim = pco_ref_hwreg(19, PCO_REG_CLASS_TEMP);
+      pco_ref r_blim = pco_ref_hwreg(20, PCO_REG_CLASS_TEMP);
+      pco_ref r_o0 = pco_ref_hwreg(22, PCO_REG_CLASS_TEMP);
+      pco_ref r_o1 = pco_ref_hwreg(21, PCO_REG_CLASS_TEMP);
+      pco_ref r_o2 = pco_ref_hwreg(18, PCO_REG_CLASS_TEMP);
+      pco_ref r_d0 = pco_ref_hwreg(10, PCO_REG_CLASS_TEMP);
+      pco_ref r_d1 = pco_ref_hwreg_vec(12, PCO_REG_CLASS_TEMP, 3);
+      pco_ref r_d2 = pco_ref_hwreg_vec(4, PCO_REG_CLASS_TEMP, 4);
+      pco_logical(&pb, r_lim, pco_ref_null(), sh_sz, pco_ref_null(),
+                  pco_ref_imm32(~3U), .logiop = PCO_LOGIOP_AND);
+      pco_logical(&pb, r_blim, pco_ref_null(), sh_sz, pco_ref_null(),
+                  pco_ref_imm32(~15U), .logiop = PCO_LOGIOP_AND);
+      if (!dyn) {
+         pco_movi32(&pb, r_o0, pco_ref_imm32(0x10U));
+         pco_movi32(&pb, r_o1, pco_ref_imm32(0x20U));
+         pco_movi32(&pb, r_o2, pco_ref_imm32(0x30U));
+      }
+      pco_ld_bounded(&pb, r_d0, pco_ref_drc(PCO_DRC_0), pco_ref_imm32(1U),
+                     sh_base, r_o0, r_o0, r_lim);
+      pco_wdf(&pb, pco_ref_drc(PCO_DRC_0));
+      pco_ld_block(&pb, r_d1, pco_ref_drc(PCO_DRC_0), pco_ref_imm32(3U),
+                   sh_base, r_o1, r_lim, r_blim);
+      pco_wdf(&pb, pco_ref_drc(PCO_DRC_0));
+      pco_ld_block(&pb, r_d2, pco_ref_drc(PCO_DRC_0), pco_ref_imm32(4U),
+                   sh_base, r_o2, r_lim, r_blim);
+      pco_wdf(&pb, pco_ref_drc(PCO_DRC_0));
+      shader->data.common.temps = 24;
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w121 LD_BOUNDED span-head encode OK");
+      const uint32_t *w = pco_shader_binary_data(shader);
+      unsigned dw = pco_shader_binary_size(shader) / sizeof(*w);
+      unsigned cndst_cnt = 0U, cndef_cnt = 0U, cndend_cnt = 0U;
+      unsigned unguarded_dma_ld = 0U;
+      for (unsigned off = 0U; off < dw;) {
+         unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
+         if (fam == PCO_VOLCANIC_FAM_COND) {
+            struct pco_volcanic_cond cv;
+            assert(pco_volcanic_decode_cond(w + off, len, &cv, NULL));
+            if (cv.op == PCO_VOLCANIC_COND_CNDST && cv.p0 == 1U)
+               cndst_cnt++;
+            else if (cv.op == PCO_VOLCANIC_COND_CNDEF)
+               cndef_cnt++;
+            else if (cv.op == PCO_VOLCANIC_COND_CNDEND)
+               cndend_cnt++;
+         } else if (fam == PCO_VOLCANIC_FAM_DMA) {
+            struct pco_volcanic_dma dv;
+            assert(pco_volcanic_decode_dma(w + off, len, &dv, NULL));
+            if (dv.op == PCO_VOLCANIC_DMA_LD &&
+                dv.cc == PCO_VOLCANIC_CC_EXEC_MASK && cndst_cnt == 1U &&
+                cndef_cnt == 0U)
+               unguarded_dma_ld++;
+         }
+         off += len;
+      }
+      if (!dyn) {
+         test_check(cndst_cnt == 1U && cndef_cnt == 1U && cndend_cnt == 1U &&
+                       unguarded_dma_ld == 3U,
+                    "w121 static LD_BOUNDED span-head absorbed into 3-load unguarded fast path");
+      } else {
+         test_check(cndst_cnt == 1U && cndef_cnt == 1U && cndend_cnt == 1U &&
+                       unguarded_dma_ld == 2U,
+                    "w121 dynamic LD_BOUNDED stays outside 2-load LD_BLOCK diamond");
+      }
+      ralloc_free(ralloc_parent(shader));
+   }
+
+   /* 2. Pure PCO_OP_LD_BOUNDED spans (without >=2 LD_BLOCK) stay unpromoted
+    * (no CNDST diamond bloat; Phase B rejected after corpus/test evaluation).
+    */
+   {
+      pco_builder pb = volcanic_schedule_test_builder(
+         volcanic_ctx, "w121_ldbounded_pure_unpromoted");
+      pco_shader *shader = pb.func->parent_shader;
+      shader->stage = MESA_SHADER_FRAGMENT;
+      pco_ref sh_base = pco_ref_hwreg_vec(16, PCO_REG_CLASS_SHARED, 2);
+      pco_ref sh_sz = pco_ref_hwreg(18, PCO_REG_CLASS_SHARED);
+      pco_ref r_lim = pco_ref_hwreg(10, PCO_REG_CLASS_TEMP);
+      pco_ref r_off = pco_ref_hwreg(11, PCO_REG_CLASS_TEMP);
+      pco_logical(&pb, r_lim, pco_ref_null(), sh_sz, pco_ref_null(),
+                  pco_ref_imm32(~3U), .logiop = PCO_LOGIOP_AND);
+      const uint32_t offs[4] = { 0x10U, 0x20U, 0x30U, 0x40U };
+      for (unsigned k = 0U; k < 4U; ++k) {
+         pco_movi32(&pb, r_off, pco_ref_imm32(offs[k]));
+         pco_ld_bounded(&pb, pco_ref_hwreg(k, PCO_REG_CLASS_TEMP),
+                        pco_ref_drc(PCO_DRC_0), pco_ref_imm32(1U),
+                        sh_base, r_off, r_off, r_lim);
+         pco_wdf(&pb, pco_ref_drc(PCO_DRC_0));
+      }
+      shader->data.common.temps = 12;
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w121 pure LD_BOUNDED encode OK");
+      const uint32_t *w = pco_shader_binary_data(shader);
+      unsigned dw = pco_shader_binary_size(shader) / sizeof(*w);
+      unsigned cndst_cnt = 0U;
+      for (unsigned off = 0U; off < dw;) {
+         unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+         if (pco_volcanic_classify_w0(w[off]) == PCO_VOLCANIC_FAM_COND) {
+            struct pco_volcanic_cond cv;
+            assert(pco_volcanic_decode_cond(w + off, len, &cv, NULL));
+            if (cv.op == PCO_VOLCANIC_COND_CNDST && cv.p0 == 1U)
+               cndst_cnt++;
+         }
+         off += len;
+      }
+      test_check(cndst_cnt == 0U && shader->data.volcanic.dma_loads == 4U,
+                 "w121 pure LD_BOUNDED span stays unpromoted (4 dma_loads, 0 diamonds)");
+      ralloc_free(ralloc_parent(shader));
+   }
+
+   /* 3. Rank #2: Constant PCO_OP_IBFE S8/S16 INT specialization & remaining
+    * constant PCO_OP_UBFE fused BIT_LUT16 + temp_u5 + high-reg U8.b3/U16.h1.
+    */
+   {
+      pco_builder pb = volcanic_schedule_test_builder(volcanic_ctx, "w121_ibfe_ubfe_const");
+      pco_shader *shader = pb.func->parent_shader;
+      shader->stage = MESA_SHADER_FRAGMENT;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r64 = pco_ref_hwreg(64, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+      pco_ref r4 = pco_ref_hwreg(4, PCO_REG_CLASS_TEMP);
+      pco_ref r5 = pco_ref_hwreg(5, PCO_REG_CLASS_TEMP);
+      pco_ref r6 = pco_ref_hwreg(6, PCO_REG_CLASS_TEMP);
+      pco_ref r7 = pco_ref_hwreg(7, PCO_REG_CLASS_TEMP);
+      pco_ref r8 = pco_ref_hwreg(8, PCO_REG_CLASS_TEMP);
+      pco_ref r9 = pco_ref_hwreg(9, PCO_REG_CLASS_TEMP);
+      pco_ibfe(&pb, r1, r0, pco_ref_imm32(0U), pco_ref_imm32(8U));    /* S8.b0 */
+      pco_ibfe(&pb, r2, r0, pco_ref_imm32(16U), pco_ref_imm32(8U));   /* S8.b2 */
+      pco_ibfe(&pb, r3, r64, pco_ref_imm32(24U), pco_ref_imm32(8U));  /* S8.b3 (hi) */
+      pco_ibfe(&pb, r4, r0, pco_ref_imm32(0U), pco_ref_imm32(16U));   /* S16.h0 */
+      pco_ibfe(&pb, r5, r64, pco_ref_imm32(16U), pco_ref_imm32(16U)); /* S16.h1 (hi) */
+      /* UBFE (off=4, width=1): pre_mask = 0x10 = SC[39], off = 4 = SC[61] ->
+       * single fused BIT_LUT16 + sets temp_u5[r6] (so subsequent dyn LSR skips &0x1f).
+       */
+      pco_ubfe(&pb, r6, r0, pco_ref_imm32(4U), pco_ref_imm32(1U));
+      pco_shift(&pb, r7, r0, r6, pco_ref_null(), .shiftop = PCO_SHIFTOP_SHR);
+      /* UBFE high-reg U16.h1 and U8.b3 */
+      pco_ubfe(&pb, r8, r64, pco_ref_imm32(16U), pco_ref_imm32(16U));
+      pco_ubfe(&pb, r9, r64, pco_ref_imm32(24U), pco_ref_imm32(8U));
+      shader->data.common.temps = 65;
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w121 IBFE/UBFE const specialization encode OK");
+      const uint32_t *w = pco_shader_binary_data(shader);
+      unsigned dw = pco_shader_binary_size(shader) / sizeof(*w);
+      bool saw_s8_b0 = false, saw_s8_b2 = false, saw_s8_b3 = false;
+      bool saw_s16_h0 = false, saw_s16_h1 = false;
+      bool saw_u16_h1 = false, saw_u8_b3 = false;
+      bool saw_fused_ubfe = false, saw_and_1f = false;
+      for (unsigned off = 0U; off < dw;) {
+         unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+         enum pco_volcanic_family fam = pco_volcanic_classify_w0(w[off]);
+         if (fam == PCO_VOLCANIC_FAM_INT) {
+            struct pco_volcanic_int iv;
+            assert(pco_volcanic_decode_int(w + off, len, &iv, NULL));
+            if (iv.res_fmt == PCO_VOLCANIC_INT_ALU_MOV_TEST) {
+               if (iv.src0_fmt == PCO_VOLCANIC_INT_FMT_S8 && iv.src0_elem == 0U) saw_s8_b0 = true;
+               if (iv.src0_fmt == PCO_VOLCANIC_INT_FMT_S8 && iv.src0_elem == 2U) saw_s8_b2 = true;
+               if (iv.src0_fmt == PCO_VOLCANIC_INT_FMT_S8 && iv.src0_elem == 3U) saw_s8_b3 = true;
+               if (iv.src0_fmt == PCO_VOLCANIC_INT_FMT_S16 && iv.src0_elem == 0U) saw_s16_h0 = true;
+               if (iv.src0_fmt == PCO_VOLCANIC_INT_FMT_S16 && iv.src0_elem == 1U) saw_s16_h1 = true;
+               if (iv.src0_fmt == PCO_VOLCANIC_INT_FMT_U16 && iv.src0_elem == 1U) saw_u16_h1 = true;
+               if (iv.src0_fmt == PCO_VOLCANIC_INT_FMT_U8 && iv.src0_elem == 3U) saw_u8_b3 = true;
+            }
+         } else if (fam == PCO_VOLCANIC_FAM_BIT_LUT16) {
+            struct pco_volcanic_bit bv;
+            assert(pco_volcanic_decode_bit(w + off, len, &bv, NULL));
+            if (bv.sh_c == 2U && bv.mask_mode == 4U && bv.tst_op0 == 4U &&
+                bv.lut == 0x8888U && bv.src0.bank == PCO_VOLCANIC_BANK_SC &&
+                pco_volcanic_sc_table[bv.src0.index] == 4U &&
+                bv.src2.bank == PCO_VOLCANIC_BANK_SC &&
+                pco_volcanic_sc_table[bv.src2.index] == 0x10U)
+               saw_fused_ubfe = true;
+            if (bv.lut == 0x8888U && bv.sh_c == 0U &&
+                ((bv.src0.bank == PCO_VOLCANIC_BANK_SC && bv.src0.index == 78U) ||
+                 (bv.src1.bank == PCO_VOLCANIC_BANK_SC && bv.src1.index == 78U)))
+               saw_and_1f = true;
+         }
+         off += len;
+      }
+      test_check(saw_s8_b0 && saw_s8_b2 && saw_s8_b3 && saw_s16_h0 && saw_s16_h1 &&
+                    saw_u16_h1 && saw_u8_b3 && saw_fused_ubfe && !saw_and_1f,
+                 "w121 IBFE S8/S16 + UBFE fused BIT_LUT16/temp_u5/high-reg verified");
+      ralloc_free(ralloc_parent(shader));
+   }
+
+   /* 4. W214-P2-1: cross-block EXEC_MASK overwrite must NOT kill ALWAYS producer
+    * (so ALWAYS LSL + ALWAYS OR with separate dst must NOT fuse when next block
+    * overwrites tmp under EXEC_MASK before an ALWAYS read).
+    */
+   {
+      pco_builder pb = volcanic_schedule_test_builder(volcanic_ctx, "w121_w214_p2_1");
+      pco_shader *shader = pb.func->parent_shader;
+      shader->stage = MESA_SHADER_FRAGMENT;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      pco_ref r3 = pco_ref_hwreg(3, PCO_REG_CLASS_TEMP);
+      pco_shift(&pb, r1, r0, pco_ref_imm32(8U), pco_ref_null(),
+                .shiftop = PCO_SHIFTOP_LSL, .exec_cnd = PCO_EXEC_CND_EX_ZX);
+      pco_logical(&pb, r2, pco_ref_null(), r1, pco_ref_null(), r3,
+                  .logiop = PCO_LOGIOP_OR, .exec_cnd = PCO_EXEC_CND_EX_ZX);
+      pco_block *b2 = pco_block_create(pb.func);
+      b2->cf_node.parent = &pb.func->cf_node;
+      b2->cf_node.flag = PCO_CF_NODE_FLAG_BODY;
+      list_addtail(&b2->cf_node.link, &pb.func->body);
+      pb.cursor = pco_cursor_after_block(b2);
+      pco_movi32(&pb, r1, pco_ref_imm32(0U), .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      pco_iadd32(&pb, r2, r2, r1, pco_ref_null(), .exec_cnd = PCO_EXEC_CND_EX_ZX);
+      shader->data.common.temps = 4;
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w121 W214-P2-1 cross-block ALWAYS encode OK");
+      const uint32_t *w = pco_shader_binary_data(shader);
+      unsigned dw = pco_shader_binary_size(shader) / sizeof(*w);
+      bool saw_fused_lsl = false;
+      for (unsigned off = 0U; off < dw;) {
+         unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+         if (pco_volcanic_classify_w0(w[off]) == PCO_VOLCANIC_FAM_BIT_LUT16) {
+            struct pco_volcanic_bit bv;
+            assert(pco_volcanic_decode_bit(w + off, len, &bv, NULL));
+            if (bv.src_sel == 2U && bv.sft2_mode == 8U)
+               saw_fused_lsl = true;
+         }
+         off += len;
+      }
+      test_check(!saw_fused_lsl,
+                 "w121 W214-P2-1 cross-block EXEC_MASK write does not kill ALWAYS producer");
+      ralloc_free(ralloc_parent(shader));
+   }
+
+   /* 5. W214-P2-2: case PCO_OP_SHIFT SHR+AND bitfield-split fusion must require
+    * strict ncc == cc (no ALWAYS->EXEC_MASK widening).
+    */
+   {
+      pco_builder pb = volcanic_schedule_test_builder(volcanic_ctx, "w121_w214_p2_2");
+      pco_shader *shader = pb.func->parent_shader;
+      shader->stage = MESA_SHADER_FRAGMENT;
+      pco_ref r0 = pco_ref_hwreg(0, PCO_REG_CLASS_TEMP);
+      pco_ref r1 = pco_ref_hwreg(1, PCO_REG_CLASS_TEMP);
+      pco_ref r2 = pco_ref_hwreg(2, PCO_REG_CLASS_TEMP);
+      /* shift_imm=10 (split 8+2), mask=0x3fffff (22 bits, shift+w==32 redundant) */
+      pco_shift(&pb, r1, r0, pco_ref_imm32(10U), pco_ref_null(),
+                .shiftop = PCO_SHIFTOP_SHR, .exec_cnd = PCO_EXEC_CND_EX_ZX);
+      pco_logical(&pb, r2, pco_ref_null(), r1, pco_ref_null(),
+                  pco_ref_imm32(0x3fffffU), .logiop = PCO_LOGIOP_AND,
+                  .exec_cnd = PCO_EXEC_CND_E1_ZX);
+      shader->data.common.temps = 3;
+      pco_end(shader);
+      pco_encode_ir(volcanic_ctx, shader);
+      test_check(pco_shader_encode_status(shader) == PCO_ENCODE_STATUS_OK,
+                 "w121 W214-P2-2 SHR+AND cc mismatch encode OK");
+      const uint32_t *w = pco_shader_binary_data(shader);
+      unsigned dw = pco_shader_binary_size(shader) / sizeof(*w);
+      bool saw_exec_mask_dst2 = false;
+      for (unsigned off = 0U; off < dw;) {
+         unsigned len = pco_volcanic_packet_len(w + off, dw - off);
+         if (pco_volcanic_classify_w0(w[off]) == PCO_VOLCANIC_FAM_BIT_LUT16) {
+            struct pco_volcanic_bit bv;
+            assert(pco_volcanic_decode_bit(w + off, len, &bv, NULL));
+            if (bv.dst0.bank == PCO_VOLCANIC_BANK_TEMP && bv.dst0.index == 2U &&
+                bv.cc == PCO_VOLCANIC_CC_EXEC_MASK)
+               saw_exec_mask_dst2 = true;
+         }
+         off += len;
+      }
+      test_check(saw_exec_mask_dst2,
+                 "w121 W214-P2-2 ALWAYS->EXEC_MASK SHR+AND preserves EXEC_MASK write to dst2");
+      ralloc_free(ralloc_parent(shader));
+   }
+
+   /* 6. W214-Nit-2: const_finite rejects F32 subnormals under HW FTZ. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     pco_ctx_nir_options(volcanic_ctx),
+                                                     "w121_subnormal_const_finite");
+      nir_def *x = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                  .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+      nir_def *sub = nir_imm_int(&b, 0x00000001U);
+      nir_def *is_nan = nir_fneu(&b, x, x);
+      nir_def *m = nir_fmul(&b, nir_fmin(&b, x, nir_imm_float(&b, 1.0f)), sub);
+      nir_def *sel = nir_bcsel(&b, is_nan, sub, m);
+      nir_store_output(&b, sel, nir_imm_int(&b, 0),
+                       .write_mask = 1,
+                       .io_semantics = { .location = FRAG_RESULT_DATA0, .num_slots = 1 });
+      pco_data data = { 0 };
+      pco_postprocess_nir(volcanic_ctx, b.shader, &data);
+      unsigned bcsel_cnt = 0U;
+      nir_foreach_function_impl (impl, b.shader) {
+         nir_foreach_block (blk, impl) {
+            nir_foreach_instr (instr, blk) {
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_bcsel)
+                  bcsel_cnt++;
+            }
+         }
+      }
+      test_check(bcsel_cnt > 0U,
+                 "w121 W214-Nit-2 F32 subnormal rejected by const_finite");
+      ralloc_free(b.shader);
+   }
+
+   printf("PASS: volcanic_w121_ldbounded_ibfe_audit\n");
 }
