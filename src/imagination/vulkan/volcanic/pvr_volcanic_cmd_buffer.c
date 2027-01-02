@@ -1453,7 +1453,8 @@ static void pvr_volcanic_cmd_buffer_reset_state_ex(
       util_dynarray_fini(&sub_cmd->gs_compact_ops);
       util_dynarray_fini(&sub_cmd->tess_batch_ops);
       util_dynarray_fini(&sub_cmd->written_imported_bos);
-      if (unlikely(sub_cmd->wait_events != NULL))
+      if (unlikely(sub_cmd->type == PVR_SUB_CMD_TYPE_EVENT &&
+                   sub_cmd->wait_events != NULL))
          vk_free(&cmd_buffer->vk.pool->alloc, sub_cmd->wait_events);
       if (sub_cmd->type == PVR_SUB_CMD_TYPE_GRAPHICS)
          pvr_volcanic_render_target_dataset_destroy(sub_cmd->rt_dataset);
@@ -3020,7 +3021,7 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
    struct pvr_volcanic_sub_cmd *sub_cmd;
 
    const size_t zero_bytes =
-      offsetof(struct pvr_volcanic_sub_cmd, written_image_addrs);
+      offsetof(struct pvr_volcanic_sub_cmd, last_clean_vbo_gen);
 
    if (!list_is_empty(&cmd_buffer->free_sub_cmds)) {
       sub_cmd = list_first_entry(&cmd_buffer->free_sub_cmds,
@@ -3052,6 +3053,8 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
    if (unlikely(cmd_buffer->device->volcanic.draw_attr)) {
       sub_cmd->da_sub_id =
          pvr_volcanic_draw_attr_next_sub_id(cmd_buffer->device->volcanic.draw_attr);
+      sub_cmd->da_kick_reason = 0U;
+      sub_cmd->da_has_shader_barrier = false;
       sub_cmd->da_wait_reasons = cmd_buffer->da_wait_reasons_pending;
       sub_cmd->da_wait_src_stage = cmd_buffer->da_wait_src_stage_pending;
       sub_cmd->da_wait_dst_stage = cmd_buffer->da_wait_dst_stage_pending;
@@ -3062,6 +3065,29 @@ alloc_sub_cmd(struct pvr_volcanic_cmd_buffer *cmd_buffer, enum pvr_sub_cmd_type 
       cmd_buffer->da_wait_dst_stage_pending = 0ULL;
       cmd_buffer->da_wait_src_access_pending = 0ULL;
       cmd_buffer->da_wait_dst_access_pending = 0ULL;
+   }
+   if (unlikely((cmd_buffer->device->queues &&
+                 cmd_buffer->device->queues[0].kick_prof) ||
+                cmd_buffer->device->volcanic.draw_attr ||
+                cmd_buffer->device->volcanic.prof_split_hash != 0U)) {
+      sub_cmd->prof_geom_hash[0] = 0U;
+      sub_cmd->prof_geom_hash[1] = 0U;
+      sub_cmd->prof_frag_hash[0] = 0U;
+      sub_cmd->prof_frag_hash[1] = 0U;
+      sub_cmd->prof_origins = 0U;
+      sub_cmd->prof_xfer_bytes = 0ULL;
+      sub_cmd->prof_xfer_w = 0U;
+      sub_cmd->prof_xfer_h = 0U;
+      sub_cmd->prof_part = 0U;
+      sub_cmd->prof_part_hash = 0U;
+      sub_cmd->prof_tess = false;
+      sub_cmd->prof_started = false;
+   }
+   if (unlikely(type == PVR_SUB_CMD_TYPE_EVENT)) {
+      sub_cmd->event_type = 0;
+      sub_cmd->event = NULL;
+      sub_cmd->wait_events = NULL;
+      sub_cmd->wait_event_count = 0U;
    }
    if (type != PVR_SUB_CMD_TYPE_GRAPHICS &&
        cmd_buffer->geom_hazard_check_pending) {
@@ -4919,7 +4945,8 @@ dynamic_barrier_can_defer_local_read(const struct pvr_volcanic_cmd_buffer *cmd,
                                      uint8_t write_src_mask)
 {
    const struct pvr_volcanic_sub_cmd *sub = cmd->current_sub_cmd;
-   if (!cmd->in_dynamic_rendering || cmd->dyn_view_mask || !sub ||
+   if (cmd->status != VK_SUCCESS || !cmd->in_dynamic_rendering ||
+       cmd->dyn_view_mask || !sub || !sub->rt_dataset ||
        sub->type != PVR_SUB_CMD_TYPE_GRAPHICS || sub->next_view ||
        sub->layers != 1U ||
        sub->samples > VK_SAMPLE_COUNT_1_BIT || !info || info->pNext ||
@@ -18541,18 +18568,13 @@ pvr_volcanic_dyn_dirty_any(const struct vk_dynamic_graphics_state *dyn)
    return false;
 }
 
-static inline bool __attribute__((always_inline))
-pvr_volcanic_draw_mru_dyn_offsets_match(
+static __attribute__((noinline)) bool
+pvr_volcanic_draw_mru_dyn_offsets_match_slow(
    const struct pvr_volcanic_draw_mru_entry *e,
    const struct pvr_volcanic_draw_state *draw)
 {
-   const uint32_t smask = e->dyn_set_mask;
-   if (likely(e->dyn_offset_count == 1U && smask && !(smask & (smask - 1U)))) {
-      const uint32_t s = (uint32_t)__builtin_ctz(smask);
-      return draw->gfx_dynamic_offsets[s][0] == e->dyn_offsets[0];
-   }
    uint32_t idx = 0U;
-   uint32_t mask = smask;
+   uint32_t mask = e->dyn_set_mask;
    while (mask) {
       const uint32_t s = u_bit_scan(&mask);
       const struct pvr_descriptor_set *set = e->desc_sets[s];
@@ -18565,6 +18587,105 @@ pvr_volcanic_draw_mru_dyn_offsets_match(
       }
    }
    return idx == e->dyn_offset_count;
+}
+
+static inline bool __attribute__((always_inline))
+pvr_volcanic_draw_mru_dyn_offsets_match(
+   const struct pvr_volcanic_draw_mru_entry *e,
+   const struct pvr_volcanic_draw_state *draw)
+{
+   const uint32_t smask = e->dyn_set_mask;
+   if (likely(e->dyn_offset_count == 1U && smask && !(smask & (smask - 1U)))) {
+      const uint32_t s = (uint32_t)__builtin_ctz(smask);
+      return draw->gfx_dynamic_offsets[s][0] == e->dyn_offsets[0];
+   }
+   return pvr_volcanic_draw_mru_dyn_offsets_match_slow(e, draw);
+}
+
+static __attribute__((noinline)) bool
+pvr_volcanic_draw_mru_match_multi_desc(
+   const struct pvr_volcanic_draw_mru_entry *e,
+   const struct pvr_volcanic_draw_state *draw,
+   bool *dyn_gen_diff_out)
+{
+   bool dyn_gen_diff = false;
+   uint32_t dmask = e->desc_mask;
+   while (dmask) {
+      const uint32_t s = u_bit_scan(&dmask);
+      const struct pvr_descriptor_set *set = draw->gfx_desc_sets[s];
+      if (set != e->desc_sets[s] ||
+          (set && set->update_gen != e->desc_gens[s]))
+         return false;
+      if (draw->dyn_offset_gen[s] != e->dyn_offset_gens[s])
+         dyn_gen_diff = true;
+   }
+   *dyn_gen_diff_out = dyn_gen_diff;
+   return true;
+}
+
+static __attribute__((noinline)) void
+pvr_volcanic_draw_mru_sync_multi_desc(
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   struct pvr_volcanic_draw_mru_entry *entry,
+   const struct pvr_volcanic_draw_state *draw)
+{
+   uint32_t dmask = entry->desc_mask;
+   while (dmask) {
+      const uint32_t s = u_bit_scan(&dmask);
+      const uint32_t cur_dyn_gen = draw->dyn_offset_gen[s];
+      sub_cmd->last_clean_desc_sets[s] = entry->desc_sets[s];
+      sub_cmd->last_clean_desc_gens[s] = entry->desc_gens[s];
+      sub_cmd->last_clean_dyn_offset_gens[s] = cur_dyn_gen;
+      entry->dyn_offset_gens[s] = cur_dyn_gen;
+   }
+}
+
+static __attribute__((noinline)) uint32_t
+pvr_volcanic_draw_mru_emit_scissor(
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   const struct pvr_volcanic_draw_mru_entry *entry,
+   uint64_t *dst,
+   bool emit_user_sc,
+   bool emit_vp_sc,
+   bool emit_sm)
+{
+   uint32_t q = 0U;
+   if (emit_user_sc) {
+      dst[q++] = pvr_volcanic_pack_dce_scissor_hdr(
+         1U, VOLCANIC_DCE_SCISSOR_TABLE_USER);
+      dst[q++] = entry->sc_rect;
+      sub_cmd->last_sc_rects[0] = entry->sc_rect;
+   }
+   if (emit_vp_sc) {
+      dst[q++] = pvr_volcanic_pack_dce_scissor_hdr(
+         1U, VOLCANIC_DCE_SCISSOR_TABLE_VIEWPORT_CLIP);
+      dst[q++] = entry->vp_rect;
+      sub_cmd->last_vp_rects[0] = entry->vp_rect;
+   }
+   if (emit_sm) {
+      dst[q++] = pvr_volcanic_pack_dce_sample_mask(entry->sample_mask);
+      sub_cmd->last_sample_mask = entry->sample_mask;
+   }
+   dst[q++] = pvr_volcanic_pack_dce_scissor_dbias_emit(
+      1U, emit_sm, emit_user_sc || emit_vp_sc);
+   sub_cmd->scissor_emit_count++;
+   return q;
+}
+
+static __attribute__((noinline)) void
+pvr_volcanic_draw_mru_emit_vs_sh(
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   const struct pvr_volcanic_pipeline *pipe,
+   const struct pvr_volcanic_draw_mru_entry *entry,
+   uint64_t *dst)
+{
+   memcpy(dst, entry->vs_sh_qws, sizeof(entry->vs_sh_qws));
+   memcpy(sub_cmd->last_vs_sh_qws, entry->vs_sh_qws, sizeof(entry->vs_sh_qws));
+   sub_cmd->last_vs_sh_valid = true;
+   sub_cmd->last_vs_sh_pipe = pipe;
+   sub_cmd->last_vs_sh_code = entry->vs_sh_code;
+   sub_cmd->last_vs_sh_data = entry->vs_sh_data;
+   sub_cmd->last_vs_sh_data_dw = entry->vs_sh_data_dw;
 }
 
 static __attribute__((noinline)) bool
@@ -18839,9 +18960,13 @@ pvr_volcanic_try_emit_draw_mru(
       prev_e->mru_gen == mru_gen &&
       prev_e->valid_gen == cache_gen;
    uint32_t start_slot = 0U;
-   if (prev_valid && prev_e->pipe != pipe && prev_e->delta_valid &&
-       prev_e->delta_from_slot < PVR_VOLCANIC_DRAW_MRU_ENTRIES) {
-      start_slot = prev_e->delta_from_slot;
+   if (prev_valid) {
+      if (prev_e->pipe == pipe) {
+         start_slot = prev_slot;
+      } else if (prev_e->delta_valid &&
+                 prev_e->delta_from_slot < PVR_VOLCANIC_DRAW_MRU_ENTRIES) {
+         start_slot = prev_e->delta_from_slot;
+      }
    }
 
    const uint32_t vbo_gen = cmd_buffer->draw.vertex_bindings_gen;
@@ -18872,31 +18997,22 @@ pvr_volcanic_try_emit_draw_mru(
             (e->raw_first_instance == fi && e->instance == instance)) ||
           (e->has_draw_id && e->draw_id != draw_id))
          continue;
-      bool desc_ok = true;
       bool dyn_gen_diff = false;
-      uint32_t dmask = e->desc_mask;
-      if (likely(dmask && !(dmask & (dmask - 1U)))) {
-         const uint32_t s = (uint32_t)__builtin_ctz(dmask);
-         const struct pvr_descriptor_set *set = cmd_buffer->draw.gfx_desc_sets[s];
-         if (set != e->desc_sets[s] ||
-             (set && set->update_gen != e->desc_gens[s]))
-            continue;
-         dyn_gen_diff =
-            cmd_buffer->draw.dyn_offset_gen[s] != e->dyn_offset_gens[s];
-      } else {
-         while (dmask) {
-            const uint32_t s = u_bit_scan(&dmask);
-            const struct pvr_descriptor_set *set = cmd_buffer->draw.gfx_desc_sets[s];
+      const uint32_t dmask = e->desc_mask;
+      if (dmask) {
+         if (likely(!(dmask & (dmask - 1U)))) {
+            const uint32_t s = (uint32_t)__builtin_ctz(dmask);
+            const struct pvr_descriptor_set *set =
+               cmd_buffer->draw.gfx_desc_sets[s];
             if (set != e->desc_sets[s] ||
-                (set && set->update_gen != e->desc_gens[s])) {
-               desc_ok = false;
-               break;
-            }
-            if (cmd_buffer->draw.dyn_offset_gen[s] != e->dyn_offset_gens[s])
-               dyn_gen_diff = true;
-         }
-         if (!desc_ok)
+                (set && set->update_gen != e->desc_gens[s]))
+               continue;
+            dyn_gen_diff =
+               cmd_buffer->draw.dyn_offset_gen[s] != e->dyn_offset_gens[s];
+         } else if (!pvr_volcanic_draw_mru_match_multi_desc(
+                       e, &cmd_buffer->draw, &dyn_gen_diff)) {
             continue;
+         }
       }
       if (dyn_gen_diff &&
           (!e->dyn_offsets_valid ||
@@ -18926,11 +19042,12 @@ pvr_volcanic_try_emit_draw_mru(
                                             &dd_addr))
       return true;
 
+   const bool same_slot = prev_valid && prev_slot == hit_slot;
    bool emit_ppp = false;
    bool delta_pds_only = false;
    uint32_t emit_ppp_count = 0U;
    pvr_dev_addr_t ppp_addr = PVR_DEV_ADDR_INVALID;
-   if (prev_valid && prev_slot == hit_slot) {
+   if (same_slot) {
       /* Self-transition: sub_cmd->last_ppp_words already matches entry->ppp_words.
        * Preserve any cached cross-entry transition delta.
        */
@@ -18957,7 +19074,7 @@ pvr_volcanic_try_emit_draw_mru(
    const bool emit_sm = (sub_cmd->last_sample_mask != entry->sample_mask);
    const bool emit_scissor = emit_user_sc || emit_vp_sc || emit_sm;
    const bool emit_vs_sh =
-      entry->has_vs_sh &&
+      unlikely(entry->has_vs_sh) &&
       (!sub_cmd->last_vs_sh_valid ||
        sub_cmd->last_vs_sh_pipe != pipe ||
        sub_cmd->last_vs_sh_code != entry->vs_sh_code ||
@@ -18965,14 +19082,9 @@ pvr_volcanic_try_emit_draw_mru(
        sub_cmd->last_vs_sh_data_dw != entry->vs_sh_data_dw);
    const bool emit_shader =
       !sub_cmd->last_vs_qws_valid ||
-      sub_cmd->last_vs_pipe != pipe ||
-      sub_cmd->last_vs_vtxins != entry->vs_vtxins ||
-      sub_cmd->last_vs_vtxouts != entry->vs_vtxouts ||
-      sub_cmd->last_vs_flat_vertex != entry->flat_vertex ||
-      sub_cmd->last_vs_pds_data_size != entry->vs_pds_data_size ||
-      sub_cmd->last_vs_pds_temp_size != entry->vs_pds_temp_size ||
-      sub_cmd->last_vs_pds_code_addr != entry->vs_pds_code_addr ||
-      sub_cmd->last_vs_pds_data_addr != entry->vs_pds_data_addr;
+      ((sub_cmd->last_vs_qws[0] ^ entry->vs_qws[0]) |
+       (sub_cmd->last_vs_qws[1] ^ entry->vs_qws[1]) |
+       (sub_cmd->last_vs_qws[2] ^ entry->vs_qws[2])) != 0ULL;
 
    const uint32_t total_qws =
       (emit_user_sc ? 2U : 0U) +
@@ -18991,39 +19103,16 @@ pvr_volcanic_try_emit_draw_mru(
    struct pvr_csb *const csb = &sub_cmd->control_stream;
    pvr_csb_set_relocation_mark(csb);
    uint64_t *dst = pvr_volcanic_csb_alloc_dwords_fast(csb, total_qws * 2U);
-   if (dst) {
+   if (likely(dst != NULL)) {
       uint32_t q = 0U;
-      if (emit_scissor) {
-         if (emit_user_sc) {
-            dst[q++] = pvr_volcanic_pack_dce_scissor_hdr(
-               1U, VOLCANIC_DCE_SCISSOR_TABLE_USER);
-            dst[q++] = entry->sc_rect;
-            sub_cmd->last_sc_rects[0] = entry->sc_rect;
-         }
-         if (emit_vp_sc) {
-            dst[q++] = pvr_volcanic_pack_dce_scissor_hdr(
-               1U, VOLCANIC_DCE_SCISSOR_TABLE_VIEWPORT_CLIP);
-            dst[q++] = entry->vp_rect;
-            sub_cmd->last_vp_rects[0] = entry->vp_rect;
-         }
-         if (emit_sm) {
-            dst[q++] = pvr_volcanic_pack_dce_sample_mask(entry->sample_mask);
-            sub_cmd->last_sample_mask = entry->sample_mask;
-         }
-         dst[q++] = pvr_volcanic_pack_dce_scissor_dbias_emit(
-            1U, emit_sm, emit_user_sc || emit_vp_sc);
-         sub_cmd->scissor_emit_count++;
+      if (unlikely(emit_scissor)) {
+         q += pvr_volcanic_draw_mru_emit_scissor(sub_cmd, entry, &dst[q],
+                                                 emit_user_sc, emit_vp_sc,
+                                                 emit_sm);
       }
-      if (emit_vs_sh) {
-         memcpy(&dst[q], entry->vs_sh_qws, sizeof(entry->vs_sh_qws));
+      if (unlikely(emit_vs_sh)) {
+         pvr_volcanic_draw_mru_emit_vs_sh(sub_cmd, pipe, entry, &dst[q]);
          q += 3U;
-         memcpy(sub_cmd->last_vs_sh_qws, entry->vs_sh_qws,
-                sizeof(entry->vs_sh_qws));
-         sub_cmd->last_vs_sh_valid = true;
-         sub_cmd->last_vs_sh_pipe = pipe;
-         sub_cmd->last_vs_sh_code = entry->vs_sh_code;
-         sub_cmd->last_vs_sh_data = entry->vs_sh_data;
-         sub_cmd->last_vs_sh_data_dw = entry->vs_sh_data_dw;
       }
       if (emit_ppp) {
          dst[q++] = pvr_volcanic_pack_dce_ppp_state_update_fast(ppp_addr,
@@ -19063,52 +19152,50 @@ pvr_volcanic_try_emit_draw_mru(
       q += 3U;
       assert(q == total_qws);
 
-      if (sub_cmd->last_ps_entry_va != entry->ps_entry_va) {
-         if (sub_cmd->last_ps_entry_va != 0ULL) {
-            sub_cmd->prev_ps_entry[0] = sub_cmd->last_ps_entry[0];
-            sub_cmd->prev_ps_entry[1] = sub_cmd->last_ps_entry[1];
-            sub_cmd->prev_ps_entry_va = sub_cmd->last_ps_entry_va;
+      if (!same_slot) {
+         if (sub_cmd->last_ps_entry_va != entry->ps_entry_va) {
+            if (sub_cmd->last_ps_entry_va != 0ULL) {
+               sub_cmd->prev_ps_entry[0] = sub_cmd->last_ps_entry[0];
+               sub_cmd->prev_ps_entry[1] = sub_cmd->last_ps_entry[1];
+               sub_cmd->prev_ps_entry_va = sub_cmd->last_ps_entry_va;
+            }
+            sub_cmd->last_ps_entry[0] = entry->ps_entry[0];
+            sub_cmd->last_ps_entry[1] = entry->ps_entry[1];
+            sub_cmd->last_ps_entry_va = entry->ps_entry_va;
          }
-         sub_cmd->last_ps_entry[0] = entry->ps_entry[0];
-         sub_cmd->last_ps_entry[1] = entry->ps_entry[1];
-         sub_cmd->last_ps_entry_va = entry->ps_entry_va;
+         sub_cmd->last_ppp_pipe = pipe;
+         sub_cmd->last_ppp_fb_w = entry->fb_w;
+         sub_cmd->last_ppp_fb_h = entry->fb_h;
+         sub_cmd->last_ppp_gs_viewport = 0U;
+         sub_cmd->last_ppp_has_ds = entry->has_ds;
+         sub_cmd->last_ppp_occ_pool = entry->occ_pool;
+         sub_cmd->last_ppp_occ_query = entry->occ_query;
+         sub_cmd->last_ppp_has_fs_pds = entry->has_fs_pds;
+         sub_cmd->last_ppp_pds_idx = entry->ppp_pds_idx;
+         sub_cmd->last_ppp_delta_hdr = entry->ppp_delta_hdr;
+         sub_cmd->last_ppp_fs_pds_blob_off = entry->fs_pds_blob_off;
+         sub_cmd->last_ppp_fs_tex_pds_code = entry->fs_tex_pds_code;
+         sub_cmd->last_ppp_fs_tex_pds_data = entry->fs_tex_pds_data;
+         sub_cmd->last_ppp_fs_tex_pds_dw = entry->fs_tex_pds_dw;
+         sub_cmd->last_ppp_fs_coeff_off = entry->fs_coeff_off;
+         sub_cmd->last_ppp_fs_usc_bytes = entry->fs_usc_bytes;
+         sub_cmd->last_ppp_valid = true;
+         sub_cmd->last_ppp_cache_valid = true;
       }
-      sub_cmd->last_ppp_pipe = pipe;
-      sub_cmd->last_ppp_fb_w = entry->fb_w;
-      sub_cmd->last_ppp_fb_h = entry->fb_h;
-      sub_cmd->last_ppp_gs_viewport = 0U;
-      sub_cmd->last_ppp_has_ds = entry->has_ds;
-      sub_cmd->last_ppp_occ_pool = entry->occ_pool;
-      sub_cmd->last_ppp_occ_query = entry->occ_query;
-      sub_cmd->last_ppp_has_fs_pds = entry->has_fs_pds;
-      sub_cmd->last_ppp_pds_idx = entry->ppp_pds_idx;
-      sub_cmd->last_ppp_delta_hdr = entry->ppp_delta_hdr;
-      sub_cmd->last_ppp_fs_pds_blob_off = entry->fs_pds_blob_off;
-      sub_cmd->last_ppp_fs_tex_pds_code = entry->fs_tex_pds_code;
-      sub_cmd->last_ppp_fs_tex_pds_data = entry->fs_tex_pds_data;
-      sub_cmd->last_ppp_fs_tex_pds_dw = entry->fs_tex_pds_dw;
-      sub_cmd->last_ppp_fs_coeff_off = entry->fs_coeff_off;
-      sub_cmd->last_ppp_fs_usc_bytes = entry->fs_usc_bytes;
-      sub_cmd->last_ppp_valid = true;
-      sub_cmd->last_ppp_cache_valid = true;
       sub_cmd->last_clean_sc_fast_ok = false;
 
-      uint32_t dmask = entry->desc_mask;
-      if (likely(dmask && !(dmask & (dmask - 1U)))) {
-         const uint32_t s = (uint32_t)__builtin_ctz(dmask);
-         const uint32_t cur_dyn_gen = cmd_buffer->draw.dyn_offset_gen[s];
-         sub_cmd->last_clean_desc_sets[s] = entry->desc_sets[s];
-         sub_cmd->last_clean_desc_gens[s] = entry->desc_gens[s];
-         sub_cmd->last_clean_dyn_offset_gens[s] = cur_dyn_gen;
-         entry->dyn_offset_gens[s] = cur_dyn_gen;
-      } else {
-         while (dmask) {
-            const uint32_t s = u_bit_scan(&dmask);
+      const uint32_t dmask = entry->desc_mask;
+      if (dmask) {
+         if (likely(!(dmask & (dmask - 1U)))) {
+            const uint32_t s = (uint32_t)__builtin_ctz(dmask);
             const uint32_t cur_dyn_gen = cmd_buffer->draw.dyn_offset_gen[s];
             sub_cmd->last_clean_desc_sets[s] = entry->desc_sets[s];
             sub_cmd->last_clean_desc_gens[s] = entry->desc_gens[s];
             sub_cmd->last_clean_dyn_offset_gens[s] = cur_dyn_gen;
             entry->dyn_offset_gens[s] = cur_dyn_gen;
+         } else {
+            pvr_volcanic_draw_mru_sync_multi_desc(sub_cmd, entry,
+                                                  &cmd_buffer->draw);
          }
       }
       uint32_t next_gen = ++cmd_buffer->draw_state_clean_gen_next;
@@ -19510,8 +19597,12 @@ static void pvr_volcanic_emit_dce_draw_common(
    bool have_bisect_bgnd = false;
    if (bisect_pstbl_bgnd_blob && sub_cmd->color_formats[0] != VK_FORMAT_UNDEFINED) {
       uint32_t bgnd_usc_words[32];
+      const VkClearColorValue clear_c =
+         (sub_cmd->color_clear_mask & BITFIELD_BIT(0))
+            ? sub_cmd->clear_values[0].color
+            : (VkClearColorValue){ 0 };
       const uint32_t bgnd_usc_dwords = pvr_volcanic_build_bgnd_clear_usc(
-         sub_cmd->color_formats[0], sub_cmd->clear_values[0].color, bgnd_usc_words);
+         sub_cmd->color_formats[0], clear_c, bgnd_usc_words);
       const uint32_t cache_line_size =
          pvr_get_slc_cache_line_size(&device->pdevice->dev_info);
       struct pvr_suballoc_bo *bgnd_usc_bo = NULL;
@@ -24189,9 +24280,13 @@ static void resume_render_view(struct pvr_volcanic_cmd_buffer *cmd,
       sub->zls_stride = prev->zls_stride;
       sub->sls_stride = prev->sls_stride;
    }
-   sub->prof_started = prev->prof_started;
-   sub->prof_part = prev->prof_part ? prev->prof_part + 1U : 0U;
-   sub->prof_part_hash = prev->prof_part_hash;
+   if (unlikely((cmd->device->queues && cmd->device->queues[0].kick_prof) ||
+                cmd->device->volcanic.draw_attr ||
+                cmd->device->volcanic.prof_split_hash != 0U)) {
+      sub->prof_started = prev->prof_started;
+      sub->prof_part = prev->prof_part ? prev->prof_part + 1U : 0U;
+      sub->prof_part_hash = prev->prof_part_hash;
+   }
    sub->writes_external_bo = prev->writes_external_bo;
    sub->writes_imported_bo = prev->writes_imported_bo;
    pvr_volcanic_copy_written_imported_bos(sub, prev);

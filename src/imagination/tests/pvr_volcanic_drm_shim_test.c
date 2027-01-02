@@ -81971,6 +81971,325 @@ run_wave107_ta_cpu_fast_child(void)
       p_vkDestroySampler(device, smp_b, NULL);
    }
 
+   /* Wave 119: sub_cmd zero-prefix bound, single-descriptor fast paths, and
+    * coalesced CPU buffer transfers.
+    */
+   {
+      STATIC_ASSERT(offsetof(struct pvr_volcanic_sub_cmd, last_clean_vbo_gen) <= 768U);
+      PFN_vkCreateDescriptorSetLayout p_vkCreateDSL =
+         (PFN_vkCreateDescriptorSetLayout)p_vkGetDeviceProcAddr(device, "vkCreateDescriptorSetLayout");
+      PFN_vkDestroyDescriptorSetLayout p_vkDestroyDSL =
+         (PFN_vkDestroyDescriptorSetLayout)p_vkGetDeviceProcAddr(device, "vkDestroyDescriptorSetLayout");
+      PFN_vkCreateDescriptorPool p_vkCreateDP =
+         (PFN_vkCreateDescriptorPool)p_vkGetDeviceProcAddr(device, "vkCreateDescriptorPool");
+      PFN_vkDestroyDescriptorPool p_vkDestroyDP =
+         (PFN_vkDestroyDescriptorPool)p_vkGetDeviceProcAddr(device, "vkDestroyDescriptorPool");
+      PFN_vkAllocateDescriptorSets p_vkAllocDS =
+         (PFN_vkAllocateDescriptorSets)p_vkGetDeviceProcAddr(device, "vkAllocateDescriptorSets");
+      PFN_vkUpdateDescriptorSets p_vkUpdateDS =
+         (PFN_vkUpdateDescriptorSets)p_vkGetDeviceProcAddr(device, "vkUpdateDescriptorSets");
+      PFN_vkCreateSampler p_vkCreateSampler =
+         (PFN_vkCreateSampler)p_vkGetDeviceProcAddr(device, "vkCreateSampler");
+      PFN_vkDestroySampler p_vkDestroySampler =
+         (PFN_vkDestroySampler)p_vkGetDeviceProcAddr(device, "vkDestroySampler");
+      PFN_vkCreateImageView p_vkCreateIV =
+         (PFN_vkCreateImageView)p_vkGetDeviceProcAddr(device, "vkCreateImageView");
+      PFN_vkDestroyImageView p_vkDestroyIV =
+         (PFN_vkDestroyImageView)p_vkGetDeviceProcAddr(device, "vkDestroyImageView");
+      PFN_vkCreateBuffer p_vkCreateBuf =
+         (PFN_vkCreateBuffer)p_vkGetDeviceProcAddr(device, "vkCreateBuffer");
+      PFN_vkDestroyBuffer p_vkDestroyBuf =
+         (PFN_vkDestroyBuffer)p_vkGetDeviceProcAddr(device, "vkDestroyBuffer");
+      PFN_vkGetBufferMemoryRequirements p_vkGetBufMR =
+         (PFN_vkGetBufferMemoryRequirements)p_vkGetDeviceProcAddr(device, "vkGetBufferMemoryRequirements");
+      PFN_vkBindBufferMemory p_vkBindBufMem =
+         (PFN_vkBindBufferMemory)p_vkGetDeviceProcAddr(device, "vkBindBufferMemory");
+      PFN_vkMapMemory p_vkMapMem =
+         (PFN_vkMapMemory)p_vkGetDeviceProcAddr(device, "vkMapMemory");
+      PFN_vkUnmapMemory p_vkUnmapMem =
+         (PFN_vkUnmapMemory)p_vkGetDeviceProcAddr(device, "vkUnmapMemory");
+      PFN_vkCmdFillBuffer p_vkCmdFillBuf =
+         (PFN_vkCmdFillBuffer)p_vkGetDeviceProcAddr(device, "vkCmdFillBuffer");
+      PFN_vkCmdUpdateBuffer p_vkCmdUpdateBuf =
+         (PFN_vkCmdUpdateBuffer)p_vkGetDeviceProcAddr(device, "vkCmdUpdateBuffer");
+      PFN_vkCmdCopyBuffer p_vkCmdCopyBuf =
+         (PFN_vkCmdCopyBuffer)p_vkGetDeviceProcAddr(device, "vkCmdCopyBuffer");
+      PFN_vkGetDeviceQueue p_vkGetQueue =
+         (PFN_vkGetDeviceQueue)p_vkGetDeviceProcAddr(device, "vkGetDeviceQueue");
+      PFN_vkQueueSubmit p_vkQueueSubmit =
+         (PFN_vkQueueSubmit)p_vkGetDeviceProcAddr(device, "vkQueueSubmit");
+      PFN_vkQueueWaitIdle p_vkQueueWaitIdle =
+         (PFN_vkQueueWaitIdle)p_vkGetDeviceProcAddr(device, "vkQueueWaitIdle");
+
+      VkBuffer bufs[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+      VkDeviceMemory bmem = VK_NULL_HANDLE;
+      for (unsigned i = 0U; i < 2U; i++) {
+         assert(p_vkCreateBuf(device, &(VkBufferCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = 256U,
+            .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+         }, NULL, &bufs[i]) == VK_SUCCESS);
+      }
+      VkMemoryRequirements bmr = { 0 };
+      p_vkGetBufMR(device, bufs[0], &bmr);
+      const VkDeviceSize balign = MAX2(bmr.alignment, 256U);
+      PFN_vkGetPhysicalDeviceMemoryProperties p_vkGetPDMP =
+         (PFN_vkGetPhysicalDeviceMemoryProperties)p_vkGetInstanceProcAddr(
+            instance, "vkGetPhysicalDeviceMemoryProperties");
+      VkPhysicalDeviceMemoryProperties mp119 = { 0 };
+      p_vkGetPDMP(pdev, &mp119);
+      uint32_t host_mt = UINT32_MAX;
+      for (uint32_t i = 0U; i < mp119.memoryTypeCount; i++) {
+         if ((bmr.memoryTypeBits & (1U << i)) &&
+             (mp119.memoryTypes[i].propertyFlags &
+              (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
+                (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            host_mt = i;
+            break;
+         }
+      }
+      assert(host_mt != UINT32_MAX);
+      assert(p_vkAllocateMemory(device, &(VkMemoryAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = balign * 2U + bmr.size,
+         .memoryTypeIndex = host_mt,
+      }, NULL, &bmem) == VK_SUCCESS);
+      assert(p_vkBindBufMem(device, bufs[0], bmem, 0U) == VK_SUCCESS);
+      assert(p_vkBindBufMem(device, bufs[1], bmem, balign) == VK_SUCCESS);
+
+      VkImageView iv119 = VK_NULL_HANDLE;
+      assert(p_vkCreateIV(device, &(VkImageViewCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = cimg,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = cfmt,
+         .components = { .r = VK_COMPONENT_SWIZZLE_B, .g = VK_COMPONENT_SWIZZLE_G,
+                         .b = VK_COMPONENT_SWIZZLE_R, .a = VK_COMPONENT_SWIZZLE_A },
+         .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0U, 1U, 0U, 1U },
+      }, NULL, &iv119) == VK_SUCCESS);
+      assert(pvr_image_view_from_handle(civ)->sampled_range_valid);
+      assert(pvr_image_view_from_handle(iv119)->sampled_range_valid);
+
+      VkSampler smp0 = VK_NULL_HANDLE, smp1 = VK_NULL_HANDLE;
+      assert(p_vkCreateSampler(device, &(VkSamplerCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_NEAREST,
+         .minFilter = VK_FILTER_NEAREST,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      }, NULL, &smp0) == VK_SUCCESS);
+      assert(p_vkCreateSampler(device, &(VkSamplerCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_LINEAR,
+         .minFilter = VK_FILTER_LINEAR,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+      }, NULL, &smp1) == VK_SUCCESS);
+
+      VkDescriptorSetLayoutBinding binds[3] = {
+         { .binding = 0U, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+           .descriptorCount = 1U, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+         { .binding = 1U, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+           .descriptorCount = 1U, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+         { .binding = 2U, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+           .descriptorCount = 1U, .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT },
+      };
+      VkDescriptorSetLayout dsl119 = VK_NULL_HANDLE;
+      assert(p_vkCreateDSL(device, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 3U, .pBindings = binds,
+      }, NULL, &dsl119) == VK_SUCCESS);
+      VkDescriptorPoolSize ps119[3] = {
+         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1U },
+         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1U },
+         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1U },
+      };
+      VkDescriptorPool dp119 = VK_NULL_HANDLE;
+      assert(p_vkCreateDP(device, &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1U, .poolSizeCount = 3U, .pPoolSizes = ps119,
+      }, NULL, &dp119) == VK_SUCCESS);
+      VkDescriptorSet ds119 = VK_NULL_HANDLE;
+      assert(p_vkAllocDS(device, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dp119, .descriptorSetCount = 1U,
+         .pSetLayouts = &dsl119,
+      }, &ds119) == VK_SUCCESS);
+
+      struct pvr_descriptor_set *set119 = pvr_descriptor_set_from_handle(ds119);
+      const struct pvr_descriptor_set_layout_binding *b0 = &set119->layout->bindings[0];
+      const struct pvr_descriptor_set_layout_binding *b1 = &set119->layout->bindings[1];
+      const struct pvr_descriptor_set_layout_binding *b2 = &set119->layout->bindings[2];
+
+      /* 1. Single UBO fast path: write -> repeat no-op -> churn. */
+      VkDescriptorBufferInfo bi0 = { bufs[0], 0U, 128U };
+      VkDescriptorBufferInfo bi1 = { bufs[1], 0U, 128U };
+      const uint32_t g0 = set119->update_gen;
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds119, .dstBinding = 0U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &bi0,
+      }, 0U, NULL);
+      assert(set119->update_gen == g0 + 1U);
+      if (set119->pool_mapping && set119->mapping)
+         assert(memcmp((const uint8_t *)set119->pool_mapping + b0->offset,
+                       (const uint8_t *)set119->mapping + b0->offset,
+                       sizeof(struct pvr_buffer_descriptor)) == 0);
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds119, .dstBinding = 0U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &bi0,
+      }, 0U, NULL);
+      assert(set119->update_gen == g0 + 1U);
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds119, .dstBinding = 0U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = &bi1,
+      }, 0U, NULL);
+      assert(set119->update_gen == g0 + 2U);
+      if (set119->pool_mapping && set119->mapping)
+         assert(memcmp((const uint8_t *)set119->pool_mapping + b0->offset,
+                       (const uint8_t *)set119->mapping + b0->offset,
+                       sizeof(struct pvr_buffer_descriptor)) == 0);
+
+      /* 2. Single COMBINED_IMAGE_SAMPLER fast path: write -> repeat no-op -> image churn -> sampler churn. */
+      VkDescriptorImageInfo ci0 = { smp0, civ, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo ci1 = { smp0, iv119, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      VkDescriptorImageInfo ci2 = { smp1, iv119, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+      const uint32_t g1 = set119->update_gen;
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds119, .dstBinding = 1U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &ci0,
+      }, 0U, NULL);
+      assert(set119->update_gen == g1 + 1U);
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds119, .dstBinding = 1U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &ci0,
+      }, 0U, NULL);
+      assert(set119->update_gen == g1 + 1U);
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds119, .dstBinding = 1U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &ci1,
+      }, 0U, NULL);
+      assert(set119->update_gen == g1 + 2U);
+      if (set119->pool_mapping && set119->mapping)
+         assert(memcmp((const uint8_t *)set119->pool_mapping + b1->offset,
+                       (const uint8_t *)set119->mapping + b1->offset,
+                       b1->stride) == 0);
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds119, .dstBinding = 1U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .pImageInfo = &ci2,
+      }, 0U, NULL);
+      assert(set119->update_gen == g1 + 3U);
+      if (set119->pool_mapping && set119->mapping)
+         assert(memcmp((const uint8_t *)set119->pool_mapping + b1->offset,
+                       (const uint8_t *)set119->mapping + b1->offset,
+                       b1->stride) == 0);
+      if (set119->tex_state_mapping) {
+         const struct pvr_sampler *ps1 = pvr_sampler_from_handle(smp1);
+         assert(memcmp((const uint8_t *)set119->tex_state_mapping +
+                          b1->tex_state_offset + sizeof(struct pvr_image_descriptor),
+                       ps1->descriptor.words,
+                       sizeof(ps1->descriptor.words)) == 0);
+      }
+
+      /* 3. Single SAMPLED_IMAGE fast path: write -> repeat no-op -> churn. */
+      const uint32_t g2 = set119->update_gen;
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds119, .dstBinding = 2U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &ci0,
+      }, 0U, NULL);
+      assert(set119->update_gen == g2 + 1U);
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds119, .dstBinding = 2U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &ci0,
+      }, 0U, NULL);
+      assert(set119->update_gen == g2 + 1U);
+      p_vkUpdateDS(device, 1U, &(VkWriteDescriptorSet){
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = ds119, .dstBinding = 2U, .descriptorCount = 1U,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &ci1,
+      }, 0U, NULL);
+      assert(set119->update_gen == g2 + 2U);
+      if (set119->pool_mapping && set119->mapping)
+         assert(memcmp((const uint8_t *)set119->pool_mapping + b2->offset,
+                       (const uint8_t *)set119->mapping + b2->offset,
+                       b2->stride) == 0);
+
+      /* 4. Coalesced CPU buffer transfer ops (FillBuffer zero + non-zero + UpdateBuffer + CopyBuffer). */
+      struct pvr_device *pvr_dev = pvr_device_from_handle(device);
+      const bool saved_cpu_xfer = pvr_dev->volcanic.cpu_transfer;
+      pvr_dev->volcanic.cpu_transfer = true;
+      VkQueue q119 = VK_NULL_HANDLE;
+      p_vkGetQueue(device, 0U, 0U, &q119);
+      const uint32_t upd_words[3] = { 0xa1b2c3d4U, 0x55667788U, 0xdeadbeefU };
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+      p_vkCmdFillBuf(cb, bufs[0], 0U, 64U, 0U);
+      p_vkCmdFillBuf(cb, bufs[0], 16U, 12U, 0x13572468U);
+      p_vkCmdUpdateBuf(cb, bufs[0], 32U, sizeof(upd_words), upd_words);
+      const VkBufferCopy copies[2] = {
+         { .srcOffset = 0U, .dstOffset = 0U, .size = 32U },
+         { .srcOffset = 32U, .dstOffset = 32U, .size = 32U },
+      };
+      p_vkCmdCopyBuf(cb, bufs[0], bufs[1], 2U, copies);
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      assert(p_vkQueueSubmit(q119, 1U, &(VkSubmitInfo){
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 1U,
+         .pCommandBuffers = &cb,
+      }, VK_NULL_HANDLE) == VK_SUCCESS);
+      assert(p_vkQueueWaitIdle(q119) == VK_SUCCESS);
+      pvr_dev->volcanic.cpu_transfer = saved_cpu_xfer;
+
+      uint8_t *bm = NULL;
+      assert(p_vkMapMem(device, bmem, 0U, balign * 2U, 0U, (void **)&bm) == VK_SUCCESS);
+      const uint32_t *dst_u32 = (const uint32_t *)(bm + balign);
+      for (unsigned i = 0U; i < 4U; i++)
+         assert(dst_u32[i] == 0U);
+      for (unsigned i = 4U; i < 7U; i++)
+         assert(dst_u32[i] == 0x13572468U);
+      assert(dst_u32[7] == 0U);
+      assert(dst_u32[8] == upd_words[0] && dst_u32[9] == upd_words[1] &&
+             dst_u32[10] == upd_words[2]);
+      for (unsigned i = 11U; i < 16U; i++)
+         assert(dst_u32[i] == 0U);
+      p_vkUnmapMem(device, bmem);
+
+      p_vkDestroyDP(device, dp119, NULL);
+      p_vkDestroyDSL(device, dsl119, NULL);
+      p_vkDestroySampler(device, smp0, NULL);
+      p_vkDestroySampler(device, smp1, NULL);
+      p_vkDestroyIV(device, iv119, NULL);
+      p_vkDestroyBuf(device, bufs[0], NULL);
+      p_vkDestroyBuf(device, bufs[1], NULL);
+      p_vkFreeMemory(device, bmem, NULL);
+   }
+
    p_vkDestroyPipeline(device, pipe, NULL);
    p_vkDestroyPipelineLayout(device, pl, NULL);
    p_vkDestroyShaderModule(device, fs_mod, NULL);

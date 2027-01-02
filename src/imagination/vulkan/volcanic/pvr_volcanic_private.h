@@ -1496,17 +1496,80 @@ enum pvr_volcanic_write_src_bit {
 
 struct pvr_volcanic_sub_cmd {
    struct list_head link;
-   enum pvr_sub_cmd_type type;
    struct pvr_csb control_stream;
+   struct util_dynarray shmem_patches;
+   struct util_dynarray transfer_ops;
+   struct util_dynarray indirect_draws;
+   struct util_dynarray query_ops;
+   struct util_dynarray pre_timestamp_ops;
+   struct util_dynarray post_timestamp_ops;
+   struct util_dynarray tess_resets;
+   /* Deduplicated list of imported BOs written by this sub-command. */
+   struct util_dynarray written_imported_bos;
+   struct util_dynarray gs_compact_ops;
+   struct util_dynarray tess_batch_ops;
+
+   size_t global_shmem_size;
+   pvr_dev_addr_t vis_test_base;
+   uint64_t tess_triangles;
+   /* Volcanic graphics DCE / PPP / PBE / ISP & render-pass state tracking */
+   struct pvr_rt_dataset *rt_dataset;
+   pvr_dev_addr_t scissor_base;
+   pvr_dev_addr_t dbias_base;
+   pvr_dev_addr_t dce_handle_addr;
+   const void *dce_handle_map;
+   pvr_dev_addr_t dce_resident_desc_addr;
+   const void *dce_resident_desc_map;
+   pvr_dev_addr_t dce_abort_handle_addr;
+   struct pvr_volcanic_sub_cmd *next_view;
+   pvr_dev_addr_t bgnd_tex_state_addr;
+   uint64_t last_ps_entry_va;
+   uint64_t prev_ps_entry_va;
+   /* Pre-pass compute sub-command for compute-lowered GS draws in this pass. */
+   struct pvr_volcanic_sub_cmd *gs_pre_compute_sub_cmd;
+
+   enum pvr_sub_cmd_type type;
    uint32_t dispatch_count;
-   uint32_t draw_count;
    uint32_t num_shared_regs;
+   /* Number of dispatches before the first API barrier. */
+   uint32_t barrier_dispatch_count;
+   uint32_t tess_grid_vbos;
+   uint32_t indirect_cs_end;
+   uint32_t spec_rej_rec_mask;
+   uint32_t dce_handle_count;
+   uint32_t fb_width;
+   uint32_t fb_height;
+   VkRect2D render_area;
+   VkSampleCountFlagBits samples;
+   uint32_t layers;
+   uint32_t view_index;
+   uint32_t pout_dwords;
+   uint32_t max_fs_shared_dwords;
+   uint32_t usc_pixel_output_ctrl;
+   uint32_t color_clear_mask;
+   uint32_t color_load_mask;
+   uint32_t color_store_mask;
+   VkFormat ds_format;
+   uint32_t clear_value_count;
+   uint32_t isp_ctl;
+   uint32_t isp_xtp_pipe_enable;
+   uint32_t eot_pds_data_offset;
+   uint32_t eot_usc_dwords;
+   uint32_t bgnd_usc_dwords;
+   /* Copy between this FBCDC image and its storage shadow, or 0. Skipped if, when
+    * the command buffer is submitted, the image is gone or never had a storage
+    * descriptor: then no shader can store to it.
+    */
+   uint32_t fbcdc_storage_id;
+   uint32_t global_shmem_active_stride;
+
+   uint16_t load_tile_clip_align_x;
+   uint16_t load_tile_clip_align_y;
+
    /* Set by API barriers, shaders with barriers and transfer dispatches. */
    bool uses_barrier;
    /* Set by API barriers only, unlike barriers within a workgroup. */
    bool has_api_barrier;
-   /* Number of dispatches before the first API barrier. */
-   uint32_t barrier_dispatch_count;
    /* PVR_VOLCANIC_LANE_* that wait for all work before this sub-command. */
    uint8_t wait_lanes;
    /* True only when every dependency that added PVR_VOLCANIC_LANE_GFX to
@@ -1523,8 +1586,6 @@ struct pvr_volcanic_sub_cmd {
    bool copy_release_pending;
    bool uses_global_shmem;
    bool simultaneous_use;
-   size_t global_shmem_size;
-   struct util_dynarray shmem_patches;
    bool last_was_fence;
    bool barrier_pending;
    bool has_compute_dispatch;
@@ -1539,15 +1600,6 @@ struct pvr_volcanic_sub_cmd {
    bool written_images_overflow;
    uint8_t written_image_count;
    bool cdm_terminated;
-   struct util_dynarray transfer_ops;
-   struct util_dynarray indirect_draws;
-   pvr_dev_addr_t vis_test_base;
-   struct util_dynarray query_ops;
-   struct util_dynarray pre_timestamp_ops;
-   struct util_dynarray post_timestamp_ops;
-   struct util_dynarray tess_resets;
-   uint64_t tess_triangles;
-   uint32_t tess_grid_vbos;
    bool has_xfb_writes;
    bool has_mem_write;
    uint8_t write_src_mask;
@@ -1559,73 +1611,9 @@ struct pvr_volcanic_sub_cmd {
    uint8_t spec_load_replay_mode;
    uint8_t spec_stencil_write_mask;
    uint8_t spec_stencil_read_mask;
-   uint32_t indirect_cs_end;
-   uint32_t spec_rej_rec_mask;
-   /* For the kick profiler, see struct pvr_kick_info. */
-   uint32_t prof_geom_hash[2];
-   uint32_t prof_frag_hash[2];
-   uint32_t prof_origins;
-   bool prof_tess;
-   /* Compute/transfer kick bytes and largest image extent for the kick profiler. */
-   uint64_t prof_xfer_bytes;
-   uint32_t prof_xfer_w;
-   uint32_t prof_xfer_h;
-   /* The part of a render which is split at shader changes, from 1. 0 is before
-    * the first draw, or not split.
-    */
-   uint32_t prof_part;
-   uint32_t prof_part_hash;
-   bool prof_started;
-
-   /* Opt-in host-side draw/dispatch/barrier attribution (only set when enabled). */
-   uint32_t da_sub_id;
-   uint8_t da_kick_reason;
-   bool da_has_shader_barrier;
-   uint32_t da_wait_reasons;
-   uint64_t da_wait_src_stage;
-   uint64_t da_wait_dst_stage;
-   uint64_t da_wait_src_access;
-   uint64_t da_wait_dst_access;
-
-   /* Volcanic event sub-command tracking (CmdSetEvent2/ResetEvent2/WaitEvents2) */
-   enum pvr_event_type event_type;
-   struct pvr_event *event;
-   struct pvr_event **wait_events;
-   uint32_t wait_event_count;
-
-   /* Volcanic graphics DCE / PPP / PBE / ISP & render-pass state tracking */
-   struct pvr_rt_dataset *rt_dataset;
-   pvr_dev_addr_t scissor_base;
-   pvr_dev_addr_t dbias_base;
-   pvr_dev_addr_t dce_handle_addr;
-   const void *dce_handle_map;
-   pvr_dev_addr_t dce_resident_desc_addr;
-   const void *dce_resident_desc_map;
-   pvr_dev_addr_t dce_abort_handle_addr;
-   uint32_t dce_handle_count;
-   uint32_t ppp_state_count;
-   uint32_t fb_width;
-   uint32_t fb_height;
-   VkRect2D render_area;
-   VkSampleCountFlagBits samples;
-   uint32_t layers;
-   uint32_t view_index;
-   struct pvr_volcanic_sub_cmd *next_view;
    bool has_resolve_attachment;
    bool has_active_draw_bbox;
    bool load_tile_clip_uncertain;
-   uint16_t draw_bbox_min_x;
-   uint16_t draw_bbox_min_y;
-   uint16_t draw_bbox_max_x;
-   uint16_t draw_bbox_max_y;
-   uint16_t load_tile_clip_align_x;
-   uint16_t load_tile_clip_align_y;
-   uint32_t pout_dwords;
-   uint32_t max_fs_shared_dwords;
-   uint32_t usc_pixel_output_ctrl;
-   uint32_t color_clear_mask;
-   uint32_t color_load_mask;
-   uint32_t color_store_mask;
    bool depth_clear;
    bool stencil_clear;
    bool depth_load;
@@ -1645,19 +1633,6 @@ struct pvr_volcanic_sub_cmd {
    bool any_draw_reads_stencil;
    bool any_draw_writes_stencil;
    bool has_inline_clear;
-   VkFormat ds_format;
-   VkClearDepthStencilValue ds_clear_value;
-   uint64_t isp_zlsctl;
-   uint64_t zls_words[3];
-   uint64_t pr_isp_zlsctl;
-   pvr_dev_addr_t zls_ds_addr;
-   uint32_t zls_array_pitch;
-   pvr_dev_addr_t sls_ds_addr;
-   uint32_t sls_array_pitch;
-   pvr_dev_addr_t isp_zload_store_base;
-   pvr_dev_addr_t isp_stencil_load_store_base;
-   uint32_t zls_stride;
-   uint32_t sls_stride;
    bool disable_pixel_merging;
    bool geom_wait_frag;
    bool geom_wait_frag_defer_to_queue;
@@ -1672,39 +1647,83 @@ struct pvr_volcanic_sub_cmd {
    uint8_t vs_read_count;
    bool gfx_read_unknown;
    uint8_t gfx_read_count;
-   uint32_t clear_value_count;
-   uint32_t isp_ctl;
-   uint32_t isp_xtp_pipe_enable;
-   uint64_t pds_bgnd[3];
-   uint64_t pds_pr_bgnd[3];
    bool hw_color_clear_active;
    bool needs_bgnd_color_clear;
-   uint32_t eot_pds_data_offset;
-   uint32_t eot_usc_dwords;
-   uint32_t bgnd_usc_dwords;
-   pvr_dev_addr_t bgnd_tex_state_addr;
+   /* The kick writes an imported/exported BO (attachment or CDM destination). */
+   bool writes_external_bo;
+   /* The kick writes an imported BO (implicit-sync AHB/dma-buf). */
+   bool writes_imported_bo;
+   /* Set if written_imported_bos overflowed or failed to allocate. */
+   bool imp_sync_fallback;
+   uint8_t fbcdc_storage_flags;
+   bool fbcdc_storage_skip;
+   bool has_fused_fbcdc_recompress;
+   bool gs_prev_may_alias_mem;
+   bool cdm_batch_independent;
+   /* Hot draw-loop control fields kept right before the unzeroed suffix so
+    * clean-gen / draw_mru checks share contiguous cache lines with
+    * last_clean_* and last_vs_* immediately below.
+    */
+   uint32_t draw_count;
    uint32_t last_ppp_count;
-   bool last_ppp_valid;
-   uint64_t last_ps_entry[2];
-   uint64_t last_ps_entry_va;
-   uint64_t prev_ps_entry[2];
-   uint64_t prev_ps_entry_va;
-   uint32_t last_fs_pds_blob[9];
-   uint32_t scissor_emit_count;
-   bool last_dce_sc_valid;
    uint32_t last_sc_vp_count;
    uint32_t last_sample_mask;
+   uint32_t last_clean_draw_gen;
+   uint32_t ppp_state_count;
+   uint32_t scissor_emit_count;
+   bool last_ppp_valid;
+   bool last_dce_sc_valid;
    bool last_db_enable;
-   float last_db_const;
-   float last_db_slope;
-   float last_db_clamp;
    bool last_vs_sh_valid;
-   uint64_t last_vs_sh_qws[3];
-   const struct pvr_volcanic_pipeline *last_vs_sh_pipe;
-   uint64_t last_vs_sh_code;
-   uint64_t last_vs_sh_data;
-   uint32_t last_vs_sh_data_dw;
    bool last_vs_qws_valid;
+   bool last_ppp_cache_valid;
+   bool last_clean_sc_fast_ok;
+
+   /* Cold scratch arrays and strictly guarded/conditionally initialized fields
+    * kept past last_clean_vbo_gen so alloc_sub_cmd() only zeroes the prefix
+    * above. Hot guarded draw-state fields (last_clean_*, last_vs_*, last_ppp_*)
+    * sit first for tight L1d cache-line locality on every draw.
+    */
+   uint32_t last_clean_vbo_gen;
+   uint32_t last_clean_occ_query;
+   const struct pvr_volcanic_pipeline *last_clean_pipe;
+   const struct pvr_query_pool *last_clean_occ_pool;
+   uint32_t last_clean_desc_mask;
+   uint32_t last_clean_max_safe_vtx_offset;
+   int64_t last_clean_raw_vtx_offset;
+   uint32_t last_clean_raw_first_instance;
+   uint32_t last_clean_instance;
+   uint32_t last_clean_draw_id;
+   uint32_t last_clean_topology;
+   bool last_clean_has_safe_vtx_range;
+   bool last_clean_ignore_first_instance;
+   bool last_clean_has_draw_id;
+   bool last_clean_primitive_restart;
+   bool last_clean_generate_prim_id;
+   bool last_clean_is_tri;
+   bool last_clean_rasterizer_discard;
+   bool last_clean_cull_all_tris;
+   uint8_t last_clean_rc_idx;
+   bool last_clean_rc_32x32;
+   uint32_t last_clean_rc_delta_hdr;
+   uint32_t last_clean_fb_w;
+   uint32_t last_clean_fb_h;
+   uint16_t last_clean_vp_min_x;
+   uint16_t last_clean_vp_max_x;
+   uint16_t last_clean_vp_min_y;
+   uint16_t last_clean_vp_max_y;
+   uint16_t last_clean_rc_full_r;
+   uint16_t last_clean_rc_full_b;
+   uint16_t last_clean_rc_left;
+   uint16_t last_clean_rc_right;
+   uint16_t last_clean_rc_top;
+   uint16_t last_clean_rc_bottom;
+   VkRect2D last_clean_area;
+   const struct pvr_descriptor_set *last_clean_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t last_clean_desc_gens[PVR_MAX_DESCRIPTOR_SETS];
+   uint32_t last_clean_dyn_offset_gens[PVR_MAX_DESCRIPTOR_SETS];
+
+   /* Guarded by last_vs_qws_valid. */
    uint64_t last_vs_qws[3];
    const struct pvr_volcanic_pipeline *last_vs_pipe;
    uint32_t last_vs_vtxins;
@@ -1714,7 +1733,18 @@ struct pvr_volcanic_sub_cmd {
    uint32_t last_vs_pds_temp_size;
    uint64_t last_vs_pds_code_addr;
    uint64_t last_vs_pds_data_addr;
-   bool last_ppp_cache_valid;
+
+   /* Guarded by last_vs_sh_valid. */
+   uint64_t last_vs_sh_qws[3];
+   const struct pvr_volcanic_pipeline *last_vs_sh_pipe;
+   uint64_t last_vs_sh_code;
+   uint64_t last_vs_sh_data;
+   uint32_t last_vs_sh_data_dw;
+
+   /* Guarded by last_ppp_count / last_ppp_valid / last_ppp_cache_valid. */
+   uint64_t last_ps_entry[2];
+   uint64_t prev_ps_entry[2];
+   uint32_t last_fs_pds_blob[9];
    bool last_ppp_has_ds;
    bool last_ppp_has_fs_pds;
    uint8_t last_ppp_pds_idx;
@@ -1731,78 +1761,69 @@ struct pvr_volcanic_sub_cmd {
    uint32_t last_ppp_fs_tex_pds_dw;
    uint64_t last_ppp_fs_coeff_off;
    uint32_t last_ppp_fs_usc_bytes;
-   uint32_t last_clean_draw_gen;
-   uint32_t last_clean_vbo_gen;
-   const struct pvr_volcanic_pipeline *last_clean_pipe;
-   const struct pvr_query_pool *last_clean_occ_pool;
-   uint32_t last_clean_occ_query;
-   uint32_t last_clean_desc_mask;
-   const struct pvr_descriptor_set *last_clean_desc_sets[PVR_MAX_DESCRIPTOR_SETS];
-   uint32_t last_clean_desc_gens[PVR_MAX_DESCRIPTOR_SETS];
-   uint32_t last_clean_dyn_offset_gens[PVR_MAX_DESCRIPTOR_SETS];
-   uint32_t last_clean_max_safe_vtx_offset;
-   int64_t last_clean_raw_vtx_offset;
-   uint32_t last_clean_raw_first_instance;
-   uint32_t last_clean_instance;
-   uint32_t last_clean_draw_id;
-   bool last_clean_has_safe_vtx_range;
-   bool last_clean_ignore_first_instance;
-   bool last_clean_has_draw_id;
-   bool last_clean_primitive_restart;
-   bool last_clean_generate_prim_id;
-   uint32_t last_clean_topology;
-   bool last_clean_sc_fast_ok;
-   bool last_clean_is_tri;
-   bool last_clean_rasterizer_discard;
-   bool last_clean_cull_all_tris;
-   uint8_t last_clean_rc_idx;
-   uint32_t last_clean_rc_delta_hdr;
-   uint32_t last_clean_fb_w;
-   uint32_t last_clean_fb_h;
-   uint16_t last_clean_vp_min_x;
-   uint16_t last_clean_vp_max_x;
-   uint16_t last_clean_vp_min_y;
-   uint16_t last_clean_vp_max_y;
-   uint16_t last_clean_rc_full_r;
-   uint16_t last_clean_rc_full_b;
-   uint16_t last_clean_rc_left;
-   uint16_t last_clean_rc_right;
-   uint16_t last_clean_rc_top;
-   uint16_t last_clean_rc_bottom;
-   bool last_clean_rc_32x32;
-   VkRect2D last_clean_area;
 
-   /* The kick writes an imported/exported BO (attachment or CDM destination). */
-   bool writes_external_bo;
-   /* The kick writes an imported BO (implicit-sync AHB/dma-buf). */
-   bool writes_imported_bo;
-   /* Set if written_imported_bos overflowed or failed to allocate. */
-   bool imp_sync_fallback;
-   /* Deduplicated list of imported BOs written by this sub-command. */
-   struct util_dynarray written_imported_bos;
+   /* Guarded by last_db_enable. */
+   float last_db_const;
+   float last_db_slope;
+   float last_db_clamp;
 
-   /* Pre-pass compute sub-command for compute-lowered GS draws in this pass. */
-   struct pvr_volcanic_sub_cmd *gs_pre_compute_sub_cmd;
-   struct util_dynarray gs_compact_ops;
-   struct util_dynarray tess_batch_ops;
-   /* Copy between this FBCDC image and its storage shadow, or 0. Skipped if, when
-    * the command buffer is submitted, the image is gone or never had a storage
-    * descriptor: then no shader can store to it.
-    */
-   uint32_t fbcdc_storage_id;
-   uint8_t fbcdc_storage_flags;
-   bool fbcdc_storage_skip;
-   bool has_fused_fbcdc_recompress;
-   uint32_t global_shmem_active_stride;
-   bool gs_prev_may_alias_mem;
-   bool cdm_batch_independent;
+   /* Guarded by has_active_draw_bbox. */
+   uint16_t draw_bbox_min_x;
+   uint16_t draw_bbox_min_y;
+   uint16_t draw_bbox_max_x;
+   uint16_t draw_bbox_max_y;
 
-   /* Cold scratch arrays kept at the end so alloc_sub_cmd() only zeroes the
-    * prefix below. Every array here is guarded by its length/valid flag or
-    * unconditionally initialized by pvr_volcanic_setup_render_pass_pbe_isp().
-    */
+   /* Guarded by depth_clear / stencil_clear. */
+   VkClearDepthStencilValue ds_clear_value;
+
+   /* Guarded by zls_configured / zls_has_depth / zls_has_stencil. */
+   uint64_t isp_zlsctl;
+   uint64_t zls_words[3];
+   uint64_t pr_isp_zlsctl;
+   pvr_dev_addr_t zls_ds_addr;
+   uint32_t zls_array_pitch;
+   pvr_dev_addr_t sls_ds_addr;
+   uint32_t sls_array_pitch;
+   pvr_dev_addr_t isp_zload_store_base;
+   pvr_dev_addr_t isp_stencil_load_store_base;
+   uint32_t zls_stride;
+   uint32_t sls_stride;
+
+   /* Unconditionally written by pvr_volcanic_setup_render_pass_pbe_isp(). */
+   uint64_t pds_bgnd[3];
+   uint64_t pds_pr_bgnd[3];
+
+   /* Kick profiler fields: zeroed in alloc_sub_cmd() when kick_prof/draw_attr/prof_split_hash active. */
+   uint32_t prof_geom_hash[2];
+   uint32_t prof_frag_hash[2];
+   uint32_t prof_origins;
+   uint64_t prof_xfer_bytes;
+   uint32_t prof_xfer_w;
+   uint32_t prof_xfer_h;
+   uint32_t prof_part;
+   uint32_t prof_part_hash;
+   bool prof_tess;
+   bool prof_started;
+
+   /* Opt-in draw/dispatch/barrier attribution: initialized in alloc_sub_cmd() when draw_attr != NULL. */
+   uint32_t da_sub_id;
+   uint8_t da_kick_reason;
+   bool da_has_shader_barrier;
+   uint32_t da_wait_reasons;
+   uint64_t da_wait_src_stage;
+   uint64_t da_wait_dst_stage;
+   uint64_t da_wait_src_access;
+   uint64_t da_wait_dst_access;
+
+   /* Volcanic event tracking: initialized in alloc_sub_cmd() when type == PVR_SUB_CMD_TYPE_EVENT. */
+   enum pvr_event_type event_type;
+   struct pvr_event *event;
+   struct pvr_event **wait_events;
+   uint32_t wait_event_count;
+
    uint64_t written_image_addrs[8];
    uint64_t written_image_ends[8];
+
    VkFormat color_formats[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    VkClearValue clear_values[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS];
    uint32_t pbe_state_words[PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS][3];

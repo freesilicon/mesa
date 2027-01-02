@@ -375,6 +375,51 @@ VkResult PVR_PER_ARCH(CreateImageView)(VkDevice _device,
       memcpy(iview->image_state[i].meta, &src_w[2], 16U);
    }
 
+   /* Precompute non-shadow sampled byte range so vkUpdateDescriptorSets can
+    * avoid recomputing view subresource bounds on every descriptor churn.
+    */
+   iview->sampled_range_valid = false;
+   if (!image->has_bptc_shadow && !image->fbcdc.storage) {
+      uint64_t r_addr = 0U;
+      uint64_t r_size = 0U;
+      if (pvr_volcanic_image_view_byte_range(image, iview, false,
+                                             &r_addr, &r_size)) {
+         iview->sampled_range_addr = r_addr;
+         iview->sampled_range_size = r_size;
+         iview->sampled_range_valid = true;
+      } else if (image->fbcdc.bound) {
+         if (image->fbcdc.split_ds &&
+             (iview->vk.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+             !(iview->vk.aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+            const uint64_t st_size =
+               (uint64_t)image->fbcdc.stencil.header_size +
+               image->fbcdc.stencil.data_bytes;
+            if (image->fbcdc.stencil.encoded_addr.addr && st_size) {
+               iview->sampled_range_addr = image->fbcdc.stencil.encoded_addr.addr;
+               iview->sampled_range_size = st_size;
+            } else {
+               iview->sampled_range_addr = 1U;
+               iview->sampled_range_size = 0U;
+            }
+         } else {
+            const uint64_t enc_size =
+               (uint64_t)image->fbcdc.header_size + image->fbcdc.data_bytes;
+            if (image->fbcdc.encoded_addr.addr && enc_size) {
+               iview->sampled_range_addr = image->fbcdc.encoded_addr.addr;
+               iview->sampled_range_size = enc_size;
+            } else {
+               iview->sampled_range_addr = 1U;
+               iview->sampled_range_size = 0U;
+            }
+         }
+         iview->sampled_range_valid = true;
+      } else if (image->dev_addr.addr && image->total_size) {
+         iview->sampled_range_addr = image->dev_addr.addr;
+         iview->sampled_range_size = image->total_size;
+         iview->sampled_range_valid = true;
+      }
+   }
+
    *pView = pvr_image_view_to_handle(iview);
    return VK_SUCCESS;
 }

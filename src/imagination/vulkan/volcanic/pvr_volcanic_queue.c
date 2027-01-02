@@ -2726,7 +2726,7 @@ pvr_volcanic_prof_tile_traffic(const struct pvr_device *device,
       }
    }
 
-   if (sub_cmd->isp_zlsctl != 0ULL) {
+   if (sub_cmd->zls_configured && sub_cmd->isp_zlsctl != 0ULL) {
       const uint32_t ctl_word = (uint32_t)sub_cmd->isp_zlsctl;
       const struct VOLCANIC_CR_ISP_ZLSCTL ctl =
          pvr_csb_unpack(&ctl_word, CR_ISP_ZLSCTL);
@@ -5519,6 +5519,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       geom_info.ppp_scissor_base = PVR_DEV_ADDR_INVALID;
       geom_info.ppp_dbias_base = PVR_DEV_ADDR_INVALID;
    }
+   const bool zls_ok = sub_cmd->zls_configured;
+   const uint64_t isp_zlsctl = zls_ok ? sub_cmd->isp_zlsctl : 0ULL;
    struct pvr_volcanic_kmd_frag_stream_info frag_info = {
       .isp_scissor_base =
          bind_scissor_dbias ? sub_cmd->scissor_base
@@ -5527,13 +5529,15 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
          bind_scissor_dbias ? sub_cmd->dbias_base
             : PVR_DEV_ADDR_INVALID,
       .isp_oclqry_base = sub_cmd->vis_test_base,
-      .isp_zlsctl = sub_cmd->isp_zlsctl,
-      .isp_zload_store_base = sub_cmd->isp_zload_store_base,
-      .isp_stencil_load_store_base = sub_cmd->isp_stencil_load_store_base,
+      .isp_zlsctl = isp_zlsctl,
+      .isp_zload_store_base =
+         zls_ok ? sub_cmd->isp_zload_store_base : PVR_DEV_ADDR_INVALID,
+      .isp_stencil_load_store_base =
+         zls_ok ? sub_cmd->isp_stencil_load_store_base : PVR_DEV_ADDR_INVALID,
       .border_color_table_addr = pvr_volcanic_border_color_table_addr(device),
       .usc_pixel_output_ctrl = sub_cmd->usc_pixel_output_ctrl,
       .isp_bgobjdepth = pvr_volcanic_encode_bgobjdepth(
-         sub_cmd->isp_zlsctl,
+         isp_zlsctl,
          sub_cmd->depth_clear ? sub_cmd->ds_clear_value.depth : 1.0f),
       .isp_bgobjvals =
          (enable_bg_tag ? 0x200U : 0U) |
@@ -5552,10 +5556,14 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
       .event_pixel_pds_info = (1U << 9) | 1U, /* usc_sr_size=1, const_size=1 */
       .view_idx = 0U,
       .event_pixel_pds_data = sub_cmd->eot_pds_data_offset,
-      .zls_stride = sub_cmd->zls_stride,
-      .sls_stride = sub_cmd->sls_stride,
+      .zls_stride = zls_ok ? sub_cmd->zls_stride : 0U,
+      .sls_stride = zls_ok ? sub_cmd->sls_stride : 0U,
    };
-   memcpy(frag_info.zls_words, sub_cmd->zls_words, sizeof(frag_info.zls_words));
+   if (zls_ok) {
+      memcpy(frag_info.zls_words, sub_cmd->zls_words, sizeof(frag_info.zls_words));
+   } else {
+      memset(frag_info.zls_words, 0, sizeof(frag_info.zls_words));
+   }
    memcpy(frag_info.pbe_word,
           sub_cmd->pbe_reg_words,
           sizeof(frag_info.pbe_word));
@@ -5640,10 +5648,10 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
 
    struct pvr_volcanic_kmd_frag_stream_info pr_frag_info;
    const struct pvr_volcanic_kmd_frag_stream_info *pr_frag_ptr = &frag_info;
-   if (unlikely(sub_cmd->pr_isp_zlsctl != 0ULL &&
+   if (unlikely((sub_cmd->zls_has_depth || sub_cmd->zls_has_stencil) &&
+                sub_cmd->pr_isp_zlsctl != 0ULL &&
                 sub_cmd->zls_ds_addr.addr != 0ULL &&
-                (sub_cmd->zls_has_depth || sub_cmd->zls_has_stencil) &&
-                sub_cmd->pr_isp_zlsctl != sub_cmd->isp_zlsctl)) {
+                sub_cmd->pr_isp_zlsctl != isp_zlsctl)) {
       pr_frag_info = frag_info;
       pr_frag_info.isp_zlsctl = sub_cmd->pr_isp_zlsctl;
       pr_frag_info.isp_bgobjdepth = pvr_volcanic_encode_bgobjdepth(
@@ -5666,8 +5674,8 @@ static VkResult pvr_volcanic_submit_graphics_sub_cmd(
        */
       if (sub_cmd->samples > VK_SAMPLE_COUNT_1_BIT) {
          frag_info = pr_frag_info;
-         frag_info.isp_zlsctl = sub_cmd->isp_zlsctl;
-         if (!sub_cmd->isp_zlsctl) {
+         frag_info.isp_zlsctl = isp_zlsctl;
+         if (!isp_zlsctl) {
             uint32_t ctl = (uint32_t)sub_cmd->pr_isp_zlsctl;
             struct VOLCANIC_CR_ISP_ZLSCTL idle =
                pvr_csb_unpack(&ctl, CR_ISP_ZLSCTL);
