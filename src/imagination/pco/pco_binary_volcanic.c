@@ -5165,6 +5165,8 @@ static bool vemit_int(struct vemit_ctx *vc, struct pco_volcanic_int i)
               i.src0_elem == 0U && i.src2_elem == 0U &&
               i.src0.bank != PCO_VOLCANIC_BANK_SH &&
               i.src2.bank != PCO_VOLCANIC_BANK_SH &&
+              !(i.dst0.bank == PCO_VOLCANIC_BANK_TEMP &&
+                i.src2.bank == PCO_VOLCANIC_BANK_SC) &&
               !(i.src0.bank == PCO_VOLCANIC_BANK_TEMP &&
                 (i.src2.bank == PCO_VOLCANIC_BANK_TEMP ||
                  i.src1.bank == PCO_VOLCANIC_BANK_TEMP))) {
@@ -18150,7 +18152,7 @@ static unsigned vcompact_fop(uint32_t words[4], unsigned len)
              sc_fmts[k] == PCO_VOLCANIC_FOP_FMT_F32) {
             uint32_t u = pco_volcanic_sc_table[sc_ops[k].index];
             uint32_t mag = u & 0x7fffffffU;
-            if (mag != 0U && mag < 0x7f800000U)
+            if (mag >= 0x00800000U && mag < 0x7f800000U)
                has_nz_sc = true;
          }
       }
@@ -18211,13 +18213,15 @@ static unsigned vcompact_int(uint32_t words[4], unsigned len)
         i.res_fmt == PCO_VOLCANIC_INT_ALU_MUL ||
         i.res_fmt == PCO_VOLCANIC_INT_ALU_MAD) &&
        i.dst_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+       i.dst1.bank == PCO_VOLCANIC_BANK_NONE &&
        i.dest_mask && !i.pred_out_en && !i.sat && !i.carry_sel) {
       struct pco_volcanic_int s8 = i;
       bool s8_changed = false;
       if (vcompact_int_try_s8_neg(&s8.src0, &s8.src0_fmt, &s8.src0_elem,
                                   &s8.src0_neg, s8.src0_abs))
          s8_changed = true;
-      if (s8.res_fmt == PCO_VOLCANIC_INT_ALU_ADD &&
+      if ((s8.res_fmt == PCO_VOLCANIC_INT_ALU_ADD ||
+           s8.res_fmt == PCO_VOLCANIC_INT_ALU_MAD) &&
           vcompact_int_try_s8_neg(&s8.src1, &s8.src1_fmt, &s8.src1_elem,
                                   &s8.src1_neg, s8.src1_abs))
          s8_changed = true;
@@ -18261,6 +18265,7 @@ static unsigned vcompact_int(uint32_t words[4], unsigned len)
        i.dst_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
        i.src0_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
        i.src1_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+       i.dst1.bank == PCO_VOLCANIC_BANK_NONE &&
        i.dest_mask && !i.pred_out_en && !i.sat && !i.carry_sel &&
        i.src0.bank != PCO_VOLCANIC_BANK_SH &&
        i.src1.bank != PCO_VOLCANIC_BANK_SH) {
@@ -18275,6 +18280,7 @@ static unsigned vcompact_int(uint32_t words[4], unsigned len)
               i.dst_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
               i.src0_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
               i.src2_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
+              i.dst1.bank == PCO_VOLCANIC_BANK_NONE &&
               i.dest_mask && !i.pred_out_en && !i.sat && !i.carry_sel &&
               i.src0.bank != PCO_VOLCANIC_BANK_SH &&
               i.src2.bank != PCO_VOLCANIC_BANK_SH &&
@@ -18289,6 +18295,7 @@ static unsigned vcompact_int(uint32_t words[4], unsigned len)
       SWAP(i.src0_abs, i.src2_abs);
       SWAP(i.src0_elem, i.src2_elem);
    } else if (i.res_fmt == PCO_VOLCANIC_INT_ALU_MOV_TEST &&
+              i.dst1.bank == PCO_VOLCANIC_BANK_NONE &&
               !i.dest_mask && i.pred_out_en &&
               i.dst_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
               i.src0_fmt <= PCO_VOLCANIC_INT_FMT_S32 &&
@@ -18321,6 +18328,21 @@ static unsigned vcompact_int(uint32_t words[4], unsigned len)
    return alt_len;
 }
 
+static uint16_t vcompact_bit_norm_lut(uint16_t lut, bool s2_zero)
+{
+   /* When src2 == SC[0] (all zeros), in2 is always 0 so LUT nibbles 1 (bits
+    * 4..7, in2=1, in3=0) and 3 (bits 12..15, in2=1, in3=1) are never indexed.
+    * Never touch nibbles 0 or 2 (in2=0, in3=0/1) because bit 3 of the 4-bit
+    * LUT index is driven by the hardware mask/predicate path (not src3).
+    * Align don't-care bits {4, 7, 12, 15} with BIT_LUT16 defaults:
+    *   def[1]=0x25b60800 -> bit 7=1;
+    *   def[2]=0x1a008240 -> bits 4,12=0, bit 15=1.
+    */
+   if (s2_zero)
+      lut = (uint16_t)((lut & ~0x1010U) | 0x8080U);
+   return lut;
+}
+
 static unsigned vcompact_bit(uint32_t words[4], unsigned len)
 {
    uint32_t w[4], alt[4];
@@ -18334,18 +18356,38 @@ static unsigned vcompact_bit(uint32_t words[4], unsigned len)
          b.sft1_mode == 0U && b.sft2_mode == 0U && b.sh_c == 0U && !b.cnt_en &&
          !b.flag60 && !b.flag78 && !b.flag7c && b.tst_op1 == 0U &&
          b.dst1.bank == PCO_VOLCANIC_BANK_NONE &&
-         b.src3.bank == PCO_VOLCANIC_BANK_SC && b.src3.index == 0U &&
-         b.src0.bank != PCO_VOLCANIC_BANK_SH &&
-         b.src1.bank != PCO_VOLCANIC_BANK_SH))
+         b.src3.bank == PCO_VOLCANIC_BANK_SC && b.src3.index == 0U))
+      return best;
+
+   const bool s2_zero =
+      b.src2.bank == PCO_VOLCANIC_BANK_SC && b.src2.index == 0U;
+
+   /* First try normalizing unindexed in2=1 don't-care LUT bits in place. */
+   if (s2_zero) {
+      struct pco_volcanic_bit norm = b;
+      norm.lut = vcompact_bit_norm_lut(b.lut, true);
+      if (norm.lut != b.lut) {
+         const unsigned norm_len = pco_volcanic_encode_bit(&norm, alt);
+         if (norm_len && norm_len < best) {
+            memcpy(words, alt, norm_len * sizeof(*words));
+            best = norm_len;
+         }
+      }
+   }
+
+   if (best <= 1U ||
+       b.src0.bank == PCO_VOLCANIC_BANK_SH ||
+       b.src1.bank == PCO_VOLCANIC_BANK_SH)
       return best;
 
    /* Swapping (in0, in1) permutes bits 1 and 2 inside every 4-bit nibble,
-    * preserving in2 (src2) and in3 (0).
+    * preserving in2 (src2) and in3. Normalize in2=1 don't-care bits after swap.
     */
    SWAP(b.src0, b.src1);
    b.lut = (uint16_t)(((b.lut & 0x2222U) << 1) |
                       ((b.lut & 0x4444U) >> 1) |
                       (b.lut & 0x9999U));
+   b.lut = vcompact_bit_norm_lut(b.lut, s2_zero);
    const unsigned alt_len = pco_volcanic_encode_bit(&b, alt);
    if (!alt_len || alt_len >= best)
       return best;
@@ -20506,8 +20548,54 @@ static bool vtry_emit_shr_and_bit(struct vemit_ctx *vc, pco_instr *instr,
          }
       }
    }
-   if (mask_reg.bank == PCO_VOLCANIC_BANK_NONE)
+   if (mask_reg.bank == PCO_VOLCANIC_BANK_NONE) {
+      /* Fuse byte-aligned (val >> 8) & 0xff or (val >> 16) & 0xff into a
+       * single ISA_INT U8 byte-lane extract (matching PCO_OP_SEXT_BYTE),
+       * replacing two serial BIT_LUT16 ops (4-6 dw) with one 4-dw INT op.
+       */
+      if ((sh_imm == 8U || sh_imm == 16U) && mask_imm == 0xffU) {
+         struct pco_volcanic_reg dst, val;
+         if (vmap_ref(vc, next->dest[0], &dst) &&
+             vmap_ref(vc, instr->src[0], &val) &&
+             (val.bank == PCO_VOLCANIC_BANK_TEMP ||
+              val.bank == PCO_VOLCANIC_BANK_INTERNAL ||
+              val.bank == PCO_VOLCANIC_BANK_VI ||
+              val.bank == PCO_VOLCANIC_BANK_SLOT)) {
+            if (!vemit_flush_all_int_promo(vc)) {
+               *fatal = true;
+               return false;
+            }
+            vc->cur_pco_instr = instr;
+            const struct pco_volcanic_reg zero =
+               pco_vreg(PCO_VOLCANIC_BANK_SC, 0);
+            struct pco_volcanic_int mov = {
+               .op = PCO_VOLCANIC_INT_TEST_NONE,
+               .alu_mode = PCO_VOLCANIC_INT_MODE_ALU,
+               .cc = cc,
+               .res_fmt = PCO_VOLCANIC_INT_ALU_MOV_TEST,
+               .dst_fmt = PCO_VOLCANIC_INT_FMT_U32,
+               .dest_mask = true,
+               .dst0 = dst,
+               .dst1 = pco_vreg_none(),
+               .src0 = val,
+               .src1 = zero,
+               .src2 = zero,
+               .src3 = zero,
+               .src0_fmt = PCO_VOLCANIC_INT_FMT_U8,
+               .src0_elem = (uint8_t)(sh_imm / 8U),
+            };
+            if (!vemit_int(vc, mov)) {
+               *fatal = true;
+               return false;
+            }
+            vssbo_invalidate_instr_dests(vc, instr);
+            vssbo_invalidate_instr_dests(vc, next);
+            *skip_to = next;
+            return true;
+         }
+      }
       return false;
+   }
    if (!vc->cur_pco_instr)
       vc->cur_pco_instr = instr;
    int sc_sh = pco_volcanic_sc_lookup(sh_imm);

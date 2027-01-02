@@ -540,7 +540,7 @@ struct pco_volcanic_itr {
    struct pco_volcanic_reg fsc;         /* SH or NONE */
 };
 
-/* ---- ISA_SMP (0x3e, always 3 dwords) ---- */
+/* ---- ISA_SMP (0x3e, 2..3 dwords) ---- */
 
 struct pco_volcanic_smp {
    enum pco_volcanic_cc cc;

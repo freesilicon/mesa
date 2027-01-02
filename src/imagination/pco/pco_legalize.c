@@ -839,30 +839,20 @@ static bool legalize_pseudo(pco_instr *instr, bool pre_ra)
       legalize_pseudo_post_ra(instr);
 }
 
-static unsigned max_direct_hwreg_offset(const pco_shader *shader,
-                                        enum pco_reg_class reg_class)
-{
-   if (shader && shader->ctx && shader->ctx->dev_info &&
-       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC) {
-      switch (reg_class) {
-      case PCO_REG_CLASS_SHARED:
-         return 511U;
-      case PCO_REG_CLASS_COEFF:
-         return shader->stage == MESA_SHADER_COMPUTE ? 1023U : 395U;
-      case PCO_REG_CLASS_TEMP:
-         return 255U;
-      case PCO_REG_CLASS_VTXIN:
-         return 127U;
-      default:
-         return ROGUE_MAX_REG_OFFSET;
-      }
-   }
-   return ROGUE_MAX_REG_OFFSET;
-}
-
 static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
                                              const struct pco_op_info *info)
 {
+   const pco_shader *shader = instr->parent_func->parent_shader;
+   /* Volcanic has no Rogue-style idx0 indexed hardware register bank: direct
+    * bank caps are validated by the Volcanic binary encoder (which fails
+    * cleanly on out-of-range registers). Rewriting an out-of-range Volcanic
+    * register to reg[idx0] here trips Rogue's S0/S2/S3 src-map validation in
+    * debugoptimized builds before the Volcanic encoder can reject it.
+    */
+   if (shader && shader->ctx && shader->ctx->dev_info &&
+       shader->ctx->dev_info->ident.arch == PVR_DEVICE_ARCH_VOLCANIC)
+      return false;
+
    switch (instr->op) {
    /* Skip, will be handled. */
    case PCO_OP_DYNIDX:
@@ -876,7 +866,6 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
       break;
    }
 
-   const pco_shader *shader = instr->parent_func->parent_shader;
    unsigned large_hwreg_count = 0;
    pco_ref *large_hwregs[_PCO_OP_MAX_SRCS + _PCO_OP_MAX_DESTS] = { 0 };
 
@@ -886,8 +875,7 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
 
    /* Check dests. */
    pco_foreach_instr_dest_hwreg (pdest, instr) {
-      if (pco_ref_get_reg_index(*pdest) <=
-          max_direct_hwreg_offset(shader, pco_ref_get_reg_class(*pdest)))
+      if (pco_ref_get_reg_index(*pdest) <= ROGUE_MAX_REG_OFFSET)
          continue;
 
       large_hwregs[large_hwreg_count++] = pdest;
@@ -900,8 +888,7 @@ static bool try_legalize_large_hwreg_offsets(pco_instr *instr,
 
    /* Check srcs. */
    pco_foreach_instr_src_hwreg (psrc, instr) {
-      if (pco_ref_get_reg_index(*psrc) <=
-          max_direct_hwreg_offset(shader, pco_ref_get_reg_class(*psrc)))
+      if (pco_ref_get_reg_index(*psrc) <= ROGUE_MAX_REG_OFFSET)
          continue;
 
       large_hwregs[large_hwreg_count++] = psrc;
