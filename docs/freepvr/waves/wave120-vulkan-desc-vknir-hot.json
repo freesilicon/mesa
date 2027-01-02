@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave120-vulkan-desc-vknir-hot",
+  "wave_kind": "performance",
+  "target_sha": "5f28ae34b0c2a463baf2996ec646f2dff509b2c6",
+  "hypotheses": [
+    {
+      "id": "h1-vknir-arrayed-ia-and-audit-hardening",
+      "title": "Fix arrayed depth input attachment classification in vk_nir.c and fold Volcanic command/queue/transfer soundness guards",
+      "change_ref": "src/vulkan/runtime/vk_nir.c:lower_input_attachment_load;src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_try_clip_load_tiles,pvr_volcanic_setup_render_pass_pbe_isp,clear_partial_attachments,try_load_op_clear;src/imagination/vulkan/volcanic/pvr_volcanic_queue.c:pvr_volcanic_submit_graphics_sub_cmd,pvr_volcanic_driver_queue_submit;src/imagination/vulkan/volcanic/pvr_volcanic_transfer.c:pvr_volcanic_execute_transfer_sub_cmd",
+      "attribution": "Replaces var->type with deref->type in lower_input_attachment_load() so arrayed depth input attachments are not misclassified as stencil in release builds and no longer trip glsl_types.h:906 in debugoptimized (-Db_ndebug=false) builds (eliminating the baseline pvr_volcanic_drm_shim glsl_types.h:906 assert; debugoptimized -Db_ndebug=false matches baseline e5d0eb8e at 32/45 PASS with 0 glsl_types.h asserts). Also guards ZLS load-tile clip on zls_configured, sets rp_entry->mrt_is_default = (precomputed_mrt == NULL), gates ds_clear_value reads on depth_clear/stencil_clear, gates da_wait_* reads on draw_attr != NULL and DUMP_CONTROL_STREAM ps_entry/fs_pds prints on active payload flags, and maps full source/destination buffer ranges for coalesced multi-op CPU buffer transfer runs.",
+      "independent": true
+    },
+    {
+      "id": "h2-zero-fbcdc-desc-guard-and-leaf-updates",
+      "title": "Guard per-element FBCDC storage-image descriptor lookups, cache sampled_border_bank, and streamline single-image UpdateDescriptorSets leaf paths",
+      "change_ref": "src/imagination/vulkan/pvr_image.h:pvr_image_view;src/imagination/vulkan/volcanic/pvr_volcanic_fbcdc.c:pvr_volcanic_fbcdc_register_storage_image;src/imagination/vulkan/volcanic/pvr_volcanic_image.c:CreateImageView;src/imagination/vulkan/volcanic/pvr_volcanic_descriptor_set.c:pvr_volcanic_device_has_fbcdc_storage_images,pvr_volcanic_track_image,pvr_volcanic_sampled_image_state,pvr_volcanic_copy_changed_32,pvr_volcanic_copy_changed_32_border_bank,pvr_volcanic_update_single_combined_fast,pvr_volcanic_update_single_image_fast;src/imagination/tests/pvr_volcanic_desc_publish_test.c:test_compact_fbcdc_slot_offsets_and_refs",
+      "attribution": "Publishes table->storage_images via atomic store on first FBCDC storage image registration and adds pvr_volcanic_device_has_fbcdc_storage_images() (relaxed pointer null check) across UpdateDescriptorSets fast and slow paths so non-FBCDC-storage workloads skip iview->vk.image dereferences and FBCDC storage-ref lookups. Caches sampled_border_bank in existing 7 B struct pvr_image_view tail padding (0 B struct growth), replaces SLP-vectorized 32 B descriptor compare with short-circuit scalar compare starting at words[1], and refactors single combined/image fast paths into zero-frame leaf functions (eliminating 176 B stack frame, paciasp/autiasp, and 12 callee-saved spills) with explicit little-endian static assertions. Measured in exact-HEAD 8-round pinned ABBA vs e5d0eb8e: DXT-48-1536 desc_ubo_churn 0.8097->0.7862 ms (-2.91%, 6/8 wins); CXTP-48-1536 desc_ubo_churn p95 0.8959->0.8715 ms (-2.72%) and desc_img_churn 5/8 paired wins.",
+      "independent": true
+    },
+    {
+      "id": "h3-leaf-bind-scissor-viewport-and-draw-split",
+      "title": "Relax draw-path FBCDC check, add zero-frame leaf CmdBindDescriptorSets/CmdSetScissor/CmdSetViewport fast paths, and split pvr_volcanic_emit_dce_draw_common",
+      "change_ref": "src/imagination/vulkan/volcanic/pvr_volcanic_cmd_buffer.c:pvr_volcanic_cmd_has_fbcdc_storage_images,CmdBindDescriptorSets,CmdSetScissor,CmdSetViewport,pvr_volcanic_emit_dce_draw_common,pvr_volcanic_emit_dce_draw_slow;src/imagination/tests/pvr_volcanic_drm_shim_test.c:run_wave107_ta_cpu_fast_child",
+      "attribution": "Relaxes pvr_volcanic_cmd_has_fbcdc_storage_images() from acquire ldar to relaxed ldr on every draw/rendering call; implements zero-frame leaf fast paths for single-set graphics CmdBindDescriptorSets (0 B stack vs 128 B + 12 spills) and single-rect CmdSetScissor / CmdSetViewport (bypassing vk_common memcmp/memcpy PLT calls); and splits pvr_volcanic_emit_dce_draw_common() from noinline pvr_volcanic_emit_dce_draw_slow() to reduce the hot-draw stack frame from 6,800 B with d8..d12 FP saves to 128 B with zero FP saves. Measured in exact-HEAD 8-round pinned ABBA vs e5d0eb8e (FBCDC=0, 4 fwd + 4 rev, warmup=4, reps=25): DXT-48-1536 draw_data_200_rec 0.3650->0.3144 ms (-13.87%, 5/8), indexed_160_rec 0.2297->0.2009 ms (-12.52%, p95 0.3163->0.2065, 8/8), indexed_160_e2e 4.9026->4.6380 ms (-5.40%), sc_noop_reset_rec 0.2819->0.2520 ms (-10.59%, 5/8), sc_churn_same_tile_rec 0.5728->0.5175 ms (-9.65%, 8/8), sc_churn_same_tile_e2e 2.2508->2.1893 ms (-2.73%, p95 2.2744->2.2173, 8/8), sc_churn_cross_tile_rec 0.6832->0.6460 ms (-5.45%, 8/8), sc_churn_cross_tile_e2e 3.3631->3.3023 ms (-1.81%, 8/8), kick_submit_64 5.1129->4.7227 ms (-7.63%, p95 11.0968->9.1679, 5/8), bind_pipe_dyn 4.3633->4.2930 ms (-1.61%, p95 4.9365->4.3890, 7/8); CXTP-48-1536 draw_data_200_rec 0.2977->0.2454 ms (-17.58%, 8/8), draw_data_200_e2e 3.9215->3.8639 ms (-1.47%, 7/8), sc_noop_reset_rec 0.2011->0.1789 ms (-11.04%, 8/8), ctrl_same_state_rec 0.2023->0.1804 ms (-10.83%, 6/8), indexed_160_rec 0.3382->0.3032 ms (-10.36%, 8/8), indexed_160_e2e 3.7130->3.6431 ms (-1.88%, 7/8), sc_churn_same_tile_rec 0.3700->0.3407 ms (-7.92%, 8/8), sc_churn_same_tile_e2e 0.8670->0.8392 ms (-3.21%, 7/8), sc_churn_cross_tile_rec 0.8207->0.7740 ms (-5.68%, 8/8), sc_churn_cross_tile_e2e 3.5956->3.5295 ms (-1.84%, 5/8), kick_submit_64 5.3465->5.1824 ms (-3.07%, 6/8), bind_pipe_dyn 3.8566->3.7934 ms (-1.64%, p95 3.9191->3.8961). Verified by 45/45 host release tests (MALLOC_PERTURB_=10 and 121), 4/4 ASAN+UBSAN suites PASS, 8/8 Android ARM64 LL-NDK ELF/symbols/16 KiB zipalign gates, and dual-GPU 4/4 FBCDC=0/1 --verify-pixels smoke + 11/11 pixel hash parity.",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert commit 5f28ae34b0c2a463baf2996ec646f2dff509b2c6 touching src/vulkan/runtime/vk_nir.c, src/imagination/vulkan/, and src/imagination/tests/.",
+      "Re-run host imagination tests (MALLOC_PERTURB_=10/121), 4/4 ASAN+UBSAN suites, and Android ARM64 NDK 27.3 LL-NDK build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Hot draw wrapper 6.8 KiB stack frame and FP register saves in pvr_volcanic_emit_dce_draw_common(), per-draw acquire barrier in pvr_volcanic_cmd_has_fbcdc_storage_images(), non-leaf CmdBindDescriptorSets and vk_common PLT overhead in CmdSetScissor/CmdSetViewport, and per-element FBCDC storage lookups plus stack-frame spills in single-image UpdateDescriptorSets",
+    "silicon_profile": "Dual-GPU exact-HEAD prime-core pinned 8-round ABBA of commit 5f28ae34 (cand sha256 131441de7da9756655e0928ffa49bb3baff1da3b7d0ab4a5bd75f65ae3fcd388) vs baseline e5d0eb8e (base sha256 9c6fdedb63a61ec50e937550e0247e41290278c207aee9e13c10e604e038292a), FBCDC=0, 4 fwd + 4 rev = 8 paired runs, warmup=4, reps=25, real linear p95 of 8 run medians. DXT-48-1536 (CPU7, 396 MHz, 26.2->26.3 C, gpu ok=True wedged=False degraded=False pre & post; 11/11 pixel hash parity; FBCDC=0/1 smoke verify_pixels=1 failures=0): draw_data_200_rec 0.3650->0.3144 ms (-13.87%, p95 0.3717->0.3398, 5/8), draw_data_200_e2e 6.2843->6.3614 ms (+1.23%, 4/8), indexed_160_rec 0.2297->0.2009 ms (-12.52%, p95 0.3163->0.2065, 8/8), indexed_160_e2e 4.9026->4.6380 ms (-5.40%, p95 5.2994->5.2063, 4/8), sc_noop_reset_rec 0.2819->0.2520 ms (-10.59%, p95 0.2914->0.2624, 5/8), sc_noop_reset_e2e 6.5052->6.6399 ms (+2.07%, p95 6.8785->6.8492, 3/8), sc_churn_same_tile_rec 0.5728->0.5175 ms (-9.65%, p95 0.5924->0.5520, 8/8), sc_churn_same_tile_e2e 2.2508->2.1893 ms (-2.73%, p95 2.2744->2.2173, 8/8), kick_submit_64 5.1129->4.7227 ms (-7.63%, p95 11.0968->9.1679, 5/8), sc_churn_cross_tile_rec 0.6832->0.6460 ms (-5.45%, p95 0.7165->0.6606, 8/8), sc_churn_cross_tile_e2e 3.3631->3.3023 ms (-1.81%, p95 3.8093->3.3458, 8/8), desc_ubo_churn 0.8097->0.7862 ms (-2.91%, p95 0.8697->0.8853, 6/8), bind_pipe_dyn 4.3633->4.2930 ms (-1.61%, p95 4.9365->4.3890, 7/8), desc_img_churn 0.5947->0.6015 ms (+1.14%, p95 0.6010->0.6091, 2/8), ctrl_same_state_rec 0.2175->0.2287 ms (+5.15%, p95 0.2475->0.2340, 4/8), ctrl_same_state_e2e 6.3248->6.7472 ms (+6.68%, p95 6.8639->6.8798, 2/8), desc_ubo_noop 0.0781->0.0848 ms (+8.51% CPU7 DVFS bimodal, p95 0.0907->0.0900, 3/8). CXTP-48-1536 (CPU6, 1286 MHz locked, 27.4->27.4 C, gpu ok=True wedged=False degraded=False pre & post; 11/11 pixel hash parity; FBCDC=0/1 smoke verify_pixels=1 failures=0): draw_data_200_rec 0.2977->0.2454 ms (-17.58%, p95 0.3121->0.2742, 8/8), draw_data_200_e2e 3.9215->3.8639 ms (-1.47%, p95 3.9492->3.8958, 7/8), sc_noop_reset_rec 0.2011->0.1789 ms (-11.04%, p95 0.2237->0.1987, 8/8), sc_noop_reset_e2e 3.7483->3.7812 ms (+0.88%, p95 3.8649->3.8571, 4/8), ctrl_same_state_rec 0.2023->0.1804 ms (-10.83%, p95 0.2412->0.2145, 6/8), ctrl_same_state_e2e 3.8818->3.8592 ms (-0.58%, p95 3.9683->3.9254, 5/8), indexed_160_rec 0.3382->0.3032 ms (-10.36%, p95 0.3646->0.3056, 8/8), indexed_160_e2e 3.7130->3.6431 ms (-1.88%, p95 3.7793->3.7045, 7/8), sc_churn_same_tile_rec 0.3700->0.3407 ms (-7.92%, p95 0.3942->0.3513, 8/8), sc_churn_same_tile_e2e 0.8670->0.8392 ms (-3.21%, p95 0.8881->0.8615, 7/8), sc_churn_cross_tile_rec 0.8207->0.7740 ms (-5.68%, p95 0.8566->0.7956, 8/8), sc_churn_cross_tile_e2e 3.5956->3.5295 ms (-1.84%, p95 3.6443->3.6028, 5/8), kick_submit_64 5.3465->5.1824 ms (-3.07%, p95 5.5411->5.3610, 6/8), bind_pipe_dyn 3.8566->3.7934 ms (-1.64%, p95 3.9191->3.8961, 4/8), desc_ubo_noop 0.0340->0.0343 ms (+0.88%, p95 0.0360->0.0345, 1/8), desc_img_churn 0.5865->0.5921 ms (+0.95%, p95 0.6444->0.6557, 5/8), desc_ubo_churn 0.8128->0.8402 ms (+3.38% CPU6 DVFS cluster, p95 0.8959->0.8715, 3/8).",
+    "matched_frame_time_ms": {
+      "baseline_median": 2.2508,
+      "candidate_median": 2.1893,
+      "baseline_tail": 2.2744,
+      "candidate_tail": 2.2173,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "ABBA interleaved (DXT-48-1536 26.2 C pre / 26.3 C post; CXTP-48-1536 27.4 C pre / 27.4 C post)",
+      "candidate": "ABBA interleaved (DXT-48-1536 26.2 C pre / 26.3 C post; CXTP-48-1536 27.4 C pre / 27.4 C post)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}

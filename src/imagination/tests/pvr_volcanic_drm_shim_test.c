@@ -82290,6 +82290,132 @@ run_wave107_ta_cpu_fast_child(void)
       p_vkFreeMemory(device, bmem, NULL);
    }
 
+   /* Wave 120: CmdSetScissor / CmdSetViewport zero-frame fast paths and
+    * CmdBindDescriptorSets single-set leaf fast path + multi-dyn fallback.
+    */
+   {
+      PFN_vkCreateDescriptorSetLayout p_vkCreateDSL =
+         (PFN_vkCreateDescriptorSetLayout)p_vkGetDeviceProcAddr(device, "vkCreateDescriptorSetLayout");
+      PFN_vkDestroyDescriptorSetLayout p_vkDestroyDSL =
+         (PFN_vkDestroyDescriptorSetLayout)p_vkGetDeviceProcAddr(device, "vkDestroyDescriptorSetLayout");
+      PFN_vkCreateDescriptorPool p_vkCreateDP =
+         (PFN_vkCreateDescriptorPool)p_vkGetDeviceProcAddr(device, "vkCreateDescriptorPool");
+      PFN_vkDestroyDescriptorPool p_vkDestroyDP =
+         (PFN_vkDestroyDescriptorPool)p_vkGetDeviceProcAddr(device, "vkDestroyDescriptorPool");
+      PFN_vkAllocateDescriptorSets p_vkAllocDS =
+         (PFN_vkAllocateDescriptorSets)p_vkGetDeviceProcAddr(device, "vkAllocateDescriptorSets");
+      PFN_vkCmdBindDescriptorSets p_vkCmdBindDS =
+         (PFN_vkCmdBindDescriptorSets)p_vkGetDeviceProcAddr(device, "vkCmdBindDescriptorSets");
+      assert(p_vkCreateDSL && p_vkDestroyDSL && p_vkCreateDP &&
+             p_vkDestroyDP && p_vkAllocDS && p_vkCmdBindDS);
+
+      assert(p_vkResetCommandBuffer(cb, 0U) == VK_SUCCESS);
+      assert(p_vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      }) == VK_SUCCESS);
+
+      struct pvr_volcanic_cmd_buffer *vcb = pvr_volcanic_cmd_buffer_from_handle(cb);
+      struct vk_dynamic_graphics_state *dyn = &vcb->vk.dynamic_graphics_state;
+
+      /* 1. CmdSetScissor: initial set -> clear dirty -> identical repeat stays clean -> change dirties. */
+      const VkRect2D sc0 = { { 4, 8 }, { 32, 24 } };
+      const VkRect2D sc1 = { { 12, 16 }, { 20, 16 } };
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc0);
+      assert(BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_SCISSORS));
+      assert(BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
+      assert(memcmp(&dyn->vp.scissors[0], &sc0, sizeof(sc0)) == 0);
+      BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc0);
+      assert(!BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
+      p_vkCmdSetScissor(cb, 0U, 1U, &sc1);
+      assert(BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
+      assert(memcmp(&dyn->vp.scissors[0], &sc1, sizeof(sc1)) == 0);
+      /* Multi-scissor fallback via firstScissor > 0. */
+      BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+      p_vkCmdSetScissor(cb, 1U, 1U, &sc0);
+      assert(memcmp(&dyn->vp.scissors[1], &sc0, sizeof(sc0)) == 0);
+
+      /* 2. CmdSetViewport: initial set -> clear dirty -> repeat clean -> change dirties. */
+      const VkViewport vp0 = { 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f };
+      const VkViewport vp1 = { 2.0f, 4.0f, 32.0f, 32.0f, 0.25f, 0.75f };
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp0);
+      assert(BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_VIEWPORTS));
+      assert(BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS));
+      assert(memcmp(&dyn->vp.viewports[0], &vp0, sizeof(vp0)) == 0);
+      BITSET_CLEAR(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp0);
+      assert(!BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS));
+      p_vkCmdSetViewport(cb, 0U, 1U, &vp1);
+      assert(BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS));
+      assert(memcmp(&dyn->vp.viewports[0], &vp1, sizeof(vp1)) == 0);
+
+      /* 3. CmdBindDescriptorSets: 1-dyn fast path + 2-dyn fallback + compute fallback. */
+      const VkDescriptorSetLayoutBinding b_dyn1[1] = {
+         { .binding = 0U, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+           .descriptorCount = 1U, .stageFlags = VK_SHADER_STAGE_ALL },
+      };
+      const VkDescriptorSetLayoutBinding b_dyn2[2] = {
+         { .binding = 0U, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+           .descriptorCount = 1U, .stageFlags = VK_SHADER_STAGE_ALL },
+         { .binding = 1U, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+           .descriptorCount = 1U, .stageFlags = VK_SHADER_STAGE_ALL },
+      };
+      VkDescriptorSetLayout dsl1 = VK_NULL_HANDLE, dsl2 = VK_NULL_HANDLE;
+      assert(p_vkCreateDSL(device, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1U, .pBindings = b_dyn1,
+      }, NULL, &dsl1) == VK_SUCCESS);
+      assert(p_vkCreateDSL(device, &(VkDescriptorSetLayoutCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 2U, .pBindings = b_dyn2,
+      }, NULL, &dsl2) == VK_SUCCESS);
+      const VkDescriptorPoolSize dps120[1] = {
+         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4U },
+      };
+      VkDescriptorPool dp120 = VK_NULL_HANDLE;
+      assert(p_vkCreateDP(device, &(VkDescriptorPoolCreateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 2U, .poolSizeCount = 1U, .pPoolSizes = dps120,
+      }, NULL, &dp120) == VK_SUCCESS);
+      VkDescriptorSet ds1 = VK_NULL_HANDLE, ds2 = VK_NULL_HANDLE;
+      assert(p_vkAllocDS(device, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dp120, .descriptorSetCount = 1U, .pSetLayouts = &dsl1,
+      }, &ds1) == VK_SUCCESS);
+      assert(p_vkAllocDS(device, &(VkDescriptorSetAllocateInfo){
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dp120, .descriptorSetCount = 1U, .pSetLayouts = &dsl2,
+      }, &ds2) == VK_SUCCESS);
+
+      uint32_t off1 = 256U;
+      p_vkCmdBindDS(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0U, 1U, &ds1, 1U, &off1);
+      assert(vcb->draw.gfx_desc_sets[0] == pvr_descriptor_set_from_handle(ds1));
+      assert(vcb->draw.gfx_dynamic_offsets[0][0] == 256U);
+      const uint32_t dgen0 = vcb->draw.dyn_offset_gen[0];
+      p_vkCmdBindDS(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0U, 1U, &ds1, 1U, &off1);
+      assert(vcb->draw.dyn_offset_gen[0] == dgen0);
+      off1 = 512U;
+      p_vkCmdBindDS(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0U, 1U, &ds1, 1U, &off1);
+      assert(vcb->draw.gfx_dynamic_offsets[0][0] == 512U);
+      assert(vcb->draw.dyn_offset_gen[0] == dgen0 + 1U);
+
+      const uint32_t off2[2] = { 128U, 384U };
+      p_vkCmdBindDS(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 1U, 1U, &ds2, 2U, off2);
+      assert(vcb->draw.gfx_desc_sets[1] == pvr_descriptor_set_from_handle(ds2));
+      assert(vcb->draw.gfx_dynamic_offsets[1][0] == 128U &&
+             vcb->draw.gfx_dynamic_offsets[1][1] == 384U);
+
+      p_vkCmdBindDS(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0U, 1U, &ds1, 1U, &off1);
+      assert(vcb->compute_desc_sets[0] == pvr_descriptor_set_from_handle(ds1));
+      assert(vcb->compute_dynamic_offsets[0][0] == 512U);
+      assert((vcb->reset_dirty_flags & PVR_VOLCANIC_RESET_COMPUTE_DESCS) != 0U);
+
+      assert(p_vkEndCommandBuffer(cb) == VK_SUCCESS);
+      p_vkDestroyDP(device, dp120, NULL);
+      p_vkDestroyDSL(device, dsl1, NULL);
+      p_vkDestroyDSL(device, dsl2, NULL);
+   }
+
    p_vkDestroyPipeline(device, pipe, NULL);
    p_vkDestroyPipelineLayout(device, pl, NULL);
    p_vkDestroyShaderModule(device, fs_mod, NULL);

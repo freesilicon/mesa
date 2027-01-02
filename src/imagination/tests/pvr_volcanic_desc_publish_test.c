@@ -18,8 +18,11 @@
 #include "pvr_bo.h"
 #include "pvr_buffer.h"
 #include "pvr_descriptor_set.h"
+#include "pvr_device.h"
 #include "pvr_image.h"
 #include "pvr_sampler.h"
+#include "util/hash_table.h"
+#include "volcanic/pvr_volcanic_fbcdc.h"
 #include "volcanic/pvr_volcanic_fbcdc_storage.h"
 
 #define LOAD_INST(name) \
@@ -855,14 +858,33 @@ test_compact_fbcdc_slot_offsets_and_refs(const struct test_vk *tv)
       .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
    }, NULL, &view) == VK_SUCCESS);
 
+   struct pvr_device *pvr_dev = pvr_device_from_handle(tv->device);
    struct pvr_image *pimg = pvr_image_from_handle(img);
    /* Exercise tracked-ref storage/sampled counts and bounds directly when the
     * noop drm-shim lacks an FBCDC heap (image->fbcdc.storage remains false so
-    * no shadow BO is allocated; restore storage_id to 0 before DestroyImage).
+    * no shadow BO is allocated; restore storage_id and table before DestroyImage).
     */
    const bool fake_sid = (pimg->fbcdc.storage_id == 0U);
-   if (fake_sid)
+   struct pvr_volcanic_fbcdc_table fake_table = { 0 };
+   struct pvr_volcanic_fbcdc_table *saved_table = pvr_dev->volcanic.fbcdc_table;
+   struct hash_table_u64 *fake_ht = NULL;
+   bool installed_fake_table = false;
+   bool installed_fake_ht = false;
+   if (fake_sid) {
       pimg->fbcdc.storage_id = 42U;
+      if (!saved_table) {
+         fake_ht = _mesa_hash_table_u64_create(NULL);
+         assert(fake_ht != NULL);
+         fake_table.storage_images = fake_ht;
+         pvr_dev->volcanic.fbcdc_table = &fake_table;
+         installed_fake_table = true;
+      } else if (!saved_table->storage_images) {
+         fake_ht = _mesa_hash_table_u64_create(NULL);
+         assert(fake_ht != NULL);
+         saved_table->storage_images = fake_ht;
+         installed_fake_ht = true;
+      }
+   }
    const uint32_t sid = pimg->fbcdc.storage_id;
    assert(sid != 0U);
    {
@@ -928,8 +950,15 @@ test_compact_fbcdc_slot_offsets_and_refs(const struct test_vk *tv)
       assert(drv->fbcdc_storage_ref_first == UINT32_MAX);
       assert(drv->fbcdc_storage_ref_last == 0U);
    }
-   if (fake_sid)
+   if (fake_sid) {
       pimg->fbcdc.storage_id = 0U;
+      if (installed_fake_table)
+         pvr_dev->volcanic.fbcdc_table = saved_table;
+      else if (installed_fake_ht)
+         saved_table->storage_images = NULL;
+      if (fake_ht)
+         _mesa_hash_table_u64_destroy(fake_ht);
+   }
 
    /* Copying from UAB binding 0 into non-UAB binding 3 must still fail closed. */
    assert(!drv->has_unknown_fbcdc_refs);
