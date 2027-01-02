@@ -2159,8 +2159,23 @@ static VkResult execute_op(const struct pvr_volcanic_transfer_op *op,
          return VK_ERROR_UNKNOWN;
       if (modified_out && op->fill_size > 0)
          *modified_out = true;
-      for (uint64_t i = 0; i < op->fill_size; i += 4)
-         memcpy(dst->data + dst_off + i, &op->fill_data, 4);
+      if (op->fill_size > 0) {
+         uint8_t *p = dst->data + dst_off;
+         if (op->fill_data == 0U) {
+            memset(p, 0, op->fill_size);
+         } else {
+            const uint64_t fill64 =
+               (uint64_t)op->fill_data | ((uint64_t)op->fill_data << 32);
+            uint64_t rem = op->fill_size;
+            while (rem >= 8U) {
+               memcpy(p, &fill64, 8U);
+               p += 8U;
+               rem -= 8U;
+            }
+            if (rem >= 4U)
+               memcpy(p, &op->fill_data, 4U);
+         }
+      }
       break;
    }
    case PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER: {
@@ -2208,10 +2223,41 @@ pvr_volcanic_execute_transfer_sub_cmd(struct pvr_device *device,
          if (run_end - i > 1 &&
              upload_run_range(op, run_end - i, &src_off, &src_size))
             count = run_end - i;
+      } else if (op->kind == PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER) {
+         VK_FROM_HANDLE(pvr_buffer, sb, op->src_buffer);
+         VK_FROM_HANDLE(pvr_buffer, db, op->dst_buffer);
+         if (sb && db && sb->vma && db->vma && sb->vma->bo && db->vma->bo &&
+             sb->vma->bo->cpu_accessible && db->vma->bo->cpu_accessible) {
+            unsigned end = i + 1;
+            while (end < total && ops[end].kind == op->kind &&
+                   ops[end].src_buffer == op->src_buffer &&
+                   ops[end].dst_buffer == op->dst_buffer)
+               end++;
+            count = end - i;
+         }
+      } else if (op->kind == PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER ||
+                 op->kind == PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER) {
+         VK_FROM_HANDLE(pvr_buffer, db, op->dst_buffer);
+         if (db && db->vma && db->vma->bo && db->vma->bo->cpu_accessible) {
+            unsigned end = i + 1;
+            while (end < total &&
+                   (ops[end].kind == PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER ||
+                    ops[end].kind == PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER) &&
+                   ops[end].dst_buffer == op->dst_buffer)
+               end++;
+            count = end - i;
+         }
       }
       if (count == 1)
          transfer_op_buffer_range(op, true, &src_off, &src_size, &src_preserve);
       transfer_op_buffer_range(op, false, &dst_off, &dst_size, &dst_preserve);
+      if (count > 1 &&
+          (op->kind == PVR_VOLCANIC_TRANSFER_OP_COPY_BUFFER ||
+           op->kind == PVR_VOLCANIC_TRANSFER_OP_FILL_BUFFER ||
+           op->kind == PVR_VOLCANIC_TRANSFER_OP_UPDATE_BUFFER)) {
+         src_preserve = true;
+         dst_preserve = true;
+      }
 
       VkResult result = transfer_map(device,
                                      queue,
