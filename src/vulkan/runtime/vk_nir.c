@@ -174,10 +174,10 @@ lower_input_attachment_load(nir_builder *b, nir_instr *instr,
     */
    bool is_stencil =
       var->data.index == NIR_VARIABLE_NO_INDEX &&
-      glsl_base_type_is_integer(glsl_get_sampler_result_type(var->type));
+      glsl_base_type_is_integer(glsl_get_sampler_result_type(deref->type));
    bool is_depth =
       var->data.index == NIR_VARIABLE_NO_INDEX &&
-      !glsl_base_type_is_integer(glsl_get_sampler_result_type(var->type));
+      !glsl_base_type_is_integer(glsl_get_sampler_result_type(deref->type));
 
    if (instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);

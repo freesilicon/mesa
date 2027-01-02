@@ -252,7 +252,7 @@ pvr_volcanic_cmd_has_fbcdc_storage_images(
 {
    struct pvr_volcanic_fbcdc_table *table = cmd->device->volcanic.fbcdc_table;
    return unlikely(table != NULL &&
-                   p_atomic_read(&table->storage_images) != NULL &&
+                   p_atomic_read_relaxed(&table->storage_images) != NULL &&
                    !cmd->syncing_fbcdc_shadows &&
                    cmd->status == VK_SUCCESS);
 }
@@ -2260,7 +2260,7 @@ static void pvr_volcanic_try_clip_load_tiles(
 
    bool update_zls = false;
    uint32_t zx0 = 0U, zx1 = 0U, zy0 = 0U, zy1 = 0U;
-   if (sub_cmd->isp_zlsctl != 0ULL) {
+   if (sub_cmd->zls_configured && sub_cmd->isp_zlsctl != 0ULL) {
       const struct VOLCANIC_CR_ZLS_WORD1 zw1 =
          pvr_csb_unpack(&sub_cmd->zls_words[1], CR_ZLS_WORD1);
       zx0 = MAX2(zw1.min_x, px_min_x);
@@ -2274,7 +2274,7 @@ static void pvr_volcanic_try_clip_load_tiles(
 
    bool update_pr_zls = false;
    uint32_t pzx0 = 0U, pzx1 = 0U, pzy0 = 0U, pzy1 = 0U;
-   if (sub_cmd->pr_isp_zlsctl != 0ULL) {
+   if (sub_cmd->zls_configured && sub_cmd->pr_isp_zlsctl != 0ULL) {
       const struct VOLCANIC_CR_ZLS_WORD1 pzw1 =
          pvr_csb_unpack(&sub_cmd->pr_zls_words[1], CR_ZLS_WORD1);
       pzx0 = MAX2(pzw1.min_x, px_min_x);
@@ -3415,6 +3415,27 @@ pvr_volcanic_bind_descriptor_sets(
    }
 }
 
+static __attribute__((noinline)) void
+pvr_volcanic_bind_descriptor_sets_slow(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   bool bind_compute,
+   bool bind_gfx,
+   uint32_t first_set,
+   uint32_t descriptor_set_count,
+   const VkDescriptorSet *descriptor_sets,
+   uint32_t dynamic_offset_count,
+   const uint32_t *dynamic_offsets)
+{
+   pvr_volcanic_bind_descriptor_sets(cmd_buffer,
+                                     bind_compute,
+                                     bind_gfx,
+                                     first_set,
+                                     descriptor_set_count,
+                                     descriptor_sets,
+                                     dynamic_offset_count,
+                                     dynamic_offsets);
+}
+
 void PVR_PER_ARCH(CmdBindDescriptorSets)(
    VkCommandBuffer commandBuffer,
    VkPipelineBindPoint pipelineBindPoint,
@@ -3427,16 +3448,98 @@ void PVR_PER_ARCH(CmdBindDescriptorSets)(
 {
    (void)layout;
    VK_FROM_HANDLE(pvr_volcanic_cmd_buffer, cmd_buffer, commandBuffer);
+   if (likely(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+              descriptorSetCount == 1U &&
+              firstSet < PVR_MAX_DESCRIPTOR_SETS)) {
+      VK_FROM_HANDLE(pvr_descriptor_set, set, pDescriptorSets[0]);
+      const uint32_t count =
+         (set && set->layout) ? set->layout->dynamic_buffer_count : 0U;
+      if (likely(count <= 1U)) {
+         if (cmd_buffer->draw.gfx_desc_sets[firstSet] != set) {
+            cmd_buffer->draw.gfx_desc_sets[firstSet] = set;
+            pvr_volcanic_invalidate_draw_clean_keep_mru(cmd_buffer);
+         }
+         if (count == 1U) {
+            assert(dynamicOffsetCount >= 1U);
+            const uint32_t off = pDynamicOffsets[0];
+            if (cmd_buffer->draw.gfx_dynamic_offsets[firstSet][0] != off) {
+               cmd_buffer->draw.gfx_dynamic_offsets[firstSet][0] = off;
+               cmd_buffer->draw.dyn_offset_gen[firstSet]++;
+               pvr_volcanic_invalidate_draw_clean_keep_mru(cmd_buffer);
+            }
+         }
+         return;
+      }
+   }
    const bool bind_compute =
       (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE);
-   pvr_volcanic_bind_descriptor_sets(cmd_buffer,
-                                     bind_compute,
-                                     !bind_compute,
-                                     firstSet,
-                                     descriptorSetCount,
-                                     pDescriptorSets,
-                                     dynamicOffsetCount,
-                                     pDynamicOffsets);
+   pvr_volcanic_bind_descriptor_sets_slow(cmd_buffer,
+                                          bind_compute,
+                                          !bind_compute,
+                                          firstSet,
+                                          descriptorSetCount,
+                                          pDescriptorSets,
+                                          dynamicOffsetCount,
+                                          pDynamicOffsets);
+}
+
+void PVR_PER_ARCH(CmdSetScissor)(VkCommandBuffer commandBuffer,
+                                 uint32_t firstScissor,
+                                 uint32_t scissorCount,
+                                 const VkRect2D *pScissors)
+{
+   if (likely(firstScissor == 0U && scissorCount == 1U)) {
+      VK_FROM_HANDLE(vk_command_buffer, cmd, commandBuffer);
+      struct vk_dynamic_graphics_state *dyn = &cmd->dynamic_graphics_state;
+      STATIC_ASSERT(sizeof(VkRect2D) == 16U);
+      uint64_t s0, s1;
+      memcpy(&s0, (const uint8_t *)pScissors, 8U);
+      memcpy(&s1, (const uint8_t *)pScissors + 8U, 8U);
+      if (likely(BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_SCISSORS))) {
+         uint64_t d0, d1;
+         memcpy(&d0, (const uint8_t *)&dyn->vp.scissors[0], 8U);
+         memcpy(&d1, (const uint8_t *)&dyn->vp.scissors[0] + 8U, 8U);
+         if (d0 == s0 && d1 == s1)
+            return;
+      }
+      memcpy((uint8_t *)&dyn->vp.scissors[0], &s0, 8U);
+      memcpy((uint8_t *)&dyn->vp.scissors[0] + 8U, &s1, 8U);
+      BITSET_SET(dyn->set, MESA_VK_DYNAMIC_VP_SCISSORS);
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+      return;
+   }
+   vk_common_CmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
+}
+
+void PVR_PER_ARCH(CmdSetViewport)(VkCommandBuffer commandBuffer,
+                                  uint32_t firstViewport,
+                                  uint32_t viewportCount,
+                                  const VkViewport *pViewports)
+{
+   if (likely(firstViewport == 0U && viewportCount == 1U)) {
+      VK_FROM_HANDLE(vk_command_buffer, cmd, commandBuffer);
+      struct vk_dynamic_graphics_state *dyn = &cmd->dynamic_graphics_state;
+      STATIC_ASSERT(sizeof(VkViewport) == 24U);
+      uint64_t s0, s1, s2;
+      memcpy(&s0, (const uint8_t *)pViewports, 8U);
+      memcpy(&s1, (const uint8_t *)pViewports + 8U, 8U);
+      memcpy(&s2, (const uint8_t *)pViewports + 16U, 8U);
+      if (likely(BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_VP_VIEWPORTS))) {
+         uint64_t d0, d1, d2;
+         memcpy(&d0, (const uint8_t *)&dyn->vp.viewports[0], 8U);
+         memcpy(&d1, (const uint8_t *)&dyn->vp.viewports[0] + 8U, 8U);
+         memcpy(&d2, (const uint8_t *)&dyn->vp.viewports[0] + 16U, 8U);
+         if (d0 == s0 && d1 == s1 && d2 == s2)
+            return;
+      }
+      memcpy((uint8_t *)&dyn->vp.viewports[0], &s0, 8U);
+      memcpy((uint8_t *)&dyn->vp.viewports[0] + 8U, &s1, 8U);
+      memcpy((uint8_t *)&dyn->vp.viewports[0] + 16U, &s2, 8U);
+      BITSET_SET(dyn->set, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      return;
+   }
+   vk_common_CmdSetViewport(commandBuffer, firstViewport, viewportCount, pViewports);
 }
 
 void PVR_PER_ARCH(CmdBindDescriptorSets2KHR)(
@@ -15022,7 +15125,7 @@ static void pvr_volcanic_setup_render_pass_pbe_isp(
        sub_cmd->eot_usc_dwords <= PVR_VOLCANIC_RP_PBE_ISP_USC_CACHE_DW &&
        sub_cmd->bgnd_usc_dwords <= PVR_VOLCANIC_RP_PBE_ISP_USC_CACHE_DW) {
       rp_entry->valid_gen = 0U;
-      bool mrt_is_default = true;
+      bool mrt_is_default = (precomputed_mrt == NULL);
       for (uint32_t i = 0U; i < PVR_VOLCANIC_MAX_COLOR_ATTACHMENTS; i++) {
          const struct pvr_image_view *iview = cmd_buffer->color_views[i];
          rp_entry->color_views[i] = iview;
@@ -19230,7 +19333,19 @@ pvr_volcanic_try_emit_draw_mru(
    return true;
 }
 
-static void pvr_volcanic_emit_dce_draw_common(
+static __attribute__((noinline)) void
+pvr_volcanic_emit_dce_draw_slow(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool indexed,
+   const void *draw_data,
+   size_t draw_data_size,
+   uint32_t instance,
+   uint32_t draw_id,
+   const struct pvr_volcanic_hw_indirect_info *hw_indirect);
+
+static __attribute__((noinline)) void
+pvr_volcanic_emit_dce_draw_common(
    struct pvr_volcanic_cmd_buffer *cmd_buffer,
    struct pvr_volcanic_sub_cmd *sub_cmd,
    bool indexed,
@@ -19241,7 +19356,6 @@ static void pvr_volcanic_emit_dce_draw_common(
    const struct pvr_volcanic_hw_indirect_info *hw_indirect)
 {
    const struct pvr_volcanic_pipeline *pipe = cmd_buffer->draw.gfx_pipeline;
-   const struct pvr_volcanic_pipeline *orig_pipe = pipe;
    struct pvr_device *device = cmd_buffer->device;
    if (!sub_cmd || sub_cmd->type != PVR_SUB_CMD_TYPE_GRAPHICS)
       return;
@@ -19251,10 +19365,9 @@ static void pvr_volcanic_emit_dce_draw_common(
    const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(device);
    const bool dump_cs_top = unlikely(PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM));
 
-   /* Draw-level clean-gen fast path: when no relevant state, binding, query,
-    * XFB, clear, barrier, or sub-cmd changed since the last draw in this
-    * sub-command, skip viewport/scissor/PPP/SH/VBO validation and emit only
-    * the DCE_DRAW packet.
+   /* Draw-level clean-gen fast path: keep clean-gen, scissor-only, and draw_mru
+    * dispatch in this lightweight wrapper so hot draws avoid the full
+    * state-validation stack frame and FP register saves in _slow().
     */
    if (likely(!g4a2_bisect && !dump_cs_top && !device->volcanic.draw_attr &&
               !hw_indirect && !cmd_buffer->xfb.active && pipe != NULL &&
@@ -19395,6 +19508,29 @@ static void pvr_volcanic_emit_dce_draw_common(
                                       draw_data, draw_data_size, instance,
                                       draw_id))
       return;
+
+   pvr_volcanic_emit_dce_draw_slow(cmd_buffer, sub_cmd, indexed, draw_data,
+                                   draw_data_size, instance, draw_id,
+                                   hw_indirect);
+}
+
+static __attribute__((noinline)) void
+pvr_volcanic_emit_dce_draw_slow(
+   struct pvr_volcanic_cmd_buffer *cmd_buffer,
+   struct pvr_volcanic_sub_cmd *sub_cmd,
+   bool indexed,
+   const void *draw_data,
+   size_t draw_data_size,
+   uint32_t instance,
+   uint32_t draw_id,
+   const struct pvr_volcanic_hw_indirect_info *hw_indirect)
+{
+   const struct pvr_volcanic_pipeline *pipe = cmd_buffer->draw.gfx_pipeline;
+   const struct pvr_volcanic_pipeline *orig_pipe = pipe;
+   struct pvr_device *device = cmd_buffer->device;
+   const struct vk_dynamic_graphics_state *dyn = &cmd_buffer->vk.dynamic_graphics_state;
+   const char *g4a2_bisect = pvr_volcanic_g4a2_bisect(device);
+   const bool dump_cs_top = unlikely(PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM));
 
    if (unlikely(cmd_buffer->draw_mru_gen) && pvr_volcanic_dyn_dirty_any(dyn))
       cmd_buffer->draw_mru_gen = 0U;
@@ -29370,7 +29506,10 @@ static void clear_partial_attachments(struct pvr_volcanic_cmd_buffer *cmd,
    if (ds_aspects) {
       attachments[count++] = (VkClearAttachment){
          .aspectMask = ds_aspects,
-         .clearValue.depthStencil = sub->ds_clear_value,
+         .clearValue.depthStencil = {
+            .depth = sub->depth_clear ? sub->ds_clear_value.depth : 1.0f,
+            .stencil = sub->stencil_clear ? sub->ds_clear_value.stencil : 0U,
+         },
       };
    }
    const VkClearRect rect = { .rect = sub->render_area, .layerCount = 1 };
@@ -29425,7 +29564,10 @@ try_load_op_clear(struct pvr_volcanic_cmd_buffer *cmd,
       pvr_volcanic_select_clear_targets(sub->color_formats, attachment_count,
                                         attachments);
    VkImageAspectFlags ds_aspects = 0U;
-   VkClearDepthStencilValue ds_value = sub->ds_clear_value;
+   VkClearDepthStencilValue ds_value = {
+      .depth = sub->depth_clear ? sub->ds_clear_value.depth : 1.0f,
+      .stencil = sub->stencil_clear ? sub->ds_clear_value.stencil : 0U,
+   };
    for (uint32_t a = 0U; a < attachment_count; a++) {
       const VkClearDepthStencilValue *value =
          &attachments[a].clearValue.depthStencil;

@@ -183,10 +183,11 @@ struct pvr_image_view {
    /* Prepacked Sampler Words with YCbCr plane addresses */
    uint64_t sampler_words[ROGUE_NUM_TEXSTATE_SAMPLER_WORDS];
 
-   /* Cached non-shadow sampled byte range for fast descriptor updates. */
+   /* Cached non-shadow sampled byte range and border bank for fast descriptor updates. */
    uint64_t sampled_range_addr;
    uint64_t sampled_range_size;
    bool sampled_range_valid;
+   uint8_t sampled_border_bank;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(pvr_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)

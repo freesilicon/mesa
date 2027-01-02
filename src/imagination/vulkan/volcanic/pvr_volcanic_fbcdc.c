@@ -889,7 +889,7 @@ pvr_volcanic_fbcdc_register_storage_image(struct pvr_device *device,
       goto out;
    }
    if (!table->storage_images)
-      table->storage_images = _mesa_hash_table_u64_create(NULL);
+      p_atomic_set(&table->storage_images, _mesa_hash_table_u64_create(NULL));
    /* Descriptor sets have 30 bits for the ID, and 0 means none. */
    if (!table->storage_images ||
        table->storage_next_id >= BITFIELD_MASK(30)) {
