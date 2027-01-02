@@ -1,0 +1,60 @@
+{
+  "schema": "freesilicon.freepvr.wave-manifest.v1",
+  "wave_id": "wave121-pco-ldbounded-ibfe",
+  "wave_kind": "performance",
+  "target_sha": "3b3126a847fbd08a97426451ce5f2852e39fceaf",
+  "hypotheses": [
+    {
+      "id": "h1-ld-bounded-span-head-unlock",
+      "title": "Wire dead PCO_OP_LD_BOUNDED span-head dispatch into vtry_emit_ld_block_guarded_span() and batch unguarded fast-path LD_BOUNDED loads on D0",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:pco_encode_volcanic_shader,vemit_pco_instr",
+      "attribution": "Extends the main emission loop guard from PCO_OP_LD_BLOCK alone to (PCO_OP_LD_BLOCK || PCO_OP_LD_BOUNDED) so static-offset (use_sh_const) LD_BOUNDED span-head promotion before >=2 LD_BLOCK ops executes with zero extra diamonds or temp registers, and gates the DMA.LD fence flip on (bounded && !vc->ld_block_unguarded) so unguarded fast-path LD_BOUNDED loads batch on D0 with LD_BLOCK loads. Two rejected sub-leads were evaluated and explicitly excluded: (1) dynamic-base (!use_sh_const) LD_BOUNDED span-head promotion regressed light_16 on both CXTP-48-1536 (1286 MHz locked: 14.1507->14.2329 ms, +0.58%, 2/8 wins) and DXT-48-1536 (26.6727->26.9960 ms, +1.21%, 2/8 wins) due to an extra serial bmax compare+mov and delayed DMA.LD issue past CNDST/BR; (2) pure scalar LD_BOUNDED dense-span diamonds (Phase B) touched only 1/778 FS shaders (+176 B code growth) and violated robust UBO dma_loads / dynamic UBO preload invariants.",
+      "independent": true
+    },
+    {
+      "id": "h2-const-ibfe-ubfe-specialization",
+      "title": "Specialize constant PCO_OP_IBFE byte/halfword extracts to single ISA_INT S8/S16 packets and extend constant PCO_OP_UBFE with fused BIT_LUT16 mask-shift and high-register U16.h1/U8.b3 extracts",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vemit_pco_instr",
+      "attribution": "Lowers constant PCO_OP_IBFE byte (eff_width==8 && off%8==0) and halfword (eff_width==16 && (off==0 || off==16)) sign-extracts into single ISA_INT MOV_TEST S8.b{0..3} / S16.h{0..1} packets, retaining 2-dw BIT_LUT16 ASR for low-register TEMP[0..63] top-lane extracts (off=24, width=8 and off=16, width=16). Extends constant PCO_OP_UBFE with single-packet fused BIT_LUT16 mask-shift (mask_mode=4, tst_op0=4, src_sel=3, sh_c=2, lut=0x8888/0x2222) for off > 0 && off + width < 32 when off is in SC and (mask << off) or ~(mask << off) is available in SC, int_sh, or const_pool (preserving vc->temp_u5 tracking for width <= 5), plus high-register/non-BIT-bank ISA_INT U16.h1 and U8.b3 extracts.",
+      "independent": true
+    },
+    {
+      "id": "h3-w214-audit-soundness-fixes",
+      "title": "Propagate prod_cc across cross-block dead-temp scans, enforce strict ncc == cc in PCO_OP_SHIFT SHR+AND fusion, trim dead shr+and fallback branches, and reject F32 subnormals in const_finite()",
+      "change_ref": "src/imagination/pco/pco_binary_volcanic.c:vssbo_scan_reg_in_cf_list_ex,vssbo_reg_dead_after_block_cc,vreg_dead_after_instr_cc,vemit_pco_instr,vtry_emit_shr_and_bit;src/imagination/pco/pco_nir_algebraic.py:const_finite",
+      "attribution": "Fixes W214-P2-1 by threading prod_cc through vssbo_reg_dead_after_block_cc() into vssbo_scan_reg_in_cf_list_ex() (blocking EXEC_MASK writes from killing ALWAYS producers across blocks, blocking kills after BR_SKIP_NEXT/CNDST..CNDEF while preserving unconditional ALWAYS EMC-counter kills on CNDST itself, and rejecting unstructured BR_NEXT/BREAK). Fixes W214-P2-2 by requiring strict ncc == cc and calling vreg_dead_after_instr_cc() in case PCO_OP_SHIFT SHR+AND bitfield-split fusion. Fixes W214-Nit-1 (remove unreachable sh_imm == 24 / U16.h1 branches in vtry_emit_shr_and_bit() mask_reg == NONE fallback) and W214-Nit-2 (reject F32 subnormals 0 < mag < 0x00800000 under Volcanic HW FTZ in const_finite()). Covered by updated direct PCO_OP_IBFE simulator cases and 6 sub-tests in test_volcanic_w121_ldbounded_ibfe_audit().",
+      "independent": true
+    }
+  ],
+  "rollback_path": {
+    "previous_tag": "freepvr-android-c06aa88b",
+    "steps": [
+      "Revert Wave 121 PCO commit 3b3126a847fbd08a97426451ce5f2852e39fceaf touching src/imagination/pco/pco_binary_volcanic.c, src/imagination/pco/pco_nir_algebraic.py, and src/imagination/tests/pvr_volcanic_compiler_test.c.",
+      "Re-run host compiler unit tests and Android ARM64 build gates, or roll back to tag freepvr-android-c06aa88b."
+    ]
+  },
+  "frame_budget_evidence": {
+    "limiting_frame_component": "Unreachable static-offset LD_BOUNDED span-head promotion before >=2 LD_BLOCK ops, multi-packet constant IBFE/UBFE bitfield-extract lowering, and W214 cross-block dead-temp/predication/FTZ soundness guards. Host 778-FS corpus vs 8fc0e6f4 (both DXT-48-1536 71.2.2448.1212 & CXTP-48-1536 70.3.2448.1042, RBA=1): changed=0/778, final +0 B (2016400->2016400), all +0 B (4470368->4470368), T=+0, occ_up=0, bkt_up=0, spill_up=0, bad=0, wf=+0, wa=+0. Host imagination test suite (MALLOC_PERTURB_=10, MESA_SHADER_CACHE_DISABLE=true): 45/45 PASS (0 fail, 0 skip, 0 timeout); debugoptimized (-Db_ndebug=false) pvr_volcanic_desc_publish PASS and matrix #66 PASS. Android ARM64 NDK 27.3.13750724 build passed all LL-NDK ELF, 16 KiB PT_LOAD, BTI+PAC, symbols-check, and 16 KiB zipalign gates.",
+    "silicon_profile": "Dual-phone silicon proof of Wave 121 PCO ARM64 build at 3b3126a8 (cand.so sha256 6a321cce0141ce3170c1bd9ae38549c13d93edaa8ffb5330748b33eb2168ac30) vs 8fc0e6f4 baseline (base.so sha256 91b217a9dd8a5eb5ba1d78c95951d00947076e7c62d75a66c60e12fda818a155). CXTP-48-1536 (0x70244810, 1286 MHz locked, prime core pinned taskset 40, VOTES_RESTORED=1286000000 1286000000, gpu ok=True wedged=False degraded=False pre & post): smoke FBCDC=1 & FBCDC=0 PASS (verify_pixels=1, failures=0, rc=0); fmt 1136/1136 cases / 43/43 formats wrong=0 guard-bytes-changed=0 FMT_CMP=EXACT; comp 3/3 (light_16, ao3_half, taa) cross=0.000 max=0.000 written=100.0 CMP=EXACT; fsgap 4/4 (gta_d16be1d9, w3_af00d4e5, w3_da53153c, doom_18fc461d) diff=0.000 max=0.000. CXTP 8-round ABBA (4 rounds x fwd+rev, 15 reps/run, linear p95 of 8 run medians, batt 29.8->30.0 C, bad_diff=0): ao3_half 1.1421->1.1376 ms (-0.39%, p95 1.2200->1.2367 ms [+1.37%], 4/8 wins), taa 2.9956->2.9856 ms (-0.33%, p95 3.2148->3.0710 ms [-4.47%], 6/8 wins), doom_18fc461d 3.3424->3.3365 ms (-0.18%, p95 3.3503->3.3529 ms [+0.08%], 5/8 wins), gta_d16be1d9 7.0999->7.1132 ms (+0.19%, p95 7.1505->7.1405 ms [-0.14%], 3/8 wins), w3_da53153c 3.6965->3.7071 ms (+0.29%, p95 3.7097->3.8952 ms [+5.00%], 3/8 wins), light_16 14.1677->14.2175 ms (+0.35%, p95 14.3799->14.4584 ms [+0.55%], 4/8 wins), w3_af00d4e5 3.8241->3.9942 ms (+4.45% 4-kick/3-kick step variance on bit-identical shader, p95 4.0056->4.0082 ms [+0.06%], 2/8 wins). DXT-48-1536 (0x71244812, unrooted, prime core pinned taskset 80, gpu ok=True wedged=False degraded=False pre & post): smoke FBCDC=1 & FBCDC=0 PASS (verify_pixels=1, failures=0, rc=0); fmt 1136/1136 cases / 43/43 formats wrong=0 guard-bytes-changed=0 FMT_CMP=EXACT; comp 3/3 cross=0.000 max=0.000 written=100.0 CMP=EXACT; fsgap 4/4 diff=0.000 max=0.000. DXT 8-round ABBA (4 rounds x fwd+rev, 15 reps/run, linear p95 of 8 run medians, batt 25.8->26.4 C, bad_diff=0): ao3_half 6.5028->6.1284 ms (-5.76%, p95 6.7777->6.4648 ms [-4.62%], 6/8 wins), taa 5.7984->5.5335 ms (-4.57%, p95 11.1104->10.9899 ms [-1.08%], 4/8 wins), gta_d16be1d9 9.5501->9.5234 ms (-0.28%, p95 10.5168->10.3210 ms [-1.86%], 5/8 wins), w3_da53153c 4.1860->4.1946 ms (+0.21%, p95 4.2398->4.2394 ms [-0.01%], 1/8 wins), w3_af00d4e5 4.3459->4.3582 ms (+0.29%, p95 4.4886->4.4233 ms [-1.46%], 3/8 wins), doom_18fc461d 4.1833->4.2287 ms (+1.08%, p95 4.4456->4.6554 ms [+4.72%], 1/8 wins), light_16 26.3901->26.7332 ms (+1.30% unrooted DVFS variance on bit-identical shader, p95 27.2664->27.9258 ms [+2.42%], 1/8 wins).",
+    "matched_frame_time_ms": {
+      "baseline_median": 2.9956,
+      "candidate_median": 2.9856,
+      "baseline_tail": 3.2148,
+      "candidate_tail": 3.0710,
+      "tail_metric": "p95"
+    },
+    "thermal_state": {
+      "baseline": "0x70244810 locked 1286 MHz & 0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, prime core pinned, batt 25.8-30.0 C)",
+      "candidate": "0x70244810 locked 1286 MHz & 0x71244812 unrooted interleaved ABBA (4 rounds x fwd+rev, 15 reps/run, prime core pinned, batt 25.8-30.0 C)",
+      "matched": true
+    },
+    "correctness": {
+      "status": "pass",
+      "regressions": 0
+    },
+    "lockups": {
+      "baseline_count": 0,
+      "candidate_count": 0
+    }
+  }
+}
